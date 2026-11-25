@@ -42,6 +42,7 @@ from XBotv2.core.api.tools import (
 from XBotv2.core.api.domain import InboxTarget, TokenCounters, UsageSnapshot
 from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.parts import TextPart
+from XBotv2.core.api.providers import ProviderFailure
 from XBotv2.context_builder.api.contracts import BuiltContext, InlinePromptComponent
 from XBotv2.context_builder.api.events import CONTEXT_COMPONENTS_BUILT
 from XBotv2.goal.api.events import GoalChanged
@@ -535,26 +536,23 @@ class GoalService:
         """Let the authoritative jobs event wake a deferred active goal once."""
         await self._queue_continuation()
 
-    async def on_error(self, _event: LoopFailure) -> None:
+    async def on_error(self, event: LoopFailure) -> None:
         async with self._lock:
             self._human_goal_turn = False
+            owner, self._turn_goal_id = self._turn_goal_id, None
             current = await self._read_state()
-            if isinstance(current, NoGoal):
+            if isinstance(current, NoGoal) or current.goal_id != owner:
                 return
-            owned = current.goal_id == self._turn_goal_id
-            if owned:
-                current = await self._refresh_stats(current)
-            self._turn_goal_id = None
-            pending_owner = current if isinstance(current, ActiveGoal) else None
+            current = await self._refresh_stats(current)
+            pending_owner = None
             if isinstance(current, ActiveGoal):
+                pending_owner = current
                 self._armed = False
-                current = current.model_copy(update={"pending_input_id": None, "seed_pending": False})
-            baseline = (
-                self._usage_snapshot().total_counters
-                if owned
-                else await self._read_usage_baseline()
-            )
-            await self._write(current, usage_baseline=baseline)
+                reason = "Goal input failed. Review runtime diagnostics before resuming."
+                if isinstance(event.error, ProviderFailure):
+                    reason = f"Model request failed ({event.error.error.category}). Check the provider before resuming."
+                current = self._phase(current, "blocked", reason)
+            await self._write(current, usage_baseline=self._usage_snapshot().total_counters)
             if pending_owner is not None:
                 await self._remove_pending(pending_owner)
             await self._emit(current)
@@ -720,6 +718,8 @@ def _render_continuation(goal: ActiveGoal) -> str:
         f"Use update_goal with goal_id={json.dumps(goal.goal_id)}, revision={goal.revision}. "
         'Choose status="complete" after verifying the result or status="blocked" when work needs help. '
         'Record status="checkpoint" with verified progress and one next_action before continuing. '
+        "If an earlier attempt stopped, inspect saved tool results or verify the workspace before "
+        "repeating changes. "
         "A turn without a new checkpoint leaves the next step to the user.\n</system_reminder>"
     )
 

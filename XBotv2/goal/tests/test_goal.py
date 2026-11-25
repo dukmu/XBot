@@ -11,12 +11,19 @@ from pydantic import TypeAdapter, ValidationError
 from XBotv2.persistence.api.contracts import PERSISTENCE
 from XBotv2.session.api.storage import THREAD_REPOSITORY
 from XBotv2.agentloop.api.contracts import AGENT_LOOP, INBOX, HumanInput, InboxItem, RuntimeInput
-from XBotv2.agentloop.api.events import OnTurnInput, RejectInput, SessionLifecycle, TurnEnded
+from XBotv2.agentloop.api.events import (
+    LoopFailure,
+    OnTurnInput,
+    RejectInput,
+    SessionLifecycle,
+    TurnEnded,
+)
 from XBotv2.tests.runtime import thread_scope
-from XBotv2.core.api.domain import InboxTarget, TokenCounters, UsageSnapshot
+from XBotv2.core.api.domain import InboxTarget, ProviderError, TokenCounters, UsageSnapshot
 from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.messages import RuntimeNoticeMessage
 from XBotv2.core.api.parts import TextPart
+from XBotv2.core.api.providers import ProviderFailure
 from XBotv2.core.api.paths import RuntimePaths
 from XBotv2.goal.api.models import ActiveGoal, GoalState
 from XBotv2.goal.impl.plugin import GoalService
@@ -157,6 +164,34 @@ async def test_goal_pauses_with_checkpoint_when_agent_stops(goal_storage, stop_r
     assert "Use /goal resume to continue." in (await service.command("status")).message
     assert (await service.command("resume")).status == "ok"
     assert len(engine.pending_inputs) == 1
+
+
+@pytest.mark.asyncio
+async def test_provider_failure_blocks_owned_goal_and_preserves_checkpoint(goal_storage):
+    service, engine = _service(goal_storage)
+    await service.command("start review the release")
+    instruction = InboxItem(target=InboxTarget.NEXT_TURN, input=HumanInput(content="Verify output"))
+    await service.on_turn_input(OnTurnInput(instruction, ()))
+    await _checkpoint(service)
+    failure = ProviderFailure(
+        ProviderError(
+            code="http_401",
+            category="authentication",
+            message="Provider supplied diagnostic text",
+            retryable=False,
+        )
+    )
+    await service.on_error(LoopFailure((), failure))
+    snapshot = await service.snapshot()
+    assert snapshot.state.kind == "blocked"
+    assert (
+        snapshot.state.reason
+        == "Model request failed (authentication). Check the provider before resuming."
+    )
+    assert snapshot.state.checkpoint == "Verification passed"
+    assert engine.pending_inputs == []
+    assert (await service.command("resume")).status == "ok"
+    assert "verify the workspace before" in engine.pending_inputs[0].input.content
 
 
 @pytest.mark.asyncio
