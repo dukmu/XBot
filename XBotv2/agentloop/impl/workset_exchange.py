@@ -173,22 +173,23 @@ def _write_workset(destination: Path, document: WorksetDocument) -> None:
 
 
 async def read_workset(archive, session_id: str, thread_id: str,
-                       objects: Path | None = None) -> WorksetDocument:
+                       objects: Path | None = None, *, allow_empty: bool = False) -> WorksetDocument:
     store = archive._store(session_id, thread_id)
     facts = await store.thread_repository.load()
     if facts is None:
         raise ValueError("Unknown session thread")
     messages = await store.history.load_surface()
-    if not messages:
+    if not messages and not allow_empty:
         raise ValueError("The selected thread has no conversation to export")
     if objects is not None:
         messages = await _publish_blobs(archive, session_id, thread_id, messages, objects)
     route = next((message.exchange.observation.selection.route for message in reversed(messages)
                   if isinstance(message, AssistantMessage) and message.exchange.observation.selection), None)
+    provider = facts.provider_override or (route.provider if route else "")
+    model = facts.model_override or (route.model if route and route.provider == provider else "")
     document = WorksetDocument(
         format="xbot.session-workset", version=1, source_session=session_id, source_thread=thread_id,
-        title=facts.title, provider=facts.provider_override or (route.provider if route else ""),
-        model=facts.model_override or (route.model if route else ""),
+        title=facts.title, provider=provider, model=model,
         messages=[_serialize(message) for message in messages],
     )
     _messages(document, allow_artifacts=objects is not None)
@@ -205,11 +206,18 @@ async def import_workset(archive, source: Path, workspace: Path, provider: str |
     return await install_workset(archive, document, workspace, provider)
 
 
+async def read_transfer_workset(source: Path) -> WorksetDocument:
+    document = WorksetDocument.model_validate(json.loads(await io(source.read_bytes)))
+    if not _messages(document):
+        raise ValueError("The workset has no conversation to import")
+    return document
+
+
 async def install_workset(archive, document: WorksetDocument, workspace: Path,
                           provider: str | None, target_id: str | None = None,
-                          objects: Path | None = None) -> str:
+                          objects: Path | None = None, *, allow_empty: bool = False) -> str:
     messages = _messages(document, allow_artifacts=objects is not None)
-    if not messages:
+    if not messages and not allow_empty:
         raise ValueError("The workset has no conversation to import")
     workspace = workspace.expanduser().resolve()
     if not workspace.is_dir():

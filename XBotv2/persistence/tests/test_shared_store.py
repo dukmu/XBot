@@ -23,7 +23,7 @@ def test_upgrade_keeps_store_identity_and_recovers_uncommitted_queue(tmp_path):
 
     upgrade_store(root)
     assert json.loads(manifest.read_text()) == {
-        **old, "features": [*old["features"], "interactive-inputs"],
+        **old, "features": [*old["features"], "interactive-inputs", "history-edits"],
     }
     with open_session(root, identity) as session:
         projection, _ = session.projection("python")
@@ -36,9 +36,11 @@ def test_upgrade_keeps_store_identity_and_recovers_uncommitted_queue(tmp_path):
             session.commit_turn(("turn", "turn"), workset, tmp_path)
         session.commit_turn(("turn", "steering"), workset, tmp_path)
         assert session.pending_inputs() == ("queued", "later")
+        session.replace_history("clear", {**workset, "messages": []}, tmp_path)
+        assert session.pending_inputs() == ("queued", "later")
 
     with open_session(root, identity) as session:
-        assert session.workset == workset
+        assert session.workset == {**workset, "messages": []}
         assert session.pending_inputs() == ()
         assert session.interrupted_inputs == ("queued", "later")
         facts = [json.loads(line) for line in session.path.read_text().splitlines()[1:]]

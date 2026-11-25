@@ -466,19 +466,19 @@ class AgentLoop:
     async def _change_history(self, count, limit):
         async with self.idle("change history"):
             history = self._context.require(LOOP_STATE).history
+            operation = "clear" if count is None else "undo"
+            await self._context.emit(Events.BEFORE_HISTORY_EDIT, operation)
             if count is None:
                 removed = sum(
                     isinstance(message, HumanInputMessage) for message in history
                 )
                 await history.clear()
-                operation = "clear"
             else:
                 try:
                     await history.undo(count)
                 except ValueError as exc:
                     raise OperationError("invalid_undo_count", str(exc)) from exc
                 removed = count
-                operation = "undo"
             await self._context.emit(
                 HISTORY_CHANGED, HistoryChanged(history.snapshot(), operation, removed)
             )

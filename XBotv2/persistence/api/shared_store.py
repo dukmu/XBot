@@ -24,9 +24,12 @@ CODEC = "xbot.shared-workset/1"
 TEXT_FEATURE = "text-worksets"
 BLOB_FEATURE = "content-blobs"
 INTERACTIVE_FEATURE = "interactive-inputs"
+HISTORY_FEATURE = "history-edits"
 _INTERACTIVE_FEATURES = [TEXT_FEATURE, BLOB_FEATURE, INTERACTIVE_FEATURE]
+_CURRENT_FEATURES = [*_INTERACTIVE_FEATURES, HISTORY_FEATURE]
 _SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _DELIVERY_TARGETS = ("next-turn", "next-step")
+_HISTORY_OPERATIONS = ("undo", "clear", "import")
 
 
 def _encode(value) -> str:
@@ -48,7 +51,7 @@ def init_store(root: Path) -> None:
             raise ValueError("Initialize a shared store in an empty directory")
         write_text_atomic(root / "store.json", _encode({
             "format": FORMAT, "version": 1, "min_reader": 1, "min_writer": 1,
-            "store_id": uuid4().hex, "features": _INTERACTIVE_FEATURES,
+            "store_id": uuid4().hex, "features": _CURRENT_FEATURES,
         }))
 
 
@@ -61,8 +64,8 @@ def upgrade_store(root: Path) -> None:
     with _lock_file(root / ".store-init.lock") as descriptor:
         fcntl.flock(descriptor, fcntl.LOCK_EX)
         manifest = _read_manifest(root)
-        if manifest["features"] != _INTERACTIVE_FEATURES:
-            write_text_atomic(path, _encode({**manifest, "features": _INTERACTIVE_FEATURES}))
+        if manifest["features"] != _CURRENT_FEATURES:
+            write_text_atomic(path, _encode({**manifest, "features": _CURRENT_FEATURES}))
 
 
 def _read_manifest(root: Path) -> dict:
@@ -75,7 +78,7 @@ def _read_manifest(root: Path) -> dict:
         or value.get("min_writer") != 1
         or not isinstance(value.get("store_id"), str)
         or value.get("features") not in (
-            [TEXT_FEATURE], [TEXT_FEATURE, BLOB_FEATURE], _INTERACTIVE_FEATURES,
+            [TEXT_FEATURE], [TEXT_FEATURE, BLOB_FEATURE], _INTERACTIVE_FEATURES, _CURRENT_FEATURES,
         )
     ):
         raise ValueError("Unsupported shared XBot data format")
@@ -142,14 +145,14 @@ def open_session(root: Path, session_id: str | None):
         elif not path.is_file():
             raise ValueError(f"Unknown shared session: {identity}")
         objects = root / "blobs" / "sha256" if BLOB_FEATURE in features else None
-        yield SharedSession(root, identity, path, objects, INTERACTIVE_FEATURE in features)
+        yield SharedSession(root, identity, path, objects, features)
 
 
 class SharedSession:
     """Canonical workset and terminal facts held under a session writer lease."""
 
     def __init__(self, root: Path, identity: str, path: Path, objects: Path | None,
-                 interactive_inputs: bool):
+                 features: tuple[str, ...]):
         self.root = root
         self.identity = identity
         self.path = path
@@ -158,7 +161,8 @@ class SharedSession:
         self.committed_sequence = 0
         self.workspace = ""
         self.workset: dict | None = None
-        self.interactive_inputs = interactive_inputs
+        self.interactive_inputs = INTERACTIVE_FEATURE in features
+        self.history_edits = HISTORY_FEATURE in features
         self._pending: dict[str, None] = {}
         self._recover()
 
@@ -210,7 +214,14 @@ class SharedSession:
             raise ValueError("Shared session sequence is corrupt")
         payload = record.get("payload")
         kind = record.get("type")
-        if not isinstance(payload, dict) or not isinstance(payload.get("input_id"), str):
+        if not isinstance(payload, dict):
+            raise ValueError("Invalid shared session input record")
+        if kind == "history.replaced":
+            self._check_history_edit(payload.get("operation"))
+            self._install_history(payload, record["seq"])
+            self.sequence += 1
+            return
+        if not isinstance(payload.get("input_id"), str):
             raise ValueError("Invalid shared session input record")
         input_id = payload["input_id"]
         if kind == "input.accepted":
@@ -224,23 +235,7 @@ class SharedSession:
                     or len(group) < 2 or group[0] != input_id):
                 raise ValueError("Invalid shared turn input group")
             self._check_completion(tuple(group))
-            incoming = payload.get("workset")
-            previous = self.workset["messages"] if self.workset is not None else []
-            prefix = payload.get("prefix")
-            if type(prefix) is not int or not 0 <= prefix <= len(previous):
-                raise ValueError("Shared history prefix is invalid")
-            if (
-                not isinstance(incoming, dict) or incoming.get("format") != "xbot.session-workset"
-                or incoming.get("version") != 1 or not isinstance(incoming.get("messages"), list)
-                or incoming.get("source_session") != self.identity or incoming.get("source_thread") != "main"
-                or not isinstance(payload.get("workspace"), str)
-            ):
-                raise ValueError("Invalid shared session workset")
-            del previous[prefix:]
-            previous.extend(incoming["messages"])
-            self.workset = {**incoming, "messages": previous}
-            self.workspace = payload["workspace"]
-            self.committed_sequence = record["seq"]
+            self._install_history(payload, record["seq"])
             for identity in group:
                 del self._pending[identity]
         elif kind == "input.ended":
@@ -250,9 +245,41 @@ class SharedSession:
             raise ValueError("Unknown event in the shared session")
         self.sequence += 1
 
-    def _append(self, kind: str, input_id: str, payload: dict) -> None:
+    def _check_history_edit(self, operation: str | None) -> None:
+        if not self.history_edits:
+            raise ValueError("Enable shared history editing with xbot session upgrade --data-dir PATH")
+        if operation not in _HISTORY_OPERATIONS:
+            raise ValueError("Unknown shared history edit")
+
+    def _validate_history(self, payload: dict) -> None:
+        previous = self.workset["messages"] if self.workset is not None else []
+        prefix = payload.get("prefix")
+        if type(prefix) is not int or not 0 <= prefix <= len(previous):
+            raise ValueError("Shared history prefix is invalid")
+        incoming = payload.get("workset")
+        if (
+            not isinstance(incoming, dict) or incoming.get("format") != "xbot.session-workset"
+            or incoming.get("version") != 1 or not isinstance(incoming.get("messages"), list)
+            or incoming.get("source_session") != self.identity or incoming.get("source_thread") != "main"
+            or not isinstance(payload.get("workspace"), str)
+        ):
+            raise ValueError("Invalid shared session workset")
+
+    def _install_history(self, payload: dict, sequence: int) -> None:
+        self._validate_history(payload)
+        incoming = payload["workset"]
+        previous = self.workset["messages"] if self.workset is not None else []
+        del previous[payload["prefix"]:]
+        previous.extend(incoming["messages"])
+        self.workset = {**incoming, "messages": previous}
+        self.workspace = payload["workspace"]
+        self.committed_sequence = sequence
+
+    def _append(self, kind: str, input_id: str | None, payload: dict) -> None:
+        if input_id is not None:
+            payload = {"input_id": input_id, **payload}
         record = {"format": 1, "seq": self.sequence + 1, "id": uuid4().hex, "type": kind,
-                  "at": time(), "payload": {"input_id": input_id, **payload}}
+                  "at": time(), "payload": payload}
         with self.path.open("ab") as stream:
             stream.write(_encode(record).encode("utf-8"))
             stream.flush()
@@ -274,20 +301,31 @@ class SharedSession:
 
     def commit_turn(self, input_ids: tuple[str, ...], workset: dict, workspace: Path) -> None:
         self._check_completion(input_ids)
+        payload = self._history_payload(workset, workspace, reuse_prefix=True)
+        if len(input_ids) > 1:
+            payload["input_ids"] = list(input_ids)
+        self._append("turn.committed", input_ids[0], payload)
+
+    def replace_history(self, operation: str, workset: dict, workspace: Path) -> None:
+        self._check_history_edit(operation)
+        payload = self._history_payload(workset, workspace, reuse_prefix=operation != "import")
+        self._append("history.replaced", None, {"operation": operation, **payload})
+
+    def _history_payload(self, workset: dict, workspace: Path, *, reuse_prefix: bool) -> dict:
         previous = self.workset["messages"] if self.workset is not None else []
         incoming = workset["messages"]
         prefix = 0
-        for old, new in zip(previous, incoming):
-            if old["id"] != new["id"]:
-                break
-            prefix += 1
+        if reuse_prefix:
+            for old, new in zip(previous, incoming):
+                if old["id"] != new["id"]:
+                    break
+                prefix += 1
         payload = {
             "prefix": prefix, "workspace": str(workspace),
             "workset": {**workset, "messages": incoming[prefix:]},
         }
-        if len(input_ids) > 1:
-            payload["input_ids"] = list(input_ids)
-        self._append("turn.committed", input_ids[0], payload)
+        self._validate_history(payload)
+        return payload
 
     def finish(self, input_id: str, status: str) -> None:
         self._check_completion((input_id,))

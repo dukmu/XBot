@@ -236,6 +236,8 @@ def main(argv: list[str] | None = None) -> int:
 
                 init_store(args.archive)
                 return 0
+            if shared and args.action == "import":
+                return asyncio.run(_import_shared_session(args, data_root))
         if shared and args.command not in {"tui", "once"}:
             raise ValueError("Use xbot tui, xbot once or xbot session list with a shared conversation store")
         setup_logging(data_dir=data_root, level=args.log_level, log_file=args.log_file)
@@ -634,7 +636,9 @@ async def _run_shared_once(args, root: Path) -> int:
         try:
             archive = host.require(ARCHIVE)
             if not current and shared.workset is not None:
-                await archive.install_workset(shared.workset, workspace, args.provider, shared.identity, shared.objects)
+                await archive.install_workset(
+                    shared.workset, workspace, args.provider, shared.identity, shared.objects, allow_empty=True,
+                )
             shared.invalidate_projection(projection)
             input_id = shared.accept(args.prompt, projection.name, "python")
             if not args.session:
@@ -695,7 +699,9 @@ async def _run_shared_tui(args, root: Path) -> int:
         try:
             archive = host.require(ARCHIVE)
             if not current and shared.workset is not None:
-                await archive.install_workset(shared.workset, workspace, args.provider, key.session_id, shared.objects)
+                await archive.install_workset(
+                    shared.workset, workspace, args.provider, key.session_id, shared.objects, allow_empty=True,
+                )
             await host.require(SESSIONS).open(OpenSession(
                 session_id=key.session_id, thread_id=key.thread_id, workspace_root=str(workspace),
                 provider_name=args.provider, mode="resume" if current or shared.workset is not None else "new",
@@ -733,6 +739,26 @@ def _recovery_notice(interrupted_inputs: tuple[str, ...]) -> str:
     count = len(interrupted_inputs)
     noun = "input" if count == 1 else "inputs"
     return f"Recovered {count} interrupted {noun}. Check previous tool effects before retrying."
+
+
+async def _import_shared_session(args, root: Path) -> int:
+    from XBotv2.agentloop.impl.workset_exchange import read_transfer_workset
+    from XBotv2.persistence.api.shared_store import HISTORY_FEATURE, open_session, read_manifest
+
+    if HISTORY_FEATURE not in read_manifest(root):
+        raise ValueError("Enable shared history with xbot session upgrade --data-dir PATH")
+    workspace = _workspace_root(args)
+    if not workspace.is_dir():
+        raise ValueError(f"Workspace does not exist: {workspace}")
+    source = await read_transfer_workset(args.archive.expanduser().resolve())
+    with open_session(root, None) as shared:
+        document = source.model_dump(mode="json")
+        document.update(source_session=shared.identity, source_thread="main")
+        if args.provider and args.provider != source.provider:
+            document.update(provider=args.provider, model="")
+        shared.replace_history("import", document, workspace)
+        print(shared.identity)
+    return 0
 
 
 async def _run_once_input(host, args, session_id, workspace, resume, input_id, write_answer):

@@ -9,6 +9,7 @@ from XBotv2.agentloop.api.events import Events, InputAccepted, ObserveInbox
 from XBotv2.agentloop.api.storage import ConversationArchive, ExecutionRecord
 from XBotv2.core.api.errors import OperationError
 from XBotv2.persistence.api.shared_store import SharedSession
+from XBotv2.session.api.contracts import HISTORY_CHANGED, HistoryChanged
 
 
 class SharedConversation:
@@ -24,6 +25,8 @@ class SharedConversation:
         host.on(Events.INBOX_CHANGED, self._inbox_changed, prepend=True, descendants=True)
         host.on(Events.INPUT_ACCEPTED, self._require_acceptance, prepend=True, descendants=True)
         host.on(Events.EXECUTION_STORED, self._execution_stored, descendants=True)
+        host.on(Events.BEFORE_HISTORY_EDIT, self._before_history_edit, descendants=True)
+        host.on(HISTORY_CHANGED, self._history_changed, prepend=True, descendants=True)
         self.session.invalidate_projection(self.projection)
 
     def _inbox_changed(self, event: ObserveInbox) -> None:
@@ -57,6 +60,29 @@ class SharedConversation:
         else:
             for identity in pending:
                 self.session.finish(identity, execution.status)
+
+    def _before_history_edit(self, _operation: str) -> None:
+        if self.session.pending_inputs():
+            raise OperationError("thread_busy", "Conversation has an active or queued input.")
+        if not self.session.history_edits:
+            raise OperationError("shared_store_upgrade_required",
+                                 "Enable shared history edits with xbot session upgrade --data-dir PATH.")
+
+    async def _history_changed(self, event: HistoryChanged) -> None:
+        if event.operation not in {"undo", "clear"}:
+            return
+        if self.session.workset is None and not event.messages:
+            return
+        self._projection_valid = False
+        workset = await self.archive.read_workset(
+            self.session.identity, "main", self.session.objects, allow_empty=True,
+        )
+        previous = self.session.workset or {}
+        if not workset["provider"]:
+            workset["provider"] = previous.get("provider", "")
+            workset["model"] = previous.get("model", "")
+        self.session.replace_history(event.operation, workset, self.workspace)
+        self._projection_valid = True
 
     def close(self) -> None:
         pending = self.session.pending_inputs()

@@ -14,6 +14,7 @@ from XBotv2.agentloop.api.state import ThreadExecution
 
 from dataclasses import dataclass
 from contextlib import AsyncExitStack
+from typing import Literal
 from xcore.api.events import EventKey
 from XBotv2.agentloop.api.state import ThreadExecution
 from XBotv2.agentloop.api.contracts import InboxChange, InboxItem
@@ -38,6 +39,7 @@ class Events:
     TURN_START: EventKey[TurnStarted] = EventKey("turn/start")
     TURN_END: EventKey[TurnEnded] = EventKey("turn/end")
     EXECUTION_STORED: EventKey[ExecutionRecord] = EventKey("execution/stored")
+    BEFORE_HISTORY_EDIT: EventKey[Literal["undo", "clear"]] = EventKey("history/before-edit")
     ON_ERROR: EventKey[LoopFailure] = EventKey("error")
     ON_STOP: EventKey[TurnEnded] = EventKey("stop")
     ON_STOP_FAILURE: EventKey[LoopFailure] = EventKey("stop/failure")
