@@ -117,30 +117,33 @@ async def booted_server(tmp_path: Path):
     data_dir = tmp_path / "data"
     (data_dir / "config").mkdir(parents=True)
     (data_dir / "config" / "plugins.yaml").write_text(
-        yaml.safe_dump([
-            {
-                "id": "llm",
-                "name": "llm",
-                "config": {
-                    "default_provider": "default",
-                    "providers": {
-                        "default": {
-                            "protocol": "openai",
-                            "base_url": "http://test",
-                            "api_key": "test",
-                            "default_model": "test",
-                            "models": [
-                                {
-                                    "model": "test",
-                                    "max_context_tokens": 4096,
-                                    "max_output_tokens": 1024,
-                                },
-                            ],
+        yaml.safe_dump(
+            [
+                {
+                    "id": "llm",
+                    "name": "llm",
+                    "config": {
+                        "default_provider": "default",
+                        "providers": {
+                            "default": {
+                                "protocol": "openai",
+                                "base_url": "http://test",
+                                "api_key": "test",
+                                "default_model": "test",
+                                "models": [
+                                    {
+                                        "model": "test",
+                                        "max_context_tokens": 4096,
+                                        "max_output_tokens": 1024,
+                                    },
+                                ],
+                            },
                         },
                     },
                 },
-            },
-        ], sort_keys=False),
+            ],
+            sort_keys=False,
+        ),
         encoding="utf-8",
     )
     (data_dir / "config" / "config.yaml").write_text(
