@@ -39,6 +39,13 @@ class ListEditRequest(WireModel):
     value: str = ""
 
 
+class MappingEditRequest(WireModel):
+    content: str
+    index: int
+    operation: Literal["add", "add_sibling", "remove"]
+    value: str = ""
+
+
 class OverlayDocument(BaseModel):
     id: str
     scope: PluginConfigScope

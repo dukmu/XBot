@@ -168,6 +168,51 @@ async def test_yaml_lists_edit_the_draft_and_preserve_comments_until_explicit_sa
         assert backend.calls[-1] == ("save", "config:overlay", "global", updated, "r1")
 
 
+async def test_yaml_mapping_add_sibling_retains_field_on_duplicate():
+    backend = Backend()
+    backend.catalog = ConfigurationCatalog(
+        resources=(
+            ConfigurationResource(
+                id="config:overlay",
+                title="Plugin overlay",
+                scopes=("global",),
+                format="yaml",
+            ),
+        )
+    )
+    source = "providers: {primary: {url: example}} # keep\n"
+    backend.documents[("config:overlay", "global")] = ConfigurationDocument(
+        id="config:overlay",
+        scope="global",
+        revision="r1",
+        content=source,
+    )
+    app = Harness(backend)
+    async with app.run_test(size=(95, 25)) as pilot:
+        await pilot.pause()
+        editor = app.query_one("#settings-text", TextArea)
+        editor.focus()
+        await pilot.press("ctrl+o")
+        await pilot.pause()
+        app.query_one("#settings-outline", OptionList).highlighted = 1
+        await pilot.press("shift+m")
+        await pilot.pause()
+        field = app.query_one("#settings-scalar-input", Input)
+        field.value = "'primary': {}"
+        await pilot.press("enter")
+        await pilot.pause()
+        assert editor.text == source
+        assert field.has_focus
+        field.value = "secondary: {url: candidate}"
+        await pilot.press("enter")
+        await pilot.pause()
+        assert (
+            editor.text
+            == "providers: {primary: {url: example}, secondary: {url: candidate}} # keep\n"
+        )
+        assert backend.calls == [("read", "config:overlay", "global")]
+
+
 async def test_generic_form_saves_changed_values_and_preserves_unknown_keys():
     backend = Backend()
     app = Harness(backend)

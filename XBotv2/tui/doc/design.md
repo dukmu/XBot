@@ -60,7 +60,8 @@ when you want a quoted string. Enter applies the field to the current draft.
 Press `a` on a list to append an item or on an item to insert after it. Enter
 accepts one single-line YAML value, including a flow mapping such as
 `{model: candidate}`. On an item, `d` removes it and Alt+Up or Alt+Down moves it.
-These actions support block lists and single-line flow lists. The source editor
-also supports anchors, aliases, multiline values, and mapping changes.
+Press `m` to add a `key: value` entry to a mapping. Use Shift+M on a key to add
+a sibling, or `d` to remove the selected key and its value. Use the YAML source
+editor for anchors, aliases, and multiline collection layouts.
 
 If an overlay parse error stops local startup, Textual opens that file in the same YAML editor and shows its location. On a server that has already started, a thread's malformed overlay appears as `warning(config)` and F2 remains available. Save the correction and reopen XBot to load it.

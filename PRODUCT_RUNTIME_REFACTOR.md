@@ -48,7 +48,9 @@ F2 的 YAML 编辑器新增节点视图。Ctrl+O 从当前草稿列出映射和�
 
 节点视图可以用 `e` 编辑所选节点的单行值。Enter 只更新当前草稿，Ctrl+S 使用现有 revision 保存。真实终端中，Maya 拒绝了缺少结束引号的输入，随后保存有效值。Textual 读回同一文档并继续修改。两端都核对了 Enter 后磁盘内容保持原字节，以及保存后除目标字面值外没有变化。锚点、别名和多行值仍通过原文编辑。 [共享配置文件](../.cache/xbot-dev-prod/config-scalar-terminal-4wg3v4rm/store/config/plugins.yaml)
 
-两端节点视图支持 YAML 列表条目的新增、删除和重排。`a` 追加到选中的列表，或在选中条目后插入。`d` 删除条目，Alt+↑ 和 Alt+↓ 移动条目。真实终端中，Maya 重排和新增供应商模型后，Textual 打开同一份 YAML 并删除一项。每次保存前磁盘未变，保存后逐字节核对了条目、随条目移动的行末注释、原地保留的独立注释及周围原文。节点操作支持常见块列表和单行流式列表。复杂版式及映射键的新增、删除仍可用 YAML 原文编辑。 [共同配置文件](../.cache/xbot-dev-prod/config-list-terminal-kf1ee0a4/store/config/plugins.yaml)
+两端节点视图支持 YAML 列表条目的新增、删除和重排。`a` 追加到选中的列表，或在选中条目后插入。`d` 删除条目，Alt+↑ 和 Alt+↓ 移动条目。真实终端中，Maya 重排和新增供应商模型后，Textual 打开同一份 YAML 并删除一项。每次保存前磁盘未变，保存后逐字节核对了条目、随条目移动的行末注释、原地保留的独立注释及周围原文。节点操作支持常见块列表和单行流式列表。 [共同配置文件](../.cache/xbot-dev-prod/config-list-terminal-kf1ee0a4/store/config/plugins.yaml)
+
+节点视图也可编辑映射结构。在映射上按 `m` 输入单行 `key: value`，在已有键上按 Shift+M 添加同级键，按 `d` 删除这个键及其值。真实终端中，Maya 拒绝了重复供应商名称，保留输入框供修正，随后添加并保存新供应商。Textual 打开同一份文件，删除旧供应商及其嵌套配置。每次保存前文件保持原样，保存后逐字节核对了其他设置和独立注释。仍可从原文编辑锚点、别名和多行流式结构。 [共同配置文件](../.cache/xbot-dev-prod/config-mapping-terminal-u6z60965/store/config/plugins.yaml)
 
 共享会话层出现 YAML 语法错误时，同样能从修复页保存原文件。真实终端重开后读回了 C++ 写入的历史。两端 `once` 遇到损坏的全局 YAML 都返回退出码 2，并在标准错误指出文件和位置。 [共享会话配置](../.cache/xbot-dev-prod/syntax-repair-j25_tpw0/textual-shared-session/data/sessions/01a21343-04c6-7858-9c2a-3e672fdd1cf1/config.yaml)
 

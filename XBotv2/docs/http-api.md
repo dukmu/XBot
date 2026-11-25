@@ -58,6 +58,12 @@ Pass one single-line YAML `value` for `add`. An add on a list appends to it,
 and an add on an item inserts after that item. Other operations apply to items.
 Use the returned draft with `configuration.apply` to save it.
 
+`configuration.edit_mapping` accepts `content`, node `index`, and `operation`.
+Pass one single-line `key: value` entry as `value` for `add` or `add_sibling`.
+`add` uses the selected mapping when available, or the mapping containing the
+selected key. `add_sibling` always uses the containing mapping. `remove` deletes
+the selected key and its value. The reply contains the edited draft or an error.
+
 ## Sessions and threads
 
 The common operation catalog exposes `session.scope.open`,
