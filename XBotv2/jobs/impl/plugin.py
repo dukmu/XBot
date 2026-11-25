@@ -10,11 +10,13 @@ from XBotv2.commands.api.contracts import COMMANDS
 
 import json
 from functools import partial
+from dataclasses import replace
 from xcore.api.context import Context
 from XBotv2.agentloop.api.events import RUNTIME_EVENT
 from XBotv2.agentloop.api.events import RuntimeEvent
 from XBotv2.core.api.errors import OperationError
-from XBotv2.agentloop.api.contracts import AgentLoopPort, InboxItem, RuntimeInput
+from XBotv2.agentloop.api.contracts import TOOLS, AgentLoopPort, InboxItem, RuntimeInput
+from XBotv2.core.api.tools import Tool, ToolOutcome, failed_text, succeeded_text
 from xcore.api.events import EventDispatch
 from XBotv2.agentloop.api.events import Events, SessionLifecycle
 from XBotv2.core.api.domain import InboxTarget
@@ -57,7 +59,7 @@ async def mount_http(ctx: Context) -> None:
 class JobsRuntimeComponent:
     inject = {
         "required": [COMMANDS, "agent_loop", JOB_REGISTRY, LOOP_STATE],
-        "optional": [JOB_HISTORY, "artifacts"],
+        "optional": [JOB_HISTORY, "artifacts", TOOLS],
     }
     """Register the job registry as ``ctx.jobs``."""
 
@@ -83,12 +85,38 @@ class JobsRuntimeComponent:
             journal = history()
             return partial(journal.record, artifacts=ctx.artifacts) if journal is not None else None
 
+        async def job_history(id: str = "", offset: int = 0) -> ToolOutcome:
+            """Inspect saved background jobs in this shared thread.
+
+            Omit id to list saved outcomes. With id, read its output from the
+            specified byte offset. Use the next offset shown to continue.
+            A job interrupted while running can have unknown side effects.
+            Check its workspace evidence before retrying.
+            """
+            journal = history()
+            if journal is None:
+                return failed_text("job_history_unavailable", "Job history is unavailable here")
+            if not 0 <= offset < 2**63 or (offset and not id):
+                return failed_text(
+                    "invalid_arguments",
+                    "Use a non-negative byte offset; offsets above zero require a job ID",
+                )
+            result = await journal.review(id, offset)
+            if not result.ok:
+                return failed_text("job_history_unavailable", result.message)
+            return succeeded_text(result.message)
+
         registry = ctx.require(JOB_REGISTRY).bind(
             scope, ctx, ctx.require(AGENT_LOOP).inbox, recorder
         )
         ctx.set(JOBS, registry)
         for command in build_jobs_commands(registry, history):
             ctx.require(COMMANDS).register(command)
+        tools = ctx.get(TOOLS, strict=False)
+        if tools is not None and history() is not None:
+            tools.register(
+                replace(Tool.from_function(job_history), kind="read", disclosure_group="planning")
+            )
         handlers = JobHandlers(registry, ctx.require(AGENT_LOOP), ctx)
         ctx.on(JOB_UPDATED, handlers.publish_update)
         ctx.on(JOB_COMPLETED, handlers.publish_completion)

@@ -192,7 +192,7 @@ class JobHistoryReply:
 class JobHistoryJournal:
     scope: tuple[str, str]
     record: Callable[[Job, ArtifactStorePort], Awaitable[None]]
-    review: Callable[[tuple[str, ...]], Awaitable[JobHistoryReply]]
+    review: Callable[[str, int], Awaitable[JobHistoryReply]]
 
 
 JOB_HISTORY = ServiceKey[JobHistoryJournal]("jobs.history")

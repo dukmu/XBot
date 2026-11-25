@@ -8,6 +8,7 @@ from XBotv2.commands.api.contracts import Command, CommandResult, command_usage,
 
 
 _USAGE = "/jobs [ps] | /jobs stop <id> | /jobs stopall | /jobs history [id [offset]]"
+_HISTORY_USAGE = "/jobs history [id [offset]]"
 
 
 def build_jobs_commands(jobs: JobsCommandPort, history=None) -> tuple[Command, ...]:
@@ -19,7 +20,19 @@ def build_jobs_commands(jobs: JobsCommandPort, history=None) -> tuple[Command, .
                 return CommandResult(
                     "Job history is available in upgraded shared sessions.", status="error"
                 )
-            result = await journal.review(tuple(parts[1:]))
+            if len(parts) > 3:
+                return command_usage(_HISTORY_USAGE)
+            job_id = parts[1] if len(parts) >= 2 else ""
+            offset_text = parts[2] if len(parts) == 3 else "0"
+            if (
+                not offset_text.isascii()
+                or not offset_text.isdecimal()
+                or len(offset_text) > 19
+                or int(offset_text) >= 2**63
+                or (not job_id and len(parts) == 3)
+            ):
+                return command_usage(_HISTORY_USAGE)
+            result = await journal.review(job_id, int(offset_text))
             return CommandResult(result.message, status="ok" if result.ok else "error")
         if parts in ([], ["ps"]):
             views = jobs.views()
@@ -53,6 +66,7 @@ def build_jobs_commands(jobs: JobsCommandPort, history=None) -> tuple[Command, .
             description="List or stop background jobs",
             handler=guard_command(jobs_command),
             effects=("jobs",),
+            exclusive=False,
             usage=_USAGE,
             examples=("/jobs", "/jobs stop job-3", "/jobs stopall"),
         ),

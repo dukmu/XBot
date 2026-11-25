@@ -46,6 +46,11 @@ The output is verified against its stored SHA-256 before display. Use
 `xbot session upgrade --data-dir PATH` to enable the feature in an older shared
 root. The upgrade preserves existing records.
 
+The Agent can discover `job_history` in the `planning` family for this
+shared thread. Omit `id` to list saved outcomes, or provide `id` and an
+optional byte `offset` to read verified output. The terminal command can
+inspect the same data while a turn is running.
+
 Opening the thread after interruption records whether each unfinished job was
 still queued or had started. A started job with no terminal record has an
 unknown outcome. Runtime owners retain control of their live processes.

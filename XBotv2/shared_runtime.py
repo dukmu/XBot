@@ -80,7 +80,6 @@ from XBotv2.session.api.contracts import HISTORY_CHANGED, HistoryChanged
 _TOOL_RECOVERY_USAGE = "/recover-tools [execution-id [offset]]"
 _TOOL_HISTORY_USAGE = "/tool-history [execution-id [offset]]"
 _CHANGES_USAGE = "/changes [execution-id [offset]]"
-_JOB_HISTORY_USAGE = "/jobs history [id [offset]]"
 _INTERACTION_HISTORY_COMMAND = "recover-interactions"
 _GOAL_STATE = TypeAdapter(GoalState)
 _GOAL_PHASE_TIMES = {"paused": "paused_at", "blocked": "blocked_at", "complete": "finished_at"}
@@ -292,11 +291,7 @@ def bind_job_history(host: Context, session: SharedSession) -> None:
         exit_code = f" (exit {job.exit_code})" if job.exit_code is not None else ""
         return f"{kind} {job.id} · {status}{exit_code}"
 
-    async def review(parts: tuple[str, ...]) -> JobHistoryReply:
-        try:
-            identity, offset = _review_selection(parts)
-        except ValueError:
-            return JobHistoryReply(f"Usage: {_JOB_HISTORY_USAGE}", False)
+    async def review(identity: str, offset: int) -> JobHistoryReply:
         jobs = session.job_history()
         if not identity:
             if not jobs:
