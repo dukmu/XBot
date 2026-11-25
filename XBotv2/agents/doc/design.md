@@ -6,6 +6,8 @@ It depends on configuration, LLM selection, permissions, Agent loop and core dom
 
 Commands and HTTP routes call the same runtime operations; `/agent` lists or selects a definition.
 
+For Agent roles used in both runtimes, put the definition in `.agents/<name>.md` under the shared data root or the workspace. The workspace file takes precedence. Use exact tool names in `tool_policy.enabled`, and inherit the model, execution limits, and permissions. Maya shows the global and workspace documents separately in F2.
+
 ```python
 from XBotv2.agents.api.contracts import AGENT_CATALOG, AGENT_RUNTIME
 
