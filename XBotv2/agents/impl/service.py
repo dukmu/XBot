@@ -332,6 +332,7 @@ class AgentsService(AgentRuntimePort):
         engine.configure(
             model_client=self._model,
             max_iterations=definition.limits.max_turns,
+            max_tool_calls=definition.limits.max_tool_calls,
         )
         runtime = self._resolved_runtime_selection(
             config=config,

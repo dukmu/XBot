@@ -103,6 +103,7 @@ async def mount_engine(ctx):
         user_identity=settings.user_context(),
         memory=settings.memory(),
         max_iterations=selection.limits.max_turns,
+        max_tool_calls=selection.limits.max_tool_calls,
         runtime_log=ctx.runtime_log,
         inbox=ctx.require(INBOX),
         artifacts=ctx.artifacts,

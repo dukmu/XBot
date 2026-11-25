@@ -282,7 +282,9 @@ class ToolsPort(Protocol):
     def execute_each(
         self,
         tool_calls: list[ToolCall],
-        *, assistant_message_id: MessageId | None = None,
+        *,
+        assistant_message_id: MessageId | None = None,
+        max_calls: int | None = None,
     ) -> AsyncIterator[ToolExecution]: ...
 
 

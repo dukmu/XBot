@@ -15,6 +15,30 @@ from XBotv2.persistence.api.shared_store import (
     upgrade_store,
     verify_store,
 )
+from XBotv2.persistence.api.shared_workset import decode_workset_message
+
+
+def test_workset_reads_cpp_tool_failure_without_optional_details():
+    raw = {
+        "kind": "tool",
+        "id": "tool-1",
+        "call": {"id": "call-1", "name": "read"},
+        "outcome": {
+            "kind": "failed",
+            "error": {
+                "code": "tool_budget_exhausted",
+                "message": "Tool call limit reached.",
+                "details": None,
+            },
+            "output": {},
+        },
+        "timing": {"duration_ms": 0.1},
+    }
+    message = decode_workset_message(raw)
+    assert message.call.id == "call-1"
+    assert message.outcome.error.code == "tool_budget_exhausted"
+    assert message.outcome.error.details == {}
+    assert raw["outcome"]["error"]["details"] is None
 
 
 def test_verify_store_reports_pending_and_rejects_damage_without_recovery(tmp_path):

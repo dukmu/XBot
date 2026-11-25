@@ -232,7 +232,13 @@ class ToolsService(ToolsPort):
             results.append(message)
         return results
 
-    async def execute_each(self, tool_calls: list[ToolCall], *, assistant_message_id: MessageId | None = None) -> AsyncIterator[ToolExecution]:
+    async def execute_each(
+        self,
+        tool_calls: list[ToolCall],
+        *,
+        assistant_message_id: MessageId | None = None,
+        max_calls: int | None = None,
+    ) -> AsyncIterator[ToolExecution]:
         if self._closing or (self._owner is not None and not self._owner.is_active):
             raise RuntimeError("tool registry is closing")
         task = asyncio.current_task()
@@ -254,6 +260,7 @@ class ToolsService(ToolsPort):
                 approval_layer_active=self.approval_layer_active(),
                 assistant_message_id=assistant_message_id,
                 observe_dispatch=observe_dispatch,
+                max_calls=max_calls,
             ):
                 yield result
         finally:

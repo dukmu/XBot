@@ -34,6 +34,12 @@ def decode_workset_message(raw: dict) -> ConversationMessage:
                 for part in parts
             ]
         raw = {**raw, "parts": parts}
+    elif raw.get("kind") == "tool":
+        outcome = raw.get("outcome")
+        if isinstance(outcome, dict) and isinstance(error := outcome.get("error"), dict):
+            if "details" in error and error["details"] is None:
+                # Native C++ leaves unprovided error details null in version 1 worksets.
+                raw = {**raw, "outcome": {**outcome, "error": {**error, "details": {}}}}
     return _MESSAGE.validate_python(raw)
 
 

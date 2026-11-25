@@ -6,7 +6,9 @@ It depends on configuration, LLM selection, permissions, Agent loop and core dom
 
 Commands and HTTP routes call the same runtime operations; `/agent` lists or selects a definition.
 
-For Agent roles used in both runtimes, put the definition in `.agents/<name>.md` under the shared data root or the workspace. The workspace file takes precedence. Use exact tool names in `tool_policy.enabled`, and inherit the model, execution limits, and permissions. Maya shows the global and workspace documents separately in F2.
+For Agent roles used in both runtimes, put the definition in `.agents/<name>.md` under the shared data root or the workspace. The workspace file takes precedence. Use exact tool names in `tool_policy.enabled` and inherit the model and permissions. Maya shows the global and workspace documents separately in F2.
+
+`limits.max_turns` caps model steps per user turn, and `limits.max_tool_calls` caps attempted tool calls. Both accept positive integers or null. Calls above the remaining allowance receive a saved result with code `tool_budget_exhausted` before dispatch. When either limit is reached and another model step is needed, the runtime asks once for a status report with tools disabled. Keep `timeout_seconds` unset in portable definitions. Python reads this field as metadata and C++ requires it to inherit.
 
 ```python
 from XBotv2.agents.api.contracts import AGENT_CATALOG, AGENT_RUNTIME

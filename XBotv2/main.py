@@ -1278,7 +1278,7 @@ async def _run_once_input(
                 if isinstance(event.outcome, TurnCancelled):
                     print(f"Cancelled: {event.outcome.reason}", file=sys.stderr)
                     return 130
-                if event.outcome.stop_reason != "completed":
+                if not event.outcome.completed:
                     print(f"Error: {event.outcome.stop_reason}", file=sys.stderr)
                     return 1
             elif isinstance(event, ExecutionEnded) and input_id in event.execution.input_ids:

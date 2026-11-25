@@ -67,6 +67,10 @@ class TurnFinished(BaseModel):
     stop_reason: str = Field(min_length=1)
     model_config = ConfigDict(extra="forbid", frozen=True)
 
+    @property
+    def completed(self) -> bool:
+        return self.stop_reason in {"completed", "max_iterations", "max_tool_calls"}
+
 
 class TurnCancelled(BaseModel):
     kind: Literal["cancelled"] = "cancelled"

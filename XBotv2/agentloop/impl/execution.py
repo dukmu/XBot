@@ -747,7 +747,10 @@ async def _execute_turn(
                         router.final_message_id = (None if any(isinstance(part, ToolCall) for part in event.message.parts) else event.message.id)
                     if isinstance(event, LoopTurnEnded):
                         terminal = event
-                        status = ("cancelled" if event.outcome.kind == "cancelled" else "completed" if event.outcome.stop_reason == "completed" else "failed")
+                        if event.outcome.kind == "cancelled":
+                            status = "cancelled"
+                        else:
+                            status = "completed" if event.outcome.completed else "failed"
                     else:
                         router.emit(event)
                         if isinstance(event, LoopTurnStarted):

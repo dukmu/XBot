@@ -70,14 +70,22 @@ async def execute_tools(
     approval_layer_active: bool = False,
     assistant_message_id: MessageId | None = None,
     observe_dispatch: ToolDispatchObserver | None = None,
+    max_calls: int | None = None,
 ) -> AsyncIterator[ToolExecution]:
     observed: list[ToolCall] = []
     executions: list[ToolExecution] = []
-    for call in tool_calls:
+    for index, call in enumerate(tool_calls):
         started = time.perf_counter()
         entry = registry.get(call.name)
-        if entry is None:
+        if max_calls is not None and index >= max_calls:
             outcome: ToolOutcome = ToolFailed(
+                error=ToolError(
+                    code="tool_budget_exhausted", message="Tool call limit reached before dispatch."
+                ),
+                output=ToolOutput(),
+            )
+        elif entry is None:
+            outcome = ToolFailed(
                 error=ToolError(code="not_registered", message=f"Tool not registered: {call.name}"),
                 output=ToolOutput(),
             )

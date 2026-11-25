@@ -246,6 +246,7 @@ class Engine:
         user_identity: UserContext,
         memory: str,
         max_iterations: int | None = None,
+        max_tool_calls: int | None = None,
         runtime_log: RuntimeLog = DEFAULT_RUNTIME_LOG,
         inbox: AgentInbox,
         artifacts=None,
@@ -257,6 +258,7 @@ class Engine:
         self.user_identity = user_identity
         self.memory = memory
         self.max_iterations = max_iterations
+        self.max_tool_calls = max_tool_calls
         self._log = runtime_log.bind("agent_loop")
         self.inbox = inbox
         self.artifacts = artifacts
@@ -399,12 +401,15 @@ class Engine:
         *,
         model_client: ModelPort | _Unchanged = _UNCHANGED,
         max_iterations: int | None | _Unchanged = _UNCHANGED,
+        max_tool_calls: int | None | _Unchanged = _UNCHANGED,
     ) -> None:
         """Replace loop-owned runtime ports without copying effective config."""
         if model_client is not _UNCHANGED:
             self.model_client = model_client
         if max_iterations is not _UNCHANGED:
             self.max_iterations = max_iterations
+        if max_tool_calls is not _UNCHANGED:
+            self.max_tool_calls = max_tool_calls
 
     # ------------------------------------------------------------------
     # Turn execution
@@ -556,7 +561,8 @@ class Engine:
         # 4. ReAct loop
         iteration = 0
         turn_complete = False
-        iteration_limit_reached = False
+        finishing_for: str | None = None
+        remaining_calls = self.max_tool_calls
         retrying_iteration = False
         retry_request: ModelRequest | None = None
         provenance: CompiledContext | None = None
@@ -566,15 +572,13 @@ class Engine:
             if retrying_iteration:
                 retrying_iteration = False
             else:
-                finalizing = (
-                    self.max_iterations is not None and iteration >= self.max_iterations
-                )
-                if finalizing:
-                    if iteration_limit_reached:
-                        break
-                    iteration_limit_reached = True
+                if remaining_calls == 0:
+                    finishing_for = "max_tool_calls"
+                elif self.max_iterations is not None and iteration >= self.max_iterations:
+                    finishing_for = "max_iterations"
                 else:
                     iteration += 1
+            finalizing = finishing_for is not None
 
             if retry_request is not None:
                 if finalizing and retry_request.tools:
@@ -602,14 +606,14 @@ class Engine:
                     provenance = context_build.provenance
                     if context_messages is not provenance.messages:
                         provenance = None
-                    if finalizing:
+                    if finishing_for is not None:
                         notice_at = (
                             1
                             if context_messages and context_messages[0].role == "system"
                             else 0
                         )
                         notice = ProviderSystem(
-                            parts=(TextPart(text=self._iteration_limit_notice()),)
+                            parts=(TextPart(text=self._limit_notice(finishing_for)),)
                         )
                         context_messages = (
                             *context_messages[:notice_at], notice,
@@ -760,8 +764,7 @@ class Engine:
             if finalizing and tool_calls:
                 names = ", ".join(call.name for call in tool_calls)
                 raise RuntimeError(
-                    "LLM requested tools after the iteration budget was "
-                    f"exhausted: {names}"
+                    f"LLM requested tools after the execution budget was exhausted: {names}"
                 )
             if not content.strip() and not tool_calls:
                 reasoning = "".join(part.text for part in reasoning_parts)
@@ -811,18 +814,24 @@ class Engine:
 
             if tool_calls:
                 batch_result: _ToolBatchResult | None = None
-                async for tool_event in self._run_tool_batch(response, response_msg.id):
+                async for tool_event in self._run_tool_batch(
+                    response, response_msg.id, remaining_calls
+                ):
                     if isinstance(tool_event, _ToolBatchResult):
                         batch_result = tool_event
                     else:
                         yield tool_event
                 if batch_result is None:
                     raise RuntimeError("Tool batch completed without an outcome")
+                if remaining_calls is not None:
+                    remaining_calls = max(0, remaining_calls - len(tool_calls))
                 if isinstance(batch_result.directive, CompleteTurnDirective):
                     turn_complete = True
                     break
 
             await resources.aclose()
+            if finalizing:
+                break
 
             # Both response paths share the same input boundary. A hook may
             # end the turn; only the processed prefix may then be consumed.
@@ -842,13 +851,13 @@ class Engine:
                 elif not tool_calls:
                     turn_complete = True
 
-        stop_reason = "max_iterations" if iteration_limit_reached else "completed"
-        yield await self._finish_turn(stop_reason)
+        yield await self._finish_turn(finishing_for or "completed")
 
     async def _run_tool_batch(
         self,
         response: ModelResponse,
         assistant_message_id: MessageId,
+        max_calls: int | None = None,
     ) -> AsyncIterator[LoopEvent | _ToolBatchResult]:
         tool_calls = [part for part in response.parts if isinstance(part, ToolCall)]
         if not await self._prepare_tool_calls(
@@ -881,7 +890,9 @@ class Engine:
         # The serial stream yields one completed result at a time; the
         # AFTER_TOOLS boundary below remains before the next model request.
         async for execution in self.tools.execute_each(
-            tool_calls, assistant_message_id=assistant_message_id,
+            tool_calls,
+            assistant_message_id=assistant_message_id,
+            max_calls=max_calls,
         ):
             message = execution.message
             directives.append(execution.directive)
@@ -1145,12 +1156,15 @@ class Engine:
             outcome=TurnFinished(stop_reason=stop_reason),
         )
 
-    def _iteration_limit_notice(self) -> str:
+    def _limit_notice(self, reason: str) -> str:
+        name, limit = (
+            ("Tool call", self.max_tool_calls)
+            if reason == "max_tool_calls"
+            else ("Iteration", self.max_iterations)
+        )
         return (
-            f"Iteration limit: the tool iteration budget of "
-            f"{self.max_iterations} has been exhausted. Do not call more "
-            "tools. Give the human a concise status, clearly identify "
-            "unfinished work, and state the next required action."
+            f"{name} limit reached ({limit}). Do not call more tools. Give the human a concise "
+            "status, clearly identify unfinished work, and state the next required action."
         )
 
     async def _stream_model_response(
