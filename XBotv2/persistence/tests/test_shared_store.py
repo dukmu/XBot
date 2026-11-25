@@ -98,3 +98,10 @@ def test_interruption_distinguishes_execution_and_the_latest_queued_edit(tmp_pat
         ]
         assert session.input_receipt("queued").text == "Draft"
         assert session.input_receipt("active").status == "interrupted"
+
+    with open_session(root, identity) as session:
+        assert session.interrupted == ()
+        assert session.recovery_drafts() == (("queued", "Edited draft"),)
+        assert session.read_recovery_draft("queued") == "Edited draft"
+        assert session.read_recovery_draft("active") is None
+        assert session.read_recovery_draft("old") is None

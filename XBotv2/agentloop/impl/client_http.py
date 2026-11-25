@@ -46,6 +46,12 @@ from XBotv2.protocol.api.models import (
     WireModel,
 )
 from XBotv2.server.api.contracts import contribute_operations, operation
+from XBotv2.agentloop.api.protocol import (
+    RECOVERY_DRAFTS,
+    ReadRecoveryDraft,
+    RecoveryDraft,
+    RecoveryDraftList,
+)
 from XBotv2.protocol.api.sse import encode_server_event
 from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.domain import Cursor, InboxTarget
@@ -110,6 +116,7 @@ class SubmitInputRequest(WireModel):
     message_id: str = ""
     input: SubmittedHuman = SubmittedHuman(kind="human")
     delivery: Literal["queue", "steer"] = "queue"
+    literal: bool = False
 
 
 class SubmissionReceipt(WireModel):
@@ -472,6 +479,17 @@ class InputOperations:
 
 async def mount_input_operations(ctx: Context) -> None:
     owner = InputOperations(ctx.sessions, ctx.require(ARCHIVE))
+
+    async def list_recovery(scope: OperationThreadScope) -> RecoveryDraftList:
+        source = ctx.get(RECOVERY_DRAFTS, strict=False)
+        return source.list(scope) if source is not None else RecoveryDraftList()
+
+    async def read_recovery(request: ReadRecoveryDraft) -> RecoveryDraft:
+        source = ctx.get(RECOVERY_DRAFTS, strict=False)
+        if source is None:
+            return RecoveryDraft(message_id=request.message_id)
+        return await asyncio.to_thread(source.read, request)
+
     await contribute_operations(
         ctx,
         operation(
@@ -486,6 +504,22 @@ async def mount_input_operations(ctx: Context) -> None:
             owner.inspect,
         ),
         operation("agentloop", "agent.input.wait", "agent.input", 3, WaitInputRequest, owner.wait),
+        operation(
+            "agentloop",
+            "agent.input.recovery.list",
+            "agent.input.recovery",
+            1,
+            OperationThreadScope,
+            list_recovery,
+        ),
+        operation(
+            "agentloop",
+            "agent.input.recovery.read",
+            "agent.input.recovery",
+            1,
+            ReadRecoveryDraft,
+            read_recovery,
+        ),
     )
 
 

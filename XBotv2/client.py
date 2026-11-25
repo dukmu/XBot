@@ -8,7 +8,12 @@ from urllib.parse import quote
 import httpx
 from pydantic import JsonValue, TypeAdapter
 from XBotv2.agents.api.protocol import AgentListResponse, AgentSelectionRequest, AgentSelectionResponse
-from XBotv2.agentloop.api.protocol import ToolListResponse
+from XBotv2.agentloop.api.protocol import (
+    ReadRecoveryDraft,
+    RecoveryDraft,
+    RecoveryDraftList,
+    ToolListResponse,
+)
 from XBotv2.config.api.protocol import PermissionDecision, SandboxKey, SandboxValue, SessionPolicyPatch, SessionPolicyResponse
 from XBotv2.config.api.protocol import DocumentChange, DocumentKey, DocumentReply
 from XBotv2.config.api.contracts import PatchPluginConfig, PluginConfigCatalog, PluginConfigScope
@@ -215,6 +220,27 @@ class XBotClient:
             )
         return await self._request(
             "GET", f"{thread_path(session_id, thread_id)}/configuration", ConfigurationCatalog,
+        )
+
+    async def list_recovery_drafts(self, session_id: str, thread_id: str) -> RecoveryDraftList:
+        scope = OperationThreadScope(session_id=session_id, thread_id=thread_id)
+        return await self._request(
+            "POST",
+            "/operations",
+            RecoveryDraftList,
+            OperationRequest(operation="agent.input.recovery.list", request=scope.model_dump()),
+        )
+
+    async def read_recovery_draft(
+        self, session_id: str, thread_id: str, message_id: str
+    ) -> RecoveryDraft:
+        scope = OperationThreadScope(session_id=session_id, thread_id=thread_id)
+        request = ReadRecoveryDraft(scope=scope, message_id=message_id)
+        return await self._request(
+            "POST",
+            "/operations",
+            RecoveryDraft,
+            OperationRequest(operation="agent.input.recovery.read", request=request.model_dump()),
         )
 
     async def get_configuration(

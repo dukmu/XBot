@@ -132,6 +132,15 @@ explicitly. A cursor outside the retained window returns HTTP 409
 `stream_cursor_expired`. Refresh the scope and read a new snapshot. For
 durable results, use `agent.input.wait` with the original input ID.
 
+`agent.input.recovery.list` takes a thread scope and returns `items` in
+newest-first order. Each item has a `message_id` and a short `preview`.
+`agent.input.recovery.read` takes that `scope` and `message_id` and returns
+the full `content` when available. These operations read text interrupted
+while queued in the shared journal. The TUI's `/recover` puts the selected
+text in the composer for review and explicit submission.
+With `literal: true`, `agent.input.submit` treats a leading slash as part
+of the message on both runtimes. Use `command.execute_raw` to run commands.
+
 | Method | Path | Operation | Result |
 |---|---|---|---|
 | GET | `/sessions/{session_id}/threads/{thread_id}/messages` | `list_messages` | cursor-paginated `HistoryPage[ConversationRecord]` |

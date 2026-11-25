@@ -30,6 +30,7 @@ from collections.abc import Awaitable
 from typing import TYPE_CHECKING, AsyncGenerator, Callable, Literal, Protocol, Sequence
 from XBotv2.agents.api.protocol import AgentListResponse, AgentSelectionResponse
 from XBotv2.agentloop.api.outputs import LoopError
+from XBotv2.agentloop.api.protocol import RecoveryDraft, RecoveryDraftList
 from XBotv2.commands.api.contracts import CommandDescription, CommandExecution
 from XBotv2.commands.api.protocol import CommandListResponse, CommandResponse
 from XBotv2.client import XBotClientError
@@ -71,12 +72,19 @@ if TYPE_CHECKING:
 
 CURSOR_EXPIRED = "session_event_cursor_expired"
 
+
 class SessionBackend(Protocol):
     """The slice of the HTTP client the transport uses.
 
     ``XBotClient`` satisfies this structurally, so production passes it directly
     and a test can script the server without re-implementing the client.
     """
+
+    async def list_recovery_drafts(self, session_id: str, thread_id: str) -> RecoveryDraftList: ...
+
+    async def read_recovery_draft(
+        self, session_id: str, thread_id: str, message_id: str
+    ) -> RecoveryDraft: ...
 
     async def hello(
         self,

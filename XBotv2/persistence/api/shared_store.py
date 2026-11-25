@@ -59,6 +59,7 @@ class _PendingInput:
     target: str | None
     phase: str
     plain_text: bool
+    offset: int
 
 
 def _encode(value) -> str:
@@ -210,6 +211,7 @@ class SharedSession:
         self.input_checkpoints = INPUT_CHECKPOINTS_FEATURE in features
         self._pending: dict[str, _PendingInput] = {}
         self._input_locations: dict[str, tuple[int, int | None, int]] = {}
+        self._recovery_drafts: dict[str, tuple[int, str]] = {}
         self._turns = 0
         self._recover()
 
@@ -288,6 +290,23 @@ class SharedSession:
             )
         return SharedInputReceipt(text, payload["status"], input_id, turn)
 
+    def recovery_drafts(self) -> tuple[tuple[str, str], ...]:
+        return tuple(
+            (identity, preview)
+            for identity, (_, preview) in reversed(self._recovery_drafts.items())
+        )
+
+    def read_recovery_draft(self, identity: str) -> str | None:
+        entry = self._recovery_drafts.get(identity)
+        if entry is None:
+            return None
+        offset, _ = entry
+        with self.path.open("rb") as stream:
+            stream.seek(offset)
+            record = json.loads(stream.readline())
+        field = "replacement_text" if record["type"] == "input.updated" else "text"
+        return record["payload"][field]
+
     def _apply(self, record: dict, offset: int) -> None:
         if not isinstance(record, dict) or record.get("format") != 1 or record.get("seq") != self.sequence + 1:
             raise ValueError("Shared session sequence is corrupt")
@@ -317,6 +336,7 @@ class SharedSession:
                 payload.get("target"),
                 "queued" if checkpointed else "unknown",
                 payload.get("plain_text") is True,
+                offset,
             )
             self._input_locations[input_id] = offset, None, 0
         elif kind in {"input.started", "input.updated"}:
@@ -331,6 +351,7 @@ class SharedSession:
                 if not isinstance(text, str) or target not in _DELIVERY_TARGETS:
                     raise ValueError("Invalid shared input update")
                 item.text, item.target = text, target
+                item.offset = offset
                 if "plain_text" in payload:
                     if not isinstance(payload["plain_text"], bool):
                         raise ValueError("Invalid shared input update")
@@ -349,6 +370,16 @@ class SharedSession:
                 self._record_terminal(identity, offset)
         elif kind == "input.ended":
             self._check_completion((input_id,))
+            item = self._pending[input_id]
+            if (
+                payload.get("status") == "interrupted"
+                and item.phase == "queued"
+                and item.plain_text
+            ):
+                preview = " ".join(item.text.split())
+                preview = "".join(char for char in preview if char.isprintable())
+                if preview:
+                    self._recovery_drafts[input_id] = item.offset, preview[:80]
             self._record_terminal(input_id, offset)
         else:
             raise ValueError("Unknown event in the shared session")

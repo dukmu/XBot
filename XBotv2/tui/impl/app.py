@@ -209,6 +209,7 @@ class TuiApp(App[None]):
             SelectionPanel | InteractionInputPanel | None
         ) = None
         self._queue_edit: tuple[str, str, str, str] | None = None
+        self._recalled_input_is_text = False
         self._active_panel = None
         self._history_loading = False
 
@@ -352,7 +353,13 @@ class TuiApp(App[None]):
     @on(TextArea.Changed)
     def _composer_changed(self, event: TextArea.Changed) -> None:
         if self.view is not None and event.text_area is self.view.composer.input:
-            self.completion.refresh(event.text_area.text)
+            text = event.text_area.text
+            if not text:
+                self._recalled_input_is_text = False
+            if self._recalled_input_is_text:
+                self.completion.dismiss()
+            else:
+                self.completion.refresh(text)
 
     # --- actions ------------------------------------------------------
 
@@ -384,7 +391,7 @@ class TuiApp(App[None]):
             self.view.composer.set_queue_editing(False)
             self.view.composer.load_text(draft)
             return
-        parsed = self.commands.parse(text)
+        parsed = None if self._recalled_input_is_text else self.commands.parse(text)
         if parsed is None:
             if self.controller.state.facts.connection is not Connection.CONNECTED:
                 self.view.composer.load_text(text)
@@ -396,6 +403,7 @@ class TuiApp(App[None]):
                     self.composer_refusal(),
                 )
                 return
+            self._recalled_input_is_text = False
             await self.controller.submit(text, delivery=delivery)
             return
         await self._run_command(parsed, delivery=delivery)
@@ -1082,6 +1090,64 @@ class TuiApp(App[None]):
                     self._notify("queue", f"Could not update queued input: {exc}")
             await self._show_panel(SelectionPanel("Queued input", [Option("edit", "Edit"), Option("remove", "Remove"), Option("steer", "Steer")]), callback=lambda value: self._chosen(value, apply))
         await self._show_panel(SelectionPanel("Queued inputs", options, hint="Up/Down select · Enter actions · Esc cancel"), callback=lambda value: self._chosen(value, selected))
+
+    async def _cmd_recover(self, args: str) -> None:
+        if args.strip():
+            self._notify("recovery", "Usage: /recover")
+            return
+        if self.controller is None or self.view is None:
+            return
+        controller, view = self.controller, self.view
+        state = controller.state
+        if state.read_only:
+            self._notify("recovery", "This thread is read-only.")
+            return
+        if view.composer.text or controller.attachments:
+            self._notify(
+                "recovery", "Clear the current draft and attachments before recalling an input."
+            )
+            return
+        identity = (state.session_id, state.thread_id)
+        try:
+            items = (await self._backend.list_recovery_drafts(*identity)).items
+        except Exception as exc:
+            self._notify("recovery", f"Could not list interrupted inputs: {exc}")
+            return
+        if identity != (controller.state.session_id, controller.state.thread_id):
+            self._notify("recovery", "Thread changed. Open /recover again.")
+            return
+        if not items:
+            self._notify("recovery", "No interrupted queued messages in this thread.")
+            return
+
+        async def recall(message_id: str) -> None:
+            try:
+                result = await self._backend.read_recovery_draft(*identity, message_id)
+            except Exception as exc:
+                self._notify("recovery", f"Could not read the interrupted input: {exc}")
+                return
+            if result.content is None:
+                self._notify("recovery", "This input is unavailable.")
+                return
+            current = controller.state
+            if identity != (current.session_id, current.thread_id) or current.read_only:
+                self._notify("recovery", "Thread changed. Open /recover again.")
+                return
+            if view.composer.text or controller.attachments:
+                self._notify("recovery", "The current draft is preserved. Open /recover again.")
+                return
+            self._recalled_input_is_text = self.commands.is_command(result.content)
+            view.composer.load_text(result.content)
+            view.composer.focus()
+            self._notify("recovery", "Recalled as a draft. Review it before sending.")
+
+        options = [Option(item.message_id, item.preview) for item in items]
+        await self._show_panel(
+            SelectionPanel(
+                "Interrupted queued messages", options, hint="Enter recalls as a draft · Esc cancel"
+            ),
+            callback=lambda value: self._chosen(value, recall),
+        )
 
     async def action_recall_input(self) -> None:
         from XBotv2.tui.impl.timeline import Delivery, UserEntry

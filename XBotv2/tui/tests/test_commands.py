@@ -50,6 +50,7 @@ def test_the_builtins_are_declared_in_their_search_order() -> None:
         "answer",
         "clear-screen",
         "copy",
+        "recover",
         "exit",
     )
 

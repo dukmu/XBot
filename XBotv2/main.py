@@ -853,6 +853,8 @@ def _recovery_notice(interrupted_inputs: tuple[InterruptedInput, ...], *, previe
     if not previews:
         return summary
     drafts = [item for item in queued if item.plain_text and item.text.strip()]
+    if drafts:
+        summary += " Use /recover to recall queued text."
     for item in drafts[:3]:
         text = " ".join(item.text.split())
         text = "".join(char for char in text if char.isprintable())

@@ -50,37 +50,59 @@ def register_client_commands(commands: CommandsPort, app) -> None:
             "/help [command]",
             app._cmd_help,
         ),
+        _client_command("settings", "Open this TUI's settings", "/settings", app._cmd_settings),
         _client_command(
-            "settings", "Open this TUI's settings", "/settings", app._cmd_settings
+            "session",
+            "Switch to another session; with no argument, choose from a list",
+            "/session [session-id]",
+            app._cmd_session,
         ),
         _client_command(
-            "session", "Switch to another session; with no argument, choose from a list", "/session [session-id]", app._cmd_session
+            "thread",
+            "View a session thread; subagent threads are read-only",
+            "/thread [thread-id]",
+            app._cmd_thread,
         ),
         _client_command(
-            "thread", "View a session thread; subagent threads are read-only", "/thread [thread-id]", app._cmd_thread
+            "thinking",
+            "Show or hide the model's reasoning blocks",
+            "/thinking [on|off|toggle]",
+            app._cmd_thinking,
         ),
         _client_command(
-            "thinking", "Show or hide the model's reasoning blocks", "/thinking [on|off|toggle]", app._cmd_thinking
+            "details",
+            "Show or hide tool call payloads",
+            "/details [on|off|toggle]",
+            app._cmd_details,
         ),
         _client_command(
-            "details", "Show or hide tool call payloads", "/details [on|off|toggle]", app._cmd_details
+            "attach",
+            "Attach a local image to the next message",
+            "/attach <path> | /attach clear",
+            app._cmd_attach,
         ),
         _client_command(
-            "attach", "Attach a local image to the next message", "/attach <path> | /attach clear", app._cmd_attach
-        ),
-        _client_command(
-            "approve", "Approve a pending permission request", "/approve <interaction-id> [once|session]", app._cmd_approve
+            "approve",
+            "Approve a pending permission request",
+            "/approve <interaction-id> [once|session]",
+            app._cmd_approve,
         ),
         _client_command(
             "deny", "Deny a pending permission request", "/deny <interaction-id>", app._cmd_deny
         ),
         _client_command(
-            "answer", "Answer a pending user-input request", "/answer <interaction-id> <text>", app._cmd_answer
+            "answer",
+            "Answer a pending user-input request",
+            "/answer <interaction-id> <text>",
+            app._cmd_answer,
         ),
         _client_command(
             "clear-screen", "Clear the visible transcript", "/clear-screen", app._cmd_clear_screen
         ),
         _client_command("copy", "Copy the latest reply", "/copy", app._cmd_copy),
+        _client_command(
+            "recover", "Recall a queued input after an interruption", "/recover", app._cmd_recover
+        ),
         _client_command("exit", "Quit the client", "/exit", app._cmd_exit),
     )
     for command in definitions:

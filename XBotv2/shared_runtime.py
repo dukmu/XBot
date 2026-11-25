@@ -14,9 +14,18 @@ from XBotv2.agentloop.api.contracts import (
     Retargeted,
 )
 from XBotv2.agentloop.api.events import Events, InputAccepted, ObserveInbox
+from XBotv2.agentloop.api.protocol import (
+    RECOVERY_DRAFTS,
+    ReadRecoveryDraft,
+    RecoveryDraft,
+    RecoveryDraftList,
+    RecoveryDraftSource,
+    RecoveryDraftSummary,
+)
 from XBotv2.agentloop.api.storage import SHARED_INPUT_RECEIPTS, ConversationArchive, ExecutionRecord
 from XBotv2.core.api.errors import OperationError
 from XBotv2.persistence.api.shared_store import SharedInputReceipt, SharedSession
+from XBotv2.protocol.api.models import OperationThreadScope
 from XBotv2.session.api.contracts import HISTORY_CHANGED, HistoryChanged
 
 
@@ -31,12 +40,30 @@ class SharedConversation:
 
     def bind(self, host: Context) -> None:
         host.provide(SHARED_INPUT_RECEIPTS, self._receipt)
+        host.provide(RECOVERY_DRAFTS, RecoveryDraftSource(self._list_drafts, self._read_draft))
         host.on(Events.INBOX_CHANGED, self._inbox_changed, prepend=True, descendants=True)
         host.on(Events.INPUT_ACCEPTED, self._require_acceptance, prepend=True, descendants=True)
         host.on(Events.EXECUTION_STORED, self._execution_stored, descendants=True)
         host.on(Events.BEFORE_HISTORY_EDIT, self._before_history_edit, descendants=True)
         host.on(HISTORY_CHANGED, self._history_changed, prepend=True, descendants=True)
         self.session.invalidate_projection(self.projection)
+
+    def _list_drafts(self, scope: OperationThreadScope) -> RecoveryDraftList:
+        if scope.session_id != self.session.identity or scope.thread_id != "main":
+            return RecoveryDraftList()
+        return RecoveryDraftList(
+            items=tuple(
+                RecoveryDraftSummary(message_id=identity, preview=preview)
+                for identity, preview in self.session.recovery_drafts()
+            )
+        )
+
+    def _read_draft(self, request: ReadRecoveryDraft) -> RecoveryDraft:
+        scope = request.scope
+        content = None
+        if scope.session_id == self.session.identity and scope.thread_id == "main":
+            content = self.session.read_recovery_draft(request.message_id)
+        return RecoveryDraft(message_id=request.message_id, content=content)
 
     def _receipt(self, session_id: str, thread_id: str, input_id: str) -> SharedInputReceipt | None:
         if session_id == self.session.identity and thread_id == "main":
