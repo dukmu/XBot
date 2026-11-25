@@ -107,6 +107,12 @@ session in the other runtime. Use `xbot session upgrade --data-dir ./shared-data
 to enable interactive entry points on an earlier shared store. Interrupted
 inputs remain in the journal for review before manual resubmission.
 
+Run `xbot session verify --data-dir ./shared-data` before relying on a shared
+store backup or after copying it. Use `--session <id>` to check one saved
+session. Verification opens the shared journals and referenced files read-only,
+even in a backup without lock files. It reports damaged journal lines, invalid
+objects, and pending work. Close the runtime before checking an active store.
+
 ## Configuration
 
 Runtime data defaults to `~/.xbot` (`XBOT_DATA_DIR` / `XBOT_HOME` /

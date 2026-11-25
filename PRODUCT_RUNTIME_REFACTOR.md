@@ -82,6 +82,8 @@ LLM 在加载时逐个校验供应商定义。有效的供应商可以继续使�
 
 旧共享根可以执行 `xbot session upgrade --data-dir PATH`。各用原运行时重开一个此前原生保存的暂停目标，将它接入共同日志，再由另一端读取原目标、暂停原因和 `0/3` 额度。升级命令保持原日志字节不变，第一次读取目标时才追加记录。 [Maya 旧目标](../.cache/xbot-dev-prod/legacy-goal-adoption-pqiz95kn/maya/store/sessions/01a213de-cdbf-764d-92cd-539332ac94d6/threads/main/rollout.jsonl) · [Textual 旧目标](../.cache/xbot-dev-prod/legacy-goal-adoption-pqiz95kn/textual/store/sessions/01a213de-ecdc-7563-b9d4-64aa6730fdd2/threads/main/rollout.jsonl)
 
+两端新增 `xbot session verify --data-dir PATH`，可用 `--session ID` 指定会话。命令只读检查共享日志的完整记录、事件身份、工作集格式及引用对象的大小和 SHA-256，汇总待恢复操作。使用实际文件编辑会话验证了 17 条记录和 8 个对象。无锁文件的备份副本得到相同结果。不同内容的同尺寸对象、截断尾部和活动写锁分别返回错误，两端均未改写源字节。另在旧版纯文本副本上，由 C++ 修复截断尾部并续聊，Python 接续后再次通过两端检查，原始数据保持原样。离线检查覆盖当前及早期共享根，原生私有根的批量迁移仍待完成。 [已检查备份](../.cache/xbot-dev-prod/shared-verify-backup-1uxauzo7/store/store.json) · [旧格式续写](../.cache/xbot-dev-prod/shared-verify-backup-1uxauzo7/legacy/sessions/b4dc96f2429c467c862a93a5ea19a350/threads/main/rollout.jsonl)
+
 常规 `once` 也实测完成了一个写入文件、退出码为 7 的工具调用，命令退出码保存在共享日志，最终回复按脚本入口输出。 [本端 once 会话](../.cache/xbot-dev-prod/shared-tool-checkpoints-5uan0ntd/textual-once/store/sessions/cc1175c40151464894c4262585d7ee19/threads/main/rollout.jsonl)
 
 已有共享根可启用 `history-edits`。实测用 C++ 导入 Python 工作集，Textual 追加再撤销一轮，Maya 读回原消息并清空历史，随后 Python 从空历史继续同一身份。反向由 Python 导入 C++ 工作集并由 C++ 续写，源工作集的文件哈希保持。历史编辑以 `history.replaced` 留在同一日志。 [第一次导入与编辑](../.cache/xbot-dev-prod/shared-history-edits-_crox9m8/store/sessions/01a21227-3104-7616-b7e3-1b9fc93cedce/threads/main/rollout.jsonl) · [反向导入](../.cache/xbot-dev-prod/shared-history-edits-_crox9m8/store/sessions/90be1f56b44149f0a9eba7dcf8b8d888/threads/main/rollout.jsonl)

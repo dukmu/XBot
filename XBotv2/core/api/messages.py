@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from XBotv2.core.api.artifacts import ArtifactRef
 from XBotv2.core.api.domain import MessageId, ModelExchange, ToolTiming
 from XBotv2.core.api.parts import MediaPart, ReasoningPart, TextPart
-from XBotv2.core.api.tools import ToolCall, ToolCallRef, ToolOutcome
+from XBotv2.core.api.tools import ToolCall, ToolCallRef, ToolFailed, ToolOutcome, ToolSucceeded
 
 TextContent: TypeAlias = TextPart | MediaPart
 AssistantContent: TypeAlias = TextPart | ReasoningPart | ToolCall
@@ -67,6 +67,22 @@ ConversationMessage: TypeAlias = (
     | ToolMessage
     | CompactionSummaryMessage
 )
+
+
+def message_artifacts(message: ConversationMessage) -> list[ArtifactRef]:
+    if isinstance(message, (HumanInputMessage, RuntimeNoticeMessage)):
+        content = message
+    elif isinstance(message, ToolMessage) and isinstance(
+        message.outcome, (ToolSucceeded, ToolFailed)
+    ):
+        content = message.outcome.output
+    else:
+        return []
+    return [
+        *content.artifacts,
+        *(part.artifact for part in content.parts if isinstance(part, MediaPart)),
+    ]
+
 
 # Resolve the execution envelope's forward reference after the canonical
 # ToolMessage has been declared; the two domain modules otherwise form a

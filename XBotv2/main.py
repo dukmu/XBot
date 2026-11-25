@@ -187,7 +187,9 @@ def _build_parser() -> argparse.ArgumentParser:
     once.add_argument("prompt", help="prompt to run")
 
     session = commands.add_parser("session", parents=[common], help="manage a conversation store or portable workset")
-    session.add_argument("action", choices=["init", "list", "upgrade", "export", "import"])
+    session.add_argument(
+        "action", choices=["init", "list", "upgrade", "verify", "export", "import"]
+    )
     session.add_argument("archive", nargs="?", type=Path, help="shared store directory or workset JSON file")
 
     acp = commands.add_parser(
@@ -234,6 +236,18 @@ def main(argv: list[str] | None = None) -> int:
                 if args.archive is not None:
                     raise ValueError("Use --data-dir with session upgrade")
                 upgrade_store(data_root)
+                return 0
+            if args.action == "verify":
+                from XBotv2.persistence.api.shared_store import verify_store
+
+                if args.archive is not None:
+                    raise ValueError("Use --data-dir with session verify")
+                report = verify_store(data_root, args.session or None)
+                print(
+                    f"Verified {report.sessions} session(s), {report.records} record(s), {report.objects} object(s)."
+                )
+                if report.pending:
+                    print(f"{report.pending} pending operation(s) will be recovered when opened.")
                 return 0
             if args.archive is None:
                 raise ValueError(f"Session {args.action} requires a path")

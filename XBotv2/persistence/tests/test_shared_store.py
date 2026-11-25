@@ -12,7 +12,40 @@ from XBotv2.persistence.api.shared_store import (
     publish_tool_text,
     read_tool_output,
     upgrade_store,
+    verify_store,
 )
+
+
+def test_verify_store_reports_pending_and_rejects_damage_without_recovery(tmp_path):
+    init_store(tmp_path)
+    with open_session(tmp_path, None) as session:
+        identity, journal = session.identity, session.path
+        session.record_job(SharedJob("job", "shell", "queued"))
+        output = publish_tool_text(session.objects, "kept output")
+        session.record_job(SharedJob("job", "shell", "succeeded", exit_code=0, output=output))
+        session.start_interaction("ask", "question", "ask_user")
+        before = journal.read_bytes()
+        with pytest.raises(OperationError, match="Active writer"):
+            verify_store(tmp_path, identity)
+
+    lock = tmp_path / "locks" / "sessions" / f"{identity}.lock"
+    lock.unlink()  # Offline copies need not contain lock files.
+    report = verify_store(tmp_path, identity)
+    assert (report.sessions, report.records, report.objects, report.pending) == (1, 3, 1, 1)
+    assert journal.read_bytes() == before
+    assert not lock.exists()
+
+    journal.write_bytes(before + b'{"seq"')
+    with pytest.raises(ValueError, match="Line 5: incomplete journal tail"):
+        verify_store(tmp_path)
+    assert journal.read_bytes() == before + b'{"seq"'
+    journal.write_bytes(before)
+
+    obj = blob_path(tmp_path / "blobs" / "sha256", output.sha256)
+    obj.write_bytes(b"Kept output")
+    with pytest.raises(ValueError, match=rf"Line 3: Object {output.sha256}: .*checksum"):
+        verify_store(tmp_path, identity)
+    assert obj.read_bytes() == b"Kept output"
 
 
 def test_shared_goal_distinguishes_legacy_absence_and_explicit_clear(tmp_path):

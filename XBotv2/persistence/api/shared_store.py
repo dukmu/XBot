@@ -6,6 +6,7 @@ import json
 import os
 import re
 import stat
+from math import isfinite
 from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
@@ -17,7 +18,9 @@ from uuid import uuid4
 from XBotv2.core.api.artifacts import ArtifactRef, ArtifactStorePort
 from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.goal_checkpoint import GoalCheckpoint
+from XBotv2.core.api.messages import message_artifacts
 from XBotv2.persistence.api.files import write_bytes_atomic, write_text_atomic
+from XBotv2.persistence.api.shared_workset import WorksetDocument, decode_workset_message
 
 try:
     import fcntl
@@ -98,6 +101,14 @@ class InterruptedInput:
 class SharedOutput:
     sha256: str
     size: int
+
+
+@dataclass(frozen=True, slots=True)
+class SharedStoreVerification:
+    sessions: int
+    records: int
+    objects: int
+    pending: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -292,9 +303,8 @@ def publish_tool_text(objects: Path, text: str) -> SharedOutput:
     return output
 
 
-def read_tool_output(objects: Path, output: SharedOutput, offset: int) -> tuple[str, int]:
-    if not 0 <= offset <= output.size:
-        raise ValueError("Output offset is outside the file")
+@contextmanager
+def _verified_stream(objects: Path, output: SharedOutput):
     path = blob_path(objects, output.sha256)
     descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(descriptor, "rb") as stream:
@@ -303,6 +313,13 @@ def read_tool_output(objects: Path, output: SharedOutput, offset: int) -> tuple[
             raise ValueError("Shared artifact is missing or has the wrong size")
         if file_digest(stream, "sha256").hexdigest() != output.sha256:
             raise ValueError("Shared artifact checksum does not match")
+        yield stream
+
+
+def read_tool_output(objects: Path, output: SharedOutput, offset: int) -> tuple[str, int]:
+    if not 0 <= offset <= output.size:
+        raise ValueError("Output offset is outside the file")
+    with _verified_stream(objects, output) as stream:
         stream.seek(offset)
         data = stream.read(_TOOL_OUTPUT_PAGE + 1)
     end = min(len(data), _TOOL_OUTPUT_PAGE)
@@ -374,7 +391,14 @@ class SharedSession:
     """Canonical workset and terminal facts held under a session writer lease."""
 
     def __init__(
-        self, root: Path, identity: str, path: Path, objects: Path | None, features: tuple[str, ...]
+        self,
+        root: Path,
+        identity: str,
+        path: Path,
+        objects: Path | None,
+        features: tuple[str, ...],
+        *,
+        verify_record=None,
     ):
         self.root = root
         self.identity = identity
@@ -406,26 +430,47 @@ class SharedSession:
         self._input_locations: dict[str, tuple[int, int | None, int]] = {}
         self._recovery_drafts: dict[str, tuple[int, str]] = {}
         self._turns = 0
-        self._recover()
+        if verify_record is None:
+            self._recover()
+        else:
+            self._scan(repair_tail=False, verify_record=verify_record)
 
-    def _recover(self) -> None:
-        with self.path.open("rb+") as stream:
+    def _scan(self, *, repair_tail: bool, verify_record=None) -> None:
+        with self.path.open("rb+" if repair_tail else "rb") as stream:
             line = stream.readline()
             if not line.endswith(b"\n"):
                 raise ValueError("Invalid shared session header")
-            header = json.loads(line)
+            try:
+                header = json.loads(line)
+            except ValueError as exc:
+                raise ValueError("Invalid shared session header") from exc
             if (
                 not isinstance(header, dict) or header.get("format") != 1 or header.get("codec") != CODEC
                 or header.get("session_id") != self.identity or header.get("thread_id") != "main"
             ):
                 raise ValueError("Invalid shared session header")
-            while line := stream.readline():
+            if not repair_tail and (
+                not isinstance(header.get("generation"), str) or not header["generation"]
+            ):
+                raise ValueError("Invalid shared session header generation")
+            for line_number, line in enumerate(iter(stream.readline, b""), start=2):
                 if not line.endswith(b"\n"):
+                    if not repair_tail:
+                        raise ValueError(f"Line {line_number}: incomplete journal tail")
                     stream.truncate(stream.tell() - len(line))
                     stream.flush()
                     os.fsync(stream.fileno())
                     break
-                self._apply(json.loads(line), stream.tell() - len(line))
+                try:
+                    record = json.loads(line)
+                    self._apply(record, stream.tell() - len(line))
+                    if verify_record is not None:
+                        verify_record(record)
+                except (ValueError, TypeError, KeyError, OverflowError) as exc:
+                    raise ValueError(f"Line {line_number}: {exc}") from exc
+
+    def _recover(self) -> None:
+        self._scan(repair_tail=True)
         self.interrupted = tuple(
             InterruptedInput(
                 identity,
@@ -1004,3 +1049,141 @@ class SharedSession:
         write_text_atomic(path.parent / "head.json", _encode({
             "seq": self.committed_sequence, "generation": path.name,
         }))
+
+
+@contextmanager
+def _verification_lock(path: Path):
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        yield False  # Archived roots may omit lock files.
+        return
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise ValueError("The shared store lock must be a regular file")
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise OperationError(
+                "session_in_use", "Active writer. Close the session and retry."
+            ) from exc
+        yield True
+    finally:
+        os.close(descriptor)
+
+
+def _record_objects(record: dict):
+    payload = record["payload"]
+    kind = record["type"]
+    if kind in {"tool.finished", "job.updated"} and "output" in payload:
+        yield _read_output_reference(payload["output"])
+    if kind == "tool.finished" and "change" in payload:
+        yield _read_file_change(payload["change"]).diff
+    if kind in {"turn.committed", "history.replaced"}:
+        workset = WorksetDocument.model_validate(payload["workset"])
+        for raw in workset.messages:
+            message = decode_workset_message(raw)
+            for ref in message_artifacts(message):
+                yield SharedOutput(ref.sha256, ref.size)
+
+
+def _verify_session(
+    root: Path, identity: str, features: tuple[str, ...], verified: dict[str, int]
+) -> SharedSession:
+    lock = root / "locks" / "sessions" / f"{identity}.lock"
+    directory = root / "sessions" / identity
+    journal = directory / "threads" / "main" / "rollout.jsonl"
+    objects = root / "blobs" / "sha256" if BLOB_FEATURE in features else None
+    event_ids = set()
+
+    def verify_record(record: dict) -> None:
+        identity, when = record.get("id"), record.get("at")
+        if (
+            set(record) != {"format", "seq", "id", "type", "at", "payload"}
+            or type(record["format"]) is not int
+            or type(record["seq"]) is not int
+            or not isinstance(identity, str)
+            or not identity
+            or identity in event_ids
+            or type(when) not in (int, float)
+            or not isfinite(when)
+        ):
+            raise ValueError("Invalid or duplicate shared event identity or envelope")
+        event_ids.add(identity)
+        for output in _record_objects(record):
+            if objects is None:
+                raise ValueError("This store does not support referenced content objects")
+            if output.sha256 in verified:
+                if verified[output.sha256] != output.size:
+                    raise ValueError(f"Conflicting sizes for object {output.sha256}")
+                continue
+            try:
+                with _verified_stream(objects, output):
+                    pass
+            except (OSError, ValueError) as exc:
+                raise ValueError(f"Object {output.sha256}: {exc}") from exc
+            verified[output.sha256] = output.size
+
+    with _verification_lock(lock) as locked:
+        if directory.is_symlink() or journal.is_symlink() or not journal.is_file():
+            raise ValueError("Missing or invalid shared session journal")
+        before = journal.stat()
+        state = SharedSession(
+            root, identity, journal, objects, features, verify_record=verify_record
+        )
+        after = journal.stat()
+        if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (
+            after.st_dev,
+            after.st_ino,
+            after.st_size,
+            after.st_mtime_ns,
+        ) or (not locked and (lock.exists() or lock.is_symlink())):
+            raise OperationError(
+                "session_in_use",
+                "The journal changed during verification. Close the session and retry.",
+            )
+    return state
+
+
+def verify_store(root: Path, identity: str | None = None) -> SharedStoreVerification:
+    """Check canonical journals and their referenced objects without initializing or recovering them."""
+    if fcntl is None:
+        raise ValueError("Shared stores require POSIX file locking")
+    if not (root / "store.json").is_file():
+        raise ValueError("No initialized shared store at this path")
+    manifest = _read_manifest(root)
+    directory = root / "sessions"
+    if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
+        raise ValueError("Invalid shared sessions directory")
+    if identity is not None:
+        if len(identity) > 120 or not _SESSION_ID.fullmatch(identity):
+            raise ValueError("Invalid shared session ID")
+        identities = [identity]
+    else:
+        identities = (
+            sorted(
+                path.name
+                for path in directory.iterdir()
+                if len(path.name) <= 120
+                and _SESSION_ID.fullmatch(path.name)
+                and (path.is_dir() or path.is_symlink())
+            )
+            if directory.is_dir()
+            else []
+        )
+    records = pending = 0
+    verified: dict[str, int] = {}
+    for session_id in identities:
+        try:
+            state = _verify_session(root, session_id, tuple(manifest["features"]), verified)
+        except OperationError as exc:
+            raise OperationError(exc.code, f"Session {session_id}: {exc}") from exc
+        except (ValueError, OSError) as exc:
+            raise ValueError(f"Session {session_id}: {exc}") from exc
+        records += state.sequence
+        pending += len(state._pending) + len(state._active_jobs) + len(state._pending_interactions)
+    if _read_manifest(root) != manifest:
+        raise OperationError(
+            "store_changed", "The store manifest changed during verification. Retry."
+        )
+    return SharedStoreVerification(len(identities), records, len(verified), pending)

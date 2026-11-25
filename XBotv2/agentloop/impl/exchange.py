@@ -12,13 +12,7 @@ from XBotv2.agentloop.impl.storage_projection import MESSAGE
 from XBotv2.session.api.storage import ThreadFacts
 from XBotv2.session.api.contracts import new_session_id
 from XBotv2.core.api.artifacts import ArtifactRef
-from XBotv2.core.api.messages import (
-    HumanInputMessage,
-    RuntimeNoticeMessage,
-    ToolMessage,
-)
-from XBotv2.core.api.parts import MediaPart
-from XBotv2.core.api.tools import ToolSucceeded, ToolFailed
+from XBotv2.core.api.messages import message_artifacts
 from XBotv2.persistence.api.files import run_file_io as io
 
 
@@ -50,7 +44,9 @@ def _publish(source, target):
 async def _record_refs(store, record):
     if record["kind"] == "artifact_referenced":
         return (ArtifactRef.model_validate(record["data"]["artifact"]),)
-    return tuple(ref for message in await _messages(store, record) for ref in _refs(message))
+    return tuple(
+        ref for message in await _messages(store, record) for ref in message_artifacts(message)
+    )
 
 
 async def _messages(store, record):
@@ -66,23 +62,6 @@ async def _messages(store, record):
     if kind == "input_committed":
         return (await store.message(data["input_id"]),)
     return ()
-
-
-def _refs(message):
-    result = []
-    if isinstance(message, (HumanInputMessage, RuntimeNoticeMessage)):
-        result.extend(message.artifacts)
-        result.extend(
-            p.artifact
-            for p in message.parts
-            if isinstance(p, MediaPart)
-        )
-    if isinstance(message, ToolMessage) and isinstance(
-        message.outcome, (ToolSucceeded, ToolFailed)
-    ):
-        result.extend(message.outcome.output.artifacts)
-        result.extend(p.artifact for p in message.outcome.output.parts if isinstance(p, MediaPart))
-    return result
 
 
 async def _export_artifact(archive, session_id, thread_id, ref, objects):
