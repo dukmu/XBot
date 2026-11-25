@@ -23,7 +23,8 @@ def test_upgrade_keeps_store_identity_and_recovers_uncommitted_queue(tmp_path):
 
     upgrade_store(root)
     assert json.loads(manifest.read_text()) == {
-        **old, "features": [*old["features"], "interactive-inputs", "history-edits"],
+        **old,
+        "features": [*old["features"], "interactive-inputs", "history-edits"],
     }
     with open_session(root, identity) as session:
         projection, _ = session.projection("python")

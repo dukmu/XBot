@@ -49,10 +49,19 @@ def init_store(root: Path) -> None:
             return
         if any(path != lock for path in root.iterdir()):
             raise ValueError("Initialize a shared store in an empty directory")
-        write_text_atomic(root / "store.json", _encode({
-            "format": FORMAT, "version": 1, "min_reader": 1, "min_writer": 1,
-            "store_id": uuid4().hex, "features": _CURRENT_FEATURES,
-        }))
+        write_text_atomic(
+            root / "store.json",
+            _encode(
+                {
+                    "format": FORMAT,
+                    "version": 1,
+                    "min_reader": 1,
+                    "min_writer": 1,
+                    "store_id": uuid4().hex,
+                    "features": _CURRENT_FEATURES,
+                }
+            ),
+        )
 
 
 def upgrade_store(root: Path) -> None:
@@ -77,8 +86,12 @@ def _read_manifest(root: Path) -> dict:
         or value.get("min_reader") != 1
         or value.get("min_writer") != 1
         or not isinstance(value.get("store_id"), str)
-        or value.get("features") not in (
-            [TEXT_FEATURE], [TEXT_FEATURE, BLOB_FEATURE], _INTERACTIVE_FEATURES, _CURRENT_FEATURES,
+        or value.get("features")
+        not in (
+            [TEXT_FEATURE],
+            [TEXT_FEATURE, BLOB_FEATURE],
+            _INTERACTIVE_FEATURES,
+            _CURRENT_FEATURES,
         )
     ):
         raise ValueError("Unsupported shared XBot data format")
@@ -151,8 +164,9 @@ def open_session(root: Path, session_id: str | None):
 class SharedSession:
     """Canonical workset and terminal facts held under a session writer lease."""
 
-    def __init__(self, root: Path, identity: str, path: Path, objects: Path | None,
-                 features: tuple[str, ...]):
+    def __init__(
+        self, root: Path, identity: str, path: Path, objects: Path | None, features: tuple[str, ...]
+    ):
         self.root = root
         self.identity = identity
         self.path = path
@@ -247,7 +261,9 @@ class SharedSession:
 
     def _check_history_edit(self, operation: str | None) -> None:
         if not self.history_edits:
-            raise ValueError("Enable shared history editing with xbot session upgrade --data-dir PATH")
+            raise ValueError(
+                "Enable shared history editing with xbot session upgrade --data-dir PATH"
+            )
         if operation not in _HISTORY_OPERATIONS:
             raise ValueError("Unknown shared history edit")
 
@@ -258,9 +274,12 @@ class SharedSession:
             raise ValueError("Shared history prefix is invalid")
         incoming = payload.get("workset")
         if (
-            not isinstance(incoming, dict) or incoming.get("format") != "xbot.session-workset"
-            or incoming.get("version") != 1 or not isinstance(incoming.get("messages"), list)
-            or incoming.get("source_session") != self.identity or incoming.get("source_thread") != "main"
+            not isinstance(incoming, dict)
+            or incoming.get("format") != "xbot.session-workset"
+            or incoming.get("version") != 1
+            or not isinstance(incoming.get("messages"), list)
+            or incoming.get("source_session") != self.identity
+            or incoming.get("source_thread") != "main"
             or not isinstance(payload.get("workspace"), str)
         ):
             raise ValueError("Invalid shared session workset")
@@ -269,7 +288,7 @@ class SharedSession:
         self._validate_history(payload)
         incoming = payload["workset"]
         previous = self.workset["messages"] if self.workset is not None else []
-        del previous[payload["prefix"]:]
+        del previous[payload["prefix"] :]
         previous.extend(incoming["messages"])
         self.workset = {**incoming, "messages": previous}
         self.workspace = payload["workspace"]
@@ -278,8 +297,14 @@ class SharedSession:
     def _append(self, kind: str, input_id: str | None, payload: dict) -> None:
         if input_id is not None:
             payload = {"input_id": input_id, **payload}
-        record = {"format": 1, "seq": self.sequence + 1, "id": uuid4().hex, "type": kind,
-                  "at": time(), "payload": payload}
+        record = {
+            "format": 1,
+            "seq": self.sequence + 1,
+            "id": uuid4().hex,
+            "type": kind,
+            "at": time(),
+            "payload": payload,
+        }
         with self.path.open("ab") as stream:
             stream.write(_encode(record).encode("utf-8"))
             stream.flush()

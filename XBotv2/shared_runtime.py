@@ -65,8 +65,10 @@ class SharedConversation:
         if self.session.pending_inputs():
             raise OperationError("thread_busy", "Conversation has an active or queued input.")
         if not self.session.history_edits:
-            raise OperationError("shared_store_upgrade_required",
-                                 "Enable shared history edits with xbot session upgrade --data-dir PATH.")
+            raise OperationError(
+                "shared_store_upgrade_required",
+                "Enable shared history edits with xbot session upgrade --data-dir PATH.",
+            )
 
     async def _history_changed(self, event: HistoryChanged) -> None:
         if event.operation not in {"undo", "clear"}:
@@ -75,7 +77,10 @@ class SharedConversation:
             return
         self._projection_valid = False
         workset = await self.archive.read_workset(
-            self.session.identity, "main", self.session.objects, allow_empty=True,
+            self.session.identity,
+            "main",
+            self.session.objects,
+            allow_empty=True,
         )
         previous = self.session.workset or {}
         if not workset["provider"]:

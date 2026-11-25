@@ -33,11 +33,24 @@ class InputRecord(BaseModel):
 
 
 class ConversationArchive(Protocol):
-    async def read_workset(self, session_id: str, thread_id: str,
-                           objects: Path | None = None, *, allow_empty: bool = False) -> dict[str, JsonValue]: ...
-    async def install_workset(self, document: dict[str, JsonValue], workspace: Path,
-                              provider: str | None, target_id: str,
-                              objects: Path | None = None, *, allow_empty: bool = False) -> str: ...
+    async def read_workset(
+        self,
+        session_id: str,
+        thread_id: str,
+        objects: Path | None = None,
+        *,
+        allow_empty: bool = False,
+    ) -> dict[str, JsonValue]: ...
+    async def install_workset(
+        self,
+        document: dict[str, JsonValue],
+        workspace: Path,
+        provider: str | None,
+        target_id: str,
+        objects: Path | None = None,
+        *,
+        allow_empty: bool = False,
+    ) -> str: ...
     async def export_workset(self, session_id: str, thread_id: str, destination: Path) -> None: ...
     async def import_workset(self, source: Path, workspace: Path,
                              provider: str | None = None) -> str: ...

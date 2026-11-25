@@ -637,7 +637,12 @@ async def _run_shared_once(args, root: Path) -> int:
             archive = host.require(ARCHIVE)
             if not current and shared.workset is not None:
                 await archive.install_workset(
-                    shared.workset, workspace, args.provider, shared.identity, shared.objects, allow_empty=True,
+                    shared.workset,
+                    workspace,
+                    args.provider,
+                    shared.identity,
+                    shared.objects,
+                    allow_empty=True,
                 )
             shared.invalidate_projection(projection)
             input_id = shared.accept(args.prompt, projection.name, "python")
@@ -700,7 +705,12 @@ async def _run_shared_tui(args, root: Path) -> int:
             archive = host.require(ARCHIVE)
             if not current and shared.workset is not None:
                 await archive.install_workset(
-                    shared.workset, workspace, args.provider, key.session_id, shared.objects, allow_empty=True,
+                    shared.workset,
+                    workspace,
+                    args.provider,
+                    key.session_id,
+                    shared.objects,
+                    allow_empty=True,
                 )
             await host.require(SESSIONS).open(OpenSession(
                 session_id=key.session_id, thread_id=key.thread_id, workspace_root=str(workspace),
