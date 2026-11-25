@@ -124,7 +124,7 @@ def test_discovery_browses_larger_groups_without_loading_and_appends_ranked_sche
             )
         )
     before = tools.schemas()
-    assert "Choose a browser tool" in tools.presentation.discover_tools(group="browser")
+    assert "Choose up to three browser tools" in tools.presentation.discover_tools(group="browser")
     assert tools.schemas() == before
     assert tools.presentation.discover_tools(query="browser_screenshot").endswith(
         "browser_screenshot"
@@ -135,3 +135,24 @@ def test_discovery_browses_larger_groups_without_loading_and_appends_ranked_sche
     final = tools.schemas()
     assert final[: len(after)] == after
     assert len(final) == len(after) + 1
+
+    assert (
+        tools.presentation.discover_tools(
+            group="browser", query="browser_open browser_read, browser_close browser_click"
+        )
+        == "Choose at most three exact tool names per query."
+    )
+    assert tools.schemas() == final
+    assert (
+        tools.presentation.discover_tools(
+            group="browser", query="browser_close browser_open, browser_read"
+        )
+        == "Schemas available on the next model step: browser_close, browser_open, browser_read"
+    )
+    expanded = tools.schemas()
+    assert expanded[: len(final)] == final
+    assert tuple(schema.name for schema in expanded[len(final) :]) == (
+        "browser_close",
+        "browser_open",
+        "browser_read",
+    )

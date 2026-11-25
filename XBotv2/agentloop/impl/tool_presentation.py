@@ -7,6 +7,7 @@ from XBotv2.agentloop.impl.tool_registry import ToolRegistry
 from XBotv2.core.api.provider import ToolSchema
 
 DISCOVERY_TOOL = "discover_tools"
+_MAX_LOADED = 3
 _QUERY_WORD = re.compile(r"[^\W_]+")
 _COMMON_WORDS = frozenset({"a", "an", "and", "for", "how", "i", "the", "to", "use", "with"})
 
@@ -70,8 +71,9 @@ class ToolPresentation:
         browser for interactive pages, subagents for delegated work, skills
         for procedures, or mcp for external tool servers. Leave both blank to
         list families. A query searches all families unless a group is given.
-        Use the exact name of a tool mentioned in feedback to load that tool
-        alone. Loaded schemas are visible on the next step.
+        Give up to three exact tool names in query, separated by spaces or
+        commas, to load them together. Loaded schemas are visible on the next
+        step.
         """
         groups = self._groups()
         group = group.strip().casefold()
@@ -88,7 +90,25 @@ class ToolPresentation:
             if group
             else [entry for entries in groups.values() for entry in entries]
         )
-        if phrase:
+        requested = tuple(dict.fromkeys(query.replace(",", " ").split()))
+        exact_entries = (
+            {
+                name.casefold(): entry
+                for entry in candidates
+                for name in (entry.tool.name, entry.registered_name)
+            }
+            if len(requested) > 1
+            else {}
+        )
+        if exact_entries and all(name in exact_entries for name in requested):
+            matches = list(
+                {
+                    exact_entries[name].registered_name: exact_entries[name] for name in requested
+                }.values()
+            )
+            if len(matches) > _MAX_LOADED:
+                return "Choose at most three exact tool names per query."
+        elif phrase:
             terms = set(phrase) - _COMMON_WORDS or set(phrase)
             ranked = sorted(
                 ((_match(entry, query, terms), entry) for entry in candidates),
@@ -101,19 +121,21 @@ class ToolPresentation:
                 matches = [ranked[0][1]]
             else:
                 best_hits = ranked[0][0][1]
-                matches = [entry for (_, hits, _), entry in ranked if hits == best_hits][:3]
+                matches = [entry for (_, hits, _), entry in ranked if hits == best_hits][
+                    :_MAX_LOADED
+                ]
         else:
             matches = candidates
         if not matches:
             scope = f"the {group!r} family and query" if group else "the query"
             return f"No enabled tools matched {scope}."
-        if not phrase and len(matches) > 3:
+        if not phrase and len(matches) > _MAX_LOADED:
             if len(matches) > 12:
                 return (
                     f"{len(matches)} enabled tools match. Specify a narrower tool name or purpose."
                 )
             names = ", ".join(entry.tool.name for entry in matches)
-            return f"Choose a {group} tool and query its name: {names}"
+            return f"Choose up to three {group} tools by exact name in one query: {names}"
         for entry in matches:
             if self._revealed.get(entry.registered_name) is not entry:
                 self._revealed.pop(entry.registered_name, None)

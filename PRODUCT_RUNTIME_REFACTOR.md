@@ -126,6 +126,8 @@ Python 模型可用 `discover_tools` 按需加载浏览器、子 Agent、技能�
 
 默认 `read(path)` 已对齐目录读取。文本文件按原有偏移和返回上限读取，目录直接返回有界条目列表，仍可显式选择 `utf8` 与 `list`。实际 Textual 终端通过 `read(path=".")` 一次取得目标文件名。沙箱下也核对了隐藏条目过滤和返回上限。 [Textual 原生会话](../.cache/xbot-dev-prod/directory-read-terminal-kp6b8vv6/Textual/sessions/20261126-055443-85e2/threads/main/rollout.jsonl)
 
+工具发现可在一次 `query` 中按完整名称选择最多三项，支持空格和逗号。用同一份文件核对任务重跑 Go 的 DeepSeek V4.1 Flash。模型首次请求四项，收到上限提示后一次选定 `task_create`、`task_update` 和 `task_list`。这次工具发现从四次降到三次，模型请求从十次降到九次。原生记录核对了两项任务完成和两份文件结果，源文件字节一致。 [Textual 原生会话](../.cache/xbot-dev-prod/go-planning-textual-midss2tj/data/sessions/20261126-060219-9ab7/threads/main/rollout.jsonl)
+
 发现工具可跨组按名称或任务搜索，精确名称只加载一个 schema，描述搜索最多加载三个并列最匹配项。较大分组先列工具名，新增 schema 追加到请求末尾。真实 Go 发布审阅从 24 个工具增加至 25 个，发现技能并完成本地清单读取。后续模型请求未在本次 220 秒运行期限内返回，技能执行与最终答复尚未完成。 [本次原生会话](../.cache/xbot-dev-prod/go-ranked-tool-discovery-so3lyly6/data/sessions/20261125-184521-715b/threads/main/rollout.jsonl)
 
 ## 1. 基线发布判断

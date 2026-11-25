@@ -22,8 +22,10 @@ retired `ToolResult` shape.
 The default Agent receives these tools directly. `discover_tools` loads
 task-board operations from `planning`, explicit access requests from
 `access`, and archive, caption and compaction operations from `session`.
-An exact tool name loads one schema on the next model step. The owning
-plugin still applies its existing authorization checks when the tool runs.
+Use up to three exact names separated by spaces or commas in one `query` to
+load their schemas on the next model step. New schemas follow the current
+ones in query order. The owning plugin applies its authorization checks
+when the tool runs.
 
 `read(path, mode="auto", ...)` reads text files and lists directories within
 the same configured bounds as the explicit `utf8` and `list` modes. The tool
