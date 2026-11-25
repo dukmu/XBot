@@ -265,6 +265,20 @@ class TestReadImage:
 
 class TestFilesystemRead:
     @pytest.mark.asyncio
+    async def test_default_read_lists_directory_with_the_list_bounds(self, tmp_path):
+        (tmp_path / "first.txt").write_text("first", encoding="utf-8")
+        (tmp_path / "second.txt").write_text("second", encoding="utf-8")
+        (tmp_path / ".hidden").write_text("hidden", encoding="utf-8")
+
+        listing = await read_file(str(tmp_path), include_hidden=False, max_entries=1)
+        expected = await read(str(tmp_path), mode="list", include_hidden=False, max_entries=1)
+        assert _text(listing) == _text(expected)
+        assert json.loads(_text(listing))["truncated"] is True
+
+        utf8 = await read(str(tmp_path), mode="utf8")
+        assert _failure(utf8).error.code == "not_a_file"
+
+    @pytest.mark.asyncio
     async def test_reads_bounded_lines_with_optional_numbers(self, tmp_path):
         path = tmp_path / "sample.txt"
         path.write_text("a\nb\nc\nd\n", encoding="utf-8")
@@ -517,6 +531,9 @@ class TestFilesystemSandboxContract:
 
         _success(isolated)
         assert _text(isolated) == _text(host)
+
+        directory = await read_file(".", sandbox=policy, max_entries=1, include_hidden=False)
+        assert json.loads(_text(directory))["entries"][0]["name"] == "sample.txt"
 
     @pytest.mark.asyncio
     async def test_real_bwrap_mutation_lifecycle(self, tmp_path):

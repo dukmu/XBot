@@ -25,9 +25,10 @@ task-board operations from `planning`, explicit access requests from
 An exact tool name loads one schema on the next model step. The owning
 plugin still applies its existing authorization checks when the tool runs.
 
-`read(path, mode="utf8", ...)` supports bounded text reads, binary content,
-metadata (`stat`), model-visible media (`media`), and bounded directory
-listing (`list`). Media input accepts exactly one of `path`, `url`, or `data`;
+`read(path, mode="auto", ...)` reads text files and lists directories within
+the same configured bounds as the explicit `utf8` and `list` modes. The tool
+also supports binary content, metadata (`stat`), and model-visible media
+(`media`). Media input accepts exactly one of `path`, `url`, or `data`;
 remote reads require network capability. `edit` supports `write`, exact-text
 `replace`, and unified-diff `patch`. `path` supports `move`, `copy`, `delete`,
 and `mkdir`; `search` supports content and filename search.

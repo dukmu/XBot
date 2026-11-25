@@ -61,7 +61,10 @@ def _read(
     limit: int = 2000,
     char_offset: int = 0,
     max_chars: int = 12000,
+    directory_options: dict[str, JsonValue] | None = None,
 ) -> dict[str, JsonValue]:
+    if directory_options is not None and Path(path).is_dir():
+        return _list(path, **directory_options)
     target = _file(path)
     if offset < 0 or char_offset < 0 or limit < 1 or max_chars < 1:
         raise FilesystemError(

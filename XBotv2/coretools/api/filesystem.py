@@ -4,6 +4,7 @@ from pydantic import JsonValue
 
 _MERGED_TOOL_OPERATIONS = {
     "read": {
+        "auto": "read",
         "utf8": "read",
         "binary": "read_bytes",
         "stat": "stat",
@@ -27,7 +28,7 @@ _MERGED_TOOL_OPERATIONS = {
     },
 }
 _MERGED_TOOL_DEFAULTS = {
-    "read": "utf8",
+    "read": "auto",
     "edit": "replace",
     "path": "mkdir",
     "search": "content",

@@ -61,7 +61,7 @@ def _failure_result(code: str, message: str) -> ToolFailed:
 
 async def read(
     path: str,
-    mode: Literal["utf8", "binary", "stat", "media", "list"] = "utf8",
+    mode: Literal["auto", "utf8", "binary", "stat", "media", "list"] = "auto",
     offset: int = 0,
     limit: int = 2000,
     char_offset: int = 0,
@@ -81,7 +81,9 @@ async def read(
 
     ``mode`` selects the operation:
 
-    - ``utf8`` (default): bounded UTF-8 text read with line/character limits.
+    - ``auto`` (default): use a bounded listing for a directory and a text
+      read for a file.
+    - ``utf8``: bounded UTF-8 text read with line/character limits.
       Non-UTF-8 files return metadata (MIME, size, SHA-256, image dimensions)
       instead of binary content. Continue truncated reads from the returned
       next offsets. Runtime artifact paths are absolute and read-only.
@@ -98,37 +100,43 @@ async def read(
     Args:
         path: Workspace-relative or absolute path allowed by sandbox policy.
         mode: Operation to perform.
-        offset: Zero-based first line (utf8).
-        limit: Maximum lines (utf8).
-        char_offset: Character offset within the first selected line (utf8).
-        max_chars: Maximum raw characters returned (utf8).
-        line_numbers: Prefix displayed text with one-based line numbers (utf8).
+        offset: Zero-based first line for text reads.
+        limit: Maximum lines for text reads.
+        char_offset: Character offset within the first selected line.
+        max_chars: Maximum raw characters returned for text reads.
+        line_numbers: Prefix displayed text with one-based line numbers.
         url: Media URL (media).
         data: Base64 media bytes or ``data:*;base64,`` URL (media).
         media_type: Required when ``data`` cannot be inferred (media).
-        recursive: Include descendants (list).
-        max_entries: Maximum returned entries (list).
-        include_hidden: Include names beginning with a dot (list).
+        recursive: Include descendants in directory listings.
+        max_entries: Maximum returned directory entries.
+        include_hidden: Include names beginning with a dot in directory listings.
     """
     managed = await artifacts.reference_path(path) if artifacts is not None else None
     references = (managed,) if managed is not None else ()
     immutable_roots = artifacts.managed_roots() if artifacts is not None else ()
+    directory_options: dict[str, JsonValue] = {
+        "recursive": recursive,
+        "max_entries": max_entries,
+        "include_hidden": include_hidden,
+    }
     use = artifacts.resolve_path(path) if artifacts is not None else nullcontext(path)
     async with use as path:
-        if mode == "utf8":
-            result = await _operation(
-                "read",
-                {
-                    "path": path,
-                    "offset": offset,
-                    "limit": limit,
-                    "char_offset": char_offset,
-                    "max_chars": max_chars,
-                },
-                sandbox, immutable_roots=immutable_roots,
-            )
+        if mode in {"auto", "utf8"}:
+            args: dict[str, JsonValue] = {
+                "path": path,
+                "offset": offset,
+                "limit": limit,
+                "char_offset": char_offset,
+                "max_chars": max_chars,
+            }
+            if mode == "auto":
+                args["directory_options"] = directory_options
+            result = await _operation("read", args, sandbox, immutable_roots=immutable_roots)
             if not result.get("ok"):
                 return _failure(result)
+            if result.get("kind") == "directory":
+                return _success(json.dumps(result, ensure_ascii=False, sort_keys=True))
             content = str(result.pop("content", ""))
             if result.get("changed_since_last_observation"):
                 content = (
@@ -172,12 +180,7 @@ async def read(
         if mode == "list":
             return await _structured_operation(
                 "list",
-                {
-                    "path": path,
-                    "recursive": recursive,
-                    "max_entries": max_entries,
-                    "include_hidden": include_hidden,
-                },
+                {"path": path, **directory_options},
                 sandbox,
             )
         return _failure_result("invalid_mode", f"Unknown read mode: {mode}")
@@ -752,6 +755,7 @@ async def _operation(
 
     if (
         not result.get("ok")
+        or (result.get("kind") == "directory" and operation == "read")
         or versions is None
         or not isinstance(path, str)
         or operation not in {"read", "stat", "write", "edit", "patch"}

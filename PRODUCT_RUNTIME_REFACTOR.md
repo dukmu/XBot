@@ -124,6 +124,8 @@ Python 模型可用 `discover_tools` 按需加载浏览器、子 Agent、技能�
 
 后续将任务板、主动申请权限与沙箱资源、旧历史、标题和手动压缩移入按需目录。默认从 27 降到 17 个工具。相同配置下，仅工具 schema 的估算从 7,943 降到 5,389 tokens。实际用 Go 的 DeepSeek V4.1 Flash 走完文件检查与任务板流程，模型按需加载四个任务板操作，保存两项完成记录和两份文件的核对结果，源文件字节保持一致。本次记录了十次模型请求，其中四次调用发现入口。现场还记录了一次以文本模式读取目录的失败，最终保存了两份目标文件的核对结果。 [Textual 原生会话](../.cache/xbot-dev-prod/go-planning-textual-xlxr6yrb/data/sessions/20261126-054410-6785/threads/main/rollout.jsonl)
 
+默认 `read(path)` 已对齐目录读取。文本文件按原有偏移和返回上限读取，目录直接返回有界条目列表，仍可显式选择 `utf8` 与 `list`。实际 Textual 终端通过 `read(path=".")` 一次取得目标文件名。沙箱下也核对了隐藏条目过滤和返回上限。 [Textual 原生会话](../.cache/xbot-dev-prod/directory-read-terminal-kp6b8vv6/Textual/sessions/20261126-055443-85e2/threads/main/rollout.jsonl)
+
 发现工具可跨组按名称或任务搜索，精确名称只加载一个 schema，描述搜索最多加载三个并列最匹配项。较大分组先列工具名，新增 schema 追加到请求末尾。真实 Go 发布审阅从 24 个工具增加至 25 个，发现技能并完成本地清单读取。后续模型请求未在本次 220 秒运行期限内返回，技能执行与最终答复尚未完成。 [本次原生会话](../.cache/xbot-dev-prod/go-ranked-tool-discovery-so3lyly6/data/sessions/20261125-184521-715b/threads/main/rollout.jsonl)
 
 ## 1. 基线发布判断
