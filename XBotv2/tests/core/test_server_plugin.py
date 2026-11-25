@@ -220,23 +220,20 @@ async def test_shared_http_configuration_edits_use_the_disk_revision(booted_serv
         assert (await call("configuration.read", {"id": []})).status_code == 400
         key = {"id": "config:overlay", "scope": "global"}
         before = (await call("configuration.read", key)).json()["document"]
-        draft = {"key": key, "revision": before["revision"], "content": "# Revised\nplugins: []\n"}
+        draft = {
+            "key": key,
+            "revision": before["revision"],
+            "content": (
+                "plugins:\n  - id: llm\n    config:\n      default_provider: future-provider\n"
+                "      api_key: '$${env:XBOT_FORMAT_ONLY_TEST}'\n"
+            ),
+        }
         path = Path(before["source"])
         assert (await call("configuration.validate", draft)).json()["document"] == before
         assert path.read_text(encoding="utf-8") == before["content"]
         syntax = (await call("configuration.validate", {**draft, "content": "plugins: ["})).json()
         assert syntax["error"]["code"] == "invalid_document"
         assert "line 1, column" in syntax["error"]["message"]
-        invalid = {
-            **draft,
-            "content": "plugins:\n  - id: llm\n    config:\n      default_provider: absent\n",
-        }
-        for action in ("validate", "apply"):
-            error = (await call(f"configuration.{action}", invalid)).json()["error"]
-            assert error["code"] == "invalid_document"
-            assert (
-                "plugins.llm.config" in error["message"] and "default_provider" in error["message"]
-            )
         assert path.read_text(encoding="utf-8") == before["content"]
 
         saved = (await call("configuration.apply", draft)).json()["document"]

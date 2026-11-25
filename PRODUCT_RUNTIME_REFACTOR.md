@@ -14,7 +14,7 @@ Python 插件可以在自己的 wheel 中声明 `xbot.plugins.v1` 入口与依�
 
 插件 YAML 的原文和 revision 来自同一次读取，Python 与 C++ 使用相同的文档锁文件和 SHA-256 revision。保存前校验并在持锁时比较 revision，保留注释和引用，拒绝重名键和过期草稿。 [配置实现](XBotv2/config/impl/plugin_catalog.py)
 
-公开配置操作与 Textual 的原始 YAML 编辑共用保存校验。草稿先与下层配置合并，再校验已加载插件的 schema。Textual 实际拒绝了一个不存在的默认供应商，显示配置路径并保留草稿，修正后才写入。随后 Maya 从共同文件选中了该配置指定的 mock 供应商。新模块在挂载时验证，依赖图和跨资源提交仍按第 5 节推进。 [配置操作](XBotv2/docs/http-api.md#plugin-configuration)
+公开配置操作与 Textual 的原始 YAML 编辑共用保存校验。保存只核对 YAML 和声明格式，保留原文及文档 revision。插件配置、供应商和模型引用由各自 Runtime 在加载时解释。Textual 显示文件路径，格式无效时保留草稿并提示错误位置。 [配置操作](XBotv2/docs/http-api.md#plugin-configuration)
 
 Python 的 Agent Markdown 编辑沿用文档锁，revision 绑定读到的源字节。已核对并发锁、文件大小和时间戳均相同的外部编辑，以及保留 CRLF 的原文保存。共享会话中的全局 Agent 定义从共享根读取和保存。 [Agent 编辑](XBotv2/agents/impl/resources.py)
 
@@ -196,7 +196,7 @@ SDK 的 `PluginSpec[ConfigT, DependenciesT]` 声明唯一 ID、版本、scope fa
 
 发布一个设置菜单，左侧为 scope、资源和插件树，右侧提供 schema 表单和对应的原始 YAML/Markdown。所有可配置项可操作，包括启用状态、列表增删及重排、继承和清除覆盖、provider/models、工具政策、Agent 文档和外部插件自有字段。详情显示值来源、缺失条件、可选能力、差异和应用时机。显示密钥引用及是否可解析，值由供应商选择后按需在服务端读取。表单遇到开放字段或复杂表达式可直接切换原文。原文、注释、未知扩展字段和引号语义可往返。
 
-两端统一为 `configuration.list / read / validate / apply`。`read` 返回资源 ID、格式、schema、来源链、raw 文本、脱敏有效值、该资源及下层依赖的 revision。`validate` 解析并检查实际合并后的 owner schema、跨字段约束、scope、引用和依赖图，返回带路径和行列的诊断。`apply` 在同一锁或 SQL 事务内校验 revision、写入、记录审计和应用计划。失败保留草稿及旧配置，冲突可刷新和三方比较。多资源同时修改时先生成一个变更计划，受影响插件全部验证后发布新 generation。热应用、下一轮、重开 session 和重启对应不同提示。
+两端统一为 `configuration.list / read / validate / apply`。`read` 返回资源 ID、格式、源文件和原文 revision。原始 YAML 编辑仅检查文档与声明格式，`apply` 在锁内比对 revision 后写入。插件加载时按自己的 schema、引用和依赖解析配置，并用运行时诊断报告问题。失败保留草稿和有效运行态，冲突可刷新和三方比较。热应用、下一轮、重开会话和重启对应不同提示。
 
 单资源保存先持文件锁校验 revision，写入同目录副本，落盘后原子发布。多文件计划在共同目录准备版本文件和变更清单，以单一发布点切换整组配置。重启按清单判断继续发布或撤回未完成的准备文件。受保护的原始设置保留为人类和工具可编辑的文档，外部修改进入下一次 validate 并参与 revision 冲突检测。数据库 owner 修改用事务和发布记录实现同等语义。运行态切换失败时继续使用上一可用 generation，并展示已保存、待重试及应用失败的区别。
 

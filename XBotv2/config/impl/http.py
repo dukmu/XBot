@@ -17,7 +17,6 @@ from XBotv2.config.impl.plugin_catalog import (
     write_overlay_document,
 )
 from XBotv2.core.api.paths import RuntimePaths
-from XBotv2.loader.api.service import LOADER, ScopeLoader
 from XBotv2.protocol.api.models import OperationThreadScope
 from XBotv2.server.api.contracts import contribute_operations, operation
 from XBotv2.session.api.contracts import SessionNotFound, SessionsPort, ThreadNotActive
@@ -78,13 +77,9 @@ def reply(document: PluginOverlayDocument) -> DocumentReply:
 
 
 class OverlayOperations:
-    def __init__(
-        self, paths: RuntimePaths, sessions: SessionsPort, loader: ScopeLoader, plugin_dirs=()
-    ) -> None:
+    def __init__(self, paths: RuntimePaths, sessions: SessionsPort) -> None:
         self.paths = paths
         self.sessions = sessions
-        self.loader = loader
-        self.plugin_dirs = plugin_dirs
 
     async def catalog(self, thread: OperationThreadScope) -> ConfigurationCatalog:
         scopes: tuple[PluginConfigScope, ...] = ("global",)
@@ -140,30 +135,15 @@ class OverlayOperations:
     async def _change(self, change: DocumentChange, *, apply: bool) -> DocumentReply:
         try:
             workspace, scope, session_id = await self._source(change.key)
-            draft = PluginOverlayDocument(scope, change.revision, change.content)
             if apply:
-                return reply(
-                    write_overlay_document(
-                        self.paths,
-                        workspace,
-                        draft,
-                        session_id,
-                        loader=self.loader,
-                        plugin_dirs=self.plugin_dirs,
-                    )
-                )
+                draft = PluginOverlayDocument(scope, change.revision, change.content)
+                return reply(write_overlay_document(self.paths, workspace, draft, session_id))
+            validate_overlay_document(change.content)
             current = read_overlay_document(self.paths, workspace, scope, session_id)
             if current.revision != change.revision:
                 return problem(
                     "revision_conflict", "Configuration changed on disk. Reopen it before saving."
                 )
-            validate_overlay_document(
-                self.paths,
-                workspace,
-                draft,
-                loader=self.loader,
-                plugin_dirs=self.plugin_dirs,
-            )
             return reply(current)
         except InvalidOverlayDocument as exc:
             return problem("invalid_document", str(exc))
@@ -179,12 +159,7 @@ class OverlayOperations:
 
 
 async def mount_operations(ctx: Context) -> None:
-    owner = OverlayOperations(
-        ctx.runtime_paths,
-        ctx.sessions,
-        ctx.require(LOADER),
-        ctx.get("plugin_dirs", strict=False) or (),
-    )
+    owner = OverlayOperations(ctx.runtime_paths, ctx.sessions)
     await contribute_operations(
         ctx,
         operation(

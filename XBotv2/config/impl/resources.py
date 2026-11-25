@@ -114,8 +114,6 @@ class ConfigResources:
                     scope=document.scope, revision=document.revision, text=document.content
                 ),
                 session_id,
-                loader=self.loader,
-                plugin_dirs=ctx.get("plugin_dirs", strict=False) or (),
             )
         elif document.id.startswith("config:plugin."):
             if not isinstance(document.content, dict):

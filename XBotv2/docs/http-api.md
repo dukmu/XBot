@@ -31,13 +31,11 @@ for the global document. `configuration.read` accepts a document key. For
 `workspace` and `session` scopes, the key includes an explicit `thread` with
 `session_id` and `thread_id`. `configuration.validate` and `configuration.apply`
 accept `key`, the revision from the read result, and the proposed YAML `content`.
-Validation leaves the file untouched. It parses the overlay, merges lower
-layers, and checks changed, enabled entries with the schemas of already loaded
-plugins. Apply repeats these checks after comparing the revision under the
-document lock. Both return `document` or `error`. A stale draft returns
-`revision_conflict`. YAML or owner validation errors return `invalid_document`
-with a line and column when YAML parsing identifies them, or the plugin field
-path when a schema rejects a value. Saved overlays apply on the next mount.
+Validation checks YAML and the plugin declaration format, leaving the file
+untouched. Apply checks the document revision and writes the original text.
+Both return `document` or `error`. A stale draft returns `revision_conflict`.
+Invalid YAML returns `invalid_document` with a line and column when available.
+Runtime plugins interpret their own settings when the saved overlay loads.
 
 ## Sessions and threads
 
