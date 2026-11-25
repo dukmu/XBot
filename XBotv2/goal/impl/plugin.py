@@ -500,14 +500,24 @@ class GoalService:
                 self._turn_goal_id = None
                 return
             current = await self._refresh_stats(current)
-            if isinstance(current, ActiveGoal) and event.stop_reason != "completed":
-                self._armed = False
-                await self._remove_pending(current)
-                current = current.model_copy(update={"pending_input_id": None, "seed_pending": False})
-            elif isinstance(current, ActiveGoal) and _rounds_exhausted(current):
-                self._armed = False
-                await self._remove_pending(current)
-                current = self._phase(current, "paused", "Goal round budget reached")
+            if isinstance(current, ActiveGoal):
+                reason = {
+                    "max_tool_calls": "Agent tool call limit reached",
+                    "max_iterations": "Agent model step limit reached",
+                    "client_interrupt": "Goal input was interrupted",
+                }.get(event.stop_reason)
+                if event.stop_reason == "completed" and _rounds_exhausted(current):
+                    reason = "Goal round budget reached"
+                if reason or event.stop_reason != "completed":
+                    self._armed = False
+                    await self._remove_pending(current)
+                    current = (
+                        self._phase(current, "paused", reason)
+                        if reason
+                        else current.model_copy(
+                            update={"pending_input_id": None, "seed_pending": False}
+                        )
+                    )
             self._turn_goal_id = None
             await self._write(
                 current, usage_baseline=self._usage_snapshot().total_counters
@@ -724,10 +734,10 @@ def _format_snapshot(snapshot: GoalSnapshot) -> str:
     ]
     if isinstance(state, (PausedGoal, BlockedGoal, CompleteGoal)):
         lines.append(f"Reason: {state.reason}")
-    if snapshot.activation == "disarmed":
+    if snapshot.activation == "disarmed" or isinstance(state, (PausedGoal, BlockedGoal)):
         lines.append(
             "Use /goal resume --rounds N with a higher limit to continue."
-            if isinstance(state, ActiveGoal) and _rounds_exhausted(state)
+            if _rounds_exhausted(state)
             else "Use /goal resume to continue."
         )
     if state.checkpoint:
@@ -741,7 +751,7 @@ def _format_snapshot(snapshot: GoalSnapshot) -> str:
     return "\n".join(lines)
 
 
-def _rounds_exhausted(goal: ActiveGoal) -> bool:
+def _rounds_exhausted(goal: ActiveGoal | PausedGoal | BlockedGoal) -> bool:
     return goal.round_limit is not None and goal.stats.rounds_started >= goal.round_limit
 
 

@@ -134,6 +134,32 @@ async def test_start_waits_for_human_direction_and_complete_accepts_paused_goal(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stop_reason", "reason"),
+    [
+        ("max_tool_calls", "Agent tool call limit reached"),
+        ("max_iterations", "Agent model step limit reached"),
+        ("client_interrupt", "Goal input was interrupted"),
+    ],
+)
+async def test_goal_pauses_with_checkpoint_when_agent_stops(goal_storage, stop_reason, reason):
+    service, engine = _service(goal_storage)
+    await service.command("start review the release")
+    instruction = InboxItem(target=InboxTarget.NEXT_TURN, input=HumanInput(content="Verify output"))
+    await service.on_turn_input(OnTurnInput(instruction, ()))
+    await _checkpoint(service)
+    await service.on_turn_end(TurnEnded(history=(), stop_reason=stop_reason))
+    state = (await service.snapshot()).state
+    assert state.kind == "paused"
+    assert state.reason == reason
+    assert state.checkpoint == "Verification passed"
+    assert engine.pending_inputs == []
+    assert "Use /goal resume to continue." in (await service.command("status")).message
+    assert (await service.command("resume")).status == "ok"
+    assert len(engine.pending_inputs) == 1
+
+
+@pytest.mark.asyncio
 async def test_round_budget_pauses_even_after_a_new_checkpoint(goal_storage):
     service, engine = _service(goal_storage)
     assert (await service.command("start --rounds 0 review the release")).status == "error"

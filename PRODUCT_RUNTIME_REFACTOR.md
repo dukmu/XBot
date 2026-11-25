@@ -100,6 +100,8 @@ Agent 可以在共享主线程按需发现 `job_history`，用作业 ID 和字�
 
 共享根启用 `goal-checkpoint` 后，同一个 `main` 线程可以在两端接续目标，包括身份、修订、阶段、进度、下一步和累计计数。实际在 Textual 写入发布草稿后用尽首轮额度，Maya 接手时显示 `1/1` 并拒绝直接续跑。用户提高上限后，Maya 从已有进度生成审阅文件。Textual 再接手时显示 `2/2`，经授权继续并产出验证文件，原目标以三轮结束。两次续跑的模型请求都携带了交接的下一步。另一个 Maya 目标在首次模型请求期间进程中断，Textual 保留已开始的一轮并等待明确恢复。清除目标也会写入共同日志。 [双向接力和中断原生日志](../.cache/xbot-dev-prod/shared-goal-ozk5pj4h/store/sessions/01a213db-f15c-7eae-a74b-461c34db8b79/threads/main/rollout.jsonl)
 
+两端的目标调度已接入 Agent 单轮执行上限。真实终端中，Textual 核对工作区草稿并保存检查点，达到工具调用上限后暂停。Maya 打开同一会话，显示暂停原因和恢复命令，收到 `/goal resume` 后使用已有下一步检查第二份文件。达到模型步骤上限后再次暂停。Textual 重开后读到同一目标的第二个检查点。两个回合各自保存了进度答复，只有用户明确恢复才开始下一轮，两端离线校验通过。 [共享会话](../.cache/xbot-dev-prod/goal-agent-limits-b63wpf95/store/sessions/01a2151f-9892-7c06-a032-3a8d2f5adcb5/threads/main/rollout.jsonl)
+
 旧共享根可以执行 `xbot session upgrade --data-dir PATH`。各用原运行时重开一个此前原生保存的暂停目标，将它接入共同日志，再由另一端读取原目标、暂停原因和 `0/3` 额度。升级命令保持原日志字节不变，第一次读取目标时才追加记录。 [Maya 旧目标](../.cache/xbot-dev-prod/legacy-goal-adoption-pqiz95kn/maya/store/sessions/01a213de-cdbf-764d-92cd-539332ac94d6/threads/main/rollout.jsonl) · [Textual 旧目标](../.cache/xbot-dev-prod/legacy-goal-adoption-pqiz95kn/textual/store/sessions/01a213de-ecdc-7563-b9d4-64aa6730fdd2/threads/main/rollout.jsonl)
 
 升级前可用 `xbot session backup DEST --data-dir SOURCE` 制作可直接续聊的旧格式副本。两端从同一个旧根保存副本，校验日志及内容对象后一次发布，并核对了配置和原生数据的字节。实际升级源根后，用对端分别从两份副本接续原会话。活动写锁、已存在的目标和损坏对象都会拒绝发布。 [Python 备份清单](<../.cache/xbot-dev-prod/shared-backup-akdv5d8i/Python 快照/store.json>) · [用法](README.md)
