@@ -20,6 +20,7 @@ import asyncio
 from contextlib import AsyncExitStack
 import time
 import uuid
+from collections import Counter
 from collections.abc import AsyncIterator, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -127,6 +128,7 @@ from XBotv2.context_builder.api.events import (
     CONTEXT_BUILD_INPUTS_READY,
     ContextBuildRequest,
 )
+from XBotv2.context_builder.api.contracts import CompiledContext
 from XBotv2.core.api.tokens import estimate_request_tokens
 from XBotv2.llm.api.contracts import ModelPort
 from XBotv2.core.api.tools import (
@@ -163,6 +165,20 @@ class _TurnStartResult:
 @dataclass(frozen=True, slots=True)
 class _ContextReady:
     messages: tuple[ProviderMessage, ...]
+    provenance: CompiledContext
+
+
+@dataclass(frozen=True, slots=True)
+class RequestContext:
+    provider: str
+    model: str
+    turn: int
+    roles: dict[str, int]
+    tools: tuple[str, ...]
+    estimated_tokens: int
+    context_window: int
+    prompt_sources: tuple[str, ...] | None
+    compaction_summaries: int | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -244,6 +260,7 @@ class Engine:
         self._log = runtime_log.bind("agent_loop")
         self.inbox = inbox
         self.artifacts = artifacts
+        self.latest_context: RequestContext | None = None
         self._request_id: ContextVar[str] = ContextVar(
             f"xbotv2_request_id_{id(self)}",
             default="",
@@ -542,6 +559,8 @@ class Engine:
         iteration_limit_reached = False
         retrying_iteration = False
         retry_request: ModelRequest | None = None
+        provenance: CompiledContext | None = None
+        context_messages: tuple[ProviderMessage, ...] = ()
 
         while not turn_complete:
             if retrying_iteration:
@@ -580,6 +599,9 @@ class Engine:
                         turn_complete = True
                         break
                     context_messages = context_build.messages
+                    provenance = context_build.provenance
+                    if context_messages is not provenance.messages:
+                        provenance = None
                     if finalizing:
                         notice_at = (
                             1
@@ -607,6 +629,30 @@ class Engine:
                     break
             if turn_complete:
                 break
+            request_provenance = provenance
+            if request_provenance is not None and (
+                len(model_request.messages) != len(context_messages)
+                or any(
+                    actual is not expected
+                    for actual, expected in zip(
+                        model_request.messages,
+                        context_messages,
+                    )
+                )
+            ):
+                request_provenance = None
+            route = model_request.selection.route
+            self.latest_context = RequestContext(
+                route.provider,
+                route.model,
+                self.turn_count,
+                dict(Counter(message.role for message in model_request.messages)),
+                tuple(tool.name for tool in model_request.tools),
+                estimated_input_tokens,
+                model_request.selection.context_window,
+                request_provenance.prompt_sources if request_provenance is not None else None,
+                request_provenance.compaction_summaries if request_provenance is not None else None,
+            )
             try:
                 response = None
                 response_timing = ModelTiming(total_ms=0.0)
@@ -975,13 +1021,12 @@ class Engine:
         if build_request.resources is not resources:
             raise ValueError("Context preparation cannot replace its resource scope")
         await self._events.emit(CONTEXT_BUILD_INPUTS_READY, build_request)
-        context_messages = await self._events.serial(BUILD_CONTEXT, build_request)
-        if context_messages is None:
+        compiled = await self._events.serial(BUILD_CONTEXT, build_request)
+        if compiled is None:
             raise RuntimeError(f"No context builder handled {BUILD_CONTEXT}")
-        if not isinstance(context_messages, tuple):
-            raise TypeError(
-                f"{BUILD_CONTEXT} must return a tuple of ProviderMessage values"
-            )
+        if not isinstance(compiled, CompiledContext):
+            raise TypeError(f"{BUILD_CONTEXT} must return CompiledContext")
+        context_messages = compiled.messages
 
         after_result = await self._dispatch(
             Events.AFTER_CONTEXT_BUILD,
@@ -1000,7 +1045,7 @@ class Engine:
                 "CompleteTurn, or None"
             )
 
-        return _ContextReady(messages=context_messages)
+        return _ContextReady(messages=context_messages, provenance=compiled)
 
     async def _prepare_model_request(
         self,

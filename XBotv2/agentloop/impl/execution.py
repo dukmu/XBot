@@ -30,7 +30,7 @@ from XBotv2.agentloop.api.outputs import (
 )
 from XBotv2.agentloop.api.events import RUNTIME_EVENT
 from xcore.api.context import Context
-from XBotv2.agentloop.impl.engine import Engine, _UNCHANGED, _Unchanged
+from XBotv2.agentloop.impl.engine import Engine, RequestContext, _UNCHANGED, _Unchanged
 from XBotv2.llm.api.contracts import ModelPort
 from XBotv2.core.api.operations import dispatch_operation
 from XBotv2.agentloop.api.state import LOOP_STATE
@@ -582,6 +582,10 @@ class AgentLoop:
             message_count=len(state.history),
             pending_inputs=self.pending_input_count,
         )
+
+    @property
+    def latest_context(self) -> RequestContext | None:
+        return self._engine.latest_context
 
     async def _regenerate_history(self):
         history = self._context.require(LOOP_STATE).history

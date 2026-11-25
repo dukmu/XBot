@@ -9,7 +9,9 @@ from __future__ import annotations
 
 from XBotv2.context_builder.api.contracts import (
     CONTEXT_BUILDER,
+    CompiledContext,
     FilePromptComponent,
+    HistoryComponent,
     InlinePromptComponent,
 )
 from pydantic import JsonValue
@@ -22,7 +24,7 @@ from XBotv2.context_builder.api.events import (
     ContextBuildRequest,
 )
 from XBotv2.core.api.runtime_logging import RuntimeLog
-from XBotv2.core.api.provider import ProviderMessage
+from XBotv2.core.api.messages import CompactionSummaryMessage
 
 
 class ContextBuilderComponent:
@@ -53,9 +55,7 @@ class ContextBuildHandler:
         self._events = events
         self._log = runtime_log.bind("context")
 
-    async def build(
-        self, event: ContextBuildRequest
-    ) -> tuple[ProviderMessage, ...]:
+    async def build(self, event: ContextBuildRequest) -> CompiledContext:
         built_context = self._builder.build_components(
             history=event.history,
             runtime_selection=event.runtime_selection,
@@ -74,12 +74,18 @@ class ContextBuildHandler:
             artifacts=self._builder.artifacts,
         )
         sources: dict[str, int] = {}
+        prompt_sources: dict[str, None] = {}
+        compaction_summaries = 0
         for component in built_context.components:
-            source = (
-                component.source
-                if isinstance(component, (InlinePromptComponent, FilePromptComponent))
-                else "history"
-            )
+            if isinstance(component, (InlinePromptComponent, FilePromptComponent)):
+                source = component.source
+                prompt_sources[source] = None
+            else:
+                source = "history"
+                if isinstance(component, HistoryComponent) and isinstance(
+                    component.message, CompactionSummaryMessage
+                ):
+                    compaction_summaries += 1
             sources[source] = sources.get(source, 0) + 1
         self._log.debug(
             "context.components",
@@ -111,7 +117,7 @@ class ContextBuildHandler:
                 else 0
             ),
         )
-        return tuple(messages)
+        return CompiledContext(tuple(messages), tuple(prompt_sources), compaction_summaries)
 
 
 def mount_thread(ctx, config):

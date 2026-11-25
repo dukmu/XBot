@@ -5,7 +5,7 @@ into provider-neutral messages. It owns component ordering and artifact path
 resolution, but no provider requests, turn tasks, persistent history or Agent
 selection. The loader imports `impl/plugin.py`.
 
-`api/contracts.py` declares component values, `BuiltContext`, the
+`api/contracts.py` declares component values, `BuiltContext`, `CompiledContext`, the
 `PromptComponentRegistry` registration protocol and `ContextCompiler` projection
 protocol. Their combined `ContextBuilderService` contract types the shared
 `CONTEXT_BUILDER` ServiceKey. `api/events.py` owns the context-build request and
@@ -19,6 +19,10 @@ before requesting that build. The handler assembles components, emits
 `CONTEXT_COMPONENTS_BUILT` for contributors, then compiles the result. Prompt
 registration and compaction use narrow protocols implemented by that same
 builder; consumers never instantiate a second builder at runtime.
+
+`CompiledContext` pairs the rendered provider messages with their prompt
+source names and compaction summary count. The Agent Loop uses that metadata
+for `/context` only while the rendered messages still match the request.
 
 System stages are ordered `system_prefix`, `system_instructions`,
 `system_rules`, `context_suffix`. Stable runtime/Agent/memory components precede

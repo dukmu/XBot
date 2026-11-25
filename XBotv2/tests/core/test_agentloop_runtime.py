@@ -158,7 +158,6 @@ async def test_hook_can_complete_a_turn_without_sending_a_model_request(
         encoding="utf-8",
     )
     provider = MockLLM(responses=[
-        {"content": "session title"},
         {"content": "This model answer must not be requested."},
     ])
     services = await thread_scope(
@@ -185,10 +184,9 @@ async def test_hook_can_complete_a_turn_without_sending_a_model_request(
         )
         assert isinstance(events[-1], LoopTurnEnded)
         assert events[-1].outcome.kind == "finished"
-        # Caption observes before-context with prepend=True, before either
-        # short-circuit hook. Only that auxiliary request may reach the model.
-        assert provider.call_count == 1
-        assert services.loop_state.metadata.value.title == "session title"
+        assert provider.call_count == 0
+        assert services.loop_state.metadata.value.title == "Handle this without a model request"
+        assert engine_of(services).latest_context is None
         assert services.usage.snapshot().latest_turn_observation is None
     finally:
         await services.stop()
@@ -205,7 +203,6 @@ async def test_tool_turn_executes_and_persists_the_complete_conversation(
         return f"found:{term}"
 
     provider = MockLLM(responses=[
-        {"content": "session title"},
         {
             "tool_calls": [{
                 "id": "lookup-1",
@@ -248,6 +245,12 @@ async def test_tool_turn_executes_and_persists_the_complete_conversation(
         assert isinstance(events[-1], LoopTurnEnded)
         assert events[-1].outcome.kind == "finished"
 
+        snapshot = engine_of(services).latest_context
+        assert snapshot is not None
+        assert snapshot.roles == {"system": 1, "user": 1, "assistant": 1, "tool": 1}
+        assert snapshot.tools == tuple(tool.name for tool in provider.request_history[-1].tools)
+        assert snapshot.prompt_sources and "core_instructions" in snapshot.prompt_sources
+
         records = [
             record for message in engine_of(services).messages
             if (record := project_message(message)) is not None
@@ -277,7 +280,6 @@ async def test_turn_end_hook_observes_the_complete_durable_conversation(
     temp_data_dir, temp_workspace
 ):
     provider = MockLLM(responses=[
-        {"content": "session title"},
         {
             "tool_calls": [{
                 "id": "lookup-before-end",
@@ -363,7 +365,6 @@ async def main():
         workspace_root=Path(sys.argv[2]),
         plugin_dirs=[],
         llm_override=MockLLM(responses=[
-            {'content': 'session title'},
             {'content': 'durable answer before crash'},
         ]),
     )
@@ -473,7 +474,6 @@ async def test_multiple_tool_calls_keep_order_and_continue_after_tool_failure(
         return f"status:{term}:ready"
 
     provider = MockLLM(responses=[
-        {"content": "session title"},
         {
             "tool_calls": [
                 {
@@ -532,7 +532,7 @@ async def test_multiple_tool_calls_keep_order_and_continue_after_tool_failure(
         )
         assert isinstance(events[-1], LoopTurnEnded)
         assert events[-1].outcome.kind == "finished"
-        assert provider.call_count == 3
+        assert provider.call_count == 2
         assert isinstance(engine_of(services).messages[-1], AssistantMessage)
         assert engine_of(services).messages[-1].parts == (
             TextPart(text="The lookup failed, but status is ready."),
@@ -559,7 +559,6 @@ async def test_full_agent_tool_arguments_reach_standard_handler_unchanged(
         return f"received {len(text)} characters"
 
     provider = MockLLM(responses=[
-        {"content": "session title"},
         {
             "tool_calls": [{
                 "id": "inspect-payload-1",
@@ -616,7 +615,6 @@ async def test_human_attachment_keeps_logical_id_and_compiles_thread_absolute_pa
 ):
     attachment_bytes = b"attachment bytes remain the original artifact"
     provider = MockLLM(responses=[
-        {"content": "session title"},
         {"content": "I can inspect the attached notes."},
     ])
     services = await thread_scope(
@@ -697,7 +695,6 @@ async def test_content_cache_externalizes_user_and_tool_text_through_agent_loop(
         + "\ntool-end 二"
     )
     provider = MockLLM(responses=[
-        {"content": "session title"},
         {
             "tool_calls": [{
                 "id": "read-large-result-1",
@@ -824,7 +821,6 @@ async def test_content_cache_keeps_prior_long_user_input_externalized_on_next_tu
         + "\nhistory-end 二"
     )
     provider = MockLLM(responses=[
-        {"content": "session title"},
         {"content": "first turn answer"},
         {"content": "follow-up answer"},
     ])
@@ -888,7 +884,6 @@ async def test_content_cache_artifact_resolves_after_application_restart(
         + "\nrecovered-end 二"
     )
     first_provider = MockLLM(responses=[
-        {"content": "session title"},
         {"content": "first answer"},
     ])
     paths = RuntimePaths.from_data_dir(temp_data_dir)
@@ -990,7 +985,6 @@ async def test_content_cache_runs_after_skill_input_expansion(
         encoding="utf-8",
     )
     provider = MockLLM(responses=[
-        {"content": "session title"},
         {"content": "reviewed"},
     ])
     services = await thread_scope(
@@ -1044,7 +1038,6 @@ async def test_streaming_turn_exposes_reasoning_and_usage_and_keeps_final_answer
     temp_data_dir, temp_workspace
 ):
     provider = MockLLM(responses=[
-        {"content": "session title"},
         {
             "reasoning": "check the request",
             "content": "The answer is 42.",
@@ -1109,8 +1102,7 @@ async def test_failed_provider_turn_is_durable_and_same_runtime_recovers(
         thread_id="main",
         workspace_root=temp_workspace,
         plugin_dirs=[],
-        # The caption call succeeds; the actual turn request then exhausts.
-        llm_override=MockLLM(responses=[{"content": "session title"}]),
+        llm_override=MockLLM(),
     )
     try:
         info = services.require(THREAD_INFO)
@@ -1178,7 +1170,6 @@ async def test_agent_turn_retries_transient_provider_failure_before_output(
     class TransientOnceMockLLM(MockLLM):
         def __init__(self):
             super().__init__(responses=[
-                {"content": "session title"},
                 {"content": "answer after retry"},
             ])
             self.max_retries = 1
@@ -1190,7 +1181,7 @@ async def test_agent_turn_retries_transient_provider_failure_before_output(
 
         async def _astream_once(self, request):
             self.attempts.append(None)
-            if len(self.attempts) == 2:
+            if len(self.attempts) == 1:
                 raise ConnectionError("temporary provider disconnect")
             async for event in super()._astream_once(request):
                 yield event
@@ -1213,8 +1204,8 @@ async def test_agent_turn_retries_transient_provider_failure_before_output(
             request_id="provider-retry-request",
         )]
 
-        assert len(provider.attempts) == 3
-        assert provider.call_count == 2
+        assert len(provider.attempts) == 2
+        assert provider.call_count == 1
         assert not any(isinstance(event, LoopError) for event in events)
         assert sum(isinstance(event, AssistantCompleted) for event in events) == 1
         assert isinstance(events[-1], LoopTurnEnded)
@@ -1236,7 +1227,7 @@ async def test_cancelled_stream_keeps_only_user_input_and_same_runtime_recovers(
 
     class BlockingMockLLM(MockLLM):
         async def _astream_once(self, request):
-            if self.call_count != 1:
+            if self.call_count != 0:
                 async for event in super()._astream_once(request):
                     yield event
                 return
@@ -1249,7 +1240,6 @@ async def test_cancelled_stream_keeps_only_user_input_and_same_runtime_recovers(
             yield ModelCompleted(response=self.to_response(response))
 
     provider = BlockingMockLLM(responses=[
-        {"content": "session title"},
         {"content": "complete answer"},
     ])
     services = await thread_scope(

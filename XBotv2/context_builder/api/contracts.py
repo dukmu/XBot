@@ -53,6 +53,13 @@ class BuiltContext:
     components: list[ContextComponent]
 
 
+@dataclass(frozen=True, slots=True)
+class CompiledContext:
+    messages: tuple[ProviderMessage, ...]
+    prompt_sources: tuple[str, ...]
+    compaction_summaries: int
+
+
 class ContextCompiler(Protocol):
     """Compile canonical context components for model requests."""
     async def pin_components(

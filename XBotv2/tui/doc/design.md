@@ -32,6 +32,8 @@ Multiline paste edits the composer or the active queue editor. Enter submits the
 
 If the session cannot load its provider or model, `warning(model)` explains the failure and the status line points to F2 settings. After fixing a local configuration, F5 reloads the runtime with the current draft.
 
+`/context` shows the latest Agent model request for the active thread in this runtime. It reports the model, message counts by role, estimated input tokens, prompt sources, compaction summaries, and tool count. Use `/context tools` to see tool names.
+
 In a shared main thread with tool checkpoints, `/recover-tools` shows the last
 50 tool attempts from interrupted, failed, or cancelled turns. An unavailable
 outcome means the shared journal recorded dispatch before the runtime stopped.
