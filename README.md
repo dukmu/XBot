@@ -70,7 +70,20 @@ hidden, and permission rules that require confirmation fail closed instead of
 waiting forever. Use `--session <id>` to continue a saved session with a new
 prompt. The exit status is 0 for a completed input, 1 for an execution failure,
 2 for incorrect arguments or startup configuration, and 130 for cancellation.
+The completed answer goes to stdout and execution notices go to stderr.
 Run `uv run xbot --help` for every mode and option.
+
+Both runtimes can exchange a saved text and tool conversation workset:
+
+```bash
+xbot session export workset.json --session <id> --data-dir ./source-data
+xbot session import workset.json --workspace ./target-workspace --data-dir ./target-data
+```
+
+Import prints the new session ID. Set `--provider` during import to choose a
+provider installed on the destination. The source stays intact. The file
+contains the active conversation workset and model observations. Attachments,
+queued inputs, approvals, and the full audit trail stay with the source data.
 
 ## Configuration
 

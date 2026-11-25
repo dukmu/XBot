@@ -528,7 +528,7 @@ class AgentsService(AgentRuntimePort):
         metadata,
     ) -> AgentDefinition | None:
         definition = options.agent_definition
-        stored_name = metadata.agent_ref if metadata is not None else None
+        stored_name = metadata.agent_ref if metadata is not None and metadata.agent_ref else None
 
         selected = options.selected_agent
         if selected is not None and stored_name is not None and selected != stored_name:

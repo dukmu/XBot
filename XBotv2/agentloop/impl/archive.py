@@ -293,6 +293,18 @@ class ArchiveService:
                 min(ref.size - min(offset, ref.size), limit) if limit is not None else ref.size - min(offset, ref.size),
             )
 
+    async def export_workset(self, session_id, thread_id, destination):
+        from XBotv2.agentloop.impl.workset_exchange import export_workset
+
+        async with self.backend.use(session_id):
+            await export_workset(self, session_id, thread_id, destination)
+
+    async def import_workset(self, source, workspace, provider=None):
+        from XBotv2.agentloop.impl.workset_exchange import import_workset
+
+        async with self.backend.use():
+            return await import_workset(self, source, workspace, provider)
+
     async def export_rollout(self, session_id, thread_id, destination):
         from XBotv2.agentloop.impl.exchange import export_rollout
 

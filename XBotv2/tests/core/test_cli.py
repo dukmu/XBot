@@ -81,11 +81,12 @@ def test_once_resumes_a_mock_session_without_remote_credentials(monkeypatch, tmp
     assert "Mock: next prompt" in capsys.readouterr().out
 
 
-def test_once_returns_failure_for_a_failed_turn(tmp_path, capsys):
+@pytest.mark.parametrize("finished", [True, False])
+def test_once_stdout_contains_only_a_completed_answer(tmp_path, capsys, finished):
     data_dir = tmp_path / "data"
     config_dir = data_dir / "config"
     config_dir.mkdir(parents=True)
-    (config_dir / "plugins.yaml").write_text("""\
+    config = """\
 plugins:
   - id: llm
     config:
@@ -95,16 +96,29 @@ plugins:
             - model: mock
               max_output_tokens: 4096
               mock_responses:
-                - tool_calls:
-                    - name: nonexistent_tool
-                      args: {}
-""", encoding="utf-8")
+                - content: Reading the file.
+                  tool_calls:
+                    - name: read
+                      args: {path: note.txt}
+"""
+    if finished:
+        config += "                - content: Final answer\n"
+    (config_dir / "plugins.yaml").write_text(config, encoding="utf-8")
+    (tmp_path / "note.txt").write_text("Tool evidence", encoding="utf-8")
 
     result = cli.main(["once", "--provider", "mock", "--data-dir", str(data_dir),
                        "--workspace", str(tmp_path), "--no-plugins", "run a tool"])
 
-    assert result == 1
-    assert "MockLLM exhausted" in capsys.readouterr().err
+    captured = capsys.readouterr()
+    assert "Reading the file." in captured.err
+    assert "Tool evidence" in captured.err
+    if finished:
+        assert result == 0
+        assert captured.out == "Final answer\n"
+    else:
+        assert result == 1
+        assert captured.out == ""
+        assert "MockLLM exhausted" in captured.err
 
 
 def test_xbot_environment_defaults(monkeypatch):

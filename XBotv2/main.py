@@ -25,13 +25,13 @@ from XBotv2.agentloop.api.outputs import (
     TurnCancelled,
 )
 from XBotv2.core.api.parts import TextPart
-from XBotv2.core.api.tools import ToolCancelled, ToolDenied, ToolFailed, ToolSucceeded
+from XBotv2.core.api.tools import ToolCall, ToolCancelled, ToolDenied, ToolFailed, ToolSucceeded
 from XBotv2.interactions.api.models import ClientNotice
 
 __version__ = "0.2.0"
 
 
-_COMMANDS = {"serve", "tui", "web", "once", "acp"}
+_COMMANDS = {"serve", "tui", "web", "once", "acp", "session"}
 _WEB_STATIC_ROOT = Path(__file__).resolve().parent / "web_dist"
 # $HOME/.local/state/xbotv2 is the default state dir on Linux
 # on Windows, it will be %LOCALAPPDATA%\xbotv2\state
@@ -180,6 +180,10 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     once.add_argument("prompt", help="prompt to run")
 
+    session = commands.add_parser("session", parents=[common], help="exchange a conversation workset")
+    session.add_argument("action", choices=["export", "import"])
+    session.add_argument("archive", type=Path, help="path to the workset JSON file")
+
     acp = commands.add_parser(
         "acp", parents=[common], help="run the Agent Client Protocol adapter"
     )
@@ -227,6 +231,8 @@ def main(argv: list[str] | None = None) -> int:
             return asyncio.run(_run_once(args))
         elif args.command == "acp":
             asyncio.run(_run_acp(args))
+        elif args.command == "session":
+            return asyncio.run(_run_session_exchange(args))
         else:
             parser.print_help()
     except (ValueError, LoadError) as exc:
@@ -514,6 +520,28 @@ def _workspace_root(args) -> Path:
     return Path(getattr(args, "workspace", None) or Path.cwd()).resolve()
 
 
+async def _run_session_exchange(args) -> int:
+    from XBotv2.agentloop.api.storage import ARCHIVE
+
+    if args.action == "export" and not args.session:
+        raise ValueError("Session export requires --session")
+    paths = RuntimePaths.from_data_dir(args.data_dir)
+    host = await open_runtime(paths=paths)
+    try:
+        archive = host.require(ARCHIVE)
+        if args.action == "export":
+            await archive.export_workset(args.session, args.thread, args.archive)
+        else:
+            recovered = await archive.import_workset(args.archive, _workspace_root(args), args.provider)
+            print(recovered)
+    except OSError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        await host.stop()
+    return 0
+
+
 async def _run_once(args) -> int:
     """Run a single prompt and exit."""
     from XBotv2.loader.api.contracts import PluginOverlay
@@ -547,6 +575,7 @@ async def _run_once(args) -> int:
         events = scope.require(THREAD_EVENTS).subscribe()
         try:
             input_id = f"input-{uuid4().hex}"
+            final_answer = None
             await runtime.send_message(args.prompt, input_id, delivery="queue")
             async for frame in events:
                 event = frame.event
@@ -555,8 +584,10 @@ async def _run_once(args) -> int:
                         part.text for part in event.message.parts
                         if isinstance(part, TextPart)
                     )
-                    if content:
-                        print(content)
+                    if not any(isinstance(part, ToolCall) for part in event.message.parts):
+                        final_answer = (event.message.id, content)
+                    elif content:
+                        print(content, file=sys.stderr)
                 elif isinstance(event, ToolCompleted):
                     outcome = event.execution.message.outcome
                     if isinstance(outcome, (ToolSucceeded, ToolFailed)):
@@ -571,9 +602,9 @@ async def _run_once(args) -> int:
                         raise TypeError(
                             f"Unsupported tool outcome: {type(outcome).__name__}"
                         )
-                    print(f"\n[{event.execution.message.call.id}]: {content[:300]}")
+                    print(f"[{event.execution.message.call.id}]: {content[:300]}", file=sys.stderr)
                 elif isinstance(event, ClientNotice):
-                    print(f"\n[message] {event.message}")
+                    print(f"[message] {event.message}", file=sys.stderr)
                 elif isinstance(event, LoopError):
                     print(f"Error: {event.message}", file=sys.stderr)
                     return 1
@@ -586,6 +617,12 @@ async def _run_once(args) -> int:
                         return 1
                 elif isinstance(event, ExecutionEnded) and input_id in event.execution.input_ids:
                     if event.execution.status == "completed":
+                        if (
+                            final_answer
+                            and final_answer[0] == event.execution.final_message_id
+                            and final_answer[1]
+                        ):
+                            print(final_answer[1])
                         return 0
                     if event.execution.status == "cancelled":
                         return 130
