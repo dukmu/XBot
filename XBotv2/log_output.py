@@ -8,6 +8,7 @@ import os
 import sys
 import traceback
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from pathlib import Path
 from XBotv2.core.api.runtime_logging import render_log_fields, runtime_log_context
 
@@ -71,6 +72,10 @@ class _RuntimeContextFilter(logging.Filter):
 
 class _ContentSafeFormatter(logging.Formatter):
     """Keep traceback locations while omitting exception message content."""
+
+    def formatTime(self, record: logging.LogRecord, datefmt: str | None = None) -> str:  # noqa: N802
+        timestamp = datetime.fromtimestamp(record.created, UTC)
+        return timestamp.isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
     def formatException(self, exc_info) -> str:  # noqa: N802
         exception_type, _error, trace = exc_info
@@ -144,11 +149,7 @@ def setup_logging(
         handler.close()
 
     fmt = _ContentSafeFormatter(
-        fmt=(
-            "%(asctime)s.%(msecs)03d %(levelname)-7s %(name)s: "
-            "%(message)s%(runtime_context)s"
-        ),
-        datefmt="%Y-%m-%d %H:%M:%S",
+        fmt=("%(asctime)s %(levelname)-7s %(name)s: %(message)s%(runtime_context)s"),
     )
     context_filter = _RuntimeContextFilter()
 

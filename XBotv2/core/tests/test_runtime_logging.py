@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import httpx
 import pytest
 import xcore
@@ -66,6 +67,9 @@ def test_setup_logging_captures_xbot_and_xcore_namespaces(tmp_path) -> None:
                 handler.flush()
 
         contents = log_file.read_text(encoding="utf-8")
+        assert re.search(
+            r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z INFO +xbotv2\.tools:", contents, re.M
+        )
         assert "xbotv2.tools: tool.record" in contents
         assert "xcore.api.plugins: plugin.record" in contents
     finally:
