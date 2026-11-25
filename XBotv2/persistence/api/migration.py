@@ -7,29 +7,42 @@ import json
 import os
 import shutil
 import stat
+import sys
+import tempfile
 from contextlib import ExitStack
 from hashlib import file_digest
 from pathlib import Path
 
 from XBotv2.core.api.errors import OperationError
 from XBotv2.persistence.api.files import write_text_atomic
-from XBotv2.persistence.api.shared_store import _verification_lock, list_sessions, verify_store
+from XBotv2.persistence.api.shared_store import (
+    SharedStoreVerification,
+    _verification_lock,
+    list_sessions,
+    read_manifest,
+    verify_store,
+)
 
 FORMAT = "xbot.session-migration/1"
 REPORT = Path("migration/report.json")
 BACKUP = Path("migration/native")
 
 
-def migration_paths(source: Path, destination: Path) -> tuple[Path, Path]:
+def _snapshot_paths(source: Path, destination: Path) -> tuple[Path, Path]:
     source = source.resolve(strict=True)
     destination = destination.expanduser().absolute()
     destination = destination.parent.resolve(strict=True) / destination.name
-    if not source.is_dir() or (source / "store.json").exists():
-        raise ValueError("Select a native XBot data directory")
     if destination == source or destination.is_relative_to(source):
         raise ValueError("Choose a destination outside the source directory")
     if destination.exists() or destination.is_symlink():
-        raise ValueError("The migration destination already exists")
+        raise ValueError("The destination already exists")
+    return source, destination
+
+
+def migration_paths(source: Path, destination: Path) -> tuple[Path, Path]:
+    source, destination = _snapshot_paths(source, destination)
+    if not source.is_dir() or (source / "store.json").exists():
+        raise ValueError("Select a native XBot data directory")
     return source, destination
 
 
@@ -39,7 +52,7 @@ def _entries(root: Path):
         info = path.lstat()
         if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
             raise ValueError(
-                f"Native snapshot requires ordinary files and directories: {path.relative_to(root)}"
+                f"Store snapshot requires ordinary files and directories: {path.relative_to(root)}"
             )
         entries[path.relative_to(root)] = (
             info.st_mode,
@@ -58,6 +71,31 @@ def _sync(path: Path) -> None:
         os.close(descriptor)
 
 
+def _copy_snapshot(source: Path, archive: Path, before: dict, *, checksums: bool) -> list[dict]:
+    archive.mkdir(parents=True, mode=0o700)
+    files = []
+    for relative, (mode, size, _, _) in before.items():
+        target = archive / relative
+        if stat.S_ISDIR(mode):
+            target.mkdir(mode=0o700)
+        else:
+            shutil.copyfile(source / relative, target)
+            target.chmod(0o600)
+            with target.open("rb") as stream:
+                if checksums:
+                    digest = file_digest(stream, "sha256").hexdigest()
+                    files.append({"path": relative.as_posix(), "size": size, "sha256": digest})
+                os.fsync(stream.fileno())
+    if _entries(source) != before:
+        raise OperationError(
+            "source_changed", "The data changed during the snapshot. Close its runtime and retry."
+        )
+    for target in sorted((path for path in archive.rglob("*") if path.is_dir()), reverse=True):
+        _sync(target)
+    _sync(archive)
+    return files
+
+
 def snapshot_python_store(source: Path, archive: Path) -> list[dict]:
     sessions = source / "sessions"
     if not sessions.is_dir() or not (
@@ -67,29 +105,30 @@ def snapshot_python_store(source: Path, archive: Path) -> list[dict]:
     with ExitStack() as locks:
         for path in sorted((source / ".locks" / "sessions").glob("*.lock")):
             locks.enter_context(_verification_lock(path))
-        before = _entries(source)
-        archive.mkdir(parents=True, mode=0o700)
-        files = []
-        for relative, (mode, size, _, _) in before.items():
-            target = archive / relative
-            if stat.S_ISDIR(mode):
-                target.mkdir(mode=0o700)
-            else:
-                shutil.copyfile(source / relative, target)
-                target.chmod(0o600)
-                with target.open("rb") as stream:
-                    digest = file_digest(stream, "sha256").hexdigest()
-                    os.fsync(stream.fileno())
-                files.append({"path": relative.as_posix(), "size": size, "sha256": digest})
-        if _entries(source) != before:
-            raise OperationError(
-                "source_changed",
-                "The native data changed during the snapshot. Close its runtime and retry.",
-            )
-        for target in sorted((path for path in archive.rglob("*") if path.is_dir()), reverse=True):
-            _sync(target)
-        _sync(archive)
-        return files
+        return _copy_snapshot(source, archive, _entries(source), checksums=True)
+
+
+def backup_shared_store(source: Path, destination: Path) -> SharedStoreVerification:
+    """Publish a verified, separately openable snapshot of an offline shared root."""
+    if sys.platform != "linux":
+        raise ValueError("Shared store backup is supported on Linux")
+    source, destination = _snapshot_paths(source, destination)
+    read_manifest(source)
+    before = _entries(source)
+    with ExitStack() as stack:
+        for relative in before:
+            if relative == Path(".store-init.lock") or (
+                relative.parent == Path("locks/sessions") and relative.suffix == ".lock"
+            ):
+                stack.enter_context(_verification_lock(source / relative))
+        stage = stack.enter_context(
+            tempfile.TemporaryDirectory(prefix=".xbot-backup-", dir=destination.parent)
+        )
+        archive = Path(stage) / "store"
+        _copy_snapshot(source, archive, before, checksums=False)
+        report = verify_store(archive)
+        publish_migration(archive, destination)
+        return report
 
 
 def write_report(

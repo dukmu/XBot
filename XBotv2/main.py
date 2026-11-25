@@ -188,7 +188,8 @@ def _build_parser() -> argparse.ArgumentParser:
 
     session = commands.add_parser("session", parents=[common], help="manage a conversation store or portable workset")
     session.add_argument(
-        "action", choices=["init", "list", "upgrade", "verify", "export", "import", "migrate"]
+        "action",
+        choices=["init", "list", "backup", "upgrade", "verify", "export", "import", "migrate"],
     )
     session.add_argument("archive", nargs="?", type=Path, help="shared store directory or workset JSON file")
     session.add_argument(
@@ -239,6 +240,21 @@ def main(argv: list[str] | None = None) -> int:
                 if args.archive is not None:
                     raise ValueError("Use --data-dir with session list")
                 return asyncio.run(_list_sessions(data_root, shared=shared))
+            if args.action == "backup":
+                from XBotv2.persistence.api.migration import backup_shared_store
+
+                if args.archive is None or args.session:
+                    raise ValueError(
+                        "Use session backup DESTINATION --data-dir SOURCE for the whole store"
+                    )
+                report = backup_shared_store(data_root, args.archive)
+                print(
+                    f"Backup verified: {report.sessions} session(s), {report.records} record(s), "
+                    f"{report.objects} object(s)."
+                )
+                if report.pending:
+                    print(f"{report.pending} pending operation(s) will be recovered when opened.")
+                return 0
             if args.action == "upgrade":
                 from XBotv2.persistence.api.shared_store import upgrade_store
 

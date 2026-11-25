@@ -113,6 +113,20 @@ without an intervening conversation turn. Use `session upgrade` to enable this
 behavior on an earlier shared store. The receiving runtime loads the named
 model and Agent from its available definitions.
 
+On Linux, close the runtimes using the shared store, then create a verified
+backup before upgrading. The destination must be a new directory outside
+the source. The command publishes it once the copy passes verification.
+
+```sh
+xbot session backup ./before-upgrade --data-dir ./shared-data
+xbot session upgrade --data-dir ./shared-data
+```
+
+To return to the saved state, open `./before-upgrade` with `--data-dir` and
+resume the same session ID using a runtime that supports the saved format.
+The backup keeps the original store format, local configuration, and recorded
+workspace paths.
+
 Run `xbot session verify --data-dir ./shared-data` before relying on a shared
 store backup or after copying it. Use `--session <id>` to check one saved
 session. Verification opens the shared journals and referenced files read-only,

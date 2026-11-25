@@ -98,6 +98,8 @@ Agent 可以在共享主线程按需发现 `job_history`，用作业 ID 和字�
 
 旧共享根可以执行 `xbot session upgrade --data-dir PATH`。各用原运行时重开一个此前原生保存的暂停目标，将它接入共同日志，再由另一端读取原目标、暂停原因和 `0/3` 额度。升级命令保持原日志字节不变，第一次读取目标时才追加记录。 [Maya 旧目标](../.cache/xbot-dev-prod/legacy-goal-adoption-pqiz95kn/maya/store/sessions/01a213de-cdbf-764d-92cd-539332ac94d6/threads/main/rollout.jsonl) · [Textual 旧目标](../.cache/xbot-dev-prod/legacy-goal-adoption-pqiz95kn/textual/store/sessions/01a213de-ecdc-7563-b9d4-64aa6730fdd2/threads/main/rollout.jsonl)
 
+升级前可用 `xbot session backup DEST --data-dir SOURCE` 制作可直接续聊的旧格式副本。两端从同一个旧根保存副本，校验日志及内容对象后一次发布，并核对了配置和原生数据的字节。实际升级源根后，用对端分别从两份副本接续原会话。活动写锁、已存在的目标和损坏对象都会拒绝发布。 [Python 备份清单](<../.cache/xbot-dev-prod/shared-backup-akdv5d8i/Python 快照/store.json>) · [用法](README.md)
+
 两端新增 `xbot session verify --data-dir PATH`，可用 `--session ID` 指定会话。命令只读检查共享日志的完整记录、事件身份、工作集格式及引用对象的大小和 SHA-256，汇总待恢复操作。使用实际文件编辑会话验证了 17 条记录和 8 个对象。无锁文件的备份副本得到相同结果。不同内容的同尺寸对象、截断尾部和活动写锁分别返回错误，两端均未改写源字节。另在旧版纯文本副本上，由 C++ 修复截断尾部并续聊，Python 接续后再次通过两端检查，原始数据保持原样。离线检查覆盖当前及早期共享根。 [已检查备份](../.cache/xbot-dev-prod/shared-verify-backup-1uxauzo7/store/store.json) · [旧格式续写](../.cache/xbot-dev-prod/shared-verify-backup-1uxauzo7/legacy/sessions/b4dc96f2429c467c862a93a5ea19a350/threads/main/rollout.jsonl)
 
 两端已提供原生数据根的 `session migrate plan`、`apply` 和 `verify`。在关闭源运行时后，用对应版本读取本地快照，校验后将目标目录一次发布。第一主线程沿用原会话 ID，额外主线程分成独立会话，子线程和插件私有数据保存在 `migration/native`，清单列出映射及原文件校验和。实际从 Python 和 C++ 原生文件分别迁出一份会话，保持工作集内模型观察及 50,163 字节的工具产物，由对端重新校验并续聊。两份源树均与迁移前逐文件哈希一致，已有目标受到保护。同尺寸的备份文件损坏也会被识别。回滚时用原 Runtime 打开原根。共享日志当前承载主线程工作集，原生审批、队列、后台作业和子线程仍可在备份中查阅。 [Python 迁移清单](../.cache/xbot-dev-prod/native-migration-terminal-losp2nhl/python/migration/report.json) · [C++ 迁移清单](../.cache/xbot-dev-prod/native-migration-terminal-losp2nhl/cpp/migration/report.json)
