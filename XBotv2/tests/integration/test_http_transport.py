@@ -4396,18 +4396,33 @@ async def test_http_goal_command_remains_available_during_active_turn(
     skills_client: httpx.AsyncClient,
     skills_app,
 ) -> None:
-    await skills_client.post(
-        "/sessions", json={"session_id": "busy-command", "thread_id": "t"}
-    )
+    await skills_client.post("/sessions", json={"session_id": "busy-command", "thread_id": "t"})
     ctx = await skills_app.state.manager.locate("busy-command", "t")
     async with ctx.require(AGENT_LOOP).idle("hold test operation"):
-        response = await asyncio.create_task(skills_client.post(
-            "/sessions/busy-command/threads/t/commands",
-            json={"raw": "/goal"},
-        ))
+        response = await asyncio.create_task(
+            skills_client.post(
+                "/sessions/busy-command/threads/t/commands",
+                json={"raw": "/goal\tstatus"},
+            )
+        )
+        remote = await asyncio.create_task(
+            skills_client.post(
+                "/operations",
+                json={
+                    "operation": "command.execute_raw",
+                    "request": {
+                        "session_id": "busy-command",
+                        "thread_id": "t",
+                        "raw": " \tGoAl\tstatus ",
+                    },
+                },
+            )
+        )
 
     assert response.status_code == 200
     assert response.json()["data"]["status"] == "ok"
+    assert remote.status_code == 200
+    assert remote.json() == {**response.json()["data"], "include_client_commands": False}
 
 
 @pytest.mark.asyncio

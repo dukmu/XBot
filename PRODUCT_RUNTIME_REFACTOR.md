@@ -38,7 +38,7 @@ Textual 与 Maya 的输入快捷键已对齐。Enter 排到下一回合，Ctrl+E
 
 已有共享根可启用 `history-edits`。实测用 C++ 导入 Python 工作集，Textual 追加再撤销一轮，Maya 读回原消息并清空历史，随后 Python 从空历史继续同一身份。反向由 Python 导入 C++ 工作集并由 C++ 续写，源工作集的文件哈希保持。历史编辑以 `history.replaced` 留在同一日志。 [第一次导入与编辑](../.cache/xbot-dev-prod/shared-history-edits-_crox9m8/store/sessions/01a21227-3104-7616-b7e3-1b9fc93cedce/threads/main/rollout.jsonl) · [反向导入](../.cache/xbot-dev-prod/shared-history-edits-_crox9m8/store/sessions/90be1f56b44149f0a9eba7dcf8b8d888/threads/main/rollout.jsonl)
 
-两个独立 HTTP 服务已协商 `xbot.v4`。同一客户端从两端发现 `configuration.list/read/validate/apply`，实际交替修改了同一份全局插件 YAML，核对原文、revision、无副作用校验及过期草稿冲突。操作按各自进程已挂载的插件公布。会话与输入操作、SSE 回放仍待对齐。 [HTTP 合同](XBotv2/docs/http-api.md)
+两个独立 HTTP 服务已协商 `xbot.v4`。同一客户端从两端发现 `configuration.list/read/validate/apply`，实际交替修改了同一份全局插件 YAML，核对原文、revision、无副作用校验及过期草稿冲突。操作按各自进程已挂载的插件公布。 [HTTP 合同](XBotv2/docs/http-api.md)
 
 同一 HTTP 客户端分别在两个服务打开、检查、激活及恢复各自的作用域。以不同的会话身份定位同一个工作区，Python 保存工作区插件 YAML 后 C++ 读回相同字节与 revision。 [作用域操作](XBotv2/session/impl/http.py)
 
@@ -48,17 +48,19 @@ Textual 与 Maya 的输入快捷键已对齐。Enter 排到下一回合，Ctrl+E
 
 从公共配置 API 保存了一个 `llm` provider 和 model。两边各自新建作用域，均从同一份 YAML 选择 `release-preview` 并返回配好的本地 mock 答复。共同 SSE 客户端在两个独立作用域读取 `turn/start` 和 `turn/end`，用 `Last-Event-ID` 取回后续事件，游标超出保留窗口时收到可恢复冲突。流式文本、审批、作业和各插件事件还有各自的原生合同。 [配置源文件](../.cache/xbot-dev-prod/shared-headless-53yjksz5/store/config/plugins.yaml) · [HTTP/SSE 合同](XBotv2/docs/http-api.md#messages-history-queue-and-stream)
 
+共同客户端从两端发现 `/goal`，用 `command.execute_raw` 查询当前目标。Python 复用线程命令注册及执行路径，忙碌时仍可查状态。两端接受带前导空白和 Tab 的命令，未知名称返回可展示的命令错误，空命令返回 HTTP 400。这条查询未创建模型回合，共同会话日志保持原字节。 [命令合同](XBotv2/docs/http-api.md#commands-and-tools)
+
 Textual 重开此前超时的 Go 会话时显示中断输入数量。共享日志用原输入身份保存中断结果，未再次提交该输入。脚本入口也在标准错误显示恢复信息。 [中断会话](../.cache/xbot-dev-prod/go-product-task-k6m1m1tv/store/sessions/271b8889061c45b394ede886901ed7ef/threads/main/rollout.jsonl)
 
 Python 模型可用 `discover_tools` 按需加载浏览器、子 Agent、技能和 MCP 工具的 schema。默认保留文件、shell、搜索、网页读取和目标控制。Agent 明确指定工具名单且未提供发现入口时，按该名单呈现。真实 Go 模型通过发现工具盘点页面操作并交付检查清单。按最新默认目录运行同一浏览器发现流程，首轮提供 24 个工具，发现后只增加 8 个交互式浏览器工具。工具执行继续通过原有权限层。 [工具发现实现](XBotv2/agentloop/impl/tool_presentation.py) · [Go 原生会话](../.cache/xbot-dev-prod/go-product-task-k6m1m1tv/store/sessions/5f89026f29b846f9b69f0ba9482b8cbd/threads/main/rollout.jsonl)
 
 发现工具可跨组按名称或任务搜索，精确名称只加载一个 schema，描述搜索最多加载三个并列最匹配项。较大分组先列工具名，新增 schema 追加到请求末尾。真实 Go 发布审阅从 24 个工具增加至 25 个，发现技能并完成本地清单读取。后续模型请求未在本次 220 秒运行期限内返回，技能执行与最终答复尚未完成。 [本次原生会话](../.cache/xbot-dev-prod/go-ranked-tool-discovery-so3lyly6/data/sessions/20261125-184521-715b/threads/main/rollout.jsonl)
 
-## 1. 发布判断
+## 1. 基线发布判断
 
-Python 已能完成真实模型对话。当前仍缺干净环境的完整安装、只配置一个供应商即可启动、可安装的插件 SDK、完整配置提交语义和跨实现续聊。建议先发布 Linux 本地单用户运行时，支持 CLI、TUI、HTTP/SSE 和 ACP。Web、浏览器、MCP 等按发行包声明可用能力及系统前置。以可执行验收矩阵决定其他平台和组件的发布状态。 [README](README.md) · [开发文档](XBotv2/docs/development.md) · [HTTP API](XBotv2/docs/http-api.md)
+审计基线已能完成真实模型对话，当时仍缺干净环境安装、单供应商首启、可安装插件 SDK、完整配置提交和跨实现续聊。上方 `dev-prod` 记录跟踪这些事项的实现与验收。发布目标为 Linux 本地单用户运行时，支持 CLI、TUI、HTTP/SSE 和 ACP。Web、浏览器、MCP 等按发行包声明可用能力及系统前置。 [README](README.md) · [开发文档](XBotv2/docs/development.md) · [HTTP API](XBotv2/docs/http-api.md)
 
-| 现场检查 | 本轮结果 |
+| 现场检查 | 审计基线结果 |
 | --- | --- |
 | 当前源码入口 | `python -m XBotv2.main --help` 正常。原 `.venv/bin/xbot` 仍指向旧 `xbotv2.__main__`，出现 `ModuleNotFoundError`。 |
 | 从当前提交出包 | 产出 `xbotv2` 和自研 `xcore` 两个 wheel。在隔离环境安装两份 wheel，复用现有第三方依赖后，`xbot --version` 为 `0.2.0`。这一过程验证了入口及项目资源，独立依赖解析仍需正式发布 CI。 |

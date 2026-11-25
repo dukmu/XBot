@@ -23,16 +23,7 @@ from XBotv2.commands.api.contracts import (
     LIST_COMMANDS,
     describe_command,
 )
-from XBotv2.commands.impl.protocol import build_commands_router
-from XBotv2.server.api.contracts import contribute_router
-
-
-async def mount_http(ctx: Context) -> None:
-    await contribute_router(
-        ctx,
-        owner="xbot.commands.http",
-        router=build_commands_router(sessions=ctx.sessions),
-    )
+from XBotv2.commands.impl.protocol import mount_http
 from XBotv2.core.api.operations import EmptyRequest
 
 

@@ -296,6 +296,14 @@ name or declaration alone.
 | POST | `/sessions/{session_id}/threads/{thread_id}/commands` | `run_command` | `CommandResponse` |
 | GET | `/sessions/{session_id}/threads/{thread_id}/tools` | `list_tools` | `ToolListResponse` |
 
+With `xbot.v4`, read the scoped command catalog from the GET route and use
+`command.execute_raw` through `/operations` with `session_id`, `thread_id`, and
+`raw` to run a registered server command. For example, `/goal status` reads the
+active scope's goal. The result exposes `command`, `status`, `message`,
+`effects`, and `include_client_commands`. Preserve `raw` as typed. The command
+owner resolves its name and interprets its arguments. An empty command returns
+400, while an unknown command returns a command result with `status: "error"`.
+
 ## Agent and model selection
 
 | Method | Path | Operation | Result |
