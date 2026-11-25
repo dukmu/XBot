@@ -16,6 +16,8 @@ Python 插件可以在自己的 wheel 中声明 `xbot.plugins.v1` 入口与依�
 
 公开配置操作与 Textual 的原始 YAML 编辑共用保存校验。保存只核对 YAML 和声明格式，保留原文及文档 revision。插件配置、供应商和模型引用由各自 Runtime 在加载时解释。Textual 显示文件路径，格式无效时保留草稿并提示错误位置。 [配置操作](XBotv2/docs/http-api.md#plugin-configuration)
 
+F2 默认打开插件 YAML，仍可切换到其他资源。即使当前作用域还没有覆盖文件，编辑器也提前显示首次保存的路径。真实终端从另一目录打开共享会话，Textual 读回 Maya 首次保存的工作区 YAML，并首次保存会话 YAML。已核对显示的路径和实际写入一致，全局配置保留原始字节。 [工作区 YAML](../.cache/xbot-dev-prod/overlay-target-1woyqw6i/work/.xbot/plugins.yaml) · [会话 YAML](../.cache/xbot-dev-prod/overlay-target-1woyqw6i/store/sessions/01a214d0-3a61-721e-85a1-b30e4b0d6aed/config.yaml)
+
 Python 的 Agent Markdown 编辑沿用文档锁，revision 绑定读到的源字节。已核对并发锁、文件大小和时间戳均相同的外部编辑，以及保留 CRLF 的原文保存。共享会话中的全局 Agent 定义从共享根读取和保存。 [Agent 编辑](XBotv2/agents/impl/resources.py)
 
 默认目录加入 `opencode-go`。Go 请求使用当前会话身份生成 `x-opencode-session`，同一会话共享适配器，不同会话使用各自的请求头。使用正式 CLI 和 DeepSeek V4.1 Flash 完成了工作区文件读取任务，工具执行与最终答复均由运行时保存。 [本轮会话](../.cache/xbot-dev-prod/python-go/sessions/20261125-125049-0fd7/threads/main/rollout.jsonl)

@@ -30,7 +30,7 @@ def read_overlay_file(path: Path, scope: PluginConfigScope) -> PluginOverlayDocu
         scope=scope,
         revision=_revision(content),
         text=content.decode("utf-8") if content is not None else "plugins: []\n",
-        source=path if content is not None else None,
+        source=path,
     )
 
 

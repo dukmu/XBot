@@ -77,7 +77,7 @@ class SettingsPanel(Widget):
     ) -> None:
         super().__init__()
         self.on_result: Callable[[None], None] | None = None
-        self.catalog = catalog
+        self._resources = sorted(catalog.resources, key=lambda item: item.id != "config:overlay")
         self.read = read
         self.save = save
         self.read_only = read_only
@@ -85,7 +85,7 @@ class SettingsPanel(Widget):
         self.resource: Any = None
         self.document: Any = None
         self.content: Any = None
-        self._filtered = list(catalog.resources)
+        self._filtered = self._resources.copy()
         self._raw_mode = False
         self._outline: tuple[OutlineNode, ...] = ()
         self._scalar_index: int | None = None
@@ -128,7 +128,11 @@ class SettingsPanel(Widget):
 
     def _refresh_list(self) -> None:
         query = self.query_one("#settings-filter", Input).value.casefold().strip()
-        self._filtered = [item for item in self.catalog.resources if query in f"{item.title} {item.description}".casefold()]
+        self._filtered = [
+            item
+            for item in self._resources
+            if query in f"{item.title} {item.description}".casefold()
+        ]
         listing = self.query_one("#settings-list", OptionList)
         listing.clear_options()
         listing.add_options([item.title for item in self._filtered])

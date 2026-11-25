@@ -61,6 +61,7 @@ async def test_yaml_nodes_follow_the_unsaved_source_and_jump_to_the_key():
     backend = Backend()
     backend.catalog = ConfigurationCatalog(
         resources=(
+            *backend.catalog.resources,
             ConfigurationResource(
                 id="config:overlay", title="Plugin overlay", scopes=("global",), format="yaml"
             ),
