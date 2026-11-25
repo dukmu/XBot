@@ -66,6 +66,14 @@ class ToolCallRef(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
+class FileChangeOutput(StructuredToolOutput):
+    kind: Literal["file_change"] = "file_change"
+    path: str
+    before_sha256: str | None
+    after_sha256: str | None
+    diff: str = Field(exclude=True)
+
+
 class ToolOutput(BaseModel):
     parts: tuple[TextPart | MediaPart, ...] = ()
     structured: StructuredToolOutput | None = None

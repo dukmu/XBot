@@ -298,14 +298,23 @@ def _find(
     }
 
 
-def _write(path: str, content: str, expected_sha256: str | None = None) -> dict[str, JsonValue]:
+def _write(
+    path: str,
+    content: str,
+    expected_sha256: str | None = None,
+    review_path: str | None = None,
+) -> dict[str, JsonValue]:
     target = Path(path)
+    if review_path is not None and target.is_symlink():
+        review_path = None
     before = _existing_text(target)
     _check_hash(target, before, expected_sha256)
     changed = before != content
     if changed:
         _atomic_write(target, content)
-    return _write_metadata(target, before, content, created=before is None, changed=changed)
+    return _write_metadata(
+        target, before, content, created=before is None, changed=changed, review_path=review_path
+    )
 
 
 def _edit(
@@ -314,10 +323,13 @@ def _edit(
     new_text: str,
     replace_all: bool = False,
     expected_sha256: str | None = None,
+    review_path: str | None = None,
 ) -> dict[str, JsonValue]:
     if not old_text:
         raise FilesystemError("invalid_edit", "old_text must be non-empty", path=path)
     target = _file(path)
+    if review_path is not None and target.is_symlink():
+        review_path = None
     before = _existing_text(target)
     assert before is not None
     _check_hash(target, before, expected_sha256)
@@ -332,9 +344,12 @@ def _edit(
             occurrences=count,
         )
     after = before.replace(old_text, new_text, -1 if replace_all else 1)
-    _atomic_write(target, after)
+    if before != after:
+        _atomic_write(target, after)
     return {
-        **_write_metadata(target, before, after, created=False, changed=True),
+        **_write_metadata(
+            target, before, after, created=False, changed=before != after, review_path=review_path
+        ),
         "replacements": count if replace_all else 1,
     }
 
@@ -343,8 +358,11 @@ def _patch(
     path: str,
     patch: str,
     expected_sha256: str | None = None,
+    review_path: str | None = None,
 ) -> dict[str, JsonValue]:
     target = Path(path)
+    if review_path is not None and target.is_symlink():
+        review_path = None
     before = _existing_text(target)
     _check_hash(target, before, expected_sha256)
     if not patch.strip() or "@@ " not in patch:
@@ -377,18 +395,22 @@ def _patch(
                     after,
                     created=before is None,
                     changed=before != after,
+                    review_path=review_path,
                 ),
                 "patched": True,
             }
         if target.exists():
             target.unlink()
-        return {
+        result = {
             "path": str(target),
             "deleted": True,
             "before_sha256": _sha256_bytes(before.encode("utf-8")) if before is not None else None,
             "sha256": None,
             "patched": True,
         }
+        if review_path is not None and before is not None and "\0" not in before:
+            result["file_change"] = _file_change(review_path, before, None)
+        return result
 
 
 def _move(source: str, destination: str, overwrite: bool = False) -> dict[str, JsonValue]:
@@ -478,7 +500,8 @@ def _existing_text(path: Path) -> str | None:
     if not path.is_file():
         raise FilesystemError("not_a_file", f"Not a file: {path}", path=str(path))
     try:
-        return path.read_text(encoding="utf-8")
+        with path.open("r", encoding="utf-8", newline="") as handle:
+            return handle.read()
     except UnicodeDecodeError:
         raise FilesystemError(
             "not_text",
@@ -536,9 +559,10 @@ def _write_metadata(
     *,
     created: bool,
     changed: bool,
+    review_path: str | None = None,
 ) -> dict[str, JsonValue]:
     stat = path.stat()
-    return {
+    result = {
         "path": str(path),
         "resolved_path": str(path.resolve()),
         "created": created,
@@ -548,6 +572,53 @@ def _write_metadata(
         "line_count": len(after.splitlines()),
         "before_sha256": _sha256_bytes(before.encode("utf-8")) if before is not None else None,
         "sha256": _sha256_bytes(after.encode("utf-8")),
+    }
+    if review_path is not None and changed and "\0" not in (before or "") and "\0" not in after:
+        result["file_change"] = _file_change(review_path, before, after)
+    return result
+
+
+def _file_change(path: str, before: str | None, after: str | None) -> dict[str, JsonValue]:
+    """Generate one unified hunk using the unchanged prefix and suffix."""
+    old = re.findall(r"[^\n]*\n|[^\n]+$", before or "")
+    new = re.findall(r"[^\n]*\n|[^\n]+$", after or "")
+    prefix = 0
+    while prefix < min(len(old), len(new)) and old[prefix] == new[prefix]:
+        prefix += 1
+    suffix = 0
+    while suffix < min(len(old), len(new)) - prefix and old[-suffix - 1] == new[-suffix - 1]:
+        suffix += 1
+    start = max(0, prefix - 3)
+    old_end, new_end = len(old) - suffix, len(new) - suffix
+    tail = min(3, suffix)
+    lines = [
+        "--- "
+        + ("/dev/null" if before is None else json.dumps("a/" + path, ensure_ascii=False))
+        + "\n",
+        "+++ "
+        + ("/dev/null" if after is None else json.dumps("b/" + path, ensure_ascii=False))
+        + "\n",
+    ]
+    if old or new:
+        old_count, new_count = old_end + tail - start, new_end + tail - start
+        lines.append(
+            f"@@ -{start + bool(old_count)},{old_count} +{start + bool(new_count)},{new_count} @@\n"
+        )
+        for marker, content in (
+            (" ", old[start:prefix]),
+            ("-", old[prefix:old_end]),
+            ("+", new[prefix:new_end]),
+            (" ", old[old_end : old_end + tail]),
+        ):
+            for line in content:
+                lines.append(marker + line)
+                if not line.endswith("\n"):
+                    lines.append("\n\\ No newline at end of file\n")
+    return {
+        "path": path,
+        "before_sha256": _sha256_bytes(before.encode()) if before is not None else None,
+        "after_sha256": _sha256_bytes(after.encode()) if after is not None else None,
+        "diff": "".join(lines),
     }
 
 
@@ -664,6 +735,12 @@ def _validate_patch_headers(target: Path, patch: str) -> None:
             "patch must contain exactly one old/new file header pair",
             path=str(target),
         )
+    try:
+        headers = [json.loads(value) if value.startswith('"') else value for value in headers]
+    except json.JSONDecodeError as exc:
+        raise FilesystemError(
+            "invalid_patch", "Invalid quoted patch path", path=str(target)
+        ) from exc
     names = [
         Path(value.removeprefix("a/").removeprefix("b/")).name
         for value in headers

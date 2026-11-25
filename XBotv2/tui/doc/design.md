@@ -40,6 +40,14 @@ next byte offset above the output. New shared stores enable output references
 automatically. Use `xbot session upgrade --data-dir PATH` on older shared
 roots to add them for future results.
 
+`/changes` lists the 50 most recent recorded native text edits in the shared
+main thread, including edits whose turn stopped after the tool returned.
+Open a listed `/changes <execution-id> [offset]` command to read the verified
+diff and the before and after SHA-256 values. Use Ctrl+O to expand a folded
+result. The diff describes the recorded edit, even after another process has
+changed the working file. Upgrade an older shared root to enable capture on
+future edits.
+
 Images can be attached to a draft via `/attach <path>`; recall restores text only. The client does not provide an external-editor command or an atomic operation to replace a message that may already have been consumed. Queue edits remain subject to the server's current queue state.
 
 The settings panel discovers configuration resources and available scopes from the server. JSON resources with object schemas use field controls, with a full JSON editor available for other shapes and unknown fields; YAML and Markdown resources use a text editor. The resource description explains when changes take effect. Saves use the server's revision and validation; on conflict the draft remains visible until the user explicitly discards it and reloads. Read-only thread views cannot save.

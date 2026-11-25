@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import base64
 import json
+from collections.abc import Callable
 from dataclasses import replace
 from contextlib import nullcontext
 from functools import partial
@@ -29,7 +30,14 @@ import httpx
 from pydantic import JsonValue
 from XBotv2.core.api.artifacts import ArtifactKind, ArtifactStorePort
 from XBotv2.core.api.parts import MediaPart, TextPart
-from XBotv2.core.api.tools import Tool, ToolError, ToolFailed, ToolOutput, ToolSucceeded
+from XBotv2.core.api.tools import (
+    FileChangeOutput,
+    Tool,
+    ToolError,
+    ToolFailed,
+    ToolOutput,
+    ToolSucceeded,
+)
 from XBotv2.core.api.filesystem import PATH_ACCESS, execute
 from XBotv2.sandbox.api.models import SandboxPort
 
@@ -423,6 +431,7 @@ async def edit(
     patch: str | None = None,
     *,
     sandbox: SandboxPort | None = None,
+    review_workspace: Callable[[], Path | None] | None = None,
 ) -> ToolSucceeded | ToolFailed:
     """Edit one UTF-8 file: write whole content, replace text, or apply a diff.
 
@@ -453,13 +462,14 @@ async def edit(
         patch: Complete unified diff with file headers and at least one hunk
             (patch).
     """
+    workspace = review_workspace() if review_workspace is not None else None
     if mode == "write":
         if content is None:
             return _failure_result(
                 "invalid_arguments", "write mode requires content"
             )
         return await _structured_operation(
-            "write", {"path": path, "content": content}, sandbox
+            "write", {"path": path, "content": content}, sandbox, review_workspace=workspace
         )
     if mode == "replace":
         if old_text is None or new_text is None:
@@ -475,6 +485,7 @@ async def edit(
                 "replace_all": replace_all,
             },
             sandbox,
+            review_workspace=workspace,
         )
     if mode == "patch":
         if patch is None:
@@ -482,7 +493,7 @@ async def edit(
                 "invalid_arguments", "patch mode requires a patch"
             )
         return await _structured_operation(
-            "patch", {"path": path, "patch": patch}, sandbox
+            "patch", {"path": path, "patch": patch}, sandbox, review_workspace=workspace
         )
     return _failure_result("invalid_mode", f"Unknown edit mode: {mode}")
 
@@ -631,6 +642,8 @@ async def search(
 def filesystem_tools(
     sandbox: SandboxPort | None,
     artifacts: ArtifactStorePort | None = None,
+    *,
+    review_workspace: Callable[[], Path | None] | None = None,
 ) -> tuple[Tool, ...]:
     """Build the merged filesystem Tools for one session sandbox."""
     kinds = {
@@ -649,21 +662,20 @@ def filesystem_tools(
         ),
         "search": ("query", "path", "mode"),
     }
+    tools = (
+        ("read", read, {"artifacts": artifacts}),
+        ("edit", edit, {"review_workspace": review_workspace}),
+        ("path", path, {}),
+        ("search", search, {}),
+    )
     return tuple(
         replace(
             Tool.from_function(function, name=name),
-            function=partial(function, sandbox=sandbox, artifacts=artifacts)
-            if function is read
-            else partial(function, sandbox=sandbox),
+            function=partial(function, sandbox=sandbox, **options),
             kind=kinds[name],
             grant_selectors=selectors[name],
         )
-        for name, function in (
-            ("read", read),
-            ("edit", edit),
-            ("path", path),
-            ("search", search),
-        )
+        for name, function, options in tools
     )
 
 
@@ -674,11 +686,24 @@ async def _structured_operation(
     *,
     immutable_roots=(),
     artifacts=(),
+    review_workspace: Path | None = None,
 ) -> ToolSucceeded | ToolFailed:
-    data = await _operation(operation, args, sandbox, immutable_roots=immutable_roots)
+    data = await _operation(
+        operation, args, sandbox, immutable_roots=immutable_roots, review_workspace=review_workspace
+    )
     if not data.get("ok"):
         return _failure(data)
-    return _success(json.dumps(data, ensure_ascii=False, sort_keys=True), artifacts=artifacts)
+    raw_change = data.pop("file_change", None)
+    result = _success(json.dumps(data, ensure_ascii=False, sort_keys=True), artifacts=artifacts)
+    if isinstance(raw_change, dict):
+        return ToolSucceeded(
+            output=result.output.model_copy(
+                update={
+                    "structured": FileChangeOutput.model_validate(raw_change),
+                }
+            )
+        )
+    return result
 
 
 async def _operation(
@@ -687,6 +712,7 @@ async def _operation(
     sandbox: SandboxPort | None,
     *,
     immutable_roots=(),
+    review_workspace: Path | None = None,
 ) -> dict[str, JsonValue]:
     resolved = _resolved_args(operation, args, sandbox)
     path = resolved.get("path")
@@ -700,6 +726,14 @@ async def _operation(
     )
 
     effective_args = dict(resolved)
+    if review_workspace is not None and isinstance(path, str):
+        target = Path(path).resolve()
+        if target.is_relative_to(review_workspace) and (
+            sandbox is None
+            or not sandbox.enabled
+            or not sandbox.check_filesystem_access("read", {"path": path})
+        ):
+            effective_args["review_path"] = target.relative_to(review_workspace).as_posix()
     if (
         versions is not None
         and isinstance(path, str)

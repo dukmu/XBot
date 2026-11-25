@@ -13,6 +13,7 @@ from XBotv2.permissions.api.models import PERMISSIONS
 from XBotv2.sandbox.api.models import SANDBOX
 
 from XBotv2.agentloop.api.contracts import TOOLS
+from XBotv2.agentloop.api.storage import FILE_CHANGE_SCOPE
 from dataclasses import dataclass
 from collections.abc import Callable
 from pathlib import Path
@@ -26,7 +27,7 @@ class CoreToolsComponent:
         "required": [TOOLS, "thread_info", "artifacts", SANDBOX, JOBS, "workspace_root"],
         # The approval layer is optional: without it, escalating shell calls
         # fail closed at call time instead of running unsandboxed.
-        "optional": [PERMISSIONS],
+        "optional": [PERMISSIONS, FILE_CHANGE_SCOPE],
     }
     """Register base tools and core event listeners (mounted after tools)."""
 
@@ -55,10 +56,16 @@ class CoreToolsComponent:
         from XBotv2.coretools.impl.filesystem import filesystem_tools
         from XBotv2.coretools.impl.shell import shell_tools
 
+        def review_workspace() -> Path | None:
+            info = ctx.thread_info
+            if ctx.get(FILE_CHANGE_SCOPE, strict=False) == (info.session_id, info.thread_id):
+                return Path(info.workspace_root)
+            return None
+
         # ``read(mode=media)`` is the single model-facing content tool; it
         # covers path, URL, and base64 media input (images today).
         tools = (
-            *filesystem_tools(ctx.require(SANDBOX), artifacts),
+            *filesystem_tools(ctx.require(SANDBOX), artifacts, review_workspace=review_workspace),
             *shell_tools(
                 ctx.require(SANDBOX),
                 ctx.require(JOBS),

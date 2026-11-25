@@ -6,6 +6,7 @@ import base64
 import io
 from pathlib import Path
 import json
+from hashlib import sha256
 import pytest
 from XBotv2.coretools.impl import filesystem as filesystem_module
 from XBotv2.coretools.impl.filesystem import edit, path as manage_path, read, search
@@ -94,6 +95,40 @@ async def move_path(source: str, destination: str, **kwargs):
 
 async def delete_path(path: str, **kwargs):
     return await manage_path(operation="delete", path=path, **kwargs)
+
+
+def test_native_change_review_preserves_crlf_and_excludes_final_symlinks(tmp_path):
+    target = tmp_path / "notes.txt"
+    before, after = b"one\r\nold\r\nlast", b"one\r\nnew\r\nlast"
+    target.write_bytes(before)
+    result = filesystem_operations.execute(
+        "edit",
+        {
+            "path": str(target),
+            "old_text": "old",
+            "new_text": "new",
+            "review_path": target.name,
+        },
+    )
+    assert result["ok"] and target.read_bytes() == after
+    change = result["file_change"]
+    assert change["before_sha256"] == sha256(before).hexdigest()
+    assert change["after_sha256"] == sha256(after).hexdigest()
+    assert "-old\r\n+new\r\n" in change["diff"]
+
+    alias = tmp_path / "alias.txt"
+    alias.symlink_to(target)
+    result = filesystem_operations.execute(
+        "write",
+        {
+            "path": str(alias),
+            "content": "new regular file\n",
+            "review_path": target.name,
+        },
+    )
+    assert result["ok"] and "file_change" not in result
+    assert alias.read_bytes() == b"new regular file\n"
+    assert target.read_bytes() == after
 
 
 async def search_text(pattern: str, path: str, **kwargs):

@@ -22,6 +22,7 @@ ToolDispatchObserver = Callable[[str, str], ToolOutcomeRecorder | None]
 TOOL_DISPATCH_JOURNAL: ServiceKey[
     Callable[[str, str, ArtifactStorePort, str, str], ToolOutcomeRecorder | None]
 ] = ServiceKey("tool.dispatch.journal")
+FILE_CHANGE_SCOPE: ServiceKey[tuple[str, str]] = ServiceKey("tool.file_change.scope")
 
 
 class ExecutionRecord(BaseModel):

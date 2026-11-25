@@ -32,11 +32,13 @@ HISTORY_FEATURE = "history-edits"
 INPUT_CHECKPOINTS_FEATURE = "input-checkpoints"
 TOOL_CHECKPOINTS_FEATURE = "tool-checkpoints"
 TOOL_OUTPUT_FEATURE = "tool-output-references"
+FILE_CHANGE_FEATURE = "file-change-references"
 _INTERACTIVE_FEATURES = [TEXT_FEATURE, BLOB_FEATURE, INTERACTIVE_FEATURE]
 _HISTORY_FEATURES = [*_INTERACTIVE_FEATURES, HISTORY_FEATURE]
 _INPUT_FEATURES = [*_HISTORY_FEATURES, INPUT_CHECKPOINTS_FEATURE]
 _TOOL_FEATURES = [*_INPUT_FEATURES, TOOL_CHECKPOINTS_FEATURE]
-_CURRENT_FEATURES = [*_TOOL_FEATURES, TOOL_OUTPUT_FEATURE]
+_OUTPUT_FEATURES = [*_TOOL_FEATURES, TOOL_OUTPUT_FEATURE]
+_CURRENT_FEATURES = [*_OUTPUT_FEATURES, FILE_CHANGE_FEATURE]
 _SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _DELIVERY_TARGETS = ("next-turn", "next-step")
 _HISTORY_OPERATIONS = ("undo", "clear", "import")
@@ -71,6 +73,14 @@ class SharedOutput:
 
 
 @dataclass(frozen=True, slots=True)
+class SharedFileChange:
+    path: str
+    before_sha256: str | None
+    after_sha256: str | None
+    diff: SharedOutput
+
+
+@dataclass(frozen=True, slots=True)
 class ToolCheckpoint:
     input_id: str
     execution_id: str
@@ -79,6 +89,7 @@ class ToolCheckpoint:
     outcome: str | None = None
     exit_code: int | None = None
     output: SharedOutput | None = None
+    change: SharedFileChange | None = None
 
 
 @dataclass(slots=True)
@@ -153,6 +164,7 @@ def _read_manifest(root: Path) -> dict:
             _HISTORY_FEATURES,
             _INPUT_FEATURES,
             _TOOL_FEATURES,
+            _OUTPUT_FEATURES,
             _CURRENT_FEATURES,
         )
     ):
@@ -168,6 +180,42 @@ def blob_path(objects: Path, digest: str) -> Path:
     if not re.fullmatch(r"[a-f0-9]{64}", digest):
         raise ValueError("A shared artifact requires a SHA-256 content identity")
     return objects / digest[:2] / digest
+
+
+def _read_output_reference(raw) -> SharedOutput:
+    if (
+        not isinstance(raw, dict)
+        or raw.keys() != {"sha256", "size"}
+        or not isinstance(raw["sha256"], str)
+        or not re.fullmatch(r"[a-f0-9]{64}", raw["sha256"])
+        or type(raw["size"]) is not int
+        or not 0 <= raw["size"] < 2**63
+    ):
+        raise ValueError("Invalid shared tool output reference")
+    return SharedOutput(raw["sha256"], raw["size"])
+
+
+def _read_file_change(raw) -> SharedFileChange:
+    if not isinstance(raw, dict) or not raw.keys() <= {
+        "path",
+        "before_sha256",
+        "after_sha256",
+        "diff",
+    }:
+        raise ValueError("Invalid shared file change")
+    path, before, after = raw.get("path"), raw.get("before_sha256"), raw.get("after_sha256")
+    if (
+        not isinstance(path, str)
+        or any(segment in {"", ".", ".."} for segment in path.split("/"))
+        or before == after
+        or any(
+            value is not None
+            and (not isinstance(value, str) or not re.fullmatch(r"[a-f0-9]{64}", value))
+            for value in (before, after)
+        )
+    ):
+        raise ValueError("Invalid shared file change")
+    return SharedFileChange(path, before, after, _read_output_reference(raw.get("diff")))
 
 
 def _published_blob(objects: Path, output: SharedOutput) -> tuple[Path, bool]:
@@ -293,9 +341,11 @@ class SharedSession:
         self.input_checkpoints = INPUT_CHECKPOINTS_FEATURE in features
         self.tool_checkpoints = TOOL_CHECKPOINTS_FEATURE in features
         self.tool_output_references = TOOL_OUTPUT_FEATURE in features
+        self.file_change_references = FILE_CHANGE_FEATURE in features
         self._pending: dict[str, _PendingInput] = {}
         self._started_input: str | None = None
         self._tool_recovery: deque[ToolCheckpoint] = deque(maxlen=50)
+        self._file_changes: deque[ToolCheckpoint] = deque(maxlen=50)
         self._input_locations: dict[str, tuple[int, int | None, int]] = {}
         self._recovery_drafts: dict[str, tuple[int, str]] = {}
         self._turns = 0
@@ -459,6 +509,8 @@ class SharedSession:
         elif kind in {"tool.dispatched", "tool.finished"}:
             checkpoint = self._tool_checkpoint(kind, input_id, payload)
             self._pending[input_id].tools[checkpoint.execution_id] = checkpoint
+            if checkpoint.change is not None:
+                self._file_changes.append(checkpoint)
         elif kind == "turn.committed":
             group = payload.get("input_ids")
             if group is None:
@@ -612,22 +664,16 @@ class SharedSession:
         ):
             raise ValueError("Invalid shared tool completion")
         output = None
-        if raw := payload.get("output"):
-            if (
-                not self.tool_output_references
-                or outcome not in {"succeeded", "failed"}
-                or not isinstance(raw, dict)
-                or raw.keys() != {"sha256", "size"}
-                or not isinstance(raw["sha256"], str)
-                or not re.fullmatch(r"[a-f0-9]{64}", raw["sha256"])
-                or type(raw["size"]) is not int
-                or not 0 <= raw["size"] < 2**63
-            ):
+        if "output" in payload:
+            if not self.tool_output_references or outcome not in {"succeeded", "failed"}:
                 raise ValueError("Invalid shared tool output reference")
-            output = SharedOutput(raw["sha256"], raw["size"])
-        elif "output" in payload:
-            raise ValueError("Invalid shared tool output reference")
-        return replace(prior, outcome=outcome, exit_code=exit_code, output=output)
+            output = _read_output_reference(payload["output"])
+        change = None
+        if "change" in payload:
+            if not self.file_change_references or outcome != "succeeded":
+                raise ValueError("Invalid shared file change")
+            change = _read_file_change(payload["change"])
+        return replace(prior, outcome=outcome, exit_code=exit_code, output=output, change=change)
 
     def begin_tool(self, name: str, call_id: str) -> tuple[str, str] | None:
         if not self.tool_checkpoints or self._started_input is None:
@@ -646,6 +692,7 @@ class SharedSession:
         outcome: str,
         exit_code: int | None,
         output: SharedOutput | None = None,
+        change: SharedFileChange | None = None,
     ) -> None:
         input_id, execution_id = ticket
         if input_id not in self._pending:
@@ -655,10 +702,20 @@ class SharedSession:
             payload["exit_code"] = exit_code
         if output is not None:
             payload["output"] = {"sha256": output.sha256, "size": output.size}
+        if change is not None:
+            payload["change"] = {
+                "path": change.path,
+                "before_sha256": change.before_sha256,
+                "after_sha256": change.after_sha256,
+                "diff": {"sha256": change.diff.sha256, "size": change.diff.size},
+            }
         self._append("tool.finished", input_id, payload)
 
     def tool_recovery(self) -> tuple[ToolCheckpoint, ...]:
         return tuple(reversed(self._tool_recovery))
+
+    def file_changes(self) -> tuple[ToolCheckpoint, ...]:
+        return tuple(reversed(self._file_changes))
 
     def update_input(
         self,

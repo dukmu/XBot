@@ -39,6 +39,7 @@ def test_upgrade_keeps_store_identity_and_recovers_uncommitted_queue(tmp_path):
             "input-checkpoints",
             "tool-checkpoints",
             "tool-output-references",
+            "file-change-references",
         ],
     }
     with open_session(root, identity) as session:
@@ -88,6 +89,7 @@ def test_interruption_distinguishes_execution_and_the_latest_queued_edit(tmp_pat
     manifest["features"].remove("input-checkpoints")
     manifest["features"].remove("tool-checkpoints")
     manifest["features"].remove("tool-output-references")
+    manifest["features"].remove("file-change-references")
     manifest_path.write_text(json.dumps(manifest) + "\n")
     with open_session(root, None) as session:
         identity = session.identity

@@ -32,6 +32,7 @@ from XBotv2.core.api.parts import TextPart
 from XBotv2.core.api.runtime_logging import DEFAULT_RUNTIME_LOG, RuntimeLog
 from XBotv2.core.api.tools import (
     GuardDecision,
+    FileChangeOutput,
     Tool,
     ToolCall,
     ToolCallRef,
@@ -195,6 +196,10 @@ async def _execute_one(
         outcome = ToolFailed(error=ToolError(code="tool_error", message=str(exc)), output=ToolOutput())
     if record_outcome is not None:
         await record_outcome(outcome)
+    if isinstance(outcome, ToolSucceeded) and isinstance(
+        outcome.output.structured, FileChangeOutput
+    ):
+        outcome = ToolSucceeded(output=outcome.output.model_copy(update={"structured": None}))
     return call, outcome
 
 

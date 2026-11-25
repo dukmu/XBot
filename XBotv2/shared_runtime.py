@@ -1,5 +1,6 @@
 """Attach the native conversation lifecycle to a leased shared journal."""
 
+import json
 from pathlib import Path
 
 from xcore.api.context import Context
@@ -23,6 +24,7 @@ from XBotv2.agentloop.api.protocol import (
     RecoveryDraftSummary,
 )
 from XBotv2.agentloop.api.storage import (
+    FILE_CHANGE_SCOPE,
     SHARED_INPUT_RECEIPTS,
     TOOL_DISPATCH_JOURNAL,
     ConversationArchive,
@@ -39,10 +41,12 @@ from XBotv2.commands.api.contracts import (
 from XBotv2.core.api.artifacts import ArtifactKind, ArtifactStorePort
 from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.parts import TextPart
-from XBotv2.core.api.tools import ToolFailed, ToolOutcome, ToolSucceeded
+from XBotv2.core.api.tools import FileChangeOutput, ToolFailed, ToolOutcome, ToolSucceeded
 from XBotv2.persistence.api.files import run_file_io
 from XBotv2.persistence.api.shared_store import (
+    SharedFileChange,
     SharedInputReceipt,
+    SharedOutput,
     SharedSession,
     publish_artifact,
     publish_tool_text,
@@ -52,6 +56,19 @@ from XBotv2.protocol.api.models import OperationThreadScope
 from XBotv2.session.api.contracts import HISTORY_CHANGED, HistoryChanged
 
 _TOOL_RECOVERY_USAGE = "/recover-tools [execution-id [offset]]"
+_CHANGES_USAGE = "/changes [execution-id [offset]]"
+
+
+def _review_selection(args: str) -> tuple[str, int]:
+    parts = args.split()
+    if len(parts) > 2:
+        raise ValueError
+    if len(parts) == 2:
+        value = parts[1]
+        if not value.isascii() or not value.isdigit() or len(value) > 19 or int(value) >= 2**63:
+            raise ValueError
+        return parts[0], int(value)
+    return (parts[0] if parts else ""), 0
 
 
 def bind_tool_checkpoints(host: Context, session: SharedSession) -> None:
@@ -97,11 +114,32 @@ def bind_tool_checkpoints(host: Context, session: SharedSession) -> None:
                         session_id=session_id,
                         error_type=type(exc).__name__,
                     )
-            session.finish_tool(ticket, outcome.kind, exit_code, output)
+            change = None
+            if (
+                session.file_change_references
+                and session.objects is not None
+                and isinstance(outcome, ToolSucceeded)
+                and isinstance(evidence := outcome.output.structured, FileChangeOutput)
+            ):
+                try:
+                    diff = await run_file_io(publish_tool_text, session.objects, evidence.diff)
+                    change = SharedFileChange(
+                        evidence.path, evidence.before_sha256, evidence.after_sha256, diff
+                    )
+                except (OSError, ValueError) as exc:
+                    host.runtime_log.warning(
+                        "tool.file_change.output_unavailable",
+                        tool=name,
+                        session_id=session_id,
+                        error_type=type(exc).__name__,
+                    )
+            session.finish_tool(ticket, outcome.kind, exit_code, output, change)
 
         return finish
 
     host.provide(TOOL_DISPATCH_JOURNAL, begin)
+    if session.file_change_references:
+        host.provide(FILE_CHANGE_SCOPE, (session.identity, "main"))
 
 
 class SharedConversation:
@@ -126,6 +164,17 @@ class SharedConversation:
                 ),
                 owner=thread,
             )
+        if self.session.file_change_references:
+            thread.require(COMMANDS).register(
+                Command(
+                    "changes",
+                    "Review verified workspace edits from this session",
+                    handler=self._show_file_changes,
+                    usage=_CHANGES_USAGE,
+                    exclusive=False,
+                ),
+                owner=thread,
+            )
         host.provide(SHARED_INPUT_RECEIPTS, self._receipt)
         host.provide(RECOVERY_DRAFTS, RecoveryDraftSource(self._list_drafts, self._read_draft))
         host.on(Events.INBOX_CHANGED, self._inbox_changed, prepend=True, descendants=True)
@@ -136,35 +185,20 @@ class SharedConversation:
         self.session.invalidate_projection(self.projection)
 
     async def _show_tool_recovery(self, args: str) -> CommandResult:
-        parts = args.split()
-        if len(parts) > 2:
+        try:
+            execution_id, offset = _review_selection(args)
+        except ValueError:
             return command_usage(_TOOL_RECOVERY_USAGE)
         checkpoints = self.session.tool_recovery()
-        if parts:
-            offset = 0
-            if len(parts) == 2:
-                if not parts[1].isascii() or not parts[1].isdigit() or len(parts[1]) > 19:
-                    return command_usage(_TOOL_RECOVERY_USAGE)
-                offset = int(parts[1])
-                if offset >= 2**63:
-                    return command_usage(_TOOL_RECOVERY_USAGE)
-            tool = next((item for item in checkpoints if item.execution_id == parts[0]), None)
+        if execution_id:
+            tool = next((item for item in checkpoints if item.execution_id == execution_id), None)
             if tool is None:
                 return command_error("Unknown tool execution in this recovery list.")
-            output, objects = tool.output, self.session.objects
-            if output is None or objects is None:
+            if tool.output is None:
                 return command_error("This execution has no available output.")
-            try:
-                page, end = await run_file_io(read_tool_output, objects, output, offset)
-            except (OSError, ValueError) as exc:
-                return command_error(
-                    f"Could not read tool output: {exc.strerror if isinstance(exc, OSError) else exc}"
-                )
-            lines = [f"Tool output · bytes {offset}–{end} of {output.size}"]
-            if end < output.size:
-                lines.append(f"Next: /recover-tools {tool.execution_id} {end}")
-            lines.extend(("", page or "(no output)"))
-            return CommandResult("\n".join(lines))
+            return await self._review_page(
+                tool.output, offset, "Tool output", f"/recover-tools {execution_id}"
+            )
         if not checkpoints:
             return CommandResult("No tool checkpoints from stopped turns in this thread.")
         lines = ["Recent tool checkpoints from stopped turns"]
@@ -182,6 +216,68 @@ class SharedConversation:
                 lines.append(
                     f"    Output ({tool.output.size} bytes): /recover-tools {tool.execution_id}"
                 )
+        return CommandResult("\n".join(lines))
+
+    async def _show_file_changes(self, args: str) -> CommandResult:
+        try:
+            execution_id, offset = _review_selection(args)
+        except ValueError:
+            return command_usage(_CHANGES_USAGE)
+        changes = self.session.file_changes()
+        if execution_id:
+            tool = next((item for item in changes if item.execution_id == execution_id), None)
+            if tool is None or tool.change is None:
+                return command_error("Unknown file change in this session.")
+            change = tool.change
+            return await self._review_page(
+                change.diff,
+                offset,
+                "File diff",
+                f"/changes {execution_id}",
+                (
+                    json.dumps(change.path, ensure_ascii=False),
+                    f"Before SHA-256 {change.before_sha256 or '(absent)'}",
+                    f"After SHA-256 {change.after_sha256 or '(absent)'}",
+                ),
+            )
+        if not changes:
+            return CommandResult("No recorded workspace changes in this session.")
+        lines = ["Recent workspace changes"]
+        for tool in changes:
+            assert tool.change is not None
+            change = tool.change
+            kind = (
+                "created"
+                if change.before_sha256 is None
+                else "deleted"
+                if change.after_sha256 is None
+                else "modified"
+            )
+            path = json.dumps(change.path, ensure_ascii=False)
+            lines.append(f"  {kind} {path} · /changes {tool.execution_id}")
+        return CommandResult("\n".join(lines))
+
+    async def _review_page(
+        self,
+        output: SharedOutput,
+        offset: int,
+        title: str,
+        command: str,
+        header: tuple[str, ...] = (),
+    ) -> CommandResult:
+        objects = self.session.objects
+        if objects is None:
+            return command_error("This session has no available content objects.")
+        try:
+            page, end = await run_file_io(read_tool_output, objects, output, offset)
+        except (OSError, ValueError) as exc:
+            return command_error(
+                f"Could not read {title.lower()}: {exc.strerror if isinstance(exc, OSError) else exc}"
+            )
+        lines = [f"{title} · bytes {offset}–{end} of {output.size}", *header]
+        if end < output.size:
+            lines.append(f"Next: {command} {end}")
+        lines.extend(("", page or "(no output)"))
         return CommandResult("\n".join(lines))
 
     def _list_drafts(self, scope: OperationThreadScope) -> RecoveryDraftList:
