@@ -37,6 +37,16 @@ document lock. Both return `document` or `error`. A stale draft returns
 
 ## Sessions and threads
 
+The common operation catalog exposes `session.scope.open`,
+`session.scope.inspect`, and `session.scope.activate`. Pass the `session_id`
+and `thread_id` as explicit selectors when referring to an existing scope.
+Open accepts `mode` (`new`, `reuse`, or `resume`) and an optional
+`workspace_root`. It returns a `scope` with the selected `key`, `workspace_root`,
+`status`, `kind`, and `activated` state. Activate persists a live scope so it can
+be explicitly resumed. Display titles are supplied by the runtime, with
+`title_source` included when known. Use the resource routes below for the
+existing Python clients.
+
 | Method | Path | Operation | Result |
 |---|---|---|---|
 | POST | `/sessions` | `open_session` | `OpenSessionResponse` |

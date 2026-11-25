@@ -30,6 +30,11 @@ class HelloResponse(WireModel):
     thread_id: str = "main"
 
 
+class OperationThreadScope(WireModel):
+    session_id: str = ""
+    thread_id: str = ""
+
+
 class HealthResponse(WireModel):
     status: Literal["ok"] = "ok"
     server_name: str

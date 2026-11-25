@@ -37,6 +37,7 @@ from XBotv2.core.api.metadata import (
     THREAD_METADATA_INITIALIZED,
 )
 from XBotv2.session.impl.config import SessionConfig
+from XBotv2.session.impl.http import mount_scope_operations
 from XBotv2.session.impl.protocol import (
     _session_not_found,
     _thread_not_active,
@@ -130,6 +131,7 @@ mount_process.Config = SessionConfig
 
 
 async def mount_http(ctx: Context, *, config: SessionConfig) -> None:
+    await mount_scope_operations(ctx, config)
     await contribute_router(
         ctx,
         owner="xbot.session.http",

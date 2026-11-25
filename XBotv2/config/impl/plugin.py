@@ -16,7 +16,7 @@ from XBotv2.config.impl.seed import ensure_initial_config
 from XBotv2.loader.api.service import LOADER
 from XBotv2.core.api.operations import EmptyRequest
 from XBotv2.config.impl.router import build_router
-from XBotv2.config.impl.http_operations import mount_operations
+from XBotv2.config.impl.http import mount_operations
 from XBotv2.server.api.contracts import contribute_router
 from XBotv2.session.api.contracts import SESSIONS
 

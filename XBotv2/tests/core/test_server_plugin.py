@@ -1,5 +1,6 @@
 """Server host and dumb web-carrier plugin tests."""
 
+import asyncio
 from pathlib import Path
 import pytest
 import pytest_asyncio
@@ -132,6 +133,7 @@ async def booted_server(tmp_path: Path):
                                 {
                                     "model": "test",
                                     "max_context_tokens": 4096,
+                                    "max_output_tokens": 1024,
                                 },
                             ],
                         },
@@ -195,16 +197,22 @@ async def test_shared_http_configuration_edits_use_the_disk_revision(booted_serv
             return await client.post("/operations", json={"operation": name, "request": request})
 
         hello = await client.post(
-            "/hello", json={"protocol_version": "xbot.v4", "session_id": " sample ", "thread_id": " \t"}
+            "/hello",
+            json={"protocol_version": "xbot.v4", "session_id": " sample ", "thread_id": " \t"},
         )
         assert hello.status_code == 200
-        assert (hello.json()["protocol_version"], hello.json()["session_id"], hello.json()["thread_id"]) == (
-            "xbot.v4", "sample", "main"
-        )
+        assert (
+            hello.json()["protocol_version"],
+            hello.json()["session_id"],
+            hello.json()["thread_id"],
+        ) == ("xbot.v4", "sample", "main")
         catalog = (await client.get("/operations")).json()["operations"]
-        assert {"configuration.list", "configuration.read", "configuration.validate", "configuration.apply"} <= {
-            row["name"] for row in catalog
-        }
+        assert {
+            "configuration.list",
+            "configuration.read",
+            "configuration.validate",
+            "configuration.apply",
+        } <= {row["name"] for row in catalog}
         assert (await call("configuration.unavailable", {})).status_code == 404
         assert (await call("configuration.read", {"id": []})).status_code == 400
         key = {"id": "config:overlay", "scope": "global"}
@@ -217,4 +225,29 @@ async def test_shared_http_configuration_edits_use_the_disk_revision(booted_serv
         saved = (await call("configuration.apply", draft)).json()["document"]
         assert saved["revision"] != before["revision"]
         assert saved["content"] == path.read_text(encoding="utf-8") == draft["content"]
-        assert (await call("configuration.apply", draft)).json()["error"]["code"] == "revision_conflict"
+        assert (await call("configuration.apply", draft)).json()["error"][
+            "code"
+        ] == "revision_conflict"
+
+
+@pytest.mark.asyncio
+async def test_shared_scope_conflicts_on_duplicate_creation_and_can_resume(booted_server) -> None:
+    transport = httpx.ASGITransport(app=booted_server.server)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        key = {"session_id": "release-review", "thread_id": "main"}
+
+        async def call(name, request):
+            return await client.post("/operations", json={"operation": name, "request": request})
+
+        replies = await asyncio.gather(
+            call("session.scope.open", key), call("session.scope.open", key)
+        )
+        created, duplicate = sorted(replies, key=lambda result: result.status_code)
+        assert created.status_code == 200
+        assert duplicate.status_code == 409 and duplicate.json()["code"] == "scope_exists"
+        scope = created.json()["scope"]
+        assert scope["key"] == key and not scope["activated"]
+        assert (await call("session.scope.inspect", key)).json()["scope"] == scope
+        assert (await call("session.scope.activate", key)).json()["scope"]["activated"]
+        resumed = await call("session.scope.open", {**key, "mode": "resume"})
+        assert resumed.json()["scope"]["activated"]

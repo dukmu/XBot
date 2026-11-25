@@ -457,6 +457,8 @@ class SessionManager(SessionsPort):
                     raise SessionExists(f"{session_id}/{thread_id}")
             opening = self._opening.get(key)
             if opening is not None:
+                if mode == "new":
+                    raise SessionExists(f"{session_id}/{thread_id}")
                 task = opening
             else:
                 workspace = requested_workspace or self._root.require("workspace_root")
