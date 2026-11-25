@@ -70,6 +70,19 @@ def blob_path(objects: Path, digest: str) -> Path:
     return objects / digest[:2] / digest
 
 
+def list_sessions(root: Path) -> tuple[str, ...]:
+    read_manifest(root)
+    directory = root / "sessions"
+    if not directory.is_dir():
+        return ()
+    return tuple(sorted(
+        path.name for path in directory.iterdir()
+        if len(path.name) <= 120 and _SESSION_ID.fullmatch(path.name)
+        and path.is_dir() and not path.is_symlink()
+        and (path / "threads" / "main" / "rollout.jsonl").is_file()
+    ))
+
+
 @contextmanager
 def _lock_file(path: Path):
     descriptor = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)

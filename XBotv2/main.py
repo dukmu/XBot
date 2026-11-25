@@ -181,8 +181,8 @@ def _build_parser() -> argparse.ArgumentParser:
     once.add_argument("prompt", help="prompt to run")
 
     session = commands.add_parser("session", parents=[common], help="manage a conversation store or portable workset")
-    session.add_argument("action", choices=["init", "export", "import"])
-    session.add_argument("archive", type=Path, help="shared store directory or workset JSON file")
+    session.add_argument("action", choices=["init", "list", "export", "import"])
+    session.add_argument("archive", nargs="?", type=Path, help="shared store directory or workset JSON file")
 
     acp = commands.add_parser(
         "acp", parents=[common], help="run the Agent Client Protocol adapter"
@@ -215,16 +215,22 @@ def main(argv: list[str] | None = None) -> int:
     from XBotv2.log_output import setup_logging
 
     try:
-        if args.command == "session" and args.action == "init":
-            from XBotv2.persistence.api.shared_store import init_store
-
-            init_store(args.archive)
-            return 0
-
         data_root = RuntimePaths.from_data_dir(args.data_dir).data_dir
         shared = (data_root / "store.json").exists()
+        if args.command == "session":
+            if args.action == "list":
+                if args.archive is not None:
+                    raise ValueError("Use --data-dir with session list")
+                return asyncio.run(_list_sessions(data_root, shared=shared))
+            if args.archive is None:
+                raise ValueError(f"Session {args.action} requires a path")
+            if args.action == "init":
+                from XBotv2.persistence.api.shared_store import init_store
+
+                init_store(args.archive)
+                return 0
         if shared and args.command != "once":
-            raise ValueError("Use xbot once with a shared text conversation store")
+            raise ValueError("Use xbot once or xbot session list with a shared conversation store")
         setup_logging(data_dir=data_root, level=args.log_level, log_file=args.log_file)
         if args.command == "serve":
             _run_server(args)
@@ -547,6 +553,33 @@ async def _run_session_exchange(args) -> int:
     return 0
 
 
+async def _list_sessions(root: Path, *, shared: bool) -> int:
+    if shared:
+        from XBotv2.persistence.api.shared_store import list_sessions
+
+        for session_id in list_sessions(root):
+            print(session_id)
+        return 0
+
+    from XBotv2.session.api.contracts import SESSIONS
+
+    if not (root / "sessions").is_dir():
+        return 0
+    host = await open_runtime(paths=RuntimePaths(root))
+    try:
+        catalog = host.require(SESSIONS)
+        cursor = None
+        while True:
+            page = await catalog.list_sessions(cursor=cursor)
+            for entry in page.items:
+                print(f"{entry.session_id}\t{entry.title}")
+            cursor = page.next_cursor
+            if not cursor:
+                return 0
+    finally:
+        await host.stop()
+
+
 async def _open_once_runtime(args, paths, workspace):
     from XBotv2.loader.api.contracts import PluginOverlay
 
@@ -623,8 +656,9 @@ async def _run_shared_once(args, root: Path) -> int:
 
 
 async def _run_once_input(host, args, session_id, workspace, resume, input_id, write_answer):
-    from XBotv2.session.api.contracts import SESSIONS, OpenSession, THREAD_EVENTS
+    from XBotv2.session.api.contracts import SESSIONS, OpenSession, THREAD_EVENTS, THREAD_INFO
     from XBotv2.agentloop.api.contracts import AGENT_LOOP
+    from XBotv2.commands.api.contracts import COMMANDS, EXECUTE_COMMAND, ExecuteCommand
 
     scope = await host.require(SESSIONS).open(OpenSession(
         session_id=session_id,
@@ -637,6 +671,22 @@ async def _run_once_input(host, args, session_id, workspace, resume, input_id, w
         interactive=False,
     ))
     runtime = scope.require(AGENT_LOOP)
+    if session_id is None:
+        print(f"Session {scope.require(THREAD_INFO).session_id}", file=sys.stderr)
+    if args.prompt.startswith("/"):
+        name, *arguments = args.prompt.split(maxsplit=1)
+        commands = scope.get(COMMANDS, strict=False)
+        command = commands.get(name[1:].lower()) if commands else None
+        if command is not None and command.kind == "server":
+            result = await runtime.invoke(EXECUTE_COMMAND, ExecuteCommand(
+                command.name, "server", arguments[0] if arguments else "", command.exclusive,
+            ))
+            if result.message:
+                if result.status == "ok":
+                    write_answer(result.message)
+                else:
+                    print(f"Error: {result.message}", file=sys.stderr)
+            return 0 if result.status == "ok" else 1
     events = scope.require(THREAD_EVENTS).subscribe()
     try:
         final_answer = None
