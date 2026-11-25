@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 import json
+import sqlite3
 import weakref
+from contextlib import closing
 from datetime import datetime, timezone
+from pathlib import Path
+from XBotv2.core.api.paths import SessionPaths
 from XBotv2.session.api.storage import ThreadFacts
 from XBotv2.persistence.api.models import StreamCorrupt
 
@@ -12,6 +16,24 @@ SCHEMA = (
     "CREATE TABLE IF NOT EXISTS session(id TEXT PRIMARY KEY,title TEXT NOT NULL,workspace TEXT NOT NULL,created_at TEXT NOT NULL,updated_at TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS threads(thread_id TEXT PRIMARY KEY,parent_thread_id TEXT NOT NULL,agent_ref TEXT NOT NULL,selection TEXT NOT NULL,created_at TEXT NOT NULL)",
 )
+
+
+def read_saved_workspace(session: SessionPaths) -> Path | None:
+    database = session.database_file
+    if not database.is_file():
+        return None
+    try:
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as connection:
+            row = connection.execute(
+                "SELECT workspace FROM session WHERE id=?", (session.session_id,)
+            ).fetchone()
+    except sqlite3.Error as exc:
+        raise StreamCorrupt(
+            f"Could not read the saved workspace for {session.session_id}: {exc}"
+        ) from exc
+    if row is None or not row[0]:
+        raise StreamCorrupt(f"Session {session.session_id} has no saved workspace")
+    return Path(row[0])
 
 
 class SessionRepository:

@@ -272,6 +272,13 @@ def main(argv: list[str] | None = None) -> int:
                 "Use xbot tui, once, serve or session list with a shared conversation store"
             )
         setup_logging(data_dir=data_root, level=args.log_level, log_file=args.log_file)
+        if (
+            not shared
+            and args.command in {"tui", "once"}
+            and args.session
+            and not getattr(args, "server", None)
+        ):
+            _bind_native_workspace(args, data_root)
         if args.command == "serve":
             _run_server(args, shared_root=data_root if shared else None)
         elif args.command == "tui":
@@ -651,7 +658,21 @@ def _spawn_pythonpath() -> str:
 
 
 def _workspace_root(args) -> Path:
-    return Path(getattr(args, "workspace", None) or Path.cwd()).resolve()
+    return Path(getattr(args, "workspace", None) or Path.cwd()).expanduser().resolve()
+
+
+def _bind_native_workspace(args, data_root: Path) -> None:
+    from XBotv2.session.api.storage import saved_workspace
+
+    recorded = saved_workspace(RuntimePaths(data_root).session(args.session))
+    if recorded is None:
+        return
+    workspace = recorded.expanduser().resolve()
+    if args.workspace is not None and _workspace_root(args) != workspace:
+        raise ValueError(f"Session belongs to workspace {workspace}")
+    if not workspace.is_dir():
+        raise ValueError(f"Workspace does not exist: {workspace}")
+    args.workspace = str(workspace)
 
 
 async def _run_session_exchange(args) -> int:

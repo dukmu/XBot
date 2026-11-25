@@ -1,10 +1,12 @@
 """Session identity and explicit selection persistence contract."""
 
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Protocol
 
 from pydantic import BaseModel, ConfigDict, JsonValue
 from xcore.api.services import ServiceKey
+from XBotv2.core.api.paths import SessionPaths
 
 
 class ThreadFacts(BaseModel):
@@ -29,6 +31,14 @@ class ThreadRepository(Protocol):
 
 
 THREAD_REPOSITORY: ServiceKey[ThreadRepository] = ServiceKey("thread_repository")
+
+
+def saved_workspace(session: SessionPaths) -> Path | None:
+    """Read the native session's directory before the application starts."""
+    from XBotv2.session.impl.storage import read_saved_workspace
+
+    return read_saved_workspace(session)
+
 
 FORK_COPY_STATE = "session/fork-copy-state"
 FORK_COPY_THREAD = "session/fork-copy-thread"

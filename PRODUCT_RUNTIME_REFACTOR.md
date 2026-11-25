@@ -98,6 +98,8 @@ LLM 在加载时逐个校验供应商定义。有效的供应商可以继续使�
 
 原生本地终端也支持 `/new [workspace]`。两端以真实终端在含中文和空格的目录新建任务，加载该目录的模型配置，实际读取本目录的同名文件。返回初始会话后，在会话选择器里各往返一次，原草稿留在所属会话。启动时提供的目录只用于首次连接。原生终端切换已保存会话时，由服务端读取目标工作区。 [Textual 原会话](../.cache/xbot-dev-prod/native-workspace-terminal-yhdhhd6o/Textual/sessions/20261126-045828-a039/threads/main/rollout.jsonl) · [Textual 新工作区](../.cache/xbot-dev-prod/native-workspace-terminal-yhdhhd6o/Textual/sessions/20261126-045833-a7f0/threads/main/rollout.jsonl) · [Textual 连接](XBotv2/tui/impl/transport.py)
 
+原生 `tui --session` 与 `once --session` 启动时先读取已保存的工作区，再加载配置。实际从含损坏插件 YAML 的无关目录启动，两个入口均选用原工作区的模型，并通过文件工具读取了该目录的文件。显式传入冲突的 `--workspace` 时返回退出码 2。 [原生会话](../.cache/xbot-dev-prod/native-workspace-terminal-yhdhhd6o/Textual/sessions/20261126-045828-a039/threads/main/rollout.jsonl) · [启动入口](XBotv2/main.py)
+
 常规 `once` 也实测完成了一个写入文件、退出码为 7 的工具调用，命令退出码保存在共享日志，最终回复按脚本入口输出。 [本端 once 会话](../.cache/xbot-dev-prod/shared-tool-checkpoints-5uan0ntd/textual-once/store/sessions/cc1175c40151464894c4262585d7ee19/threads/main/rollout.jsonl)
 
 已有共享根可启用 `history-edits`。实测用 C++ 导入 Python 工作集，Textual 追加再撤销一轮，Maya 读回原消息并清空历史，随后 Python 从空历史继续同一身份。反向由 Python 导入 C++ 工作集并由 C++ 续写，源工作集的文件哈希保持。历史编辑以 `history.replaced` 留在同一日志。 [第一次导入与编辑](../.cache/xbot-dev-prod/shared-history-edits-_crox9m8/store/sessions/01a21227-3104-7616-b7e3-1b9fc93cedce/threads/main/rollout.jsonl) · [反向导入](../.cache/xbot-dev-prod/shared-history-edits-_crox9m8/store/sessions/90be1f56b44149f0a9eba7dcf8b8d888/threads/main/rollout.jsonl)
