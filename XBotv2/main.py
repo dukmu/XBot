@@ -332,7 +332,7 @@ async def _listen(args, host) -> None:
 
 
 async def _serve_shared(args, root: Path) -> None:
-    async with _open_shared_interactive(args, root) as (host, key, _, _, notice):
+    async with _open_shared_interactive(args, root) as (host, key, _, _, notice, _):
         print(f"Session {key.session_id}", file=sys.stderr)
         if notice:
             print(notice, file=sys.stderr)
@@ -360,12 +360,14 @@ def _run_tui(args) -> None:
         _cleanup_spawned_server(spawned_server, uds_path)
 
 
-def _terminal_overlay(args, server_url, uds_path, *, startup_notice=""):
+def _terminal_overlay(args, server_url, uds_path, *, startup_notice="", model_warning=""):
     from XBotv2.loader.api.contracts import PluginOverlay
 
     tui_config = {"thread_id": args.thread}
     if startup_notice:
         tui_config["startup_notice"] = startup_notice
+    if model_warning:
+        tui_config["model_warning"] = model_warning
     if args.workspace is not None:
         tui_config["workspace"] = str(_workspace_root(args))
     for key, value in (
@@ -691,8 +693,9 @@ async def _run_shared_once(args, root: Path) -> int:
 
 
 @asynccontextmanager
-async def _open_shared_interactive(args, root: Path):
+async def _open_shared_interactive(args, root: Path, *, repair_model: bool = False):
     from XBotv2.agentloop.api.storage import ARCHIVE
+    from XBotv2.llm.api.contracts import model_selection_failure
     from XBotv2.persistence.api.shared_store import INTERACTIVE_FEATURE, open_session, read_manifest
     from XBotv2.session.api.contracts import OpenSession, SESSIONS, SessionKey
     from XBotv2.shared_runtime import SharedConversation
@@ -712,23 +715,45 @@ async def _open_shared_interactive(args, root: Path):
         adapter = None
         try:
             archive = host.require(ARCHIVE)
-            if not current and shared.workset is not None:
-                await archive.install_workset(
-                    shared.workset,
-                    workspace,
-                    args.provider,
-                    key.session_id,
-                    shared.objects,
-                    allow_empty=True,
+            model_warning = ""
+            try:
+                if not current and shared.workset is not None:
+                    await archive.install_workset(
+                        shared.workset,
+                        workspace,
+                        args.provider,
+                        key.session_id,
+                        shared.objects,
+                        allow_empty=True,
+                    )
+                await host.require(SESSIONS).open(
+                    OpenSession(
+                        session_id=key.session_id,
+                        thread_id=key.thread_id,
+                        workspace_root=str(workspace),
+                        provider_name=args.provider,
+                        mode="resume" if current or shared.workset is not None else "new",
+                        no_plugins=args.no_plugins,
+                        selected_agent=args.agent,
+                    )
                 )
-            await host.require(SESSIONS).open(OpenSession(
-                session_id=key.session_id, thread_id=key.thread_id, workspace_root=str(workspace),
-                provider_name=args.provider, mode="resume" if current or shared.workset is not None else "new",
-                no_plugins=args.no_plugins, selected_agent=args.agent,
-            ))
-            adapter = SharedConversation(shared, archive, workspace, projection)
-            adapter.bind(host)
-            yield host, key, paths, workspace, _recovery_notice(shared.interrupted_inputs)
+            except Exception as exc:
+                failure = model_selection_failure(exc) if repair_model else None
+                if failure is None:
+                    raise
+                model_warning = str(failure)
+                logging.getLogger("xbotv2.llm").warning("Session model unavailable: %s", failure)
+            else:
+                adapter = SharedConversation(shared, archive, workspace, projection)
+                adapter.bind(host)
+            yield (
+                host,
+                key,
+                paths,
+                workspace,
+                _recovery_notice(shared.interrupted_inputs),
+                model_warning,
+            )
         finally:
             await host.close()
             if adapter is not None:
@@ -750,7 +775,14 @@ async def _run_shared_tui(args, root: Path) -> int:
     socket.parent.mkdir(parents=True, exist_ok=True)
     server = None
     try:
-        async with _open_shared_interactive(args, root) as (host, key, paths, workspace, notice):
+        async with _open_shared_interactive(args, root, repair_model=True) as (
+            host,
+            key,
+            paths,
+            workspace,
+            notice,
+            model_warning,
+        ):
             server = asyncio.create_task(host.require(HTTP_LISTENER).serve(uds=str(socket)))
             url = "http://localhost"
             if not await asyncio.to_thread(_wait_for_health, url, timeout=15.0, uds_path=str(socket)):
@@ -764,6 +796,7 @@ async def _run_shared_tui(args, root: Path) -> int:
                 url,
                 str(socket),
                 startup_notice=notice,
+                model_warning=model_warning,
             )
             await run_terminal(paths=paths, overrides=overrides)
     finally:

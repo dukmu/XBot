@@ -11,6 +11,7 @@ models it is handed and owns the transcript's scroll position; it derives nothin
 from __future__ import annotations
 
 import asyncio
+from functools import partial
 from dataclasses import replace
 from pathlib import Path
 from typing import Awaitable, Callable, Literal, Sequence
@@ -29,7 +30,7 @@ from XBotv2.commands.api.contracts import CommandDescription, CommandsPort, spli
 from XBotv2.tui.impl.attachments import load_image
 from XBotv2.tui.impl.commands import CommandRegistry, format_command_help
 from XBotv2.tui.impl.controller import TuiController
-from XBotv2.tui.impl.events import InteractionRequest, LocalNotice
+from XBotv2.tui.impl.events import ConnectionChanged, InteractionRequest, LocalNotice
 from XBotv2.tui.impl.theme import TUI_CSS
 from XBotv2.tui.impl.state import SessionState
 from XBotv2.tui.impl.transport import (
@@ -177,6 +178,7 @@ class TuiApp(App[None]):
         config: TransportConfig | None = None,
         workspace: str = "",
         startup_notice: str = "",
+        model_warning: str = "",
         status_line: tuple[StatusLineItem, ...] = DEFAULT_STATUS_LINE,
         assistant_label: str = "Assistant",
         transcript_limit: int = 100,
@@ -189,6 +191,7 @@ class TuiApp(App[None]):
         self._config = config or TransportConfig()
         self._workspace = workspace
         self._startup_notice = startup_notice
+        self._model_warning = model_warning
         self._status_line = status_line
         self.assistant_label = assistant_label
         self.transcript_limit = transcript_limit
@@ -273,11 +276,30 @@ class TuiApp(App[None]):
         self.completion.attach(self.query_one("#completion", CompletionPopup))
         self.query_one("#composer", Composer).focus()
         await self._boot()
+        self._tasks.append(
+            asyncio.create_task(
+                self.controller.flush_loop(self.render_interval),
+                name="tui-render",
+            )
+        )
         if self._startup_notice:
             self._notify("recovery", self._startup_notice)
 
     async def _boot(self) -> None:
         assert self.controller is not None
+        if self._model_warning:
+            self.controller.dispatch(
+                ConnectionChanged(Connection.DISCONNECTED, self._model_warning)
+            )
+            self.controller.dispatch(
+                LocalNotice(
+                    notice_kind="model",
+                    text=f"{self._model_warning} Edit settings with F2, then restart to reconnect.",
+                    level="warning",
+                )
+            )
+            await self.controller.flush()
+            return
         try:
             await self.controller.connect()
         except Exception:  # noqa: BLE001 — the reason must be readable, not a traceback
@@ -285,17 +307,16 @@ class TuiApp(App[None]):
             # a DISCONNECTED state (the controller flushes in a ``finally``). A
             # client that cannot attach stays up: the user needs the reason on the
             # screen they are looking at (and to be able to run /exit), not a
-            # traceback out of the alternate screen. Nothing else is started:
-            # there is no stream to read and no watchdog to poll.
+            # traceback out of the alternate screen. The local renderer stays
+            # active for settings, drafts and client commands.
             return
         await self._adopt_commands()
-        self._tasks = [
-            asyncio.create_task(self.controller.run(), name="tui-read"),
-            asyncio.create_task(
-                self.controller.flush_loop(self.render_interval), name="tui-render"
-            ),
-            asyncio.create_task(self.controller.watch(), name="tui-watch"),
-        ]
+        self._tasks.extend(
+            [
+                asyncio.create_task(self.controller.run(), name="tui-read"),
+                asyncio.create_task(self.controller.watch(), name="tui-watch"),
+            ]
+        )
 
     async def on_unmount(self) -> None:
         if self.controller is not None:
@@ -727,15 +748,22 @@ class TuiApp(App[None]):
         if self.controller is None:
             return
         try:
-            catalog = await self.controller.configuration()
+            if self.controller.state.facts.connection is Connection.CONNECTED:
+                catalog = await self.controller.configuration()
+                read = self.controller.configuration_document
+                save = self.controller.save_configuration
+            else:
+                catalog = await self._backend.list_configuration("", "")
+                read = partial(self._backend.get_configuration, "", "")
+                save = partial(self._backend.save_configuration, "", "")
         except Exception as exc:
             self._notify("settings", f"Could not load configuration resources: {exc}")
             return
         await self._show_panel(
             SettingsPanel(
                 catalog,
-                read=self.controller.configuration_document,
-                save=self.controller.save_configuration,
+                read=read,
+                save=save,
                 read_only=self.controller.state.read_only,
             ),
             callback=lambda _: self._restore_composer_focus(),

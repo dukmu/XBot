@@ -35,6 +35,11 @@ class OperationThreadScope(WireModel):
     thread_id: str = ""
 
 
+class OperationRequest(WireModel):
+    operation: str
+    request: JsonValue
+
+
 class HealthResponse(WireModel):
     status: Literal["ok"] = "ok"
     server_name: str

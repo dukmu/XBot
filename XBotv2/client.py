@@ -10,6 +10,7 @@ from pydantic import JsonValue, TypeAdapter
 from XBotv2.agents.api.protocol import AgentListResponse, AgentSelectionRequest, AgentSelectionResponse
 from XBotv2.agentloop.api.protocol import ToolListResponse
 from XBotv2.config.api.protocol import PermissionDecision, SandboxKey, SandboxValue, SessionPolicyPatch, SessionPolicyResponse
+from XBotv2.config.api.protocol import DocumentChange, DocumentKey, DocumentReply
 from XBotv2.config.api.contracts import PatchPluginConfig, PluginConfigCatalog, PluginConfigScope
 from XBotv2.config.api.resources import ConfigurationCatalog, ConfigurationDocument
 from XBotv2.interactions.api.protocol import InteractionResponse, UserInputResponseRequest
@@ -20,6 +21,7 @@ from XBotv2.permissions.api.models import PermissionPolicy
 from XBotv2.sandbox.api.models import SandboxConfig
 from XBotv2.permissions.api.protocol import PermissionResponseRequest
 from XBotv2.protocol.api.models import ErrorResponse, HealthResponse, HelloRequest, HelloResponse, ServerEvent, WireModel
+from XBotv2.protocol.api.models import OperationRequest
 from XBotv2.agentloop.api.models import AttachmentInput, HistoryMutation, MediaInput
 from XBotv2.session.api.contracts import SessionMode, SessionSummary, ThreadSummary
 from XBotv2.session.api.protocol import CloseResponse, DeleteSessionResponse, ForkResponse, InterruptResponse, MessageRequest, OpenSessionRequest, OpenSessionResponse, OpenThreadRequest, PendingInputListResponse, PendingInputUpdateRequest, RegenerateRequest, SessionListResponse, ThreadListResponse, UndoRequest
@@ -197,6 +199,13 @@ class XBotClient:
         )
 
     async def list_configuration(self, session_id: str, thread_id: str) -> ConfigurationCatalog:
+        if not session_id:
+            return await self._request(
+                "POST",
+                "/operations",
+                ConfigurationCatalog,
+                OperationRequest(operation="configuration.list", request={}),
+            )
         return await self._request(
             "GET", f"{thread_path(session_id, thread_id)}/configuration", ConfigurationCatalog,
         )
@@ -204,6 +213,11 @@ class XBotClient:
     async def get_configuration(
         self, session_id: str, thread_id: str, resource_id: str, *, scope: PluginConfigScope,
     ) -> ConfigurationDocument:
+        if not session_id:
+            return await self._configuration_operation(
+                "configuration.read",
+                DocumentKey(id=resource_id, scope=scope),
+            )
         return await self._request(
             "GET", f"{thread_path(session_id, thread_id)}/configuration/{_segment(resource_id)}",
             ConfigurationDocument, params={"scope": scope},
@@ -212,10 +226,47 @@ class XBotClient:
     async def save_configuration(
         self, session_id: str, thread_id: str, document: ConfigurationDocument,
     ) -> ConfigurationDocument:
+        if not session_id:
+            if not isinstance(document.content, str):
+                raise ValueError("The global plugin overlay expects YAML text")
+            return await self._configuration_operation(
+                "configuration.apply",
+                DocumentChange(
+                    key=DocumentKey(id=document.id, scope=document.scope),
+                    revision=document.revision,
+                    content=document.content,
+                ),
+            )
         return await self._request(
             "PUT", f"{thread_path(session_id, thread_id)}/configuration/{_segment(document.id)}",
             ConfigurationDocument, document, params={"scope": document.scope},
         )
+
+    async def _configuration_operation(
+        self,
+        name: str,
+        request: DocumentKey | DocumentChange,
+    ) -> ConfigurationDocument:
+        result = await self._request(
+            "POST",
+            "/operations",
+            DocumentReply,
+            OperationRequest(operation=name, request=request.model_dump(mode="json")),
+        )
+        if result.document is not None:
+            document = result.document
+            return ConfigurationDocument(
+                id=document.id,
+                scope=document.scope,
+                revision=document.revision,
+                content=document.content,
+                source=document.source,
+            )
+        if result.error is not None:
+            error = result.error
+            status = 409 if error.code in {"revision_conflict", "document_busy"} else 400
+            raise XBotClientError(status, ErrorResponse(code=error.code, message=error.message))
+        raise ValueError("Configuration operation returned no document")
 
     async def get_session_policy(self, session_id: str) -> SessionPolicyResponse:
         return await self._request(

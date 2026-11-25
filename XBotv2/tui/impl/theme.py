@@ -33,7 +33,7 @@ Screen {
     display: none;
 }
 Screen.editing-configuration #transcript {
-    display: none;
+    height: 3;
 }
 Screen.editing-configuration #inline-panel {
     height: 1fr;

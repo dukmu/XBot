@@ -4,10 +4,17 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from pydantic import BaseModel, ConfigDict
 from xcore.api.context import Context
 
 from XBotv2.config.api.contracts import PluginConfigConflict, PluginConfigScope
+from XBotv2.config.api.protocol import (
+    OVERLAY_RESOURCE,
+    ConfigurationProblem,
+    DocumentChange,
+    DocumentKey,
+    DocumentReply,
+    OverlayDocument,
+)
 from XBotv2.config.api.resources import ConfigurationCatalog, ConfigurationResource
 from XBotv2.config.impl.plugin_catalog import (
     InvalidOverlayDocument,
@@ -22,52 +29,14 @@ from XBotv2.server.api.contracts import contribute_operations, operation
 from XBotv2.session.api.contracts import SessionNotFound, SessionsPort, ThreadNotActive
 from XBotv2.session.api.storage import THREAD_REPOSITORY
 
-OVERLAY = "config:overlay"
-
-
-class DocumentKey(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    thread: OperationThreadScope = OperationThreadScope()
-    id: str = ""
-    scope: str = ""
-
-
-class DocumentChange(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    key: DocumentKey = DocumentKey()
-    revision: str = ""
-    content: str = ""
-
-
-class ConfigurationDocument(BaseModel):
-    id: str
-    scope: PluginConfigScope
-    revision: str
-    content: str
-    editable: bool = True
-    applies_immediately: bool = False
-    inherited: bool = False
-    source: str | None = None
-
-
-class ConfigurationProblem(BaseModel):
-    code: str
-    message: str
-
-
-class DocumentReply(BaseModel):
-    document: ConfigurationDocument | None = None
-    error: ConfigurationProblem | None = None
-
-
 def problem(code: str, message: str) -> DocumentReply:
     return DocumentReply(error=ConfigurationProblem(code=code, message=message))
 
 
 def reply(document: PluginOverlayDocument) -> DocumentReply:
     return DocumentReply(
-        document=ConfigurationDocument(
-            id=OVERLAY,
+        document=OverlayDocument(
+            id=OVERLAY_RESOURCE,
             scope=document.scope,
             revision=document.revision,
             content=document.text,
@@ -88,7 +57,7 @@ class OverlayOperations:
         return ConfigurationCatalog(
             resources=(
                 ConfigurationResource(
-                    id=OVERLAY,
+                    id=OVERLAY_RESOURCE,
                     title="Plugin overlay",
                     format="yaml",
                     scopes=scopes,
@@ -98,7 +67,7 @@ class OverlayOperations:
         )
 
     async def _source(self, key: DocumentKey) -> tuple[str | Path, PluginConfigScope, str]:
-        if key.id != OVERLAY:
+        if key.id != OVERLAY_RESOURCE:
             raise ValueError(f"Unknown configuration resource: {key.id}")
         if key.scope == "global":
             return self.paths.data_dir, key.scope, ""

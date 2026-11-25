@@ -6,20 +6,15 @@ import logging
 from functools import partial
 
 from fastapi import APIRouter
-from pydantic import BaseModel, ConfigDict, JsonValue
+from pydantic import BaseModel
 from starlette.responses import JSONResponse, Response
 from xcore.api.events import Disposer
 
 from XBotv2.protocol.api.http_util import HttpServerError
+from XBotv2.protocol.api.models import OperationRequest
 from XBotv2.server.api.contracts import OperationContribution, OperationDescription
 
 logger = logging.getLogger(__name__)
-
-
-class OperationRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    operation: str
-    request: JsonValue
 
 
 class OperationCatalog(BaseModel):

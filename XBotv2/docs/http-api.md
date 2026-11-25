@@ -36,6 +36,9 @@ untouched. Apply checks the document revision and writes the original text.
 Both return `document` or `error`. A stale draft returns `revision_conflict`.
 Invalid YAML returns `invalid_document` with a line and column when available.
 Runtime plugins interpret their own settings when the saved overlay loads.
+The global overlay operations are available before a session is open. A TUI
+can use them to repair the global settings if model selection prevents a
+session from opening.
 
 ## Sessions and threads
 

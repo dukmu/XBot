@@ -130,6 +130,17 @@ class UnknownProviderError(LlmSelectionError):
     code = "provider_not_found"
 
 
+def model_selection_failure(error: BaseException) -> LlmSelectionError | None:
+    cause: BaseException | None = error
+    seen: set[int] = set()
+    while cause is not None and id(cause) not in seen:
+        if isinstance(cause, LlmSelectionError):
+            return cause
+        seen.add(id(cause))
+        cause = cause.__cause__
+    return None
+
+
 class LlmConfig(BaseModel):
     """Tree configuration owned by the LLM plugin."""
 
@@ -258,6 +269,7 @@ __all__ = [
     "LlmSelectionError",
     "UnknownModelError",
     "UnknownProviderError",
+    "model_selection_failure",
     "EffortSelection",
     "LIST_PROVIDERS",
     "LlmCatalogPort",

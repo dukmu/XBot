@@ -29,6 +29,7 @@ from XBotv2.agentloop.api.outputs import LoopTurnEnded, LoopTurnStarted, TurnCan
 from XBotv2.core.api.domain import SessionScope
 from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.history import HistoryPage
+from XBotv2.llm.api.contracts import model_selection_failure
 from XBotv2.session.impl.config import SessionConfig
 from XBotv2.session.api.events import MessagePublishedEvent
 from XBotv2.session.api.contracts import (
@@ -258,6 +259,9 @@ def build_session_router(
                 retryable=exc.retryable,
             ) from exc
         except Exception as exc:  # noqa: BLE001
+            if failure := model_selection_failure(exc):
+                logger.warning("Session model unavailable: %s", failure)
+                raise HttpServerError(failure.code, str(failure), status=400) from exc
             logger.exception("Session open failed for %s", raw_session_id or "<new>")
             raise HttpServerError(
                 "session_open_failed",

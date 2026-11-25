@@ -54,6 +54,7 @@ from XBotv2.tui.impl.events import (
     DisplayHistoryLoaded,
     InterruptAsked,
     InterruptSettled,
+    LocalNotice,
     StreamGapDetected,
     UiEvent,
     UserInputFailed,
@@ -326,7 +327,19 @@ class TransportSession:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            self._emit(LoopError(code="connect_failed", message=str(exc)))
+            if isinstance(exc, XBotClientError) and exc.code in {
+                "provider_not_found",
+                "model_not_found",
+            }:
+                self._emit(
+                    LocalNotice(
+                        notice_kind="model",
+                        text=f"{exc.message} Edit settings with F2, then restart to reconnect.",
+                        level="warning",
+                    )
+                )
+            else:
+                self._emit(LoopError(code="connect_failed", message=str(exc)))
             self._emit(ConnectionChanged(Connection.DISCONNECTED, str(exc)))
             raise
         # The descriptor carries no turn answer, so the thread read is what

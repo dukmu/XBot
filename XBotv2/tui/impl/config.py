@@ -23,6 +23,7 @@ class TextualTuiConfig(BaseModel):
     history_retention: int = Field(default=DEFAULT_HISTORY_RETENTION, gt=0)
     fullscreen: bool = True
     startup_notice: str = ""
+    model_warning: str = ""
     status_line: tuple[StatusLineItem, ...] = DEFAULT_STATUS_LINE
 
 

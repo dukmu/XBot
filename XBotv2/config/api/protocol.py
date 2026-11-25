@@ -1,10 +1,47 @@
 """Transport models owned by this plugin."""
 from __future__ import annotations
 from typing import Literal
-from pydantic import Field, JsonValue, StrictBool, field_validator, model_validator
-from XBotv2.protocol.api.models import WireModel
+from pydantic import BaseModel, Field, JsonValue, StrictBool, field_validator, model_validator
+from XBotv2.config.api.contracts import PluginConfigScope
+from XBotv2.protocol.api.models import OperationThreadScope, WireModel
 from XBotv2.permissions.api.models import PermissionPolicy
 from XBotv2.sandbox.api.models import SandboxConfig
+
+OVERLAY_RESOURCE = "config:overlay"
+
+
+class DocumentKey(WireModel):
+    thread: OperationThreadScope = Field(default_factory=OperationThreadScope)
+    id: str = ""
+    scope: str = ""
+
+
+class DocumentChange(WireModel):
+    key: DocumentKey = Field(default_factory=DocumentKey)
+    revision: str = ""
+    content: str = ""
+
+
+class OverlayDocument(BaseModel):
+    id: str
+    scope: PluginConfigScope
+    revision: str
+    content: str
+    editable: bool = True
+    applies_immediately: bool = False
+    inherited: bool = False
+    source: str | None = None
+
+
+class ConfigurationProblem(BaseModel):
+    code: str
+    message: str
+
+
+class DocumentReply(BaseModel):
+    document: OverlayDocument | None = None
+    error: ConfigurationProblem | None = None
+
 
 PermissionDecision = Literal["allow", "deny", "ask"]
 

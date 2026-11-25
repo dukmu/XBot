@@ -1771,10 +1771,13 @@ async def test_a_failed_connect_reports_why_and_keeps_the_app_up() -> None:
         assert isinstance(app.screen, Screen), "the app must still be running"
         assert "MINIMAX_API_TOKEN" in transcript_text(app)
         assert "Disconnected" in status_text(app)
-        assert app.background_tasks == (), (
-            "a client that could not attach must not start a reader it cannot serve"
-        )
+        assert {task.get_name() for task in app.background_tasks} == {"tui-render"}
         composer = app.query_one("#composer", Composer)
+        composer.load_text("unsent draft")
+        await pilot.press("enter")
+        await settle(pilot)
+        assert "Your draft is preserved" in transcript_text(app)
+        assert composer.text == "unsent draft"
         composer.load_text("/exit")
         await pilot.press("enter")
         await settle(pilot)

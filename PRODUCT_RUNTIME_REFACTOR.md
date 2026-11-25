@@ -34,6 +34,8 @@ Textual 与 Maya 的输入快捷键已对齐。Enter 排到下一回合，Ctrl+E
 
 Textual 用 `context(source)` 展示上下文注入。收到的客户端诊断按级别显示为 `warning(source)`、`error(source)` 或 `debug(source)`。状态栏可在 `textual-tui.config.status_line` 设置顺序，默认是模型、剩余上下文、工作区和插件状态。审批与断线提示始终保留，窄窗口按可用宽度显示其他项目。 [状态栏实现](XBotv2/tui/impl/view/status_bar.py) · [Codex CLI 参考](https://learn.chatgpt.com/docs/developer-commands?surface=cli)
 
+本地和共享数据根均通过终端验收。默认供应商名称无法解析时，Textual 显示 `warning(model)` 并保留未发送的输入。F2 可修改对应数据根的全局原始 YAML，重启后采用修正的供应商。断开会话时界面仍可渲染本地提示。当前恢复入口覆盖全局配置，工作区或会话覆盖层仍需有可附着的会话。 [本地配置](../.cache/xbot-dev-prod/textual-model-recovery-_w47i9if/native/config/plugins.yaml) · [共享配置](../.cache/xbot-dev-prod/textual-model-recovery-_w47i9if/shared/config/plugins.yaml)
+
 两端 CLI 可用 `session list` 找到原生会话和共享会话。Python 的 `once` 可执行已注册的运行时命令，例如 `/goal status`，并保留脚本所需的标准输出契约。目标新增用户指定的累计回合上限。达到上限时暂停，用户可用 `/goal resume --rounds N` 提高上限后恢复。`once` 处理一条显式输入，目标的自动续跑使用交互式入口。 [目标契约](XBotv2/goal/doc/design.md)
 
 用 DeepSeek V4.1 Flash 在同一个共享会话完成发布接力。Python 只读执行检查，诊断出文档版本落后。C++ 直接续聊，通过 `edit` 修改唯一版本字段，并执行检查确认退出码为 0。Python 最初的工具说明要求包装预期失败，模型因此在 shell 里自行拼接退出码，工具显示成功。已修改两端 shell 说明与返回值，允许直接执行预期会失败的检查，并保留失败状态、退出码和已采集输出。 [原生共享会话](../.cache/xbot-dev-prod/go-product-task-k6m1m1tv/store/sessions/703c73e0b304450b9a2ce9e554c5a2bd/threads/main/rollout.jsonl) · [Python shell](XBotv2/coretools/impl/shell.py)
