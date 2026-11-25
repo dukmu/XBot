@@ -60,6 +60,7 @@ def require_idle(runtime, action):
 
 from XBotv2.session.api.contracts import (
     PREPARE_FORK,
+    PINNED_SESSION,
     PrepareFork,
     SESSION_RESOURCE_CHANGED,
     SESSION_RESOURCE_REMOVED,
@@ -100,6 +101,7 @@ class SessionManager(SessionsPort):
         self.idle_timeout = idle_timeout
         self.reap_interval = reap_interval
         self._root = events.root
+        self._pinned = self._root.get(PINNED_SESSION, strict=False)
         self._owners: dict[str, Context] = {}
         self._session_opening: dict[str, asyncio.Task[Context]] = {}
         self._closing = False
@@ -390,6 +392,12 @@ class SessionManager(SessionsPort):
             raise ValueError("session mode must be new or resume")
         if mode == "resume" and not session_id:
             raise ValueError("resume mode requires session_id")
+        if self._pinned is not None and (
+            session_id != self._pinned.session_id or thread_id != self._pinned.thread_id
+        ):
+            raise OperationError(
+                "session_pinned", "This terminal is attached to one shared session and thread."
+            )
         if mode == "new":
             session_id = session_id or new_session_id()
         assert session_id is not None
@@ -1039,6 +1047,8 @@ class SessionManager(SessionsPort):
         return renamed
 
     async def fork_session(self, session_id: str) -> str:
+        if self._pinned is not None:
+            raise OperationError("session_pinned", "Fork is unavailable for a shared terminal session.")
         task = asyncio.current_task()
         async with self._lock:
             if (
@@ -1141,6 +1151,8 @@ class SessionManager(SessionsPort):
         return forked_id
 
     async def delete_session(self, session_id: str) -> None:
+        if self._pinned is not None:
+            raise OperationError("session_pinned", "Delete is unavailable for a shared terminal session.")
         task = asyncio.current_task()
         async with self._lock:
             if (

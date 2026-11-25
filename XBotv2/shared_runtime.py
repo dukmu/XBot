@@ -1,0 +1,66 @@
+"""Attach the native conversation lifecycle to a leased shared journal."""
+
+from pathlib import Path
+
+from xcore.api.context import Context
+
+from XBotv2.agentloop.api.contracts import Discarded, Inserted, Removed
+from XBotv2.agentloop.api.events import Events, InputAccepted, ObserveInbox
+from XBotv2.agentloop.api.storage import ConversationArchive, ExecutionRecord
+from XBotv2.core.api.errors import OperationError
+from XBotv2.persistence.api.shared_store import SharedSession
+
+
+class SharedConversation:
+    def __init__(self, session: SharedSession, archive: ConversationArchive,
+                 workspace: Path, projection: Path) -> None:
+        self.session = session
+        self.archive = archive
+        self.workspace = workspace
+        self.projection = projection
+        self._projection_valid = True
+
+    def bind(self, host: Context) -> None:
+        host.on(Events.INBOX_CHANGED, self._inbox_changed, prepend=True, descendants=True)
+        host.on(Events.INPUT_ACCEPTED, self._require_acceptance, prepend=True, descendants=True)
+        host.on(Events.EXECUTION_STORED, self._execution_stored, descendants=True)
+        self.session.invalidate_projection(self.projection)
+
+    def _inbox_changed(self, event: ObserveInbox) -> None:
+        change = event.change
+        if isinstance(change, Inserted):
+            item = change.item
+            self.session.accept(
+                item.input.content, self.projection.name, "python",
+                input_id=item.id, target=item.target.value,
+            )
+        elif isinstance(change, Removed) and self.session.pending(change.id):
+            self.session.finish(change.id, "cancelled")
+        elif isinstance(change, Discarded):
+            for identity in change.ids:
+                if self.session.pending(identity):
+                    self.session.finish(identity, "discarded")
+
+    def _require_acceptance(self, event: InputAccepted) -> None:
+        if not self.session.pending(event.source.id):
+            raise OperationError("shared_input_not_recorded", "The shared journal did not accept this input.")
+
+    async def _execution_stored(self, execution: ExecutionRecord) -> None:
+        pending = tuple(identity for identity in execution.input_ids if self.session.pending(identity))
+        if not pending:
+            return
+        self._projection_valid = False
+        if execution.status == "completed":
+            workset = await self.archive.read_workset(self.session.identity, "main", self.session.objects)
+            self.session.commit_turn(pending, workset, self.workspace)
+            self._projection_valid = True
+        else:
+            for identity in pending:
+                self.session.finish(identity, execution.status)
+
+    def close(self) -> None:
+        pending = self.session.pending_inputs()
+        for identity in pending:
+            self.session.finish(identity, "interrupted")
+        if self._projection_valid and not pending and self.session.workset is not None:
+            self.session.remember_projection(self.projection)

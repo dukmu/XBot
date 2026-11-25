@@ -1,0 +1,47 @@
+import json
+
+import pytest
+
+from XBotv2.persistence.api.shared_store import init_store, open_session, upgrade_store
+
+
+def test_upgrade_keeps_store_identity_and_recovers_uncommitted_queue(tmp_path):
+    root = tmp_path / "data"
+    init_store(root)
+    manifest = root / "store.json"
+    old = json.loads(manifest.read_text())
+    old["features"] = ["text-worksets", "content-blobs"]
+    manifest.write_text(json.dumps(old) + "\n")
+
+    with open_session(root, None) as session:
+        identity = session.identity
+        projection, _ = session.projection("python")
+        primary = session.accept("Initial", projection.name, "python")
+        with pytest.raises(ValueError, match="conflicting pending inputs"):
+            session.accept("Overlapping", projection.name, "python")
+        session.finish(primary, "cancelled")
+
+    upgrade_store(root)
+    assert json.loads(manifest.read_text()) == {
+        **old, "features": [*old["features"], "interactive-inputs"],
+    }
+    with open_session(root, identity) as session:
+        projection, _ = session.projection("python")
+        for input_id, target in (("turn", "next-turn"), ("queued", "next-turn"),
+                                 ("steering", "next-step"), ("later", "next-turn")):
+            session.accept(input_id, projection.name, "python", input_id=input_id, target=target)
+        workset = {"format": "xbot.session-workset", "version": 1, "source_session": identity,
+                   "source_thread": "main", "messages": [{"id": "turn"}, {"id": "steering"}]}
+        with pytest.raises(ValueError, match="distinct accepted inputs"):
+            session.commit_turn(("turn", "turn"), workset, tmp_path)
+        session.commit_turn(("turn", "steering"), workset, tmp_path)
+        assert session.pending_inputs() == ("queued", "later")
+
+    with open_session(root, identity) as session:
+        assert session.workset == workset
+        assert session.pending_inputs() == ()
+        facts = [json.loads(line) for line in session.path.read_text().splitlines()[1:]]
+        assert [fact["payload"] for fact in facts[-2:]] == [
+            {"input_id": "queued", "status": "interrupted"},
+            {"input_id": "later", "status": "interrupted"},
+        ]

@@ -19,6 +19,7 @@ from XBotv2.agentloop.api.state import ThreadExecution
 from XBotv2.agentloop.api.contracts import InboxChange, InboxItem
 from XBotv2.core.api.provider import ModelRequest, ProviderMessage
 from XBotv2.agentloop.api.outputs import LoopEvent
+from XBotv2.agentloop.api.storage import ExecutionRecord
 from XBotv2.context_builder.api.events import ContextBuildRequest
 from XBotv2.core.api.domain import ModelExchange
 from XBotv2.core.api.messages import ConversationMessage
@@ -36,6 +37,7 @@ class Events:
     # Turn lifecycle
     TURN_START: EventKey[TurnStarted] = EventKey("turn/start")
     TURN_END: EventKey[TurnEnded] = EventKey("turn/end")
+    EXECUTION_STORED: EventKey[ExecutionRecord] = EventKey("execution/stored")
     ON_ERROR: EventKey[LoopFailure] = EventKey("error")
     ON_STOP: EventKey[TurnEnded] = EventKey("stop")
     ON_STOP_FAILURE: EventKey[LoopFailure] = EventKey("stop/failure")

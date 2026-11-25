@@ -181,7 +181,7 @@ def _build_parser() -> argparse.ArgumentParser:
     once.add_argument("prompt", help="prompt to run")
 
     session = commands.add_parser("session", parents=[common], help="manage a conversation store or portable workset")
-    session.add_argument("action", choices=["init", "list", "export", "import"])
+    session.add_argument("action", choices=["init", "list", "upgrade", "export", "import"])
     session.add_argument("archive", nargs="?", type=Path, help="shared store directory or workset JSON file")
 
     acp = commands.add_parser(
@@ -222,6 +222,13 @@ def main(argv: list[str] | None = None) -> int:
                 if args.archive is not None:
                     raise ValueError("Use --data-dir with session list")
                 return asyncio.run(_list_sessions(data_root, shared=shared))
+            if args.action == "upgrade":
+                from XBotv2.persistence.api.shared_store import upgrade_store
+
+                if args.archive is not None:
+                    raise ValueError("Use --data-dir with session upgrade")
+                upgrade_store(data_root)
+                return 0
             if args.archive is None:
                 raise ValueError(f"Session {args.action} requires a path")
             if args.action == "init":
@@ -229,12 +236,14 @@ def main(argv: list[str] | None = None) -> int:
 
                 init_store(args.archive)
                 return 0
-        if shared and args.command != "once":
-            raise ValueError("Use xbot once or xbot session list with a shared conversation store")
+        if shared and args.command not in {"tui", "once"}:
+            raise ValueError("Use xbot tui, xbot once or xbot session list with a shared conversation store")
         setup_logging(data_dir=data_root, level=args.log_level, log_file=args.log_file)
         if args.command == "serve":
             _run_server(args)
         elif args.command == "tui":
+            if shared:
+                return asyncio.run(_run_shared_tui(args, data_root))
             _run_tui(args)
         elif args.command == "web":
             _run_web(args)
@@ -325,36 +334,32 @@ def _run_tui(args) -> None:
         args.log_level,
     )
 
+    server_url, uds_path, spawned_server = _local_server(args, "xbotv2")
+    try:
+        overrides = _terminal_overlay(args, server_url, uds_path)
+        asyncio.run(run_terminal(paths=RuntimePaths.from_data_dir(args.data_dir), overrides=overrides))
+    finally:
+        _cleanup_spawned_server(spawned_server, uds_path)
+
+
+def _terminal_overlay(args, server_url, uds_path):
     from XBotv2.loader.api.contracts import PluginOverlay
 
-    session_id = getattr(args, "session", None)
     tui_config = {"thread_id": args.thread}
     if args.workspace is not None:
         tui_config["workspace"] = str(_workspace_root(args))
     for key, value in (
-        ("session_id", session_id), ("agent", args.agent),
+        ("session_id", args.session), ("agent", args.agent),
         ("history_window", args.history_window),
         ("history_retention", args.history_retention),
         ("fullscreen", args.fullscreen),
     ):
         if value is not None:
             tui_config[key] = value
-    server_url, uds_path, spawned_server = _local_server(args, "xbotv2")
-    try:
-        overrides = PluginOverlay.parse([
-            {"id": "client-transport", "config": {
-                "base_url": server_url, "uds_path": uds_path,
-            }},
-            {"id": "textual-tui", "config": tui_config},
-        ])
-        asyncio.run(
-            run_terminal(
-                paths=RuntimePaths.from_data_dir(args.data_dir),
-                overrides=overrides,
-            )
-        )
-    finally:
-        _cleanup_spawned_server(spawned_server, uds_path)
+    return PluginOverlay.parse([
+        {"id": "client-transport", "config": {"base_url": server_url, "uds_path": uds_path}},
+        {"id": "textual-tui", "config": tui_config},
+    ])
 
 
 def _run_web(args) -> None:
@@ -580,11 +585,12 @@ async def _list_sessions(root: Path, *, shared: bool) -> int:
         await host.stop()
 
 
-async def _open_once_runtime(args, paths, workspace):
+async def _open_conversation_runtime(args, paths, workspace, *, pinned=None):
     from XBotv2.loader.api.contracts import PluginOverlay
 
     return await open_runtime(
         paths=paths,
+        pinned=pinned,
         overrides=PluginOverlay.parse([{"id": "session", "config": {
             "provider_name": args.provider,
             "workspace_root": str(workspace),
@@ -597,7 +603,7 @@ async def _run_once(args) -> int:
     """Run a single prompt and exit."""
     paths = RuntimePaths.from_data_dir(args.data_dir)
     workspace = _workspace_root(args)
-    host = await _open_once_runtime(args, paths, workspace)
+    host = await _open_conversation_runtime(args, paths, workspace)
     try:
         return await _run_once_input(
             host, args, args.session, args.workspace if args.session else str(workspace),
@@ -620,7 +626,7 @@ async def _run_shared_once(args, root: Path) -> int:
         if not workspace.is_dir():
             raise ValueError(f"Workspace does not exist: {workspace}")
         projection, current = shared.projection("python")
-        host = await _open_once_runtime(args, RuntimePaths(projection, settings_root=root), workspace)
+        host = await _open_conversation_runtime(args, RuntimePaths(projection, settings_root=root), workspace)
         try:
             archive = host.require(ARCHIVE)
             if not current and shared.workset is not None:
@@ -653,6 +659,65 @@ async def _run_shared_once(args, root: Path) -> int:
             return result
         finally:
             await host.stop()
+
+
+async def _run_shared_tui(args, root: Path) -> int:
+    from tempfile import gettempdir
+
+    from XBotv2.agentloop.api.storage import ARCHIVE
+    from XBotv2.persistence.api.shared_store import INTERACTIVE_FEATURE, open_session, read_manifest
+    from XBotv2.server.api.contracts import HTTP_LISTENER
+    from XBotv2.session.api.contracts import OpenSession, SESSIONS, SessionKey
+    from XBotv2.shared_runtime import SharedConversation
+
+    if args.server or args.thread != "main":
+        raise ValueError("Shared Textual sessions use a local server and thread main")
+    if INTERACTIVE_FEATURE not in read_manifest(root):
+        raise ValueError("Enable interactive sessions with xbot session upgrade --data-dir PATH")
+    with open_session(root, args.session) as shared:
+        workspace = Path(args.workspace or shared.workspace or Path.cwd()).expanduser().resolve()
+        if not workspace.is_dir():
+            raise ValueError(f"Workspace does not exist: {workspace}")
+        socket = Path(args.uds or Path(gettempdir()) / f"xbot-shared-{os.getpid()}-{uuid4().hex[:8]}.sock").resolve()
+        if os.path.lexists(socket):
+            raise ValueError(f"Local server socket already exists: {socket}")
+        socket.parent.mkdir(parents=True, exist_ok=True)
+        projection, current = shared.projection("python")
+        paths = RuntimePaths(projection, settings_root=root)
+        key = SessionKey(shared.identity, "main")
+        host = await _open_conversation_runtime(args, paths, workspace, pinned=key)
+        server = None
+        adapter = None
+        try:
+            archive = host.require(ARCHIVE)
+            if not current and shared.workset is not None:
+                await archive.install_workset(shared.workset, workspace, args.provider, key.session_id, shared.objects)
+            await host.require(SESSIONS).open(OpenSession(
+                session_id=key.session_id, thread_id=key.thread_id, workspace_root=str(workspace),
+                provider_name=args.provider, mode="resume" if current or shared.workset is not None else "new",
+                no_plugins=args.no_plugins, selected_agent=args.agent,
+            ))
+            adapter = SharedConversation(shared, archive, workspace, projection)
+            adapter.bind(host)
+            server = asyncio.create_task(host.require(HTTP_LISTENER).serve(uds=str(socket)))
+            url = "http://localhost"
+            if not await asyncio.to_thread(_wait_for_health, url, timeout=15.0, uds_path=str(socket)):
+                if server.done():
+                    await server
+                raise OperationError("server_start_failed", f"Local server did not start at {socket}")
+            args.session = key.session_id
+            args.workspace = str(workspace)
+            await run_terminal(paths=paths, overrides=_terminal_overlay(args, url, str(socket)))
+        finally:
+            try:
+                await host.close()
+                if server is not None:
+                    await server
+                if adapter is not None:
+                    adapter.close()
+            finally:
+                _cleanup_socket(str(socket))
+    return 0
 
 
 async def _run_once_input(host, args, session_id, workspace, resume, input_id, write_answer):
@@ -758,17 +823,20 @@ async def _run_acp(args):
         await root.close()
 
 
-async def open_runtime(*, paths: RuntimePaths, profile: str = "server", overrides=None, plugin_dirs=()):
+async def open_runtime(*, paths: RuntimePaths, profile: str = "server", overrides=None, plugin_dirs=(), pinned=None):
     """CLI composition: one XCore root, shared resources and loader."""
     from xcore.api.context import Context
     from XBotv2.loader.api.tree import load_process_tree
     from XBotv2.loader.api.service import LOADER
     from XBotv2.loader.api.service import create_loader
     from XBotv2.core.api.runtime_logging import DEFAULT_RUNTIME_LOG
+    from XBotv2.session.api.contracts import PINNED_SESSION
     ctx = Context(data_dir=paths.data_dir)
     ctx.set("runtime_paths", paths)
     ctx.set("runtime_log", DEFAULT_RUNTIME_LOG)
     ctx.set("client_profile", profile == "client")
+    if pinned is not None:
+        ctx.provide(PINNED_SESSION, pinned)
     loader = create_loader(plugin_dirs=plugin_dirs)
     ctx.dispose(loader.close)
     ctx.set("plugin_dirs", tuple(plugin_dirs))

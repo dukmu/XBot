@@ -763,6 +763,7 @@ async def _execute_turn(
                     status=status, final_message_id=router.final_message_id if status == "completed" else None)
                 try:
                     await archive._execution_end(runtime.session_id, runtime.thread_id, record)
+                    await runtime._context.emit(Events.EXECUTION_STORED, record)
                 except Exception as exc:
                     status = "failed"
                     record = record.model_copy(update={"status": "failed", "final_message_id": None})

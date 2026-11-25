@@ -23,7 +23,10 @@ FORMAT = "xbot.session-store"
 CODEC = "xbot.shared-workset/1"
 TEXT_FEATURE = "text-worksets"
 BLOB_FEATURE = "content-blobs"
+INTERACTIVE_FEATURE = "interactive-inputs"
+_INTERACTIVE_FEATURES = [TEXT_FEATURE, BLOB_FEATURE, INTERACTIVE_FEATURE]
 _SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_DELIVERY_TARGETS = ("next-turn", "next-step")
 
 
 def _encode(value) -> str:
@@ -45,11 +48,24 @@ def init_store(root: Path) -> None:
             raise ValueError("Initialize a shared store in an empty directory")
         write_text_atomic(root / "store.json", _encode({
             "format": FORMAT, "version": 1, "min_reader": 1, "min_writer": 1,
-            "store_id": uuid4().hex, "features": [TEXT_FEATURE, BLOB_FEATURE],
+            "store_id": uuid4().hex, "features": _INTERACTIVE_FEATURES,
         }))
 
 
-def read_manifest(root: Path) -> tuple[str, ...]:
+def upgrade_store(root: Path) -> None:
+    if fcntl is None:
+        raise ValueError("Shared stores require POSIX file locking")
+    path = root / "store.json"
+    if not path.is_file():
+        raise ValueError("No initialized shared store at this path")
+    with _lock_file(root / ".store-init.lock") as descriptor:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        manifest = _read_manifest(root)
+        if manifest["features"] != _INTERACTIVE_FEATURES:
+            write_text_atomic(path, _encode({**manifest, "features": _INTERACTIVE_FEATURES}))
+
+
+def _read_manifest(root: Path) -> dict:
     value = json.loads((root / "store.json").read_bytes())
     if (
         not isinstance(value, dict)
@@ -58,10 +74,16 @@ def read_manifest(root: Path) -> tuple[str, ...]:
         or value.get("min_reader") != 1
         or value.get("min_writer") != 1
         or not isinstance(value.get("store_id"), str)
-        or value.get("features") not in ([TEXT_FEATURE], [TEXT_FEATURE, BLOB_FEATURE])
+        or value.get("features") not in (
+            [TEXT_FEATURE], [TEXT_FEATURE, BLOB_FEATURE], _INTERACTIVE_FEATURES,
+        )
     ):
         raise ValueError("Unsupported shared XBot data format")
-    return tuple(value["features"])
+    return value
+
+
+def read_manifest(root: Path) -> tuple[str, ...]:
+    return tuple(_read_manifest(root)["features"])
 
 
 def blob_path(objects: Path, digest: str) -> Path:
@@ -120,13 +142,14 @@ def open_session(root: Path, session_id: str | None):
         elif not path.is_file():
             raise ValueError(f"Unknown shared session: {identity}")
         objects = root / "blobs" / "sha256" if BLOB_FEATURE in features else None
-        yield SharedSession(root, identity, path, objects)
+        yield SharedSession(root, identity, path, objects, INTERACTIVE_FEATURE in features)
 
 
 class SharedSession:
     """Canonical workset and terminal facts held under a session writer lease."""
 
-    def __init__(self, root: Path, identity: str, path: Path, objects: Path | None):
+    def __init__(self, root: Path, identity: str, path: Path, objects: Path | None,
+                 interactive_inputs: bool):
         self.root = root
         self.identity = identity
         self.path = path
@@ -135,7 +158,8 @@ class SharedSession:
         self.committed_sequence = 0
         self.workspace = ""
         self.workset: dict | None = None
-        self.pending: str | None = None
+        self.interactive_inputs = interactive_inputs
+        self._pending: dict[str, None] = {}
         self._recover()
 
     def _recover(self) -> None:
@@ -156,8 +180,29 @@ class SharedSession:
                     os.fsync(stream.fileno())
                     break
                 self._apply(json.loads(line))
-        if self.pending is not None:
-            self.finish(self.pending, "interrupted")
+        for identity in tuple(self._pending):
+            self.finish(identity, "interrupted")
+
+    def _check_accept(self, input_id: str, target: str | None) -> None:
+        if (not input_id.strip(" \t\r\n") or input_id in self._pending
+                or (self._pending and not self.interactive_inputs)):
+            raise ValueError("Shared session has conflicting pending inputs")
+        if target is not None and (not self.interactive_inputs or target not in _DELIVERY_TARGETS):
+            raise ValueError("Invalid shared input target")
+
+    def _check_completion(self, input_ids: tuple[str, ...]) -> None:
+        if (
+            not input_ids or (len(input_ids) > 1 and not self.interactive_inputs)
+            or any(not isinstance(input_id, str) or input_id not in self._pending for input_id in input_ids)
+            or len(set(input_ids)) != len(input_ids)
+        ):
+            raise ValueError("A shared session termination requires distinct accepted inputs")
+
+    def pending(self, input_id: str) -> bool:
+        return input_id in self._pending
+
+    def pending_inputs(self) -> tuple[str, ...]:
+        return tuple(self._pending)
 
     def _apply(self, record: dict) -> None:
         if not isinstance(record, dict) or record.get("format") != 1 or record.get("seq") != self.sequence + 1:
@@ -168,12 +213,16 @@ class SharedSession:
             raise ValueError("Invalid shared session input record")
         input_id = payload["input_id"]
         if kind == "input.accepted":
-            if self.pending is not None:
-                raise ValueError("Shared session has overlapping inputs")
-            self.pending = input_id
-        elif input_id != self.pending:
-            raise ValueError("A shared session termination has no accepted input")
+            self._check_accept(input_id, payload.get("target"))
+            self._pending[input_id] = None
         elif kind == "turn.committed":
+            group = payload.get("input_ids")
+            if group is None:
+                group = [input_id]
+            elif (not self.interactive_inputs or not isinstance(group, list)
+                    or len(group) < 2 or group[0] != input_id):
+                raise ValueError("Invalid shared turn input group")
+            self._check_completion(tuple(group))
             incoming = payload.get("workset")
             previous = self.workset["messages"] if self.workset is not None else []
             prefix = payload.get("prefix")
@@ -191,9 +240,11 @@ class SharedSession:
             self.workset = {**incoming, "messages": previous}
             self.workspace = payload["workspace"]
             self.committed_sequence = record["seq"]
-            self.pending = None
+            for identity in group:
+                del self._pending[identity]
         elif kind == "input.ended":
-            self.pending = None
+            self._check_completion((input_id,))
+            del self._pending[input_id]
         else:
             raise ValueError("Unknown event in the shared session")
         self.sequence += 1
@@ -207,12 +258,21 @@ class SharedSession:
             os.fsync(stream.fileno())
         self._apply(record)
 
-    def accept(self, text: str, projection: str, runtime: str) -> str:
-        input_id = f"input-{uuid4().hex}"
-        self._append("input.accepted", input_id, {"text": text, "runtime": runtime, "projection": projection})
+    def accept(self, text: str, projection: str, runtime: str, *,
+               input_id: str | None = None, target: str | None = None) -> str:
+        input_id = f"input-{uuid4().hex}" if input_id is None else input_id
+        self._check_accept(input_id, target)
+        payload = {"text": text, "runtime": runtime, "projection": projection}
+        if target is not None:
+            payload["target"] = target
+        self._append("input.accepted", input_id, payload)
         return input_id
 
     def commit(self, input_id: str, workset: dict, workspace: Path) -> None:
+        self.commit_turn((input_id,), workset, workspace)
+
+    def commit_turn(self, input_ids: tuple[str, ...], workset: dict, workspace: Path) -> None:
+        self._check_completion(input_ids)
         previous = self.workset["messages"] if self.workset is not None else []
         incoming = workset["messages"]
         prefix = 0
@@ -220,12 +280,16 @@ class SharedSession:
             if old["id"] != new["id"]:
                 break
             prefix += 1
-        self._append("turn.committed", input_id, {
+        payload = {
             "prefix": prefix, "workspace": str(workspace),
             "workset": {**workset, "messages": incoming[prefix:]},
-        })
+        }
+        if len(input_ids) > 1:
+            payload["input_ids"] = list(input_ids)
+        self._append("turn.committed", input_ids[0], payload)
 
     def finish(self, input_id: str, status: str) -> None:
+        self._check_completion((input_id,))
         self._append("input.ended", input_id, {"status": status})
 
     def projection(self, runtime: str) -> tuple[Path, bool]:
