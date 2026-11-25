@@ -117,6 +117,13 @@ async def test_unavailable_model_points_to_settings_in_the_status_line(
         assert "Model unavailable · F2 settings" in status_text(app)
         assert "warning(model)" in transcript_text(app)
         assert message in transcript_text(app)
+        app.query_one("#composer", Composer).load_text("/debug")
+        await pilot.press("enter")
+        await settle(pilot)
+        assert "debug(client)" in transcript_text(app)
+        assert "Event cursor 0" in transcript_text(app)
+        assert "Pending interactions 0" in transcript_text(app)
+        assert not backend.sent
 
 
 async def test_attached_session_uses_saved_workspace_for_ui_and_relative_paths() -> None:

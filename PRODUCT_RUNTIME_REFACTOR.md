@@ -36,6 +36,8 @@ Textual 与 Maya 的输入快捷键已对齐。Enter 排到下一回合，Ctrl+E
 
 Textual 用 `context(source)` 展示上下文注入。收到的客户端诊断按级别显示为 `warning(source)`、`error(source)` 或 `debug(source)`。状态栏可在 `textual-tui.config.status_line` 设置顺序，默认是模型、剩余上下文、工作区和插件状态。审批与断线提示始终保留，窄窗口按可用宽度显示其他项目。 窄窗口会用简写保留上下文余量，`~` 标记估算。 [状态栏实现](XBotv2/tui/impl/view/status_bar.py) · [Codex CLI 参考](https://learn.chatgpt.com/docs/developer-commands?surface=cli)
 
+`/debug` 在终端显示 `debug(client)`，包含会话、线程、活动状态、事件游标、队列和待处理交互。实际终端在模型请求未完成时，正确显示一条排队、零条待确认提交。放行后两条输入都成功落盘，供应商请求和共同历史里均无诊断命令。模型不可用时仍能从客户端查看诊断。 [终端说明](XBotv2/tui/doc/design.md) · [共享会话](../.cache/xbot-dev-prod/client-debug-k5n4hyef/store/sessions/01a214d0-3a61-721e-85a1-b30e4b0d6aed/threads/main/rollout.jsonl)
+
 Textual 的 `/context` 查看当前 Runtime 中此线程最近一次 Agent 模型请求。显示模型、按角色统计的消息、提示词来源、进入请求的压缩摘要数、工具数量和输入 token 估算。`/context tools` 展开实际工具名称。真实终端文件任务中，命令显示的 4 条消息与 27 个工具逐项对应本地供应商接收到的请求。随后在同一会话执行 `/compact`，下一次请求携带压缩摘要，命令显示 1 条。摘要面板只保留元数据，随线程运行时释放。 Agent Loop 回归按默认本地标题运行，修复了旧 fixture 对额外模型标题请求的依赖。 [终端会话](../.cache/xbot-dev-prod/request-context-terminal-3hcotdwu/Textual/sessions/20261126-053024-b724/threads/main/rollout.jsonl)
 
 Textual 输入区接受多行粘贴，保留换行和中文，按 Enter 确认后提交。`/copy` 复制最近一条已完成的回复，需要时从产品历史读取全文。Ctrl+C 在有选区时复制选区。 实际在 70×24 终端一次粘贴 1,002 行文本，共 111,035 个 UTF-8 字节。输入区始终在草稿内显示光标附近，按 Enter 后只接纳一次。完整原文保存为共享文件对象，已核对中文、emoji、Tab 和最后一个换行。用 tmux 剪贴板核对了 `/copy` 的完整中英文回复。 [本次会话](../.cache/xbot-dev-prod/long-paste-terminal-sso58mq1/Textual/sessions/198cb1f9d38c47fca616c49e40b599e2/threads/main/rollout.jsonl) · [交互说明](XBotv2/tui/doc/design.md) · [粘贴回归](XBotv2/tui/tests/test_view_composer.py)

@@ -46,7 +46,7 @@ from XBotv2.tui.impl.view.pickers import (
 )
 from XBotv2.tui.impl.view.selection import Option, SelectionPanel
 from XBotv2.tui.impl.view.settings import SettingsPanel
-from XBotv2.tui.impl.status import Connection, ServerTurn
+from XBotv2.tui.impl.status import Connection, ServerTurn, derive, status_label
 from XBotv2.tui.api.service import LocalSessionNavigation, TerminalDraft, resolve_local_workspace
 from XBotv2.tui.impl.view.composer import Composer, ComposerModel, composer_can_submit
 from XBotv2.tui.impl.view.entries import BlockVisibility, block_choice
@@ -896,6 +896,26 @@ class TuiApp(App[None]):
             self._notify("settings", "Usage: /settings")
             return
         await self._open_settings()
+
+    async def _cmd_debug(self, args: str) -> None:
+        if args.strip():
+            self._notify("debug", "Usage: /debug")
+            return
+        assert self.controller is not None
+        state = self.controller.state
+        transport = self.controller.transport
+        session = state.session_id or transport.session_id or "unopened"
+        thread = state.thread_id or transport.thread_id or "main"
+        activity = status_label(derive(state.facts), state.facts)
+        self._notify(
+            "client",
+            f"Session {session} · Thread {thread}\n"
+            f"Activity {activity} · Event cursor {transport.cursor}\n"
+            f"Queued {len(state.queue)} · Awaiting confirmation {len(state.pending_submissions)}\n"
+            f"Pending interactions {len(state.pending_interactions)}",
+            level="debug",
+        )
+        await self.action_live()
 
     async def _open_settings(self) -> None:
         if self.controller is None:

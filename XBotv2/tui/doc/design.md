@@ -32,6 +32,8 @@ Multiline paste edits the composer or the active queue editor. Enter submits the
 
 If the session cannot load its provider or model, `warning(model)` explains the failure and the status line points to F2 settings. After fixing a local configuration, F5 reloads the runtime with the current draft.
 
+Use `/debug` to inspect the current session and thread, activity, event cursor, queue, and pending interactions. The `debug(client)` entry is available while a turn runs or when the client cannot attach. The command reads client state and leaves the conversation history unchanged.
+
 `/context` shows the latest Agent model request for the active thread in this runtime. It reports the model, message counts by role, estimated input tokens, prompt sources, compaction summaries, and tool count. Use `/context tools` to see tool names.
 
 In a shared main thread with tool checkpoints, `/recover-tools` shows the last
