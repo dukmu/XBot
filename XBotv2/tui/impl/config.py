@@ -18,6 +18,7 @@ class TextualTuiConfig(BaseModel):
     history_window: int = Field(default=DEFAULT_HISTORY_WINDOW, gt=0)
     history_retention: int = Field(default=DEFAULT_HISTORY_RETENTION, gt=0)
     fullscreen: bool = True
+    startup_notice: str = ""
 
 
 __all__ = ["TextualTuiConfig"]

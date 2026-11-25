@@ -342,10 +342,12 @@ def _run_tui(args) -> None:
         _cleanup_spawned_server(spawned_server, uds_path)
 
 
-def _terminal_overlay(args, server_url, uds_path):
+def _terminal_overlay(args, server_url, uds_path, *, startup_notice=""):
     from XBotv2.loader.api.contracts import PluginOverlay
 
     tui_config = {"thread_id": args.thread}
+    if startup_notice:
+        tui_config["startup_notice"] = startup_notice
     if args.workspace is not None:
         tui_config["workspace"] = str(_workspace_root(args))
     for key, value in (
@@ -622,6 +624,8 @@ async def _run_shared_once(args, root: Path) -> int:
     if args.prompt.lstrip().startswith("/"):
         raise ValueError("A shared text session accepts conversation prompts")
     with open_session(root, args.session) as shared:
+        if notice := _recovery_notice(shared.interrupted_inputs):
+            print(notice, file=sys.stderr)
         workspace = Path(args.workspace or shared.workspace or Path.cwd()).expanduser().resolve()
         if not workspace.is_dir():
             raise ValueError(f"Workspace does not exist: {workspace}")
@@ -707,7 +711,10 @@ async def _run_shared_tui(args, root: Path) -> int:
                 raise OperationError("server_start_failed", f"Local server did not start at {socket}")
             args.session = key.session_id
             args.workspace = str(workspace)
-            await run_terminal(paths=paths, overrides=_terminal_overlay(args, url, str(socket)))
+            overrides = _terminal_overlay(
+                args, url, str(socket), startup_notice=_recovery_notice(shared.interrupted_inputs),
+            )
+            await run_terminal(paths=paths, overrides=overrides)
         finally:
             try:
                 await host.close()
@@ -718,6 +725,14 @@ async def _run_shared_tui(args, root: Path) -> int:
             finally:
                 _cleanup_socket(str(socket))
     return 0
+
+
+def _recovery_notice(interrupted_inputs: tuple[str, ...]) -> str:
+    if not interrupted_inputs:
+        return ""
+    count = len(interrupted_inputs)
+    noun = "input" if count == 1 else "inputs"
+    return f"Recovered {count} interrupted {noun}. Check previous tool effects before retrying."
 
 
 async def _run_once_input(host, args, session_id, workspace, resume, input_id, write_answer):

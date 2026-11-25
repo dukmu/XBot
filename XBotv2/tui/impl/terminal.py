@@ -35,6 +35,7 @@ class TextualTerminalClient:
                 mode="resume" if session_id else "new",
             ),
             workspace=config.workspace or "",
+            startup_notice=config.startup_notice,
             transcript_limit=config.transcript_limit,
             render_interval=config.render_interval,
         )

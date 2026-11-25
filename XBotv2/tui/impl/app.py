@@ -175,6 +175,7 @@ class TuiApp(App[None]):
         commands: CommandsPort,
         config: TransportConfig | None = None,
         workspace: str = "",
+        startup_notice: str = "",
         assistant_label: str = "Assistant",
         transcript_limit: int = 100,
         render_interval: float = 0.1,
@@ -185,6 +186,7 @@ class TuiApp(App[None]):
         self._backend = backend
         self._config = config or TransportConfig()
         self._workspace = workspace
+        self._startup_notice = startup_notice
         self.assistant_label = assistant_label
         self.transcript_limit = transcript_limit
         self.render_interval = render_interval
@@ -268,6 +270,8 @@ class TuiApp(App[None]):
         self.completion.attach(self.query_one("#completion", CompletionPopup))
         self.query_one("#composer", Composer).focus()
         await self._boot()
+        if self._startup_notice:
+            self._notify("recovery", self._startup_notice)
 
     async def _boot(self) -> None:
         assert self.controller is not None

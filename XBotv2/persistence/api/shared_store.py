@@ -180,7 +180,8 @@ class SharedSession:
                     os.fsync(stream.fileno())
                     break
                 self._apply(json.loads(line))
-        for identity in tuple(self._pending):
+        self.interrupted_inputs = tuple(self._pending)
+        for identity in self.interrupted_inputs:
             self.finish(identity, "interrupted")
 
     def _check_accept(self, input_id: str, target: str | None) -> None:
