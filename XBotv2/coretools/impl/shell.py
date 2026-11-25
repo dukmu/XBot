@@ -32,6 +32,7 @@ from XBotv2.jobs.api.contracts import (
 from XBotv2.core.api.parts import TextPart
 from XBotv2.core.api.tools import (
     SandboxEscape,
+    ShellExitOutput,
     Tool,
     ToolError,
     ToolFailed,
@@ -286,7 +287,9 @@ async def shell(
             code="command_failed", message=f"Command failed with exit code {exit_code}",
             details={"exit_code": exit_code},
         ), output=output)
-    return ToolSucceeded(output=output)
+    return ToolSucceeded(
+        output=output.model_copy(update={"structured": ShellExitOutput(exit_code=exit_code)})
+    )
 
 
 async def start_shell(

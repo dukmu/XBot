@@ -33,6 +33,7 @@ from XBotv2.core.api.runtime_logging import DEFAULT_RUNTIME_LOG, RuntimeLog
 from XBotv2.core.api.tools import (
     GuardDecision,
     FileChangeOutput,
+    ShellExitOutput,
     Tool,
     ToolCall,
     ToolCallRef,
@@ -197,7 +198,7 @@ async def _execute_one(
     if record_outcome is not None:
         await record_outcome(outcome)
     if isinstance(outcome, ToolSucceeded) and isinstance(
-        outcome.output.structured, FileChangeOutput
+        outcome.output.structured, (FileChangeOutput, ShellExitOutput)
     ):
         outcome = ToolSucceeded(output=outcome.output.model_copy(update={"structured": None}))
     return call, outcome

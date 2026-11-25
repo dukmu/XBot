@@ -45,7 +45,13 @@ from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.goal_checkpoint import GoalCheckpoint
 from XBotv2.core.api.metadata import THREAD_METADATA_CHANGED, ThreadMetadata, ThreadMetadataChanged
 from XBotv2.core.api.parts import TextPart
-from XBotv2.core.api.tools import FileChangeOutput, ToolFailed, ToolOutcome, ToolSucceeded
+from XBotv2.core.api.tools import (
+    FileChangeOutput,
+    ShellExitOutput,
+    ToolFailed,
+    ToolOutcome,
+    ToolSucceeded,
+)
 from XBotv2.goal.api.models import GoalState, NoGoal, SHARED_GOAL_STATE, SharedGoalState
 from XBotv2.interactions.api.contracts import (
     INTERACTION_JOURNAL,
@@ -63,6 +69,7 @@ from XBotv2.persistence.api.shared_store import (
     SharedModelSelection,
     SharedOutput,
     SharedSession,
+    ToolCheckpoint,
     publish_artifact,
     publish_tool_text,
     read_tool_output,
@@ -71,6 +78,7 @@ from XBotv2.protocol.api.models import OperationThreadScope
 from XBotv2.session.api.contracts import HISTORY_CHANGED, HistoryChanged
 
 _TOOL_RECOVERY_USAGE = "/recover-tools [execution-id [offset]]"
+_TOOL_HISTORY_USAGE = "/tool-history [execution-id [offset]]"
 _CHANGES_USAGE = "/changes [execution-id [offset]]"
 _JOB_HISTORY_USAGE = "/jobs history [id [offset]]"
 _INTERACTION_HISTORY_COMMAND = "recover-interactions"
@@ -177,6 +185,13 @@ async def _review_page(
         lines.append(f"Next: {command} {end}")
     lines.extend(("", page or "(no output)"))
     return CommandResult("\n".join(lines))
+
+
+def _tool_summary(tool: ToolCheckpoint) -> str:
+    name = "".join(char for char in tool.name if char.isprintable())
+    outcome = tool.outcome or "outcome unavailable; check effects before retrying"
+    exit_code = f" (exit {tool.exit_code})" if tool.exit_code is not None else ""
+    return f"{name} · {outcome}{exit_code}"
 
 
 def bind_goal_state(host: Context, session: SharedSession) -> None:
@@ -322,9 +337,13 @@ def bind_tool_checkpoints(host: Context, session: SharedSession) -> None:
             return None
 
         async def finish(outcome: ToolOutcome) -> None:
-            exit_code = (
-                outcome.error.details.get("exit_code") if isinstance(outcome, ToolFailed) else None
-            )
+            exit_code = None
+            if isinstance(outcome, ToolFailed):
+                exit_code = outcome.error.details.get("exit_code")
+            elif isinstance(outcome, ToolSucceeded) and isinstance(
+                outcome.output.structured, ShellExitOutput
+            ):
+                exit_code = outcome.output.structured.exit_code
             if type(exit_code) is not int or not -(2**31) <= exit_code < 2**31:
                 exit_code = None
             output = None
@@ -402,12 +421,23 @@ class SharedConversation:
                 owner=thread,
             )
         if self.session.tool_checkpoints:
-            thread.require(COMMANDS).register(
+            commands = thread.require(COMMANDS)
+            commands.register(
                 Command(
                     "recover-tools",
                     "Review tool outcomes from interrupted or stopped work",
                     handler=self._show_tool_recovery,
                     usage=_TOOL_RECOVERY_USAGE,
+                    exclusive=False,
+                ),
+                owner=thread,
+            )
+            commands.register(
+                Command(
+                    "tool-history",
+                    "Review recent tool results, command exit codes and full output",
+                    handler=self._show_tool_history,
+                    usage=_TOOL_HISTORY_USAGE,
                     exclusive=False,
                 ),
                 owner=thread,
@@ -470,14 +500,42 @@ class SharedConversation:
                 identity = "".join(char for char in tool.input_id if char.isprintable())
                 lines.append(f"Input {identity}")
                 last_input = tool.input_id
-            name = "".join(char for char in tool.name if char.isprintable())
-            outcome = tool.outcome or "outcome unavailable; check effects before retrying"
-            exit_code = f" (exit {tool.exit_code})" if tool.exit_code is not None else ""
-            lines.append(f"  {name} · {outcome}{exit_code}")
+            lines.append(f"  {_tool_summary(tool)}")
             if tool.output is not None:
                 lines.append(
                     f"    Output ({tool.output.size} bytes): /recover-tools {tool.execution_id}"
                 )
+        return CommandResult("\n".join(lines))
+
+    async def _show_tool_history(self, args: str) -> CommandResult:
+        try:
+            execution_id, offset = _review_selection(args)
+        except ValueError:
+            return command_usage(_TOOL_HISTORY_USAGE)
+        history = self.session.tool_history()
+        if execution_id:
+            tool = next((item for item in history if item.execution_id == execution_id), None)
+            if tool is None:
+                return command_error("Unknown tool execution in recent history.")
+            summary = _tool_summary(tool)
+            if tool.output is None:
+                if offset:
+                    return command_error("This execution has no available output.")
+                return CommandResult(f"{summary}\nNo saved text output for this execution.")
+            return await _review_page(
+                self.session,
+                tool.output,
+                offset,
+                "Tool output",
+                f"/tool-history {execution_id}",
+                (summary,),
+            )
+        if not history:
+            return CommandResult("No completed tool executions in this thread.")
+        lines = ["Recent tool executions"]
+        for tool in history:
+            label = f"Output ({tool.output.size} bytes)" if tool.output else "Details"
+            lines.append(f"  {_tool_summary(tool)}\n    {label}: /tool-history {tool.execution_id}")
         return CommandResult("\n".join(lines))
 
     async def _show_file_changes(self, args: str) -> CommandResult:

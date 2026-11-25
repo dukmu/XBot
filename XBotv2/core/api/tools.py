@@ -74,6 +74,11 @@ class FileChangeOutput(StructuredToolOutput):
     diff: str = Field(exclude=True)
 
 
+class ShellExitOutput(StructuredToolOutput):
+    kind: Literal["shell_exit"] = "shell_exit"
+    exit_code: int
+
+
 class ToolOutput(BaseModel):
     parts: tuple[TextPart | MediaPart, ...] = ()
     structured: StructuredToolOutput | None = None

@@ -42,6 +42,8 @@ next byte offset above the output. New shared stores enable output references
 automatically. Use `xbot session upgrade --data-dir PATH` on older shared
 roots to add them for future results.
 
+`/tool-history` shows the 50 most recent finished tool calls in the shared main thread, including calls from completed turns. It shows the recorded outcome and exit code, when available. Open the listed `/tool-history <execution-id> [offset]` command to read verified text output in 4 KiB pages. Advance using the offset shown on the page. Background process results are available through `/jobs history`.
+
 `/changes` lists the 50 most recent recorded native text edits in the shared
 main thread, including edits whose turn stopped after the tool returned.
 Open a listed `/changes <execution-id> [offset]` command to read the verified

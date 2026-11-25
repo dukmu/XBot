@@ -513,6 +513,7 @@ class SharedSession:
         self._pending: dict[str, _PendingInput] = {}
         self._started_input: str | None = None
         self._tool_recovery: deque[ToolCheckpoint] = deque(maxlen=50)
+        self._tool_history: deque[ToolCheckpoint] = deque(maxlen=50)
         self._file_changes: deque[ToolCheckpoint] = deque(maxlen=50)
         self._input_locations: dict[str, tuple[int, int | None, int]] = {}
         self._recovery_drafts: dict[str, tuple[int, str]] = {}
@@ -745,6 +746,8 @@ class SharedSession:
         elif kind in {"tool.dispatched", "tool.finished"}:
             checkpoint = self._tool_checkpoint(kind, input_id, payload)
             self._pending[input_id].tools[checkpoint.execution_id] = checkpoint
+            if kind == "tool.finished":
+                self._tool_history.append(checkpoint)
             if checkpoint.change is not None:
                 self._file_changes.append(checkpoint)
         elif kind == "turn.committed":
@@ -971,6 +974,9 @@ class SharedSession:
 
     def tool_recovery(self) -> tuple[ToolCheckpoint, ...]:
         return tuple(reversed(self._tool_recovery))
+
+    def tool_history(self) -> tuple[ToolCheckpoint, ...]:
+        return tuple(reversed(self._tool_history))
 
     def file_changes(self) -> tuple[ToolCheckpoint, ...]:
         return tuple(reversed(self._file_changes))
