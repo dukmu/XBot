@@ -12,13 +12,19 @@ from XBotv2.config.api.overlay import (
     PluginOverlayDocument,
     validate_overlay_document,
 )
-from XBotv2.config.api.outline import DocumentOutline, document_outline
+from XBotv2.config.api.outline import (
+    DocumentOutline,
+    OutlineEdit,
+    document_outline,
+    edit_outline_value,
+)
 from XBotv2.config.api.protocol import (
     OVERLAY_RESOURCE,
     ConfigurationProblem,
     DocumentChange,
     DocumentKey,
     DocumentReply,
+    OutlineEditRequest,
     OutlineRequest,
     OverlayDocument,
 )
@@ -46,6 +52,10 @@ def problem(code: str, message: str) -> DocumentReply:
 
 async def outline(request: OutlineRequest) -> DocumentOutline:
     return document_outline(request.content)
+
+
+async def edit_value(request: OutlineEditRequest) -> OutlineEdit:
+    return edit_outline_value(request.content, request.index, request.value)
 
 
 def reply(document: PluginOverlayDocument) -> DocumentReply:
@@ -183,6 +193,14 @@ async def mount_operations(ctx: Context) -> None:
         ),
         operation(
             "config", "configuration.outline", "configuration.resources", 1, OutlineRequest, outline
+        ),
+        operation(
+            "config",
+            "configuration.edit_value",
+            "configuration.resources",
+            1,
+            OutlineEditRequest,
+            edit_value,
         ),
         operation(
             "config",

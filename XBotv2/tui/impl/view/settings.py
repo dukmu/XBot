@@ -14,7 +14,7 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widget import Widget
 from textual.widgets import Button, Checkbox, Input, OptionList, Select, Static, TextArea
 
-from XBotv2.config.api.outline import OutlineNode, document_outline
+from XBotv2.config.api.outline import OutlineNode, document_outline, edit_outline_value
 from XBotv2.tui.impl.view.plugin_config import SchemaField, schema_fields
 
 if TYPE_CHECKING:
@@ -35,6 +35,7 @@ SettingsPanel { width: 100%; height: 1fr; }
 #settings-editor { height: 1fr; }
 #settings-editor TextArea { height: 1fr; min-height: 6; }
 #settings-outline { height: 1fr; min-height: 4; }
+#settings-scalar { height: auto; }
 #settings-fields { height: 1fr; }
 .settings-field-label { height: auto; margin-top: 1; }
 .settings-field-action { height: 1; min-height: 1; }
@@ -54,6 +55,7 @@ class SettingsPanel(Widget):
         ("escape", "cancel", "Close"),
         ("ctrl+s", "save", "Save"),
         ("ctrl+o", "outline", "Nodes"),
+        ("e", "edit_outline", "Edit value"),
     ]
 
     def __init__(
@@ -76,6 +78,7 @@ class SettingsPanel(Widget):
         self._filtered = list(catalog.resources)
         self._raw_mode = False
         self._outline: tuple[OutlineNode, ...] = ()
+        self._scalar_index: int | None = None
         self._invalid: set[str] = set()
         self._fields: dict[str, SchemaField] = {}
         self._controls: dict[str, SchemaField] = {}
@@ -132,7 +135,7 @@ class SettingsPanel(Widget):
         resource = self._filtered[event.option_index]
         if self.resource is not None and resource.id == self.resource.id:
             return
-        if self._dirty() or self._invalid:
+        if self._dirty() or self._invalid or self._scalar_index is not None:
             self._message("Save or close this draft before switching resources.")
             return
         if not resource.scopes:
@@ -144,7 +147,7 @@ class SettingsPanel(Widget):
     async def select_scope(self, event: Select.Changed) -> None:
         if self._busy or self.document is None or not isinstance(event.value, str) or event.value == self.document.scope:
             return
-        if self._dirty() or self._invalid:
+        if self._dirty() or self._invalid or self._scalar_index is not None:
             self._message("Save or close this draft before switching scope.")
             event.select.value = self.document.scope
             return
@@ -166,6 +169,7 @@ class SettingsPanel(Widget):
         self._invalid.clear()
         self._raw_mode = False
         self._outline = ()
+        self._scalar_index = None
         self._conflict = False
         selector = self.query_one("#settings-scope", Select)
         selector.set_options([(scope.title(), scope) for scope in resource.scopes])
@@ -355,14 +359,19 @@ class SettingsPanel(Widget):
         self.query_one("#settings-reload", Button).disabled = self._busy or self.document is None
         mode = self.query_one("#settings-mode", Button)
         if self.resource is not None and self.resource.format == "yaml":
-            mode.disabled = self._busy
+            mode.disabled = self._busy or self._scalar_index is not None
             mode.label = "YAML" if self._outline else "Nodes"
             return
         mode.disabled = self._busy or self.document is None or self.resource.format != "json" or not schema_fields(self.document.config_schema) or not isinstance(self.content, dict)
         mode.label = "Form" if self._raw_mode else "JSON"
 
     async def action_outline(self) -> None:
-        if self._busy or self.resource is None or self.resource.format != "yaml":
+        if (
+            self._busy
+            or self._scalar_index is not None
+            or self.resource is None
+            or self.resource.format != "yaml"
+        ):
             return
         if self._outline:
             await self._open_yaml()
@@ -392,8 +401,72 @@ class SettingsPanel(Widget):
             self._message(
                 "Showing part of the document. Use YAML to edit the rest."
                 if outline.truncated
-                else "Enter jumps to the selected node."
+                else "Enter jumps to source · e edits a single-line value"
             )
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        if action == "edit_outline":
+            return bool(
+                self._outline
+                and self._scalar_index is None
+                and self.query_one("#settings-outline", OptionList).has_focus
+            )
+        return super().check_action(action, parameters)
+
+    async def action_edit_outline(self) -> None:
+        if self._busy or self.read_only or self._scalar_index is not None:
+            return
+        listing = self.query_one("#settings-outline", OptionList)
+        index = listing.highlighted
+        if index is None:
+            return
+        node = self._outline[index]
+        if node.scalar is None:
+            self._message("This node can be edited in the YAML source.")
+            return
+        span = node.scalar
+        old = self.content.encode("utf-8")[span.start : span.end].decode("utf-8")
+        field = Input(value=old, id="settings-scalar-input", select_on_focus=False)
+        self._scalar_index = index
+        listing.display = False
+        await self.query_one("#settings-editor", VerticalScroll).mount(
+            Vertical(Static(f"Value for {node.label}", markup=False), field, id="settings-scalar")
+        )
+        field.focus()
+        field.cursor_position = len(old)
+        self._message("Enter applies to the draft · Esc cancels the value edit")
+        self._refresh_actions()
+
+    @on(Input.Submitted, "#settings-scalar-input")
+    async def submit_scalar(self, event: Input.Submitted) -> None:
+        if self._scalar_index is None or self._busy or self.read_only:
+            return
+        index = self._scalar_index
+        node = self._outline[index]
+        span = node.scalar
+        assert span is not None
+        result = edit_outline_value(self.content, index, event.value)
+        if result.error is not None:
+            self._message(result.error.message)
+            return
+        editor = self.query_one("#settings-text", TextArea)
+        data = self.content.encode("utf-8")
+        start = editor.document.get_location_from_index(len(data[: span.start].decode("utf-8")))
+        end = editor.document.get_location_from_index(len(data[: span.end].decode("utf-8")))
+        editor.replace(event.value, start, end, maintain_selection_offset=False)
+        self.content = editor.text
+        await self._close_scalar()
+        await self._open_yaml(node)
+        self._message("Value updated in the draft. Ctrl+S saves.")
+
+    async def _close_scalar(self) -> None:
+        self._scalar_index = None
+        await self.query_one("#settings-scalar", Vertical).remove()
+        listing = self.query_one("#settings-outline", OptionList)
+        listing.display = True
+        listing.focus()
+        self._message("")
+        self._refresh_actions()
 
     @on(OptionList.OptionSelected, "#settings-outline")
     async def select_outline_node(self, event: OptionList.OptionSelected) -> None:
@@ -412,6 +485,9 @@ class SettingsPanel(Widget):
         self._refresh_actions()
 
     async def action_cancel(self) -> None:
+        if self._scalar_index is not None:
+            await self._close_scalar()
+            return
         if self._outline:
             await self._open_yaml()
             return

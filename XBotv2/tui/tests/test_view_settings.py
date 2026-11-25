@@ -90,6 +90,28 @@ async def test_yaml_nodes_follow_the_unsaved_source_and_jump_to_the_key():
         assert editor.cursor_location == (1, draft.splitlines()[1].index("endpoint"))
         assert backend.calls == [("read", "config:overlay", "global")]
 
+        await pilot.press("ctrl+o")
+        await pilot.pause()
+        app.query_one("#settings-outline", OptionList).highlighted = 3
+        await pilot.press("e")
+        await pilot.pause()
+        field = app.query_one("#settings-scalar-input", Input)
+        assert field.value == "'draft'"
+        field.value = "bare, outside: true"
+        await pilot.press("enter")
+        await pilot.pause()
+        assert editor.text == draft
+        assert field.has_focus
+        field.value = "'新值, # same scalar'"
+        await pilot.press("enter")
+        await pilot.pause()
+        updated = draft.replace("'draft'", "'新值, # same scalar'")
+        assert editor.text == updated
+        assert backend.calls == [("read", "config:overlay", "global")]
+        await pilot.press("ctrl+s")
+        await pilot.pause()
+        assert backend.calls[-1] == ("save", "config:overlay", "global", updated, "r1")
+
 
 async def test_generic_form_saves_changed_values_and_preserves_unknown_keys():
     backend = Backend()

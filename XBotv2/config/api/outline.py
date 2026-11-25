@@ -7,16 +7,27 @@ from yaml.nodes import MappingNode, ScalarNode, SequenceNode
 from XBotv2.config.api.protocol import ConfigurationProblem
 
 
+class SourceSpan(BaseModel):
+    start: int
+    end: int
+
+
 class OutlineNode(BaseModel):
     label: str
     depth: int
     line: int
     column: int
+    scalar: SourceSpan | None = None
 
 
 class DocumentOutline(BaseModel):
     nodes: tuple[OutlineNode, ...] = ()
     truncated: bool = False
+    error: ConfigurationProblem | None = None
+
+
+class OutlineEdit(BaseModel):
+    content: str | None = None
     error: ConfigurationProblem | None = None
 
 
@@ -38,6 +49,28 @@ def document_outline(content: str) -> DocumentOutline:
     nodes: list[OutlineNode] = []
     visited: set[int] = set()
     truncated = False
+    offsets: list[int] = []
+    if not content.isascii():
+        offsets.append(0)
+        for char in content:
+            offsets.append(offsets[-1] + len(char.encode("utf-8")))
+
+    def scalar_span(position, value) -> SourceSpan | None:
+        if not isinstance(value, ScalarNode):
+            return None
+        start, end = value.start_mark, value.end_mark
+        if (
+            start.line != end.line
+            or start.index == end.index
+            or start.index < position.start_mark.index
+        ):
+            return None
+        literal = content[start.index : end.index]
+        if not literal or literal[0] in "&*!|>":
+            return None
+        if offsets:
+            return SourceSpan(start=offsets[start.index], end=offsets[end.index])
+        return SourceSpan(start=start.index, end=end.index)
 
     def visit(container, depth: int) -> None:
         nonlocal truncated
@@ -65,9 +98,53 @@ def document_outline(content: str) -> DocumentOutline:
                     depth=depth,
                     line=mark.line,
                     column=mark.column,
+                    scalar=scalar_span(position, value),
                 )
             )
             visit(value, depth + 1)
 
     visit(root, 0)
     return DocumentOutline(nodes=tuple(nodes), truncated=truncated)
+
+
+def edit_outline_value(content: str, index: int, value: str) -> OutlineEdit:
+    original = document_outline(content)
+    if original.error is not None:
+        return OutlineEdit(error=original.error)
+    if not 0 <= index < len(original.nodes) or (span := original.nodes[index].scalar) is None:
+        return OutlineEdit(
+            error=ConfigurationProblem(
+                code="not_editable_scalar",
+                message="This node can be edited in the YAML source.",
+            )
+        )
+    if not value or "\n" in value or "\r" in value:
+        return OutlineEdit(
+            error=ConfigurationProblem(
+                code="invalid_scalar",
+                message="Enter one single-line YAML value, including any quotes.",
+            )
+        )
+    data = content.encode("utf-8")
+    encoded = value.encode("utf-8")
+    edited = (data[: span.start] + encoded + data[span.end :]).decode("utf-8")
+    updated = document_outline(edited)
+    if (
+        updated.error is None
+        and len(updated.nodes) == len(original.nodes)
+        and (
+            updated.nodes[index].scalar
+            == SourceSpan(start=span.start, end=span.start + len(encoded))
+            and all(
+                (before.label, before.depth) == (after.label, after.depth)
+                for before, after in zip(original.nodes, updated.nodes)
+            )
+        )
+    ):
+        return OutlineEdit(content=edited)
+    return OutlineEdit(
+        error=ConfigurationProblem(
+            code="invalid_scalar",
+            message="Enter one single-line YAML value, including any quotes.",
+        )
+    )

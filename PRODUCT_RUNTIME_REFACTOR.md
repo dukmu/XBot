@@ -46,6 +46,8 @@ Textual 输入区接受多行粘贴，保留换行和中文，按 Enter 确认�
 
 F2 的 YAML 编辑器新增节点视图。Ctrl+O 从当前草稿列出映射和列表节点，Enter 跳到原文的行列。保存继续使用原文和 revision，保留未改动的注释、缩进和引号。真实终端中，Maya 定位并保存嵌套供应商端口，Textual 读取同一文件，再从节点视图跳回原文修改。最终文件除目标端口外与初始字节一致。 [共享配置文件](../.cache/xbot-dev-prod/config-node-terminal-xb3ybgmc/store/config/plugins.yaml)
 
+节点视图可以用 `e` 编辑所选节点的单行值。Enter 只更新当前草稿，Ctrl+S 使用现有 revision 保存。真实终端中，Maya 拒绝了缺少结束引号的输入，随后保存有效值。Textual 读回同一文档并继续修改。两端都核对了 Enter 后磁盘内容保持原字节，以及保存后除目标字面值外没有变化。锚点、别名、多行值和结构变更仍通过原文编辑。 [共享配置文件](../.cache/xbot-dev-prod/config-scalar-terminal-4wg3v4rm/store/config/plugins.yaml)
+
 共享会话层出现 YAML 语法错误时，同样能从修复页保存原文件。真实终端重开后读回了 C++ 写入的历史。两端 `once` 遇到损坏的全局 YAML 都返回退出码 2，并在标准错误指出文件和位置。 [共享会话配置](../.cache/xbot-dev-prod/syntax-repair-j25_tpw0/textual-shared-session/data/sessions/01a21343-04c6-7858-9c2a-3e672fdd1cf1/config.yaml)
 
 LLM 在加载时逐个校验供应商定义。有效的供应商可以继续使用，选中有误的条目时会显示具体配置原因。分别用本地和共享数据根打开 Textual，修正了不在模型目录中的 `default_model`，重启后选中了修正的模型。两种原生应用也分别确认了含错误条目时仍可显式选择另一供应商。 [本地配置](../.cache/xbot-dev-prod/provider-definition-recovery-a3ding94/textual-native/config/plugins.yaml) · [共享配置](../.cache/xbot-dev-prod/provider-definition-recovery-a3ding94/textual-shared/config/plugins.yaml)

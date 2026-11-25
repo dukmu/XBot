@@ -214,6 +214,7 @@ async def test_shared_http_configuration_edits_use_the_disk_revision(booted_serv
             "configuration.list",
             "configuration.read",
             "configuration.outline",
+            "configuration.edit_value",
             "configuration.validate",
             "configuration.apply",
         } <= {row["name"] for row in catalog}
@@ -232,8 +233,21 @@ async def test_shared_http_configuration_edits_use_the_disk_revision(booted_serv
         path = Path(before["source"])
         outline = (await call("configuration.outline", {"content": draft["content"]})).json()
         assert outline.get("error") is None
+        span = outline["nodes"][-1].pop("scalar")
         assert outline["nodes"][-1] == {"label": "api_key", "depth": 3, "line": 4, "column": 6}
+        assert draft["content"].encode()[span["start"] : span["end"]].startswith(b"'")
         assert "XBOT_FORMAT_ONLY_TEST" not in str(outline)
+        edit = (
+            await call(
+                "configuration.edit_value",
+                {
+                    "content": draft["content"],
+                    "index": len(outline["nodes"]) - 2,
+                    "value": "next-provider",
+                },
+            )
+        ).json()
+        assert edit["content"] == draft["content"].replace("future-provider", "next-provider")
         assert (await call("configuration.validate", draft)).json()["document"] == before
         assert path.read_text(encoding="utf-8") == before["content"]
         syntax = (await call("configuration.validate", {**draft, "content": "plugins: ["})).json()

@@ -46,6 +46,11 @@ with `invalid_overlay_yaml`, the source path, and the YAML position when availab
 list of node labels, nesting depths, and zero-based line and character positions.
 It reads the supplied draft and leaves the saved revision untouched. A large
 outline can return a partial list with `truncated` set to true.
+An editable single-line value includes a `scalar` range with UTF-8 byte offsets
+`start` and `end`. `configuration.edit_value` accepts the same draft as
+`content`, the zero-based node `index`, and a new YAML literal as `value`.
+It returns an updated draft or an error. Save the result through
+`configuration.apply` with the original revision.
 
 ## Sessions and threads
 

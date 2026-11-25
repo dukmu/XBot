@@ -55,5 +55,8 @@ The settings panel discovers configuration resources and available scopes from t
 In a YAML resource, use **Nodes** or Ctrl+O to browse the current draft by node.
 Enter takes the cursor to the selected source position. Esc returns to the same
 draft. Ctrl+S in the editor saves the original YAML text.
+In Nodes, press `e` to edit a single-line value. Keep the quotes in the field
+when you want a quoted string. Enter applies the field to the current draft.
+The source editor also handles anchors, aliases, block values, and structural edits.
 
 If an overlay parse error stops local startup, Textual opens that file in the same YAML editor and shows its location. On a server that has already started, a thread's malformed overlay appears as `warning(config)` and F2 remains available. Save the correction and reopen XBot to load it.
