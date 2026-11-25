@@ -4,7 +4,15 @@ from pathlib import Path
 
 from xcore.api.context import Context
 
-from XBotv2.agentloop.api.contracts import Discarded, Inserted, Removed
+from XBotv2.agentloop.api.contracts import (
+    Claimed,
+    Discarded,
+    Edited,
+    HumanInput,
+    Inserted,
+    Removed,
+    Retargeted,
+)
 from XBotv2.agentloop.api.events import Events, InputAccepted, ObserveInbox
 from XBotv2.agentloop.api.storage import SHARED_INPUT_RECEIPTS, ConversationArchive, ExecutionRecord
 from XBotv2.core.api.errors import OperationError
@@ -40,9 +48,25 @@ class SharedConversation:
         if isinstance(change, Inserted):
             item = change.item
             self.session.accept(
-                item.input.content, self.projection.name, "python",
-                input_id=item.id, target=item.target.value,
+                item.input.content,
+                self.projection.name,
+                "python",
+                input_id=item.id,
+                target=item.target.value,
+                plain_text=isinstance(item.input, HumanInput)
+                and not (item.input.media or item.input.artifacts),
             )
+        elif isinstance(change, Claimed):
+            for identity in change.ids:
+                self.session.start_input(identity)
+        elif isinstance(change, Edited):
+            self.session.update_input(
+                change.id,
+                text=change.content,
+                plain_text=False if change.artifacts else None,
+            )
+        elif isinstance(change, Retargeted):
+            self.session.update_input(change.id, target=change.target.value)
         elif isinstance(change, Removed) and self.session.pending(change.id):
             self.session.finish(change.id, "cancelled")
         elif isinstance(change, Discarded):

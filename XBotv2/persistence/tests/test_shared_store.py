@@ -25,7 +25,7 @@ def test_upgrade_keeps_store_identity_and_recovers_uncommitted_queue(tmp_path):
     upgrade_store(root)
     assert json.loads(manifest.read_text()) == {
         **old,
-        "features": [*old["features"], "interactive-inputs", "history-edits"],
+        "features": [*old["features"], "interactive-inputs", "history-edits", "input-checkpoints"],
     }
     with open_session(root, identity) as session:
         projection, _ = session.projection("python")
@@ -64,3 +64,37 @@ def test_upgrade_keeps_store_identity_and_recovers_uncommitted_queue(tmp_path):
             {"input_id": "queued", "status": "interrupted"},
             {"input_id": "later", "status": "interrupted"},
         ]
+
+
+def test_interruption_distinguishes_execution_and_the_latest_queued_edit(tmp_path):
+    root = tmp_path / "data"
+    init_store(root)
+    manifest_path = root / "store.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["features"].remove("input-checkpoints")
+    manifest_path.write_text(json.dumps(manifest) + "\n")
+    with open_session(root, None) as session:
+        identity = session.identity
+        session.accept("Old queue", "native", "python", input_id="old", target="next-turn")
+        original = session.path.read_bytes()
+    upgrade_store(root)
+    assert session.path.read_bytes() == original
+
+    with open_session(root, identity) as session:
+        assert [(item.id, item.phase) for item in session.interrupted] == [("old", "unknown")]
+        session.accept("Run report", "native", "python", input_id="active", target="next-turn")
+        session.start_input("active")
+        session.accept(
+            "Draft", "native", "python", input_id="queued", target="next-turn", plain_text=True
+        )
+        session.update_input("queued", text="Edited draft", target="next-step")
+
+    with open_session(root, identity) as session:
+        assert [
+            (item.id, item.phase, item.text, item.plain_text) for item in session.interrupted
+        ] == [
+            ("active", "started", "Run report", False),
+            ("queued", "queued", "Edited draft", True),
+        ]
+        assert session.input_receipt("queued").text == "Draft"
+        assert session.input_receipt("active").status == "interrupted"

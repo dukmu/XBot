@@ -26,8 +26,10 @@ TEXT_FEATURE = "text-worksets"
 BLOB_FEATURE = "content-blobs"
 INTERACTIVE_FEATURE = "interactive-inputs"
 HISTORY_FEATURE = "history-edits"
+INPUT_CHECKPOINTS_FEATURE = "input-checkpoints"
 _INTERACTIVE_FEATURES = [TEXT_FEATURE, BLOB_FEATURE, INTERACTIVE_FEATURE]
-_CURRENT_FEATURES = [*_INTERACTIVE_FEATURES, HISTORY_FEATURE]
+_HISTORY_FEATURES = [*_INTERACTIVE_FEATURES, HISTORY_FEATURE]
+_CURRENT_FEATURES = [*_HISTORY_FEATURES, INPUT_CHECKPOINTS_FEATURE]
 _SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _DELIVERY_TARGETS = ("next-turn", "next-step")
 _HISTORY_OPERATIONS = ("undo", "clear", "import")
@@ -41,6 +43,22 @@ class SharedInputReceipt:
     turn: int
     history: int = 0
     messages: tuple[dict, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class InterruptedInput:
+    id: str
+    text: str
+    phase: str
+    plain_text: bool
+
+
+@dataclass(slots=True)
+class _PendingInput:
+    text: str
+    target: str | None
+    phase: str
+    plain_text: bool
 
 
 def _encode(value) -> str:
@@ -102,6 +120,7 @@ def _read_manifest(root: Path) -> dict:
             [TEXT_FEATURE],
             [TEXT_FEATURE, BLOB_FEATURE],
             _INTERACTIVE_FEATURES,
+            _HISTORY_FEATURES,
             _CURRENT_FEATURES,
         )
     ):
@@ -188,7 +207,8 @@ class SharedSession:
         self.workset: dict | None = None
         self.interactive_inputs = INTERACTIVE_FEATURE in features
         self.history_edits = HISTORY_FEATURE in features
-        self._pending: dict[str, None] = {}
+        self.input_checkpoints = INPUT_CHECKPOINTS_FEATURE in features
+        self._pending: dict[str, _PendingInput] = {}
         self._input_locations: dict[str, tuple[int, int | None, int]] = {}
         self._turns = 0
         self._recover()
@@ -211,9 +231,13 @@ class SharedSession:
                     os.fsync(stream.fileno())
                     break
                 self._apply(json.loads(line), stream.tell() - len(line))
-        self.interrupted_inputs = tuple(self._pending)
-        for identity in self.interrupted_inputs:
-            self.finish(identity, "interrupted")
+        self.interrupted = tuple(
+            InterruptedInput(identity, item.text, item.phase, item.plain_text)
+            for identity, item in self._pending.items()
+        )
+        self.interrupted_inputs = tuple(item.id for item in self.interrupted)
+        for item in self.interrupted:
+            self.finish(item.id, "interrupted")
 
     def _check_accept(self, input_id: str, target: str | None) -> None:
         if (not input_id.strip(" \t\r\n") or input_id in self._pending
@@ -281,8 +305,36 @@ class SharedSession:
         input_id = payload["input_id"]
         if kind == "input.accepted":
             self._check_accept(input_id, payload.get("target"))
-            self._pending[input_id] = None
+            checkpointed = payload.get("checkpointed", False)
+            if (
+                not isinstance(payload.get("text"), str)
+                or not isinstance(checkpointed, bool)
+                or (checkpointed and (not self.input_checkpoints or not payload.get("target")))
+            ):
+                raise ValueError("Invalid shared input checkpoint")
+            self._pending[input_id] = _PendingInput(
+                payload["text"],
+                payload.get("target"),
+                "queued" if checkpointed else "unknown",
+                payload.get("plain_text") is True,
+            )
             self._input_locations[input_id] = offset, None, 0
+        elif kind in {"input.started", "input.updated"}:
+            self._check_checkpoint(input_id)
+            item = self._pending[input_id]
+            if kind == "input.started":
+                if payload.get("started") is not True:
+                    raise ValueError("Invalid shared input checkpoint")
+                item.phase = "started"
+            else:
+                text, target = payload.get("replacement_text"), payload.get("target")
+                if not isinstance(text, str) or target not in _DELIVERY_TARGETS:
+                    raise ValueError("Invalid shared input update")
+                item.text, item.target = text, target
+                if "plain_text" in payload:
+                    if not isinstance(payload["plain_text"], bool):
+                        raise ValueError("Invalid shared input update")
+                    item.plain_text = payload["plain_text"]
         elif kind == "turn.committed":
             group = payload.get("input_ids")
             if group is None:
@@ -355,8 +407,16 @@ class SharedSession:
             os.fsync(stream.fileno())
         self._apply(record, offset)
 
-    def accept(self, text: str, projection: str, runtime: str, *,
-               input_id: str | None = None, target: str | None = None) -> str:
+    def accept(
+        self,
+        text: str,
+        projection: str,
+        runtime: str,
+        *,
+        input_id: str | None = None,
+        target: str | None = None,
+        plain_text: bool = False,
+    ) -> str:
         input_id = f"input-{uuid4().hex}" if input_id is None else input_id
         self._check_accept(input_id, target)
         if input_id in self._input_locations:
@@ -366,8 +426,43 @@ class SharedSession:
         payload = {"text": text, "runtime": runtime, "projection": projection}
         if target is not None:
             payload["target"] = target
+            if self.input_checkpoints:
+                payload["checkpointed"] = True
+                if plain_text:
+                    payload["plain_text"] = True
         self._append("input.accepted", input_id, payload)
         return input_id
+
+    def _check_checkpoint(self, input_id: str) -> None:
+        item = self._pending.get(input_id)
+        if not self.input_checkpoints or item is None or item.phase != "queued":
+            raise ValueError("Shared input checkpoint requires a queued input")
+
+    def start_input(self, input_id: str) -> None:
+        item = self._pending.get(input_id)
+        if item is not None and item.phase == "queued":
+            self._append("input.started", input_id, {"started": True})
+
+    def update_input(
+        self,
+        input_id: str,
+        *,
+        text: str | None = None,
+        target: str | None = None,
+        plain_text: bool | None = None,
+    ) -> None:
+        item = self._pending.get(input_id)
+        if item is None or item.phase != "queued":
+            return
+        if target is not None and target not in _DELIVERY_TARGETS:
+            raise ValueError("Invalid shared input update")
+        updated = {
+            "replacement_text": item.text if text is None else text,
+            "target": target or item.target,
+        }
+        if plain_text is not None:
+            updated["plain_text"] = plain_text
+        self._append("input.updated", input_id, updated)
 
     def commit(self, input_id: str, workset: dict, workspace: Path) -> None:
         self.commit_turn((input_id,), workset, workspace)

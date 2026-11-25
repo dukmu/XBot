@@ -52,6 +52,8 @@ LLM 在加载时逐个校验供应商定义。有效的供应商可以继续使�
 
 两端本地 TUI 可直接打开共享根的 `main` 线程。真实终端验收先在 Textual 排队并中途纠正，主输入和纠正归入同一回合。随后 Maya 直接读历史、沿用工作区并续写，Textual 最后读回 Maya 的回合。终端持有该会话的写锁，退出后交接。`session upgrade` 可为旧共享根开启交互；升级了上述 Go 数据根并核对原有日志哈希不变。多线程、会话级完整审计、跨端审批和任务恢复仍需完成。 [共享终端会话](../.cache/xbot-dev-prod/shared-textual-55w6lllv/store/sessions/9e001837a02348a38008b24d28424164/threads/main/rollout.jsonl)
 
+新建或升级的共享根以 `input-checkpoints` 保存排队编辑和进入回合的事实。原始接纳和最后一次修改各有记录，旧输入缺少确切阶段时显示阶段未知。双向实测都在第一条输入等待模型时修改第二条，然后终止进程。接手的终端显示一条已进入回合、一条仍在排队及修改后的预览。两条原输入保留中断终态，用户随后提交新消息继续。当前预览用于人工核查，恢复项仍需手动带回输入框。升级保留既有日志，旧版本会拒绝带新能力的清单。 [Maya 到 Textual](../.cache/xbot-dev-prod/shared-input-checkpoints-lprj3uuq/maya-to-textual/store/sessions/01a21356-6e47-7569-8105-4735026a9828/threads/main/rollout.jsonl) · [Textual 到 Maya](../.cache/xbot-dev-prod/shared-input-checkpoints-lprj3uuq/textual-to-maya/store/sessions/01a21356-8b89-7aff-8f31-f91b347df735/threads/main/rollout.jsonl)
+
 已有共享根可启用 `history-edits`。实测用 C++ 导入 Python 工作集，Textual 追加再撤销一轮，Maya 读回原消息并清空历史，随后 Python 从空历史继续同一身份。反向由 Python 导入 C++ 工作集并由 C++ 续写，源工作集的文件哈希保持。历史编辑以 `history.replaced` 留在同一日志。 [第一次导入与编辑](../.cache/xbot-dev-prod/shared-history-edits-_crox9m8/store/sessions/01a21227-3104-7616-b7e3-1b9fc93cedce/threads/main/rollout.jsonl) · [反向导入](../.cache/xbot-dev-prod/shared-history-edits-_crox9m8/store/sessions/90be1f56b44149f0a9eba7dcf8b8d888/threads/main/rollout.jsonl)
 
 两个独立 HTTP 服务已协商 `xbot.v4`。同一客户端从两端发现 `configuration.list/read/validate/apply`，实际交替修改了同一份全局插件 YAML，核对原文、revision、无副作用校验及过期草稿冲突。操作按各自进程已挂载的插件公布。 [HTTP 合同](XBotv2/docs/http-api.md)

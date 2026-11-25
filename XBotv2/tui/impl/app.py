@@ -283,7 +283,9 @@ class TuiApp(App[None]):
             )
         )
         if self._startup_notice:
-            self._notify("recovery", self._startup_notice)
+            self.controller.dispatch(
+                LocalNotice(notice_kind="recovery", text=self._startup_notice, level="warning")
+            )
 
     async def _boot(self) -> None:
         assert self.controller is not None

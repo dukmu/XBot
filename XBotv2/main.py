@@ -11,6 +11,7 @@ import sys
 import webbrowser
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import TYPE_CHECKING
 from traceback import format_exception_only
 from uuid import uuid4
 from xcore.api.errors import ServiceNotFoundError
@@ -29,6 +30,9 @@ from XBotv2.agentloop.api.outputs import (
 from XBotv2.core.api.parts import TextPart
 from XBotv2.core.api.tools import ToolCall, ToolCancelled, ToolDenied, ToolFailed, ToolSucceeded
 from XBotv2.interactions.api.models import ClientNotice
+
+if TYPE_CHECKING:
+    from XBotv2.persistence.api.shared_store import InterruptedInput
 
 __version__ = "0.2.0"
 
@@ -339,9 +343,9 @@ async def _listen(args, host) -> None:
 
 
 async def _serve_shared(args, root: Path) -> None:
-    async with _open_shared_interactive(args, root) as (host, key, _, _, notice, _):
+    async with _open_shared_interactive(args, root) as (host, key, _, _, interrupted, _):
         print(f"Session {key.session_id}", file=sys.stderr)
-        if notice:
+        if notice := _recovery_notice(interrupted):
             print(notice, file=sys.stderr)
         await _listen(args, host)
 
@@ -664,7 +668,7 @@ async def _run_shared_once(args, root: Path) -> int:
     if args.prompt.lstrip().startswith("/"):
         raise ValueError("A shared text session accepts conversation prompts")
     with open_session(root, args.session) as shared:
-        if notice := _recovery_notice(shared.interrupted_inputs):
+        if notice := _recovery_notice(shared.interrupted):
             print(notice, file=sys.stderr)
         workspace = Path(args.workspace or shared.workspace or Path.cwd()).expanduser().resolve()
         if not workspace.is_dir():
@@ -771,7 +775,7 @@ async def _open_shared_interactive(args, root: Path, *, repair_model: bool = Fal
                 key,
                 paths,
                 workspace,
-                _recovery_notice(shared.interrupted_inputs),
+                shared.interrupted,
                 model_warning,
             )
         finally:
@@ -800,7 +804,7 @@ async def _run_shared_tui(args, root: Path) -> int:
             key,
             paths,
             workspace,
-            notice,
+            interrupted,
             model_warning,
         ):
             server = asyncio.create_task(host.require(HTTP_LISTENER).serve(uds=str(socket)))
@@ -815,7 +819,7 @@ async def _run_shared_tui(args, root: Path) -> int:
                 args,
                 url,
                 str(socket),
-                startup_notice=notice,
+                startup_notice=_recovery_notice(interrupted, previews=True),
                 model_warning=model_warning,
             )
             await run_terminal(paths=paths, overrides=overrides)
@@ -828,12 +832,32 @@ async def _run_shared_tui(args, root: Path) -> int:
     return 0
 
 
-def _recovery_notice(interrupted_inputs: tuple[str, ...]) -> str:
+def _recovery_notice(interrupted_inputs: tuple[InterruptedInput, ...], *, previews=False) -> str:
     if not interrupted_inputs:
         return ""
     count = len(interrupted_inputs)
     noun = "input" if count == 1 else "inputs"
-    return f"Recovered {count} interrupted {noun}. Check previous tool effects before retrying."
+    lines = [f"Recovered {count} interrupted {noun}."]
+    queued = [item for item in interrupted_inputs if item.phase == "queued"]
+    started = sum(item.phase == "started" for item in interrupted_inputs)
+    unknown = count - len(queued) - started
+    if queued:
+        lines.append(f"Queued before interruption: {len(queued)}.")
+    if started:
+        lines.append(f"Entered a turn: {started}.")
+    if unknown:
+        lines.append(f"Execution phase unavailable: {unknown}.")
+    if started or unknown:
+        lines.append("Check previous tool effects before retrying.")
+    summary = " ".join(lines)
+    if not previews:
+        return summary
+    drafts = [item for item in queued if item.plain_text and item.text.strip()]
+    for item in drafts[:3]:
+        text = " ".join(item.text.split())
+        text = "".join(char for char in text if char.isprintable())
+        summary += "\nQueued: " + (text if len(text) <= 140 else text[:140] + "…")
+    return summary
 
 
 async def _import_shared_session(args, root: Path) -> int:
