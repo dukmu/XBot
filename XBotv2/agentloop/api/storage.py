@@ -1,6 +1,7 @@
 """Canonical conversation archive, independently of an active loop."""
 
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Protocol
 from pydantic import BaseModel, ConfigDict, JsonValue
@@ -23,6 +24,21 @@ TOOL_DISPATCH_JOURNAL: ServiceKey[
     Callable[[str, str, ArtifactStorePort, str, str], ToolOutcomeRecorder | None]
 ] = ServiceKey("tool.dispatch.journal")
 FILE_CHANGE_SCOPE: ServiceKey[tuple[str, str]] = ServiceKey("tool.file_change.scope")
+
+
+@dataclass(frozen=True, slots=True)
+class ToolRecoveryReply:
+    message: str
+    ok: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class ToolRecoverySource:
+    scope: tuple[str, str]
+    review: Callable[[str, int], Awaitable[ToolRecoveryReply]]
+
+
+TOOL_RECOVERY: ServiceKey[ToolRecoverySource] = ServiceKey("tool.recovery")
 
 
 class ExecutionRecord(BaseModel):

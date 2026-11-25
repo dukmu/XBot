@@ -28,9 +28,12 @@ from XBotv2.agentloop.api.storage import (
     FILE_CHANGE_SCOPE,
     SHARED_INPUT_RECEIPTS,
     TOOL_DISPATCH_JOURNAL,
+    TOOL_RECOVERY,
     ConversationArchive,
     ExecutionRecord,
     ToolOutcomeRecorder,
+    ToolRecoveryReply,
+    ToolRecoverySource,
 )
 from XBotv2.commands.api.contracts import (
     COMMANDS,
@@ -181,7 +184,7 @@ async def _review_page(
         )
     lines = [f"{title} · bytes {offset}–{end} of {output.size}", *header]
     if end < output.size:
-        lines.append(f"Next: {command} {end}")
+        lines.append(f"Next: {command} {end}" if command else f"Next byte offset: {end}")
     lines.extend(("", page or "(no output)"))
     return CommandResult("\n".join(lines))
 
@@ -191,6 +194,54 @@ def _tool_summary(tool: ToolCheckpoint) -> str:
     outcome = tool.outcome or "outcome unavailable; check effects before retrying"
     exit_code = f" (exit {tool.exit_code})" if tool.exit_code is not None else ""
     return f"{name} · {outcome}{exit_code}"
+
+
+async def _review_stopped_tools(
+    session: SharedSession, execution_id: str, offset: int, *, command: str = ""
+) -> ToolRecoveryReply:
+    checkpoints = session.tool_recovery()
+    if execution_id:
+        tool = next((item for item in checkpoints if item.execution_id == execution_id), None)
+        if tool is None:
+            return ToolRecoveryReply("Unknown tool execution in this recovery list.", False)
+        summary = _tool_summary(tool)
+        if tool.output is None:
+            if offset:
+                return ToolRecoveryReply("This execution has no available output.", False)
+            return ToolRecoveryReply(f"{summary}\nNo saved text output for this execution.")
+        page = await _review_page(
+            session,
+            tool.output,
+            offset,
+            "Tool output",
+            f"{command} {execution_id}" if command else "",
+            (summary,),
+        )
+        return ToolRecoveryReply(page.message, page.status == "ok")
+    if not checkpoints:
+        return ToolRecoveryReply("No tool checkpoints from stopped turns in this thread.")
+    lines = ["Recent tool checkpoints from stopped turns"]
+    last_input = None
+    for tool in checkpoints:
+        if tool.input_id != last_input:
+            identity = "".join(char for char in tool.input_id if char.isprintable())
+            lines.append(f"Input {identity}")
+            last_input = tool.input_id
+        lines.append(f"  {_tool_summary(tool)} · ID {tool.execution_id}")
+        if tool.output is not None:
+            output = f"    Output ({tool.output.size} bytes)"
+            lines.append(f"{output}: {command} {tool.execution_id}" if command else output)
+    return ToolRecoveryReply("\n".join(lines))
+
+
+def bind_tool_recovery(host: Context, session: SharedSession) -> None:
+    if not session.tool_checkpoints:
+        return
+
+    async def review(execution_id: str, offset: int) -> ToolRecoveryReply:
+        return await _review_stopped_tools(session, execution_id, offset)
+
+    host.provide(TOOL_RECOVERY, ToolRecoverySource((session.identity, "main"), review))
 
 
 def bind_goal_state(host: Context, session: SharedSession) -> None:
@@ -476,31 +527,10 @@ class SharedConversation:
             execution_id, offset = _review_selection(args)
         except ValueError:
             return command_usage(_TOOL_RECOVERY_USAGE)
-        checkpoints = self.session.tool_recovery()
-        if execution_id:
-            tool = next((item for item in checkpoints if item.execution_id == execution_id), None)
-            if tool is None:
-                return command_error("Unknown tool execution in this recovery list.")
-            if tool.output is None:
-                return command_error("This execution has no available output.")
-            return await _review_page(
-                self.session, tool.output, offset, "Tool output", f"/recover-tools {execution_id}"
-            )
-        if not checkpoints:
-            return CommandResult("No tool checkpoints from stopped turns in this thread.")
-        lines = ["Recent tool checkpoints from stopped turns"]
-        last_input = None
-        for tool in checkpoints:
-            if tool.input_id != last_input:
-                identity = "".join(char for char in tool.input_id if char.isprintable())
-                lines.append(f"Input {identity}")
-                last_input = tool.input_id
-            lines.append(f"  {_tool_summary(tool)}")
-            if tool.output is not None:
-                lines.append(
-                    f"    Output ({tool.output.size} bytes): /recover-tools {tool.execution_id}"
-                )
-        return CommandResult("\n".join(lines))
+        reply = await _review_stopped_tools(
+            self.session, execution_id, offset, command="/recover-tools"
+        )
+        return CommandResult(reply.message) if reply.ok else command_error(reply.message)
 
     async def _show_tool_history(self, args: str) -> CommandResult:
         try:

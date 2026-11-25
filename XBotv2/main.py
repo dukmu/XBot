@@ -761,6 +761,7 @@ async def _run_shared_once(args, root: Path) -> int:
         bind_job_history,
         bind_thread_selection,
         bind_tool_checkpoints,
+        bind_tool_recovery,
         shared_open_selection,
     )
 
@@ -797,6 +798,7 @@ async def _run_shared_once(args, root: Path) -> int:
             bind_goal_state(host, shared)
             bind_interaction_history(host, shared)
             bind_job_history(host, shared)
+            bind_tool_recovery(host, shared)
             archive = host.require(ARCHIVE)
             if not current and workset is not None:
                 await archive.install_workset(
@@ -865,6 +867,7 @@ async def _open_shared_interactive(args, root: Path, *, repair_model: bool = Fal
         bind_interaction_history,
         bind_job_history,
         bind_thread_selection,
+        bind_tool_recovery,
         shared_open_selection,
     )
 
@@ -896,6 +899,7 @@ async def _open_shared_interactive(args, root: Path, *, repair_model: bool = Fal
             bind_goal_state(host, shared)
             bind_interaction_history(host, shared)
             bind_job_history(host, shared)
+            bind_tool_recovery(host, shared)
             archive = host.require(ARCHIVE)
             model_warning = ""
             try:

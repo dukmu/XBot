@@ -13,13 +13,13 @@ from XBotv2.permissions.api.models import PERMISSIONS
 from XBotv2.sandbox.api.models import SANDBOX
 
 from XBotv2.agentloop.api.contracts import TOOLS
-from XBotv2.agentloop.api.storage import FILE_CHANGE_SCOPE
-from dataclasses import dataclass
+from XBotv2.agentloop.api.storage import FILE_CHANGE_SCOPE, TOOL_RECOVERY
+from dataclasses import dataclass, replace
 from collections.abc import Callable
 from pathlib import Path
 from xcore.api.context import Context
 from XBotv2.agentloop.api.events import Events
-from XBotv2.core.api.tools import Tool
+from XBotv2.core.api.tools import Tool, ToolOutcome, failed_text, succeeded_text
 from XBotv2.coretools.api.models import CoreToolsConfig, HookConfig, WorkspaceToolConfig
 
 class CoreToolsComponent:
@@ -27,7 +27,7 @@ class CoreToolsComponent:
         "required": [TOOLS, "thread_info", "artifacts", SANDBOX, JOBS, "workspace_root"],
         # The approval layer is optional: without it, escalating shell calls
         # fail closed at call time instead of running unsandboxed.
-        "optional": [PERMISSIONS, FILE_CHANGE_SCOPE],
+        "optional": [PERMISSIONS, FILE_CHANGE_SCOPE, TOOL_RECOVERY],
     }
     """Register base tools and core event listeners (mounted after tools)."""
 
@@ -90,6 +90,30 @@ class CoreToolsComponent:
                     None if tool.name == "shell"
                     else config.tool_timeouts.get(tool.name, config.tool_timeout_seconds)
                 ),
+            )
+
+        recovery = ctx.get(TOOL_RECOVERY, strict=False)
+        info = ctx.thread_info
+        if recovery is not None and recovery.scope == (info.session_id, info.thread_id):
+
+            async def recover_tools(id: str = "", offset: int = 0) -> ToolOutcome:
+                """Review saved tool results from stopped turns in this shared thread.
+
+                Omit id to list executions. Specify an execution id to read its
+                saved result from a byte offset. Check the workspace before
+                retrying any execution with an unknown outcome.
+                """
+                if not 0 <= offset < 2**63 or (offset and not id):
+                    return failed_text(
+                        "invalid_arguments", "Use a non-negative byte offset and an execution ID"
+                    )
+                result = await recovery.review(id, offset)
+                if not result.ok:
+                    return failed_text("tool_recovery_unavailable", result.message)
+                return succeeded_text(result.message)
+
+            ctx.require(TOOLS).register(
+                replace(Tool.from_function(recover_tools), kind="read", disclosure_group="planning")
             )
 
         for declaration in hooks:
