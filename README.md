@@ -86,20 +86,23 @@ contains the active conversation workset and model observations. Attachments,
 queued inputs, approvals, and the full audit trail stay with the source data.
 
 For live handoff on Linux, initialize an empty directory once and give both
-implementations the same store path. The first run prints the session ID on
-stderr. Either implementation can continue with that ID. The stored workspace
+implementations the same store path. `session list` shows the available IDs.
+Either implementation can continue with an ID. The stored workspace
 and provider carry forward, and `--workspace` and `--provider` override them.
 
 ```bash
 xbot session init ./shared-data
 xbot once --data-dir ./shared-data --provider mock "Start the release notes"
-xbot once --data-dir ./shared-data --session <id> "Continue the release notes"
+xbot session list --data-dir ./shared-data
+xbot tui --data-dir ./shared-data --session <id>
 ```
 
-Shared stores currently support `once` on the `main` thread with text, tool
-history, and file artifacts. The store keeps complete file contents by SHA-256.
-It holds one writer per session and preserves interrupted inputs for review.
-Check any tool side effects before manually resubmitting an interrupted prompt.
+The shared `main` thread supports `once` and the local terminal. Text, tool
+history, and file artifacts carry over. The store keeps one writer per session
+and retains complete file contents by SHA-256. Close the terminal to hand off
+the session. Use `xbot session upgrade --data-dir ./shared-data` to enable the
+terminal on an earlier shared store. Interrupted inputs remain in the journal
+for review before manual resubmission.
 
 ## Configuration
 

@@ -16,7 +16,7 @@ Python 插件可以在自己的 wheel 中声明 `xbot.plugins.v1` 入口与依�
 
 `xbot session export/import` 已支持两端迁移文本与工具工作集。用原生 Go 会话的已存历史双向验收，目标端以本地 mock 续聊。导入生成新会话，保留消息、工具身份和模型观察。附件、审批、后台任务及完整审计留在源数据。`once` 的标准输出现在只包含已完成的最终答复，执行过程走标准错误和原生会话。 [工作集实现](XBotv2/agentloop/impl/workset_exchange.py)
 
-`xbot session init` 可以创建 `xbot.session-store/1` 文本数据根。Python 和 C++ 的常规 `once` 用同一会话 ID 交替写入，C++ 回合的文件读取结果随后被 Python 继续使用。验收还覆盖两端竞争同一写锁，以及 Python 接管 C++ 会话时恢复部分写入的末尾并标记未完成输入。当前共享功能覆盖 `main` 线程和已完成的文本与工具工作集。原生运行时保留各自的审计投影，TUI、跨端审批和后台任务仍按第 6 节推进。 [共享日志](../.cache/xbot-dev-prod/shared-python-J2SE13/store/sessions/b4dc96f2429c467c862a93a5ea19a350/threads/main/rollout.jsonl) · [共享存储实现](XBotv2/persistence/api/shared_store.py)
+`xbot session init` 可以创建 `xbot.session-store/1` 数据根。Python 和 C++ 的常规 `once` 用同一会话 ID 交替写入，C++ 回合的文件读取结果随后被 Python 继续使用。验收还覆盖两端竞争同一写锁，以及 Python 接管 C++ 会话时恢复部分写入的末尾并标记未完成输入。原生运行时各自保留审计投影，跨端审批和后台任务仍按第 6 节推进。 [共享日志](../.cache/xbot-dev-prod/shared-python-J2SE13/store/sessions/b4dc96f2429c467c862a93a5ea19a350/threads/main/rollout.jsonl) · [共享存储实现](XBotv2/persistence/api/shared_store.py)
 
 新建的共享数据根支持 SHA-256 文件对象。用 Python → C++ → Python 交替续写一份会话，两端的完整长命令输出都以内容哈希保存在同一根下，并能在两种原生投影验证文件字节。早期文本根仍可原样打开。 [共享文件会话](../.cache/xbot-dev-prod/shared-blobs-8xbx7yuc/store/sessions/208a4e698b41492b9eb0c73df8c2e516/threads/main/rollout.jsonl)
 
@@ -29,6 +29,8 @@ Textual 与 Maya 的输入快捷键已对齐。Enter 排到下一回合，Ctrl+E
 两端 CLI 可用 `session list` 找到原生会话和共享会话。Python 的 `once` 可执行已注册的运行时命令，例如 `/goal status`，并保留脚本所需的标准输出契约。目标新增用户指定的累计回合上限。达到上限时暂停，用户可用 `/goal resume --rounds N` 提高上限后恢复。`once` 处理一条显式输入，目标的自动续跑使用交互式入口。 [目标契约](XBotv2/goal/doc/design.md)
 
 用 DeepSeek V4.1 Flash 在同一个共享会话完成发布接力。Python 只读执行检查，诊断出文档版本落后。C++ 直接续聊，通过 `edit` 修改唯一版本字段，并执行检查确认退出码为 0。Python 最初的工具说明要求包装预期失败，模型因此在 shell 里自行拼接退出码，工具显示成功。已修改两端 shell 说明与返回值，允许直接执行预期会失败的检查，并保留失败状态、退出码和已采集输出。 [原生共享会话](../.cache/xbot-dev-prod/go-product-task-k6m1m1tv/store/sessions/703c73e0b304450b9a2ce9e554c5a2bd/threads/main/rollout.jsonl) · [Python shell](XBotv2/coretools/impl/shell.py)
+
+两端本地 TUI 可直接打开共享根的 `main` 线程。真实终端验收先在 Textual 排队并中途纠正，主输入和纠正归入同一回合。随后 Maya 直接读历史、沿用工作区并续写，Textual 最后读回 Maya 的回合。终端持有该会话的写锁，退出后交接。`session upgrade` 可为旧共享根开启交互；升级了上述 Go 数据根并核对原有日志哈希不变。多线程、会话级完整审计、跨端审批和任务恢复仍需完成。 [共享终端会话](../.cache/xbot-dev-prod/shared-textual-55w6lllv/store/sessions/9e001837a02348a38008b24d28424164/threads/main/rollout.jsonl)
 
 ## 1. 发布判断
 
