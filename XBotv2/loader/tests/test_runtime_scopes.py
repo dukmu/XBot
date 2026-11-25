@@ -91,10 +91,10 @@ mount_thread.provide = ()
             await asyncio.sleep(0)
         module = sys.modules[f"{name}.impl.plugin"]
         await asyncio.wait_for(module.entered.wait(), 10)
-        second = asyncio.create_task(sessions.open(request("shared", tmp_path, plugins=True)))
+        second = asyncio.create_task(sessions.open(request("shared", tmp_path, mode="resume")))
         another = tmp_path / "another-workspace"
         another.mkdir()
-        wrong = asyncio.create_task(sessions.open(request("shared", another, plugins=True)))
+        wrong = asyncio.create_task(sessions.open(request("shared", another, mode="resume")))
         first.cancel()
         with pytest.raises(asyncio.CancelledError):
             await first
