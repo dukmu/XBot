@@ -39,9 +39,12 @@ from XBotv2.commands.api.contracts import (
     command_usage,
 )
 from XBotv2.core.api.artifacts import ArtifactKind, ArtifactRef, ArtifactStorePort
+from pydantic import TypeAdapter
 from XBotv2.core.api.errors import OperationError
+from XBotv2.core.api.goal_checkpoint import GoalCheckpoint
 from XBotv2.core.api.parts import TextPart
 from XBotv2.core.api.tools import FileChangeOutput, ToolFailed, ToolOutcome, ToolSucceeded
+from XBotv2.goal.api.models import GoalState, NoGoal, SHARED_GOAL_STATE, SharedGoalState
 from XBotv2.interactions.api.contracts import (
     INTERACTION_JOURNAL,
     InteractionJournal,
@@ -68,6 +71,8 @@ _TOOL_RECOVERY_USAGE = "/recover-tools [execution-id [offset]]"
 _CHANGES_USAGE = "/changes [execution-id [offset]]"
 _JOB_HISTORY_USAGE = "/jobs history [id [offset]]"
 _INTERACTION_HISTORY_COMMAND = "recover-interactions"
+_GOAL_STATE = TypeAdapter(GoalState)
+_GOAL_PHASE_TIMES = {"paused": "paused_at", "blocked": "blocked_at", "complete": "finished_at"}
 
 _INTERACTION_LABELS = {
     "pending": "awaiting response",
@@ -116,6 +121,45 @@ async def _review_page(
         lines.append(f"Next: {command} {end}")
     lines.extend(("", page or "(no output)"))
     return CommandResult("\n".join(lines))
+
+
+def bind_goal_state(host: Context, session: SharedSession) -> None:
+    if not session.goal_checkpoint_enabled:
+        return
+
+    def read() -> GoalState | None:
+        goal = session.goal_checkpoint
+        if goal is None:
+            return NoGoal() if session.has_goal_checkpoint else None
+        data = goal.model_dump(exclude={"phase", "phase_at"}, exclude_none=True)
+        if phase_time := _GOAL_PHASE_TIMES.get(goal.phase):
+            data[phase_time] = goal.phase_at
+        return _GOAL_STATE.validate_python({"kind": goal.phase, **data})
+
+    def write(state: GoalState) -> None:
+        if isinstance(state, NoGoal):
+            session.save_goal_checkpoint(None)
+            return
+        phase_time = _GOAL_PHASE_TIMES.get(state.kind, "")
+        data = state.model_dump(
+            exclude={
+                "kind",
+                phase_time,
+                "pending_input_id",
+                "dispatched_revision",
+                "seed_pending",
+            }
+        )
+        goal = GoalCheckpoint.model_validate(
+            {
+                "phase": state.kind,
+                "phase_at": getattr(state, phase_time, None),
+                **data,
+            }
+        )
+        session.save_goal_checkpoint(goal)
+
+    host.provide(SHARED_GOAL_STATE, SharedGoalState((session.identity, "main"), read, write))
 
 
 def bind_interaction_history(host: Context, session: SharedSession) -> None:
@@ -290,7 +334,6 @@ class SharedConversation:
 
     def bind(self, host: Context, thread: Context) -> None:
         bind_tool_checkpoints(host, self.session)
-        bind_job_history(host, self.session)
         if self.session.interaction_history_enabled:
             thread.require(COMMANDS).register(
                 Command(

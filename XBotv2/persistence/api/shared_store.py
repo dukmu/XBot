@@ -16,6 +16,7 @@ from uuid import uuid4
 
 from XBotv2.core.api.artifacts import ArtifactRef, ArtifactStorePort
 from XBotv2.core.api.errors import OperationError
+from XBotv2.core.api.goal_checkpoint import GoalCheckpoint
 from XBotv2.persistence.api.files import write_bytes_atomic, write_text_atomic
 
 try:
@@ -35,6 +36,7 @@ TOOL_OUTPUT_FEATURE = "tool-output-references"
 FILE_CHANGE_FEATURE = "file-change-references"
 JOB_HISTORY_FEATURE = "job-history"
 INTERACTION_HISTORY_FEATURE = "interaction-history"
+GOAL_CHECKPOINT_FEATURE = "goal-checkpoint"
 _INTERACTIVE_FEATURES = [TEXT_FEATURE, BLOB_FEATURE, INTERACTIVE_FEATURE]
 _HISTORY_FEATURES = [*_INTERACTIVE_FEATURES, HISTORY_FEATURE]
 _INPUT_FEATURES = [*_HISTORY_FEATURES, INPUT_CHECKPOINTS_FEATURE]
@@ -42,7 +44,8 @@ _TOOL_FEATURES = [*_INPUT_FEATURES, TOOL_CHECKPOINTS_FEATURE]
 _OUTPUT_FEATURES = [*_TOOL_FEATURES, TOOL_OUTPUT_FEATURE]
 _FILE_CHANGE_FEATURES = [*_OUTPUT_FEATURES, FILE_CHANGE_FEATURE]
 _JOB_FEATURES = [*_FILE_CHANGE_FEATURES, JOB_HISTORY_FEATURE]
-_CURRENT_FEATURES = [*_JOB_FEATURES, INTERACTION_HISTORY_FEATURE]
+_INTERACTION_FEATURES = [*_JOB_FEATURES, INTERACTION_HISTORY_FEATURE]
+_CURRENT_FEATURES = [*_INTERACTION_FEATURES, GOAL_CHECKPOINT_FEATURE]
 _SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _DELIVERY_TARGETS = ("next-turn", "next-step")
 _HISTORY_OPERATIONS = ("undo", "clear", "import")
@@ -209,6 +212,7 @@ def _read_manifest(root: Path) -> dict:
             _OUTPUT_FEATURES,
             _FILE_CHANGE_FEATURES,
             _JOB_FEATURES,
+            _INTERACTION_FEATURES,
             _CURRENT_FEATURES,
         )
     ):
@@ -388,6 +392,9 @@ class SharedSession:
         self.file_change_references = FILE_CHANGE_FEATURE in features
         self.job_history_enabled = JOB_HISTORY_FEATURE in features
         self.interaction_history_enabled = INTERACTION_HISTORY_FEATURE in features
+        self.goal_checkpoint_enabled = GOAL_CHECKPOINT_FEATURE in features
+        self.goal_checkpoint: GoalCheckpoint | None = None
+        self.has_goal_checkpoint = False
         self._pending_interactions: dict[str, SharedInteraction] = {}
         self._interaction_history: deque[SharedInteraction] = deque(maxlen=50)
         self._active_jobs: dict[str, SharedJob] = {}
@@ -518,6 +525,11 @@ class SharedSession:
         kind = record.get("type")
         if not isinstance(payload, dict):
             raise ValueError("Invalid shared session input record")
+        if kind == "goal.updated":
+            self.goal_checkpoint = self._read_goal_checkpoint(payload)
+            self.has_goal_checkpoint = True
+            self.sequence += 1
+            return
         if kind == "interaction.updated":
             item = self._interaction_update(payload)
             if item.state == "pending":
@@ -656,6 +668,8 @@ class SharedSession:
             self._job_update(payload)
         if kind == "interaction.updated":
             self._interaction_update(payload)
+        if kind == "goal.updated":
+            self._read_goal_checkpoint(payload)
         if input_id is not None:
             payload = {"input_id": input_id, **payload}
             if kind in {"tool.dispatched", "tool.finished"}:
@@ -891,6 +905,25 @@ class SharedSession:
 
     def interaction_history(self) -> tuple[SharedInteraction, ...]:
         return (*self._pending_interactions.values(), *reversed(self._interaction_history))
+
+    def _read_goal_checkpoint(self, payload: dict) -> GoalCheckpoint | None:
+        if not self.goal_checkpoint_enabled or set(payload) != {"goal"}:
+            raise ValueError("Invalid shared goal record")
+        document = payload["goal"]
+        return None if document is None else GoalCheckpoint.model_validate(document)
+
+    def save_goal_checkpoint(self, goal: GoalCheckpoint | None) -> None:
+        if self.has_goal_checkpoint and self.goal_checkpoint == goal:
+            return
+        self._append(
+            "goal.updated",
+            None,
+            {
+                "goal": goal.model_dump(mode="json", exclude_none=True)
+                if goal is not None
+                else None,
+            },
+        )
 
     def update_input(
         self,

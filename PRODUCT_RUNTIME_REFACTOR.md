@@ -70,6 +70,10 @@ LLM 在加载时逐个校验供应商定义。有效的供应商可以继续使�
 
 共享根启用 `interaction-history` 后，`/recover-interactions` 可查看 `main` 线程里尚在等待的请求和最近 50 项结果。请求在展示前落盘，客户端答复在唤醒等待者前保存。共享记录保留交互身份、工具名称、结果和授权档位，工具参数及回答正文由各端原有机制处理。现场在 Maya 批准一次 shell 并回答问题，Textual 读回两条结果后拒绝另一次 shell，再在新审批仍等待时终止进程。Maya 重开提示一项交互已关闭，并读回拒绝和中断状态。随后发起了新的审批，用 Esc 取消，日志保留了独立的取消状态。工作区只有当初批准的命令写入的文件。历史记录本身不授予权限，重开后需要当前运行时重新批准新的调用。旧共享根可用 `session upgrade` 启用，保留原日志。 [双向交接原生日志](../.cache/xbot-dev-prod/shared-interaction-history-997a_xxy/store/sessions/01a213d0-8463-7ce4-a2fd-9b91ceb554d2/threads/main/rollout.jsonl)
 
+共享根启用 `goal-checkpoint` 后，同一个 `main` 线程可以在两端接续目标，包括身份、修订、阶段、进度、下一步和累计计数。实际在 Textual 写入发布草稿后用尽首轮额度，Maya 接手时显示 `1/1` 并拒绝直接续跑。用户提高上限后，Maya 从已有进度生成审阅文件。Textual 再接手时显示 `2/2`，经授权继续并产出验证文件，原目标以三轮结束。两次续跑的模型请求都携带了交接的下一步。另一个 Maya 目标在首次模型请求期间进程中断，Textual 保留已开始的一轮并等待明确恢复。清除目标也会写入共同日志。 [双向接力和中断原生日志](../.cache/xbot-dev-prod/shared-goal-ozk5pj4h/store/sessions/01a213db-f15c-7eae-a74b-461c34db8b79/threads/main/rollout.jsonl)
+
+旧共享根可以执行 `xbot session upgrade --data-dir PATH`。各用原运行时重开一个此前原生保存的暂停目标，将它接入共同日志，再由另一端读取原目标、暂停原因和 `0/3` 额度。升级命令保持原日志字节不变，第一次读取目标时才追加记录。 [Maya 旧目标](../.cache/xbot-dev-prod/legacy-goal-adoption-pqiz95kn/maya/store/sessions/01a213de-cdbf-764d-92cd-539332ac94d6/threads/main/rollout.jsonl) · [Textual 旧目标](../.cache/xbot-dev-prod/legacy-goal-adoption-pqiz95kn/textual/store/sessions/01a213de-ecdc-7563-b9d4-64aa6730fdd2/threads/main/rollout.jsonl)
+
 常规 `once` 也实测完成了一个写入文件、退出码为 7 的工具调用，命令退出码保存在共享日志，最终回复按脚本入口输出。 [本端 once 会话](../.cache/xbot-dev-prod/shared-tool-checkpoints-5uan0ntd/textual-once/store/sessions/cc1175c40151464894c4262585d7ee19/threads/main/rollout.jsonl)
 
 已有共享根可启用 `history-edits`。实测用 C++ 导入 Python 工作集，Textual 追加再撤销一轮，Maya 读回原消息并清空历史，随后 Python 从空历史继续同一身份。反向由 Python 导入 C++ 工作集并由 C++ 续写，源工作集的文件哈希保持。历史编辑以 `history.replaced` 留在同一日志。 [第一次导入与编辑](../.cache/xbot-dev-prod/shared-history-edits-_crox9m8/store/sessions/01a21227-3104-7616-b7e3-1b9fc93cedce/threads/main/rollout.jsonl) · [反向导入](../.cache/xbot-dev-prod/shared-history-edits-_crox9m8/store/sessions/90be1f56b44149f0a9eba7dcf8b8d888/threads/main/rollout.jsonl)

@@ -3,6 +3,7 @@ import json
 import pytest
 
 from XBotv2.core.api.errors import OperationError
+from XBotv2.core.api.goal_checkpoint import GoalCheckpoint, GoalCounters
 from XBotv2.persistence.api.shared_store import (
     SharedJob,
     blob_path,
@@ -12,6 +13,44 @@ from XBotv2.persistence.api.shared_store import (
     read_tool_output,
     upgrade_store,
 )
+
+
+def test_shared_goal_distinguishes_legacy_absence_and_explicit_clear(tmp_path):
+    init_store(tmp_path)
+    with open_session(tmp_path, None) as session:
+        identity = session.identity
+        assert not session.has_goal_checkpoint
+        goal = GoalCheckpoint(
+            phase="paused",
+            goal_id="release",
+            revision=4,
+            objective="检查发行包",
+            started_at=10.5,
+            phase_at=11.0,
+            reason="Goal round budget reached",
+            round_limit=2,
+            stats=GoalCounters(
+                rounds_started=2,
+                tool_calls=3,
+                input_tokens=70,
+                output_tokens=10,
+            ),
+            checkpoint="已检查版本号",
+            next_action="运行发布检查",
+            checkpoint_revision=3,
+        )
+        session.save_goal_checkpoint(goal)
+        contents = session.path.read_bytes()
+        session.save_goal_checkpoint(goal)
+        assert session.path.read_bytes() == contents
+
+    with open_session(tmp_path, identity) as session:
+        assert session.goal_checkpoint == goal
+        session.save_goal_checkpoint(None)
+
+    with open_session(tmp_path, identity) as session:
+        assert session.has_goal_checkpoint
+        assert session.goal_checkpoint is None
 
 
 def test_shared_interaction_recovers_open_request_and_keeps_recorded_decision(tmp_path):
@@ -92,6 +131,7 @@ def test_upgrade_keeps_store_identity_and_recovers_uncommitted_queue(tmp_path):
             "file-change-references",
             "job-history",
             "interaction-history",
+            "goal-checkpoint",
         ],
     }
     with open_session(root, identity) as session:
@@ -144,6 +184,7 @@ def test_interruption_distinguishes_execution_and_the_latest_queued_edit(tmp_pat
     manifest["features"].remove("file-change-references")
     manifest["features"].remove("job-history")
     manifest["features"].remove("interaction-history")
+    manifest["features"].remove("goal-checkpoint")
     manifest_path.write_text(json.dumps(manifest) + "\n")
     with open_session(root, None) as session:
         identity = session.identity

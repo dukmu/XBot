@@ -15,6 +15,7 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, JsonValue
 from xcore.api.context import Context
 from XBotv2.persistence.api.contracts import StatePort
+from XBotv2.session.api.contracts import THREAD_INFO
 from XBotv2.session.api.storage import THREAD_REPOSITORY
 from XBotv2.agentloop.api.events import (
     Events,
@@ -56,6 +57,8 @@ from XBotv2.goal.api.models import (
     MAX_GOAL_ROUNDS,
     NoGoal,
     PausedGoal,
+    SHARED_GOAL_STATE,
+    SharedGoalState,
 )
 from XBotv2.jobs.api.contracts import JOBS, JOB_COMPLETED, JobView, JobsCommandPort
 
@@ -84,6 +87,7 @@ class GoalService:
         thread_repository,
         usage: UsagePort,
         jobs: JobsCommandPort | None = None,
+        shared_state: SharedGoalState | None = None,
         interactive: bool = True,
         now: Callable[[], float] = time.time,
     ) -> None:
@@ -92,6 +96,8 @@ class GoalService:
         self._engine = engine
         self._events = events
         self._jobs = jobs
+        self._shared_state = shared_state
+        self._local_record: _StoredGoal | None = None
         self._usage = usage
         self._interactive = interactive
         self._now = now
@@ -113,17 +119,30 @@ class GoalService:
         return (await self._read_record()).state
 
     async def _read_record(self) -> _StoredGoal:
+        if self._shared_state is not None:
+            if self._local_record is not None:
+                return self._local_record
+            if (state := self._shared_state.read()) is not None:
+                return _StoredGoal(state=state, usage_baseline=TokenCounters())
         stored = await self._store.get("snapshot")
         if stored is None:
             return _StoredGoal(state=NoGoal(), usage_baseline=TokenCounters())
         if not isinstance(stored, Mapping):
             raise TypeError("Persisted Goal snapshot must be an object")
-        return _StoredGoal.model_validate(stored)
+        record = _StoredGoal.model_validate(stored)
+        if self._shared_state is not None and not isinstance(record.state, NoGoal):
+            self._shared_state.write(record.state)
+            self._local_record = record
+        return record
 
     async def _write(self, state: GoalState, *, usage_baseline: TokenCounters) -> None:
         record = _StoredGoal(state=state, usage_baseline=usage_baseline)
         await self._thread_repository.ensure()
-        await self._store.set("snapshot", record.model_dump(mode="json"))
+        if self._shared_state is not None:
+            self._shared_state.write(state)
+            self._local_record = record
+        else:
+            await self._store.set("snapshot", record.model_dump(mode="json"))
 
     async def create_goal(self, objective: str, round_limit: int | None = None) -> ToolOutcome:
         """Create a goal only for an explicitly requested persistent task.
@@ -705,12 +724,20 @@ def _format_snapshot(snapshot: GoalSnapshot) -> str:
     ]
     if isinstance(state, (PausedGoal, BlockedGoal, CompleteGoal)):
         lines.append(f"Reason: {state.reason}")
+    if snapshot.activation == "disarmed":
+        lines.append(
+            "Use /goal resume --rounds N with a higher limit to continue."
+            if isinstance(state, ActiveGoal) and _rounds_exhausted(state)
+            else "Use /goal resume to continue."
+        )
     if state.checkpoint:
         lines.append(f"Progress: {state.checkpoint}")
     if state.next_action:
         lines.append(f"Next: {state.next_action}")
-    if state.round_limit is not None:
+    if state.stats.rounds_started or state.round_limit is not None:
         lines.append(f"Rounds: {_rounds_label(state)}")
+    if state.stats.tool_calls or state.stats.total_tokens:
+        lines.append(_format_stats(state.stats))
     return "\n".join(lines)
 
 
@@ -775,20 +802,26 @@ class GoalPlugin:
             TOOLS,
             "usage",
             THREAD_REPOSITORY,
+            THREAD_INFO,
         ],
-        "optional": [JOBS, "interactive"],
+        "optional": [JOBS, "interactive", SHARED_GOAL_STATE],
     }
     name = "goal"
 
     def apply(self, ctx: Context, config: object | None = None) -> None:
         if config is not None and (not isinstance(config, Mapping) or bool(config)):
             raise ValueError("goal plugin does not accept configuration")
+        info = ctx.require(THREAD_INFO)
+        shared_state = ctx.get(SHARED_GOAL_STATE, strict=False)
+        if shared_state is not None and shared_state.scope != (info.session_id, info.thread_id):
+            shared_state = None
         service = GoalService(
             ctx.state.namespace(self.name),
             ctx.require(AGENT_LOOP),
             thread_repository=ctx.require(THREAD_REPOSITORY),
             events=ctx,
             jobs=ctx.get(JOBS, strict=False),
+            shared_state=shared_state,
             usage=ctx.usage,
             interactive=ctx.get("interactive", strict=False) is not False,
         )

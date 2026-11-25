@@ -672,6 +672,7 @@ async def _run_shared_once(args, root: Path) -> int:
     from XBotv2.agentloop.api.storage import ARCHIVE
     from XBotv2.persistence.api.shared_store import open_session
     from XBotv2.shared_runtime import (
+        bind_goal_state,
         bind_interaction_history,
         bind_job_history,
         bind_tool_checkpoints,
@@ -696,7 +697,9 @@ async def _run_shared_once(args, root: Path) -> int:
             args, RuntimePaths(projection, settings_root=root), workspace
         )
         try:
+            bind_goal_state(host, shared)
             bind_interaction_history(host, shared)
+            bind_job_history(host, shared)
             archive = host.require(ARCHIVE)
             if not current and shared.workset is not None:
                 await archive.install_workset(
@@ -716,7 +719,6 @@ async def _run_shared_once(args, root: Path) -> int:
             )
             shared.start_input(input_id)
             bind_tool_checkpoints(host, shared)
-            bind_job_history(host, shared)
             if not args.session:
                 print(f"Session {shared.identity}", file=sys.stderr)
             answers = []
@@ -756,7 +758,12 @@ async def _open_shared_interactive(args, root: Path, *, repair_model: bool = Fal
     from XBotv2.llm.api.contracts import model_selection_failure
     from XBotv2.persistence.api.shared_store import INTERACTIVE_FEATURE, open_session, read_manifest
     from XBotv2.session.api.contracts import OpenSession, SESSIONS, SessionKey
-    from XBotv2.shared_runtime import SharedConversation, bind_interaction_history
+    from XBotv2.shared_runtime import (
+        SharedConversation,
+        bind_goal_state,
+        bind_interaction_history,
+        bind_job_history,
+    )
 
     if args.thread != "main":
         raise ValueError("A shared text session uses thread main")
@@ -772,7 +779,9 @@ async def _open_shared_interactive(args, root: Path, *, repair_model: bool = Fal
         host = await _open_conversation_runtime(args, paths, workspace, pinned=key)
         adapter = None
         try:
+            bind_goal_state(host, shared)
             bind_interaction_history(host, shared)
+            bind_job_history(host, shared)
             archive = host.require(ARCHIVE)
             model_warning = ""
             try:
