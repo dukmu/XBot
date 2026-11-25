@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 import yaml
 from pydantic import JsonValue, TypeAdapter
 from XBotv2.core.api.variables import expand_env_refs
@@ -49,6 +49,28 @@ class PluginPatch:
 
 _ENTRY_FIELDS = frozenset({"id", "name", "config", "disabled", "isolate", "profiles", "optional"})
 _TOP_LEVEL_FIELDS = frozenset({"plugins", "entries"})
+
+
+class _PluginYamlLoader(yaml.SafeLoader):
+    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[str, Any]:
+        self.flatten_mapping(node)
+        result = {}
+        for key_node, value_node in node.value:
+            key = self.construct_object(key_node, deep=deep)
+            if not isinstance(key, str) or key in result:
+                message = (f"duplicate key {key!r}" if isinstance(key, str)
+                           else "plugin mapping keys must be strings")
+                raise yaml.constructor.ConstructorError(
+                    "while parsing plugin configuration", node.start_mark,
+                    message, key_node.start_mark,
+                )
+            result[key] = self.construct_object(value_node, deep=deep)
+        return result
+
+
+def load_plugin_yaml(source: str | TextIO) -> Any:
+    """Parse a single plugin configuration document without expanding references."""
+    return yaml.load(source, Loader=_PluginYamlLoader)
 
 
 def _resolve_ref(value: Any) -> Any:
@@ -200,7 +222,7 @@ class PluginOverlay:
     @classmethod
     def from_yaml(cls, path: Path | str) -> "PluginOverlay":
         with open(path, encoding="utf-8") as stream:
-            return cls.parse(yaml.safe_load(stream))
+            return cls.parse(load_plugin_yaml(stream))
 
 
 class PluginTree:
@@ -221,7 +243,7 @@ class PluginTree:
     @classmethod
     def from_yaml(cls, path: Path | str) -> "PluginTree":
         with open(path, encoding="utf-8") as stream:
-            return cls.parse(yaml.safe_load(stream))
+            return cls.parse(load_plugin_yaml(stream))
 
     def patched_with(
         self,

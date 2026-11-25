@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,7 +21,12 @@ from XBotv2.config.api.contracts import (
 )
 from XBotv2.persistence.api.files import write_text_atomic
 from XBotv2.core.api.paths import RuntimePaths
-from XBotv2.loader.api.contracts import PluginEntry, PluginOverlay
+from XBotv2.loader.api.contracts import PluginEntry, PluginOverlay, load_plugin_yaml
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 
 @dataclass(frozen=True)
@@ -122,8 +128,9 @@ def update_plugin_config(
     rows = _document_rows(document)
     _replace_config(rows, plugin_id, patch.config)
     PluginOverlay.parse(document)
-    write_text_atomic(
+    _publish_overlay(
         path,
+        patch.revision,
         yaml.safe_dump(document, allow_unicode=True, sort_keys=False),
     )
     return plugin_config_catalog(paths, workspace, patch.scope, session_id, loader=loader)
@@ -131,19 +138,22 @@ def update_plugin_config(
 
 def read_overlay_document(paths: RuntimePaths, workspace_root: Path | str, scope: PluginConfigScope, session_id: str | None) -> PluginOverlayDocument:
     path = _overlay_path(paths, Path(workspace_root).resolve(), scope, session_id)
-    return PluginOverlayDocument(scope=scope, revision=_revision(path), text=path.read_text(encoding="utf-8") if path.exists() else "plugins: []\n")
+    content = _read_overlay(path)
+    return PluginOverlayDocument(
+        scope=scope,
+        revision=hashlib.sha256(content or b"").hexdigest(),
+        text=content.decode("utf-8") if content is not None else "plugins: []\n",
+    )
 
 
 def write_overlay_document(paths: RuntimePaths, workspace_root: Path | str, document: PluginOverlayDocument, session_id: str | None) -> PluginOverlayDocument:
     path = _overlay_path(paths, Path(workspace_root).resolve(), document.scope, session_id)
-    if _revision(path) != document.revision:
-        raise PluginConfigConflict("Plugin overlay changed on disk; reload before saving.")
     try:
-        value = yaml.safe_load(document.text)
+        value = load_plugin_yaml(document.text)
         PluginOverlay.parse(value)
     except (TypeError, ValueError, yaml.YAMLError) as exc:
         raise ValueError(f"Invalid plugin overlay: {exc}") from exc
-    write_text_atomic(path, document.text)
+    _publish_overlay(path, document.revision, document.text)
     return read_overlay_document(paths, workspace_root, document.scope, session_id)
 
 
@@ -205,8 +215,36 @@ def _overlay_path(
 
 
 def _revision(path: Path) -> str:
-    content = path.read_bytes() if path.exists() else b""
-    return hashlib.sha256(content).hexdigest()
+    return hashlib.sha256(_read_overlay(path) or b"").hexdigest()
+
+
+def _read_overlay(path: Path) -> bytes | None:
+    if path.is_symlink():
+        raise ValueError("Configuration documents must be regular files")
+    try:
+        if not path.is_file() and path.exists():
+            raise ValueError("Configuration documents must be regular files")
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def _publish_overlay(path: Path, revision: str, content: str) -> None:
+    if fcntl is None:
+        raise ValueError("Configuration editing requires POSIX file locking")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_name(f".{path.name}.lock")
+    descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise PluginConfigConflict("The configuration document is in use") from exc
+        if _revision(path) != revision:
+            raise PluginConfigConflict("Plugin overlay changed on disk; reload before saving.")
+        write_text_atomic(path, content)
+    finally:
+        os.close(descriptor)
 
 
 def _overlay_configs(path: Path) -> dict[str, dict[str, JsonValue]]:
@@ -223,7 +261,7 @@ def _overlay_configs(path: Path) -> dict[str, dict[str, JsonValue]]:
 def _overlay_document(path: Path) -> list[JsonValue] | dict[str, JsonValue]:
     if not path.exists():
         return []
-    value = yaml.safe_load(path.read_text(encoding="utf-8"))
+    value = load_plugin_yaml(path.read_text(encoding="utf-8"))
     if value is None:
         return []
     if not isinstance(value, (list, dict)):
