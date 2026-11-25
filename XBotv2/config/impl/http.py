@@ -24,11 +24,13 @@ from XBotv2.config.api.protocol import (
     DocumentChange,
     DocumentKey,
     DocumentReply,
+    ListEditRequest,
     OutlineEditRequest,
     OutlineRequest,
     OverlayDocument,
 )
 from XBotv2.config.api.resources import ConfigurationCatalog, ConfigurationResource
+from XBotv2.config.api.sequence_edit import edit_outline_list
 from XBotv2.config.impl.plugin_catalog import (
     read_overlay_document,
     write_overlay_document,
@@ -56,6 +58,10 @@ async def outline(request: OutlineRequest) -> DocumentOutline:
 
 async def edit_value(request: OutlineEditRequest) -> OutlineEdit:
     return edit_outline_value(request.content, request.index, request.value)
+
+
+async def edit_list(request: ListEditRequest) -> OutlineEdit:
+    return edit_outline_list(request)
 
 
 def reply(document: PluginOverlayDocument) -> DocumentReply:
@@ -201,6 +207,14 @@ async def mount_operations(ctx: Context) -> None:
             1,
             OutlineEditRequest,
             edit_value,
+        ),
+        operation(
+            "config",
+            "configuration.edit_list",
+            "configuration.resources",
+            1,
+            ListEditRequest,
+            edit_list,
         ),
         operation(
             "config",

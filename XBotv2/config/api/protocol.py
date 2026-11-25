@@ -32,6 +32,13 @@ class OutlineEditRequest(WireModel):
     value: str
 
 
+class ListEditRequest(WireModel):
+    content: str
+    index: int
+    operation: Literal["add", "remove", "move_up", "move_down"]
+    value: str = ""
+
+
 class OverlayDocument(BaseModel):
     id: str
     scope: PluginConfigScope

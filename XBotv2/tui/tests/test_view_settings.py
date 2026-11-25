@@ -113,6 +113,61 @@ async def test_yaml_nodes_follow_the_unsaved_source_and_jump_to_the_key():
         assert backend.calls[-1] == ("save", "config:overlay", "global", updated, "r1")
 
 
+async def test_yaml_lists_edit_the_draft_and_preserve_comments_until_explicit_save():
+    backend = Backend()
+    backend.catalog = ConfigurationCatalog(
+        resources=(
+            ConfigurationResource(
+                id="config:overlay", title="Plugin overlay", scopes=("global",), format="yaml"
+            ),
+        )
+    )
+    top = "# user configuration\nmodels:\n"
+    first = "  - name: first # follows first\n    limit: 2\n"
+    gap = "  # stays between the entries\n"
+    second = "  - name: second\n    limit: 3\n"
+    tail = "mode: 'draft'"
+    backend.documents[("config:overlay", "global")] = ConfigurationDocument(
+        id="config:overlay",
+        scope="global",
+        revision="r1",
+        content=top + first + gap + second + tail,
+    )
+    app = Harness(backend)
+
+    async def select_node(pilot, editor, index):
+        editor.focus()
+        await pilot.press("ctrl+o")
+        await pilot.pause()
+        app.query_one("#settings-outline", OptionList).highlighted = index
+
+    async with app.run_test(size=(90, 25)) as pilot:
+        await pilot.pause()
+        editor = app.query_one("#settings-text", TextArea)
+        await select_node(pilot, editor, 4)
+        await pilot.press("alt+up")
+        await pilot.pause()
+        assert editor.text == top + second + gap + first + tail
+
+        await select_node(pilot, editor, 1)
+        await pilot.press("d")
+        await pilot.pause()
+        assert editor.text == top + gap + first + tail
+
+        await select_node(pilot, editor, 0)
+        await pilot.press("a")
+        await pilot.pause()
+        app.query_one("#settings-scalar-input", Input).value = "{name: third, limit: 4}"
+        await pilot.press("enter")
+        await pilot.pause()
+        updated = top + gap + first + "  - {name: third, limit: 4}\n" + tail
+        assert editor.text == updated
+        assert backend.calls == [("read", "config:overlay", "global")]
+        await pilot.press("ctrl+s")
+        await pilot.pause()
+        assert backend.calls[-1] == ("save", "config:overlay", "global", updated, "r1")
+
+
 async def test_generic_form_saves_changed_values_and_preserves_unknown_keys():
     backend = Backend()
     app = Harness(backend)

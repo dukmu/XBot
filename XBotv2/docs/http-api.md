@@ -52,6 +52,12 @@ An editable single-line value includes a `scalar` range with UTF-8 byte offsets
 It returns an updated draft or an error. Save the result through
 `configuration.apply` with the original revision.
 
+`configuration.edit_list` accepts the draft as `content`, the zero-based node
+`index`, and an `operation` of `add`, `remove`, `move_up`, or `move_down`.
+Pass one single-line YAML `value` for `add`. An add on a list appends to it,
+and an add on an item inserts after that item. Other operations apply to items.
+Use the returned draft with `configuration.apply` to save it.
+
 ## Sessions and threads
 
 The common operation catalog exposes `session.scope.open`,

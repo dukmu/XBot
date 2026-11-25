@@ -12,12 +12,19 @@ class SourceSpan(BaseModel):
     end: int
 
 
+class ListMember(BaseModel):
+    offset: int
+    index: int
+
+
 class OutlineNode(BaseModel):
     label: str
     depth: int
     line: int
     column: int
     scalar: SourceSpan | None = None
+    list_offset: int | None = None
+    member: ListMember | None = None
 
 
 class DocumentOutline(BaseModel):
@@ -55,6 +62,16 @@ def document_outline(content: str) -> DocumentOutline:
         for char in content:
             offsets.append(offsets[-1] + len(char.encode("utf-8")))
 
+    def byte_offset(index: int) -> int:
+        return offsets[index] if offsets else index
+
+    def list_offset(value) -> int | None:
+        if isinstance(value, SequenceNode) and content[
+            value.start_mark.index : value.start_mark.index + 1
+        ] in {"-", "["}:
+            return byte_offset(value.start_mark.index)
+        return None
+
     def scalar_span(position, value) -> SourceSpan | None:
         if not isinstance(value, ScalarNode):
             return None
@@ -68,9 +85,7 @@ def document_outline(content: str) -> DocumentOutline:
         literal = content[start.index : end.index]
         if not literal or literal[0] in "&*!|>":
             return None
-        if offsets:
-            return SourceSpan(start=offsets[start.index], end=offsets[end.index])
-        return SourceSpan(start=start.index, end=end.index)
+        return SourceSpan(start=byte_offset(start.index), end=byte_offset(end.index))
 
     def visit(container, depth: int) -> None:
         nonlocal truncated
@@ -86,7 +101,8 @@ def document_outline(content: str) -> DocumentOutline:
             children = ((f"[{index}]", value, value) for index, value in enumerate(container.value))
         else:
             return
-        for label, position, value in children:
+        parent_list = list_offset(container)
+        for index, (label, position, value) in enumerate(children):
             if depth == 32 or len(nodes) == 2048:
                 truncated = True
                 break
@@ -99,6 +115,10 @@ def document_outline(content: str) -> DocumentOutline:
                     line=mark.line,
                     column=mark.column,
                     scalar=scalar_span(position, value),
+                    list_offset=list_offset(value),
+                    member=ListMember(offset=parent_list, index=index)
+                    if parent_list is not None
+                    else None,
                 )
             )
             visit(value, depth + 1)

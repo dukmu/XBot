@@ -215,6 +215,7 @@ async def test_shared_http_configuration_edits_use_the_disk_revision(booted_serv
             "configuration.read",
             "configuration.outline",
             "configuration.edit_value",
+            "configuration.edit_list",
             "configuration.validate",
             "configuration.apply",
         } <= {row["name"] for row in catalog}
@@ -248,6 +249,18 @@ async def test_shared_http_configuration_edits_use_the_disk_revision(booted_serv
             )
         ).json()
         assert edit["content"] == draft["content"].replace("future-provider", "next-provider")
+        list_edit = (
+            await call(
+                "configuration.edit_list",
+                {
+                    "content": draft["content"],
+                    "index": 0,
+                    "operation": "add",
+                    "value": "{id: example}",
+                },
+            )
+        ).json()
+        assert list_edit["content"] == draft["content"] + "  - {id: example}\n"
         assert (await call("configuration.validate", draft)).json()["document"] == before
         assert path.read_text(encoding="utf-8") == before["content"]
         syntax = (await call("configuration.validate", {**draft, "content": "plugins: ["})).json()

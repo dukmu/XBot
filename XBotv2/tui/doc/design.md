@@ -57,6 +57,10 @@ Enter takes the cursor to the selected source position. Esc returns to the same
 draft. Ctrl+S in the editor saves the original YAML text.
 In Nodes, press `e` to edit a single-line value. Keep the quotes in the field
 when you want a quoted string. Enter applies the field to the current draft.
-The source editor also handles anchors, aliases, block values, and structural edits.
+Press `a` on a list to append an item or on an item to insert after it. Enter
+accepts one single-line YAML value, including a flow mapping such as
+`{model: candidate}`. On an item, `d` removes it and Alt+Up or Alt+Down moves it.
+These actions support block lists and single-line flow lists. The source editor
+also supports anchors, aliases, multiline values, and mapping changes.
 
 If an overlay parse error stops local startup, Textual opens that file in the same YAML editor and shows its location. On a server that has already started, a thread's malformed overlay appears as `warning(config)` and F2 remains available. Save the correction and reopen XBot to load it.

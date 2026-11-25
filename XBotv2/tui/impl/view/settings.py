@@ -15,6 +15,8 @@ from textual.widget import Widget
 from textual.widgets import Button, Checkbox, Input, OptionList, Select, Static, TextArea
 
 from XBotv2.config.api.outline import OutlineNode, document_outline, edit_outline_value
+from XBotv2.config.api.protocol import ListEditRequest
+from XBotv2.config.api.sequence_edit import edit_outline_list
 from XBotv2.tui.impl.view.plugin_config import SchemaField, schema_fields
 
 if TYPE_CHECKING:
@@ -56,6 +58,10 @@ class SettingsPanel(Widget):
         ("ctrl+s", "save", "Save"),
         ("ctrl+o", "outline", "Nodes"),
         ("e", "edit_outline", "Edit value"),
+        ("a", "edit_list('add')", "Add list item"),
+        ("d", "edit_list('remove')", "Remove list item"),
+        ("alt+up", "edit_list('move_up')", "Move item earlier"),
+        ("alt+down", "edit_list('move_down')", "Move item later"),
     ]
 
     def __init__(
@@ -79,6 +85,7 @@ class SettingsPanel(Widget):
         self._raw_mode = False
         self._outline: tuple[OutlineNode, ...] = ()
         self._scalar_index: int | None = None
+        self._adding_to_list = False
         self._invalid: set[str] = set()
         self._fields: dict[str, SchemaField] = {}
         self._controls: dict[str, SchemaField] = {}
@@ -170,6 +177,7 @@ class SettingsPanel(Widget):
         self._raw_mode = False
         self._outline = ()
         self._scalar_index = None
+        self._adding_to_list = False
         self._conflict = False
         selector = self.query_one("#settings-scope", Select)
         selector.set_options([(scope.title(), scope) for scope in resource.scopes])
@@ -401,11 +409,11 @@ class SettingsPanel(Widget):
             self._message(
                 "Showing part of the document. Use YAML to edit the rest."
                 if outline.truncated
-                else "Enter jumps to source · e edits a single-line value"
+                else "Enter jump · e edit · a add item · d remove item · Alt+↑/↓ reorder"
             )
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
-        if action == "edit_outline":
+        if action in {"edit_outline", "edit_list"}:
             return bool(
                 self._outline
                 and self._scalar_index is None
@@ -426,15 +434,35 @@ class SettingsPanel(Widget):
             return
         span = node.scalar
         old = self.content.encode("utf-8")[span.start : span.end].decode("utf-8")
+        await self._open_value(index, old, f"Value for {node.label}")
+
+    async def action_edit_list(self, operation: str) -> None:
+        if self._busy or self.read_only or self._scalar_index is not None:
+            return
+        index = self.query_one("#settings-outline", OptionList).highlighted
+        if index is None:
+            return
+        node = self._outline[index]
+        if operation == "add":
+            if node.list_offset is None and node.member is None:
+                self._message("Choose a list or one of its items.")
+                return
+            self._adding_to_list = True
+            await self._open_value(index, "", "New list item")
+        else:
+            await self._apply_list(index, operation)
+
+    async def _open_value(self, index: int, old: str, title: str) -> None:
+        listing = self.query_one("#settings-outline", OptionList)
         field = Input(value=old, id="settings-scalar-input", select_on_focus=False)
         self._scalar_index = index
         listing.display = False
         await self.query_one("#settings-editor", VerticalScroll).mount(
-            Vertical(Static(f"Value for {node.label}", markup=False), field, id="settings-scalar")
+            Vertical(Static(title, markup=False), field, id="settings-scalar")
         )
         field.focus()
         field.cursor_position = len(old)
-        self._message("Enter applies to the draft · Esc cancels the value edit")
+        self._message("Enter applies to the draft · Esc cancels")
         self._refresh_actions()
 
     @on(Input.Submitted, "#settings-scalar-input")
@@ -442,6 +470,9 @@ class SettingsPanel(Widget):
         if self._scalar_index is None or self._busy or self.read_only:
             return
         index = self._scalar_index
+        if self._adding_to_list:
+            await self._apply_list(index, "add", event.value)
+            return
         node = self._outline[index]
         span = node.scalar
         assert span is not None
@@ -459,8 +490,30 @@ class SettingsPanel(Widget):
         await self._open_yaml(node)
         self._message("Value updated in the draft. Ctrl+S saves.")
 
+    async def _apply_list(self, index: int, operation: str, value: str = "") -> None:
+        result = edit_outline_list(
+            ListEditRequest(
+                content=self.content,
+                index=index,
+                operation=operation,
+                value=value,
+            )
+        )
+        if result.error is not None:
+            self._message(result.error.message)
+            return
+        editor = self.query_one("#settings-text", TextArea)
+        end = editor.document.get_location_from_index(len(editor.text))
+        editor.replace(result.content, (0, 0), end, maintain_selection_offset=False)
+        self.content = editor.text
+        if self._scalar_index is not None:
+            await self._close_scalar()
+        await self._open_yaml(self._outline[index])
+        self._message("List updated in the draft. Ctrl+S saves.")
+
     async def _close_scalar(self) -> None:
         self._scalar_index = None
+        self._adding_to_list = False
         await self.query_one("#settings-scalar", Vertical).remove()
         listing = self.query_one("#settings-outline", OptionList)
         listing.display = True
