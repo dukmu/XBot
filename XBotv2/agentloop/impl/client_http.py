@@ -5,10 +5,14 @@ from XBotv2.interactions.api.contracts import CLIENT_EVENTS, InteractionNotPendi
 from XBotv2.interactions.api.models import Answered
 from XBotv2.permissions.api.models import Allowed, Denied
 from XBotv2.persistence.api.contracts import PERSISTENCE
-from XBotv2.agentloop.api.contracts import AGENT_LOOP
+from XBotv2.agentloop.api.contracts import AGENT_LOOP, HumanInput, InputPayload
+from XBotv2.agentloop.api.outputs import ExecutionEnded
+from XBotv2.agentloop.api.storage import ARCHIVE, ConversationArchive, ExecutionRecord
 from XBotv2.session.api.contracts import THREAD_EVENTS
 from XBotv2.agentloop.api.models import InterruptResult
+import asyncio
 import logging
+import math
 import uuid
 from collections.abc import Awaitable
 from pathlib import Path
@@ -18,6 +22,7 @@ from urllib.parse import quote
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field, JsonValue, model_validator
+from xcore.api.context import Context
 from XBotv2.protocol.api.http_util import (
     _SSE_RESPONSE,
     error_payload,
@@ -29,12 +34,20 @@ from XBotv2.interactions.api.protocol import (
     UserInputResponseRequest,
 )
 from XBotv2.permissions.api.protocol import PermissionResponseRequest
-from XBotv2.protocol.api.models import ResourceResponse, ServerEvent, WireModel
+from XBotv2.protocol.api.models import (
+    OperationThreadScope,
+    ResourceResponse,
+    ServerEvent,
+    WireModel,
+)
+from XBotv2.server.api.contracts import contribute_operations, operation
 from XBotv2.protocol.api.sse import encode_server_event
 from XBotv2.core.api.errors import OperationError
-from XBotv2.core.api.domain import Cursor
+from XBotv2.core.api.domain import Cursor, InboxTarget
 from XBotv2.core.api.history import HistoryPage, TrajectoryRead
-from XBotv2.session.api.events import MessagePublishedEvent
+from XBotv2.core.api.messages import AssistantMessage
+from XBotv2.core.api.parts import TextPart
+from XBotv2.session.api.events import MessagePublishedEvent, QueueReplacedEvent
 from XBotv2.session.api.contracts import (
     SessionsPort,
     InteractionReceipt,
@@ -78,6 +91,284 @@ from XBotv2.session.api.protocol import (
     CloseResponse,
     OpenSessionResponse,
 )
+
+
+class SubmittedHuman(HumanInput):
+    kind: Literal["human"]
+    content: str = ""
+
+
+class SubmitInputRequest(WireModel):
+    scope: OperationThreadScope = OperationThreadScope()
+    message_id: str = ""
+    input: SubmittedHuman = SubmittedHuman(kind="human")
+    delivery: Literal["queue", "steer"] = "queue"
+
+
+class SubmissionReceipt(WireModel):
+    scope: OperationThreadScope
+    message_id: str
+    target: InboxTarget | Literal["completed"]
+    duplicate: bool
+
+
+class PendingInput(WireModel):
+    message_id: str
+    target: InboxTarget
+    input: InputPayload
+
+
+class InputState(WireModel):
+    scope: OperationThreadScope
+    status: Literal["idle", "running"]
+    pending_inputs: tuple[PendingInput, ...]
+    recovery_notice: str = ""
+    running_message_id: str | None = None
+
+
+class InputProblem(WireModel):
+    status: int
+    code: str
+    message: str
+    retryable: bool = False
+
+    def response(self) -> JSONResponse:
+        return JSONResponse(self.model_dump(), status_code=self.status)
+
+
+class WaitInputRequest(WireModel):
+    scope: OperationThreadScope = OperationThreadScope()
+    message_id: str = ""
+    timeout_seconds: float = 0.0
+
+
+class InputOutput(WireModel):
+    text: str
+    turn: int
+    history: int
+    session_id: str
+    thread_id: str
+    cancelled: bool = False
+    final_text: str | None = None
+
+
+class InputCompletion(WireModel):
+    message_id: str
+    status: Literal["succeeded", "cancelled", "error"]
+    turn_message_id: str
+    input: InputPayload
+    result: InputOutput | None = None
+
+
+class InputOperations:
+    def __init__(self, sessions: SessionsPort, archive: ConversationArchive) -> None:
+        self.sessions = sessions
+        self.archive = archive
+
+    async def _locate(self, scope: OperationThreadScope) -> Context | JSONResponse:
+        try:
+            return await self.sessions.locate(scope.session_id, scope.thread_id)
+        except ThreadNotActive:
+            return InputProblem(
+                status=409, code="scope_inactive", message="Open the scope in resume mode"
+            ).response()
+        except (ValueError, SessionNotFound):
+            try:
+                exists = self.sessions.session_exists(scope.session_id)
+            except ValueError:
+                exists = False
+            return InputProblem(
+                status=404,
+                code="thread_not_found" if exists else "session_not_found",
+                message=scope.thread_id if exists else scope.session_id,
+            ).response()
+
+    async def submit(self, request: SubmitInputRequest) -> SubmissionReceipt | JSONResponse:
+        ctx = await self._locate(request.scope)
+        if isinstance(ctx, JSONResponse):
+            return ctx
+        payload = request.input
+        if not (payload.content or payload.media or payload.artifacts):
+            return InputProblem(
+                status=400, code="invalid_input", message="Message requires content or media"
+            ).response()
+        try:
+            for item in (*payload.media, *payload.artifacts):
+                if await ctx.artifacts.reference(item.id) != item:
+                    raise ValueError("Artifact reference does not match the scoped record")
+            result = await ctx.require(AGENT_LOOP).send_message(
+                payload.content,
+                request.message_id.strip(" \t\r\n"),
+                delivery=request.delivery,
+                media=list(payload.media),
+                artifacts=list(payload.artifacts),
+            )
+        except (KeyError, FileNotFoundError, ValueError) as exc:
+            return InputProblem(status=400, code="invalid_input", message=str(exc)).response()
+        except OperationError as exc:
+            status = (
+                409 if exc.code in {"input_id_conflict", "session_closing", "thread_busy"} else 400
+            )
+            return InputProblem(
+                status=status, code=exc.code, message=exc.message, retryable=exc.retryable
+            ).response()
+        target = result.target
+        if result.duplicate and target == "completed":
+            sid, tid = request.scope.session_id, request.scope.thread_id
+            saved = await self.archive.input_for_id(sid, tid, result.message_id)
+            if saved is not None:
+                item, state = saved
+                execution = await self.archive.execution_for_input(sid, tid, result.message_id)
+                if state.status in {"removed", "discarded"} or (
+                    execution and execution.status == "cancelled"
+                ):
+                    return InputProblem(
+                        status=409, code="input_cancelled", message=result.message_id
+                    ).response()
+                if execution and execution.status == "running":
+                    target = item.target
+        return SubmissionReceipt(
+            scope=request.scope,
+            message_id=result.message_id,
+            target=target,
+            duplicate=result.duplicate,
+        )
+
+    async def inspect(self, scope: OperationThreadScope) -> InputState | JSONResponse:
+        ctx = await self._locate(scope)
+        if isinstance(ctx, JSONResponse):
+            return ctx
+        runtime = ctx.require(AGENT_LOOP)
+        running_message_id = None
+        if (execution_id := runtime.execution_id) is not None:
+            execution = await self.archive.execution_for_turn(
+                scope.session_id, scope.thread_id, execution_id
+            )
+            if execution and execution.input_ids and runtime.execution_id == execution_id:
+                running_message_id = execution.input_ids[0]
+        items = tuple(
+            PendingInput(message_id=item.id, target=item.target, input=item.input)
+            for item in runtime.inbox.pending
+        )
+        return InputState(
+            scope=scope,
+            status="running" if runtime.busy else "idle",
+            pending_inputs=items,
+            running_message_id=running_message_id,
+        )
+
+    async def wait(self, request: WaitInputRequest) -> InputCompletion | JSONResponse:
+        if not math.isfinite(request.timeout_seconds):
+            return InputProblem(
+                status=400, code="invalid_timeout", message="Wait timeout must be finite"
+            ).response()
+        if not request.message_id:
+            return InputProblem(
+                status=400, code="invalid_request", message="Input identity is required"
+            ).response()
+        ctx = await self._locate(request.scope)
+        if isinstance(ctx, JSONResponse):
+            return ctx
+        duration = request.timeout_seconds if request.timeout_seconds > 0 else None
+        try:
+            async with asyncio.timeout(duration):
+                while True:
+                    stream = ctx.require(THREAD_EVENTS).subscribe()
+                    try:
+                        completion = await self._completion(request)
+                        if completion is not None:
+                            return completion
+                        async for frame in stream:
+                            event = frame.event
+                            finished = (
+                                isinstance(event, ExecutionEnded)
+                                and request.message_id in event.execution.input_ids
+                            )
+                            if finished or isinstance(event, QueueReplacedEvent):
+                                completion = await self._completion(request)
+                                if completion is not None:
+                                    return completion
+                        return InputProblem(
+                            status=503,
+                            code="input_unavailable",
+                            message="Thread was closed",
+                            retryable=True,
+                        ).response()
+                    except SessionEventCursorExpired:
+                        continue
+                    finally:
+                        await stream.aclose()
+        except TimeoutError:
+            return InputProblem(
+                status=408,
+                code="wait_timeout",
+                message="Input is still pending or running",
+                retryable=True,
+            ).response()
+
+    async def _completion(self, request: WaitInputRequest) -> InputCompletion | JSONResponse | None:
+        scope = request.scope
+        sid, tid, identity = scope.session_id, scope.thread_id, request.message_id
+        saved = await self.archive.input_for_id(sid, tid, identity)
+        if saved is None:
+            return InputProblem(
+                status=404, code="input_result_not_found", message=identity
+            ).response()
+        item, state = saved
+        execution = await self.archive.execution_for_input(sid, tid, identity)
+        if execution is None or execution.status == "running":
+            if state.status in {"removed", "discarded"}:
+                return InputCompletion(
+                    message_id=identity,
+                    status="cancelled",
+                    turn_message_id=identity,
+                    input=item.input,
+                )
+            return None
+        outcome = {"completed": "succeeded", "cancelled": "cancelled", "failed": "error"}
+        result = await self._output(scope, execution) if execution.status == "completed" else None
+        return InputCompletion(
+            message_id=identity,
+            status=outcome[execution.status],
+            turn_message_id=execution.input_ids[0],
+            input=item.input,
+            result=result,
+        )
+
+    async def _output(self, scope: OperationThreadScope, execution: ExecutionRecord) -> InputOutput:
+        sid, tid = scope.session_id, scope.thread_id
+        text = None
+        if execution.final_message_id:
+            assistant = await self.archive.message(sid, tid, execution.final_message_id)
+            if isinstance(assistant, AssistantMessage):
+                text = "".join(part.text for part in assistant.parts if isinstance(part, TextPart))
+        return InputOutput(
+            text=text or "",
+            final_text=text,
+            session_id=sid,
+            thread_id=tid,
+            turn=await self.archive.turn_count(sid, tid),
+            history=await self.archive.message_count(sid, tid),
+        )
+
+
+async def mount_input_operations(ctx: Context) -> None:
+    owner = InputOperations(ctx.sessions, ctx.require(ARCHIVE))
+    await contribute_operations(
+        ctx,
+        operation(
+            "agentloop", "agent.input.submit", "agent.input", 3, SubmitInputRequest, owner.submit
+        ),
+        operation(
+            "agentloop",
+            "agent.input.inspect",
+            "agent.input.state",
+            2,
+            OperationThreadScope,
+            owner.inspect,
+        ),
+        operation("agentloop", "agent.input.wait", "agent.input", 3, WaitInputRequest, owner.wait),
+    )
 
 
 def build_router(*, sessions):

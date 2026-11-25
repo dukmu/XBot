@@ -92,6 +92,28 @@ class ArchiveService:
                 turn_id, input_ids, status, final_message_id = rows[0]
                 return ExecutionRecord(turn_id=turn_id, input_ids=json.loads(input_ids), status=status, final_message_id=final_message_id)
 
+    async def input_for_id(self, session_id, thread_id, input_id):
+        async with self.backend.use(session_id):
+            store = self._store(session_id, thread_id)
+            if not await store.has_history():
+                return None
+            async with store.operation():
+                rows = await store.sql(
+                    lambda sql: sql.execute(
+                        "SELECT i.current_record,f.status,f.source,f.event,f.target FROM input_ids i "
+                        "JOIN input_facts f ON f.thread_id=i.thread_id AND f.input_id=i.input_id "
+                        "WHERE i.thread_id=? AND i.input_id=?",
+                        (thread_id, input_id),
+                    )
+                )
+                if not rows:
+                    return None
+                identity, status, source, event, target = rows[0]
+                item = await store.input(identity)
+                return item, InputRecord(
+                    input_id=input_id, status=status, source=source, event=event, target=target
+                )
+
     async def latest_input(self, session_id, thread_id, *, source=None, event=None):
         async with self.backend.use(session_id):
             store = self._store(session_id, thread_id)

@@ -61,7 +61,12 @@ from XBotv2.session.api.contracts import (
     SessionEvent,
     SessionKey,
 )
-from XBotv2.agentloop.api.models import HistoryMutation, SessionStatus, PendingInputData
+from XBotv2.agentloop.api.models import (
+    HistoryMutation,
+    InputSubmission,
+    SessionStatus,
+    PendingInputData,
+)
 from XBotv2.session.api.events import (
     AgentConfiguredEvent,
     HistoryUpdatedEvent,
@@ -362,13 +367,18 @@ class AgentLoop:
         delivery: str = "steer",
         media: list[ArtifactRef] | None = None,
         artifacts: list[ArtifactRef] | None = None,
-    ) -> None:
+    ) -> InputSubmission:
         """Submit input; output is delivered by the session event stream."""
         async with self._submission_lock:
-            accepted = await self._accept_message(
-                content, request_id, delivery=delivery, media=media, artifacts=artifacts,
+            busy, submission = await self._accept_message(
+                content,
+                request_id,
+                delivery=delivery,
+                media=media,
+                artifacts=artifacts,
             )
-            await self._schedule_message(accepted, request_id)
+            await self._schedule_message(busy, submission, request_id)
+            return submission
 
     async def _accept_message(
         self, content, request_id, *, delivery, media, artifacts, resources=None,
@@ -399,21 +409,25 @@ class AgentLoop:
         if not accepted:
             # A retry after a committed accept may not emit Inserted again.
             # Wake only the retried item if it is still unclaimed.
-            if any(pending.id == item.id for pending in self._engine.pending_inputs):
+            pending = next(
+                (pending for pending in self._engine.pending_inputs if pending.id == item.id), None
+            )
+            if pending is not None:
                 self._request_wakeup(item.id)
-            return None
+                return busy, InputSubmission(item.id, pending.target, duplicate=True)
+            return busy, InputSubmission(item.id, "completed", duplicate=True)
         # Recovery of an uncertain accept can restore an existing item without
         # emitting a new Inserted event. Register only this still-unclaimed input.
         if busy and item.id not in self._wake_inputs and any(
             pending.id == item.id for pending in self._engine.pending_inputs
         ):
             self._request_wakeup(item.id)
-        return busy, item.id
+        return busy, InputSubmission(item.id, item.target)
 
-    async def _schedule_message(self, accepted, request_id):
-        if accepted is None:
+    async def _schedule_message(self, busy: bool, submission: InputSubmission, request_id: str):
+        if submission.duplicate:
             return
-        busy, input_id = accepted
+        input_id = submission.message_id
         if not busy:
             # An older pending turn can be claimed first. Keep the new input's
             # own wake intent until it is claimed, even when the thread was idle.
@@ -450,12 +464,16 @@ class AgentLoop:
                             ArtifactKind.ATTACHMENT, chunks(), media_type=item.media_type, name=item.name
                         )
                     ))
-                accepted = await self._accept_message(
-                    request.content, request.request_id, delivery=request.delivery,
-                    media=media, artifacts=attachments, resources=resources,
+                busy, submission = await self._accept_message(
+                    request.content,
+                    request.request_id,
+                    delivery=request.delivery,
+                    media=media,
+                    artifacts=attachments,
+                    resources=resources,
                 )
 
-            await self._schedule_message(accepted, request.request_id)
+            await self._schedule_message(busy, submission, request.request_id)
 
     async def clear_history(self, *, history_limit=None):
         return await self._change_history(None, history_limit)

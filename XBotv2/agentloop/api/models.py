@@ -20,6 +20,13 @@ class InterruptResult:
     cancelled: bool
 
 
+@dataclass(frozen=True, slots=True)
+class InputSubmission:
+    message_id: str
+    target: InboxTarget | Literal["completed"]
+    duplicate: bool = False
+
+
 class PendingInputData(BaseModel):
     message_id: str
     content: str

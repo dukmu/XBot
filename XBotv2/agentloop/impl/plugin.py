@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 from XBotv2.agentloop.impl.client_http import build_router as build_client_router
+from XBotv2.agentloop.impl.client_http import mount_input_operations
 from XBotv2.server.api.contracts import contribute_router
 from XBotv2.persistence.api.contracts import PERSISTENCE
 from XBotv2.session.api.storage import THREAD_REPOSITORY
@@ -173,7 +174,7 @@ def mount_process(ctx, config):
     ctx.on(FORK_COPY_STATE, archive.copy_state)
     ctx.on(FORK_FINALIZE, archive.finalize_fork)
     ctx.inject(["server", ARCHIVE], mount_archive_http)
-    ctx.inject(["server", "sessions", PERSISTENCE], mount_client_http)
+    ctx.inject(["server", "sessions", PERSISTENCE, ARCHIVE], mount_client_http)
     ctx.inject(["server", "sessions"], mount_http)
 
 
@@ -182,6 +183,7 @@ mount_process.provide = (ARCHIVE,)
 
 
 async def mount_client_http(ctx):
+    await mount_input_operations(ctx)
     await contribute_router(
         ctx,
         owner="xbot.agentloop.client-http",

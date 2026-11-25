@@ -98,6 +98,20 @@ Use `kind=main&limit=1` to locate a session's main thread, or
 
 ## Messages, history, queue, and stream
 
+The shared operation catalog exposes `agent.input.submit`,
+`agent.input.inspect`, and `agent.input.wait` for conversation input. Submit
+uses `scope`, a client-generated `message_id`, delivery `queue` or `steer`, and
+`input` with `kind: "human"` and `content`. The reply reports the scheduled
+target and whether that input already existed. Reusing an identity with
+different content returns HTTP 409 `input_id_conflict`.
+
+Inspect accepts the scope and returns queue status and pending inputs. Wait
+accepts `scope`, `message_id`, and `timeout_seconds`. It returns the input's
+terminal status and the available result. A timed-out wait returns HTTP 408
+`wait_timeout` while the runtime continues processing the input. After
+reopening the scope, the client can fetch a completed result by the same ID.
+The resource routes below continue to serve the Python clients.
+
 | Method | Path | Operation | Result |
 |---|---|---|---|
 | GET | `/sessions/{session_id}/threads/{thread_id}/messages` | `list_messages` | cursor-paginated `HistoryPage[ConversationRecord]` |

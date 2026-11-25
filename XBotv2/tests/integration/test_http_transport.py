@@ -693,6 +693,35 @@ async def test_http_hello_rejects_unknown_protocol(client: httpx.AsyncClient) ->
 
 
 @pytest.mark.asyncio
+async def test_shared_http_input_wait_and_retry_use_one_turn(client: httpx.AsyncClient) -> None:
+    scope = {"session_id": "shared-input", "thread_id": "main"}
+
+    async def call(name, request):
+        return await client.post("/operations", json={"operation": name, "request": request})
+
+    opened = await call("session.scope.open", scope)
+    assert opened.status_code == 200
+    text = "Review the release manifest"
+    request = {
+        "scope": scope,
+        "message_id": "input-first",
+        "input": {"kind": "human", "content": text},
+    }
+    accepted = await call("agent.input.submit", request)
+    assert accepted.status_code == 200 and accepted.json()["target"] == "next-turn"
+    result = await call(
+        "agent.input.wait", {"scope": scope, "message_id": "input-first", "timeout_seconds": 5}
+    )
+    assert result.status_code == 200
+    assert result.json()["status"] == "succeeded" and result.json()["result"]["final_text"]
+    duplicate = await call("agent.input.submit", request)
+    assert duplicate.json()["duplicate"] and duplicate.json()["target"] == "completed"
+    request["input"]["content"] = "Attempt a different input with the same identity"
+    conflict = await call("agent.input.submit", request)
+    assert conflict.status_code == 409 and conflict.json()["code"] == "input_id_conflict"
+
+
+@pytest.mark.asyncio
 async def test_http_open_session_returns_agent_name(client: httpx.AsyncClient) -> None:
     response = await client.post(
         "/sessions", json={"session_id": "s1", "thread_id": "t1"}

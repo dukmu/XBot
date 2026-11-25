@@ -29,6 +29,7 @@ from XBotv2.core.api.tools import GuardDecision, Tool, ToolCall, ToolExecution
 
 if TYPE_CHECKING:
     from XBotv2.agentloop.api.models import (
+        InputSubmission,
         PendingInputData,
         SendMessage,
         HistoryMutation,
@@ -223,7 +224,7 @@ class AgentLoopPort(Protocol):
         delivery: str = "steer",
         media: list[ArtifactRef] | None = None,
         artifacts: list[ArtifactRef] | None = None,
-    ) -> None: ...
+    ) -> InputSubmission: ...
     async def update_pending_input(
         self, message_id: str, action: str, content: str = ""
     ) -> tuple[PendingInputData, ...]: ...
