@@ -2,7 +2,8 @@ import asyncio
 
 import pytest
 
-from XBotv2.llm.api.contracts import LlmConfig, ModelConfig, ProviderConfig
+from XBotv2.llm.api.contracts import InvalidProviderConfig, LlmConfig, ModelConfig, ProviderConfig
+from XBotv2.llm.impl.config import MountLlmConfig
 from XBotv2.llm.impl.plugin import ProviderDirectories
 from XBotv2.llm.impl.service import ModelService
 
@@ -27,6 +28,28 @@ def config(name="one"):
         protocol="fake", default_model=name,
         models=[ModelConfig(model=name)],
     )})
+
+
+@pytest.mark.asyncio
+async def test_mount_rejects_only_the_invalid_provider():
+    raw = config().model_dump()
+    raw["providers"]["broken"] = {"default_model": "absent", "models": [{"model": "present"}]}
+    raw["default_provider"] = "broken"
+    directories = ProviderDirectories()
+    mounted = MountLlmConfig.model_validate(raw)
+    service = directories.acquire(mounted)
+    del raw["providers"]["test"]["request_timeout_seconds"]
+    equivalent = MountLlmConfig.model_validate(raw)
+    equivalent_service = directories.acquire(equivalent)
+    try:
+        assert equivalent_service is service
+        assert service.names() == ("test",)
+        assert service.provider_config("test").default_model == "one"
+        with pytest.raises(InvalidProviderConfig, match="Invalid provider 'broken'.*default_model"):
+            service.provider_config("default")
+    finally:
+        await directories.release(mounted, service)
+        await directories.release(equivalent, equivalent_service)
 
 
 @pytest.mark.asyncio

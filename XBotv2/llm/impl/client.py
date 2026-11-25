@@ -7,7 +7,7 @@ import json
 import os
 from pydantic import JsonValue
 
-from XBotv2.llm.api.contracts import ModelConfig, ProviderConfig
+from XBotv2.llm.api.contracts import InvalidProviderConfig, ModelConfig, ProviderConfig
 from XBotv2.llm.impl.config import merge_request_extras
 
 logger = logging.getLogger("xbotv2.llm")
@@ -17,7 +17,7 @@ DEFAULT_PROVIDER_MAX_RETRIES = 16
 
 def _require_api_key(provider: str, model: str, api_key: str) -> None:
     if not api_key:
-        raise ValueError(
+        raise InvalidProviderConfig(
             f"Provider {provider!r} for model {model!r} requires api_key. "
             "Set api_key or api_key_env in the llm plugin configuration."
         )
@@ -53,7 +53,7 @@ def _provider_arguments(
         name = provider_config.api_key_env
         api_key = os.environ.get(name, "")
         if not api_key:
-            raise ValueError(f"Set {name} to use model {model_config.model!r}.")
+            raise InvalidProviderConfig(f"Set {name} to use model {model_config.model!r}.")
     _require_api_key(provider_config.protocol, model_config.model, api_key)
     max_retries, retry_backoff_factor = _retry_settings()
     derived_extra_body: dict[str, JsonValue] = {}

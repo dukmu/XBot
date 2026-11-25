@@ -130,6 +130,15 @@ class UnknownProviderError(LlmSelectionError):
     code = "provider_not_found"
 
 
+class InvalidProviderConfig(LlmSelectionError):
+    code = "provider_config_invalid"
+
+
+MODEL_SELECTION_ERROR_CODES = frozenset(
+    (UnknownProviderError.code, UnknownModelError.code, InvalidProviderConfig.code)
+)
+
+
 def model_selection_failure(error: BaseException) -> LlmSelectionError | None:
     cause: BaseException | None = error
     seen: set[int] = set()
@@ -269,6 +278,8 @@ __all__ = [
     "LlmSelectionError",
     "UnknownModelError",
     "UnknownProviderError",
+    "InvalidProviderConfig",
+    "MODEL_SELECTION_ERROR_CODES",
     "model_selection_failure",
     "EffortSelection",
     "LIST_PROVIDERS",

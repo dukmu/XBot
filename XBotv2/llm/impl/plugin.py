@@ -12,6 +12,7 @@ provider-neutral port to the loop.
 from __future__ import annotations
 
 import asyncio
+import logging
 from XBotv2.commands.api.contracts import COMMANDS
 
 from xcore.api.context import Context
@@ -19,10 +20,13 @@ from xcore.api.services import ServiceKey
 from XBotv2.agents.api.contracts import AGENT_RUNTIME
 from XBotv2.llm.impl.service import LlmService, ModelService
 from XBotv2.llm.impl.commands import build_llm_commands
+from XBotv2.llm.impl.config import MountLlmConfig
 from XBotv2.core.api.operations import EmptyRequest
 from XBotv2.llm.api.contracts import LlmConfig, LIST_PROVIDERS, ProviderCatalog, LLM, MODEL
 from XBotv2.llm.impl.router import build_router
 from XBotv2.server.api.contracts import contribute_router
+
+logger = logging.getLogger("xbotv2.llm")
 
 
 async def mount_http(ctx: Context) -> None:
@@ -38,7 +42,13 @@ def mount_commands(ctx: Context) -> None:
         ctx.require(COMMANDS).register(command)
 
 
-def build_llm_service(config: LlmConfig | None = None, *, factories=None) -> LlmService:
+def build_llm_service(
+    config: LlmConfig | None = None,
+    *,
+    factories=None,
+    invalid_providers: dict[str, str] | None = None,
+    catalog_error: str = "",
+) -> LlmService:
     """Create an ``LlmService`` with the built-in adapters and tree config.
 
     Used by the llm plugin's ``apply`` and by server-root / CLI code that
@@ -50,13 +60,16 @@ def build_llm_service(config: LlmConfig | None = None, *, factories=None) -> Llm
 
     if config is None:
         config = LlmConfig()
-    service = LlmService(config, factories=factories)
+    service = LlmService(
+        config,
+        factories=factories,
+        invalid_providers=invalid_providers,
+        catalog_error=catalog_error,
+    )
     if factories is None:
         service.register("mock", create_mock_provider)
         service.register("openai", create_openai_provider)
         service.register("anthropic", create_anthropic_provider)
-    for name in service.names():
-        service.provider_config(name)
     return service
 
 
@@ -67,13 +80,30 @@ class ProviderDirectories:
         self._close_task = None
         self._releasing = set()
 
+    @staticmethod
+    def _catalog_config(config: LlmConfig):
+        valid, invalid, problem = (
+            config.validated_catalog if isinstance(config, MountLlmConfig) else (config, {}, "")
+        )
+        key = (valid.model_dump_json(), tuple(sorted(invalid.items())), problem)
+        return key, valid, invalid, problem
+
     def acquire(self, config):
         if self._close_task is not None:
             raise RuntimeError("provider directories are closed")
-        key = config.model_dump_json()
+        key, valid, invalid, catalog_error = self._catalog_config(config)
         item = self._catalogs.get(key)
         if item is None:
-            catalog = build_llm_service(config, factories=self._factories)
+            for name, problem in invalid.items():
+                logger.warning("Invalid provider %r: %s", name, problem)
+            if catalog_error:
+                logger.warning("%s", catalog_error)
+            catalog = build_llm_service(
+                valid,
+                factories=self._factories,
+                invalid_providers=invalid,
+                catalog_error=catalog_error,
+            )
             self._factories = catalog._factories
             item = [catalog, 0]
             self._catalogs[key] = item
@@ -81,7 +111,7 @@ class ProviderDirectories:
         return item[0]
 
     async def release(self, config, service):
-        key = config.model_dump_json()
+        key, _, _, _ = self._catalog_config(config)
         item = self._catalogs.get(key)
         if item is None or item[0] is not service:
             return
@@ -132,7 +162,7 @@ def mount_process(ctx, config):
 
 mount_process.inject = ("runtime_log",)
 mount_process.provide = (LLM, PROVIDER_DIRECTORY)
-mount_process.Config = LlmConfig
+mount_process.Config = MountLlmConfig
 
 
 def mount_thread(ctx, config):
@@ -154,7 +184,7 @@ def mount_thread(ctx, config):
 
 mount_thread.inject = (PROVIDER_DIRECTORY,)
 mount_thread.provide = (LLM, MODEL)
-mount_thread.Config = LlmConfig
+mount_thread.Config = MountLlmConfig
 
 
 class ProviderCatalogHandler:

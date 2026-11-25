@@ -16,7 +16,35 @@ being silently sent to a vendor.
 
 from __future__ import annotations
 
-from pydantic import JsonValue
+from functools import cached_property
+
+from pydantic import Field, JsonValue, SkipValidation, ValidationError
+
+from XBotv2.llm.api.contracts import LlmConfig, ProviderConfig
+
+
+class MountLlmConfig(LlmConfig):
+    """Keep each declaration available to the owner even if a provider is invalid."""
+
+    providers: SkipValidation[dict[str, ProviderConfig]] = Field(default_factory=dict)
+
+    @cached_property
+    def validated_catalog(self) -> tuple[LlmConfig, dict[str, str], str]:
+        invalid: dict[str, str] = {}
+        catalog = LlmConfig(default_provider=self.default_provider)
+        if not isinstance(self.providers, dict):
+            return catalog, invalid, "llm.providers must be a mapping."
+        if not all(isinstance(name, str) and name for name in self.providers):
+            return catalog, invalid, "llm.providers must use nonempty names."
+        for name, raw in self.providers.items():
+            try:
+                catalog.providers[name] = ProviderConfig.model_validate(raw)
+            except ValidationError as exc:
+                error = exc.errors(include_input=False, include_context=False, include_url=False)[0]
+                path = ".".join(str(part) for part in error["loc"])
+                invalid[name] = f"{path}: {error['msg']}" if path else error["msg"]
+        return catalog, invalid, ""
+
 
 def merge_request_extras(
     derived: dict[str, JsonValue],
@@ -46,8 +74,6 @@ def parse_provider_config(
     """Validate one provider entry after configuration expansion."""
     # Environment references were expanded at the config-load boundary
     # (``expand_env_refs`` over the plugin tree); this parser validates only.
-    from XBotv2.llm.api.contracts import ProviderConfig
-
     return ProviderConfig.model_validate(raw)
 
 

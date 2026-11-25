@@ -20,6 +20,7 @@ from collections.abc import AsyncIterator
 from contextlib import aclosing
 from typing import Callable
 from XBotv2.llm.api.contracts import (
+    InvalidProviderConfig,
     LlmConfig,
     ModelConfig,
     ProviderConfig,
@@ -41,9 +42,18 @@ ProviderFactory = Callable[..., Provider]
 class LlmService(LlmServicePort):
     """Provider route directory with configured provider definitions."""
 
-    def __init__(self, config: LlmConfig, *, factories: dict[str, ProviderFactory] | None = None) -> None:
+    def __init__(
+        self,
+        config: LlmConfig,
+        *,
+        factories: dict[str, ProviderFactory] | None = None,
+        invalid_providers: dict[str, str] | None = None,
+        catalog_error: str = "",
+    ) -> None:
         self._factories: dict[str, ProviderFactory] = factories if factories is not None else {}
         self._config = config
+        self._invalid_providers = invalid_providers or {}
+        self._catalog_error = catalog_error
         self._clients = {}
         self._closing = False
         self._close_task = None
@@ -104,6 +114,10 @@ class LlmService(LlmServicePort):
         """Return one validated provider entry; ``default`` is an alias."""
         if name == "default":
             name = self._config.default_provider
+        if self._catalog_error:
+            raise InvalidProviderConfig(self._catalog_error)
+        if problem := self._invalid_providers.get(name):
+            raise InvalidProviderConfig(f"Invalid provider {name!r}: {problem}")
         provider = self._config.providers.get(name)
         if provider is None:
             available = ", ".join(self.names()) or "(none)"
@@ -125,7 +139,9 @@ class LlmService(LlmServicePort):
         model_config = model_config or provider_config.resolve()
         factory = self._factories.get(provider_config.protocol)
         if factory is None:
-            raise ValueError(f"Unknown protocol implementation: {provider_config.protocol!r}")
+            raise InvalidProviderConfig(
+                f"Unknown protocol implementation: {provider_config.protocol!r}"
+            )
         if header := provider_config.session_header:
             if not session_id:
                 raise ValueError(f"Provider header {header!r} needs an active session ID")

@@ -8,6 +8,7 @@ from starlette.responses import JSONResponse
 from xcore.api.context import Context
 
 from XBotv2.core.api.errors import OperationError
+from XBotv2.llm.api.contracts import model_selection_failure
 from XBotv2.protocol.api.models import OperationThreadScope, WireModel
 from XBotv2.server.api.contracts import contribute_operations, operation
 from XBotv2.session.api.contracts import (
@@ -116,10 +117,6 @@ class ScopeOperations:
                     status=404, code="parent_thread_not_found", message=request.parent_thread_id
                 ).response()
             return self._not_found(key)
-        except ValueError as exc:
-            return ScopeError(
-                status=400, code="invalid_scope_identity", message=str(exc)
-            ).response()
         except OperationError as exc:
             conflict = {
                 "session_in_use",
@@ -134,6 +131,14 @@ class ScopeOperations:
             return ScopeError(
                 status=status, code=exc.code, message=exc.message, retryable=exc.retryable
             ).response()
+        except Exception as exc:
+            if failure := model_selection_failure(exc):
+                return ScopeError(status=400, code=failure.code, message=str(failure)).response()
+            if isinstance(exc, ValueError):
+                return ScopeError(
+                    status=400, code="invalid_scope_identity", message=str(exc)
+                ).response()
+            raise
 
     async def _open(self, request: ScopeOpen, mode: SessionMode) -> Context:
         if request.parent_thread_id:

@@ -36,6 +36,8 @@ Textual 用 `context(source)` 展示上下文注入。收到的客户端诊断�
 
 本地和共享数据根均通过终端验收。默认供应商名称无法解析时，Textual 显示 `warning(model)` 并保留未发送的输入。F2 可修改对应数据根的全局原始 YAML，重启后采用修正的供应商。断开会话时界面仍可渲染本地提示。当前恢复入口覆盖全局配置，工作区或会话覆盖层仍需有可附着的会话。 [本地配置](../.cache/xbot-dev-prod/textual-model-recovery-_w47i9if/native/config/plugins.yaml) · [共享配置](../.cache/xbot-dev-prod/textual-model-recovery-_w47i9if/shared/config/plugins.yaml)
 
+LLM 在加载时逐个校验供应商定义。有效的供应商可以继续使用，选中有误的条目时会显示具体配置原因。分别用本地和共享数据根打开 Textual，修正了不在模型目录中的 `default_model`，重启后选中了修正的模型。两种原生应用也分别确认了含错误条目时仍可显式选择另一供应商。 [本地配置](../.cache/xbot-dev-prod/provider-definition-recovery-a3ding94/textual-native/config/plugins.yaml) · [共享配置](../.cache/xbot-dev-prod/provider-definition-recovery-a3ding94/textual-shared/config/plugins.yaml)
+
 回合失败和提交失败分别显示 `error(runtime)` 和 `error(input)`。用本地供应商返回 HTTP 401，在 Textual 终端核对了可读错误，详细请求诊断留在运行日志。工具参数和结果各自展开并在块内滚动，宽 40 列时也可读到换行后的尾部，500 行结果展开后占 12 行。 [运行日志](../.cache/xbot-dev-prod/tui-model-failure-2xjophfs/textual/logs/xbotv2.log) · [界面回归](XBotv2/tui/tests/test_view_entries.py)
 
 两端 CLI 可用 `session list` 找到原生会话和共享会话。Python 的 `once` 可执行已注册的运行时命令，例如 `/goal status`，并保留脚本所需的标准输出契约。目标新增用户指定的累计回合上限。达到上限时暂停，用户可用 `/goal resume --rounds N` 提高上限后恢复。`once` 处理一条显式输入，目标的自动续跑使用交互式入口。 [目标契约](XBotv2/goal/doc/design.md)
@@ -198,7 +200,7 @@ SDK 的 `PluginSpec[ConfigT, DependenciesT]` 声明唯一 ID、版本、scope fa
 
 ## 5. 配置编辑与供应商接入
 
-当前 Textual 已有 F2 通用资源面板，服务器可提供 YAML overlay、每插件 schema、权限/沙箱和 Agent 文档，保存带 revision。结构化编辑将 YAML 重新 dump，原始 YAML 写入口偏重 loader 语法校验，部分插件语义延迟到挂载。有效配置目录由已展开配置构建，原始配置 API 和通用资源 API 的行为也有重叠。当前 revision 比较和文件发布是两个步骤，跨两个宿主进程还需同一文件锁内作比较和提交。 [配置资源](XBotv2/config/impl/resources.py) · [插件目录及保存](XBotv2/config/impl/plugin_catalog.py) · [TUI Settings](XBotv2/tui/impl/view/settings.py)
+当前 Textual 已有 F2 通用资源面板，服务器可提供 YAML overlay、每插件 schema、权限/沙箱和 Agent 文档，保存带 revision。结构化编辑会重新生成 YAML。原始 YAML 保留格式，两个宿主在同一文档锁内比较 revision 并发布，插件语义在挂载时解析。有效配置目录由已展开的配置构建。多资源事务、差异预览和应用失败后继续使用上一可用设置仍需推进。 [配置资源](XBotv2/config/impl/resources.py) · [插件目录及保存](XBotv2/config/impl/plugin_catalog.py) · [TUI Settings](XBotv2/tui/impl/view/settings.py)
 
 发布一个设置菜单，左侧为 scope、资源和插件树，右侧提供 schema 表单和对应的原始 YAML/Markdown。所有可配置项可操作，包括启用状态、列表增删及重排、继承和清除覆盖、provider/models、工具政策、Agent 文档和外部插件自有字段。详情显示值来源、缺失条件、可选能力、差异和应用时机。显示密钥引用及是否可解析，值由供应商选择后按需在服务端读取。表单遇到开放字段或复杂表达式可直接切换原文。原文、注释、未知扩展字段和引号语义可往返。
 

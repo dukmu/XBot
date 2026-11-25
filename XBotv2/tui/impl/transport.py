@@ -38,7 +38,7 @@ from XBotv2.core.api.history import HistoryPage
 from XBotv2.interactions.api.protocol import InteractionResponse
 from XBotv2.jobs.api.protocol import JobListResponse
 from XBotv2.llm.api.protocol import EffortSelectionResponse, ProviderSelectionResponse
-from XBotv2.llm.api.contracts import ProviderCatalog
+from XBotv2.llm.api.contracts import MODEL_SELECTION_ERROR_CODES, ProviderCatalog
 from XBotv2.protocol.api.models import ServerEvent, HelloResponse
 from XBotv2.agentloop.api.models import AttachmentInput, MediaInput
 from XBotv2.session.api.contracts import SessionMode, SessionSummary, ThreadSummary
@@ -327,10 +327,7 @@ class TransportSession:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            if isinstance(exc, XBotClientError) and exc.code in {
-                "provider_not_found",
-                "model_not_found",
-            }:
+            if isinstance(exc, XBotClientError) and exc.code in MODEL_SELECTION_ERROR_CODES:
                 self._emit(
                     LocalNotice(
                         notice_kind="model",
