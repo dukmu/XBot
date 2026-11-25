@@ -11,6 +11,11 @@ changes, and do not commit runtime sessions, logs, generated Web bundles, or
 evaluation output. Do not add a compatibility shim merely to preserve an old
 internal path.
 
+The application wheel includes the repository's XCore source under its `xcore`
+import name. Installing `xbotv2` resolves its third-party dependencies through
+the package manager. It needs no separate XCore distribution. `XCore/` remains
+the source and test location for the embedded core.
+
 ## Verification
 
 Run focused tests first, then the appropriate core/integration suite:

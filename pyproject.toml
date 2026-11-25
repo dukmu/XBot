@@ -24,18 +24,10 @@ dependencies = [
     "trafilatura>=2.0",
     "playwright>=1.50",
     "agent-client-protocol>=0.11.1,<0.12",
-    # Plugin-centric runtime core (same repository, uv workspace member).
-    "xcore",
 ]
 
 [project.scripts]
 xbot = "XBotv2.main:main"
-
-[tool.uv.workspace]
-members = ["XCore"]
-
-[tool.uv.sources]
-xcore = { workspace = true }
 
 [dependency-groups]
 dev = [
@@ -65,14 +57,16 @@ source = [
 
 [tool.setuptools]
 include-package-data = false
+package-dir = { xcore = "XCore/xcore" }
 
 [tool.setuptools.packages.find]
-where = ["."]
-include = ["XBotv2*"]
+where = [".", "XCore"]
+include = ["XBotv2*", "xcore", "xcore.*"]
 exclude = ["XBotv2.tests*", "XBotv2.*.tests*", "XBotv2.web*"]
 namespaces = true
 
 [tool.setuptools.package-data]
+xcore = ["py.typed"]
 XBotv2 = [
     "xcore.yaml",
     "py.typed",

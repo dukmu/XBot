@@ -6,6 +6,8 @@
 
 首批闭合本地首启和 `once` 续聊。内置 mock 无需在线凭据，可以用同一数据根重开会话并继续发送。CLI 为每次提交生成独立输入身份，成功退出等待该输入的持久完成事件。失败和取消有各自的退出状态。MiniMax、DeepSeek 通过 `api_key_env` 在使用时读取凭据。回归覆盖无凭据首启、保留已选模型的续聊，以及在模型工具流程中失败后的退出状态。以下现场记录和缺口描述沿用审计基线。
 
+Python 应用 wheel 已内置自研 XCore，保留现有 `xcore` 导入名，发行依赖中已移除单独的 `xcore`。用锁定依赖装配的独立环境通过安装检查，在仓库外的工作目录以安装后的 `xbot` 创建并保存 mock 会话。 [开发与发布](XBotv2/docs/development.md)
+
 ## 1. 发布判断
 
 Python 已能完成真实模型对话。当前仍缺干净环境的完整安装、只配置一个供应商即可启动、可安装的插件 SDK、完整配置提交语义和跨实现续聊。建议先发布 Linux 本地单用户运行时，支持 CLI、TUI、HTTP/SSE 和 ACP。Web、浏览器、MCP 等按发行包声明可用能力及系统前置。以可执行验收矩阵决定其他平台和组件的发布状态。 [README](README.md) · [开发文档](XBotv2/docs/development.md) · [HTTP API](XBotv2/docs/http-api.md)
