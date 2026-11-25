@@ -13,8 +13,7 @@ from XBotv2.session.api.storage import THREAD_REPOSITORY
 from XBotv2.agentloop.api.contracts import AGENT_LOOP, INBOX, HumanInput, InboxItem, RuntimeInput
 from XBotv2.agentloop.api.events import OnTurnInput, RejectInput, SessionLifecycle, TurnEnded
 from XBotv2.tests.runtime import thread_scope
-from XBotv2.core.api.domain import TokenCounters, UsageSnapshot
-from XBotv2.core.api.domain import InboxTarget
+from XBotv2.core.api.domain import InboxTarget, TokenCounters, UsageSnapshot
 from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.messages import RuntimeNoticeMessage
 from XBotv2.core.api.parts import TextPart
@@ -66,12 +65,12 @@ async def goal_storage(tmp_path):
         await scope.root.close()
 
 
-def _service(storage, *, jobs=None, usage=None) -> tuple[GoalService, FakeEngine]:
+def _service(storage, *, jobs=None, usage=None, interactive=True) -> tuple[GoalService, FakeEngine]:
     engine = FakeEngine()
     store, repository = storage
     return GoalService(
         store, engine, events=FakeEvents(), usage=usage or FakeUsage(), jobs=jobs,
-        thread_repository=repository, now=lambda: 10.0,
+        thread_repository=repository, now=lambda: 10.0, interactive=interactive,
     ), engine
 
 
@@ -132,6 +131,40 @@ async def test_start_waits_for_human_direction_and_complete_accepts_paused_goal(
     assert snapshot.state.kind == "complete"
     assert snapshot.state.checkpoint == "Verification passed"
     assert snapshot.state.reason == "user reviewed the result"
+
+
+@pytest.mark.asyncio
+async def test_round_budget_pauses_even_after_a_new_checkpoint(goal_storage):
+    service, engine = _service(goal_storage)
+    assert (await service.command("start --rounds 0 review the release")).status == "error"
+    assert (await service.command("start --rounds 1 review the release")).status == "ok"
+    instruction = InboxItem(target=InboxTarget.NEXT_TURN, input=HumanInput(content="Verify output"))
+    await service.on_turn_input(OnTurnInput(instruction, ()))
+    await _checkpoint(service)
+    await service.on_turn_end(TurnEnded(history=(), stop_reason="completed"))
+    state = (await service.snapshot()).state
+    assert state.kind == "paused"
+    assert state.reason == "Goal round budget reached"
+    assert state.stats.rounds_started == state.round_limit == 1
+    assert engine.pending_inputs == []
+    assert (await service.command("resume")).status == "error"
+    assert (await service.command("resume --rounds 2")).status == "ok"
+    assert len(engine.pending_inputs) == 1
+
+
+@pytest.mark.asyncio
+async def test_headless_goal_records_progress_without_submitting_another_input(goal_storage):
+    service, engine = _service(goal_storage, interactive=False)
+    assert (await service.command("start --rounds 2 review the release")).status == "ok"
+    instruction = InboxItem(target=InboxTarget.NEXT_TURN, input=HumanInput(content="Verify output"))
+    await service.on_turn_input(OnTurnInput(instruction, ()))
+    await _checkpoint(service)
+    await service.on_turn_end(TurnEnded(history=(), stop_reason="completed"))
+    state = (await service.snapshot()).state
+    assert isinstance(state, ActiveGoal)
+    assert state.stats.rounds_started == 1
+    assert state.checkpoint == "Verification passed"
+    assert engine.pending_inputs == []
 
 
 @pytest.mark.asyncio

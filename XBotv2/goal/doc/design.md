@@ -2,6 +2,8 @@
 
 An optional objective owned by the current conversation thread. Use `/goal start <objective>` to save and arm it, then send the first work instruction in chat. The shorthand `/goal <objective>` starts an initial turn immediately. Use `/goal status`, `/goal pause [reason]`, `/goal resume`, `/goal complete [reason]`, and `/goal clear` to control it. Reopening a thread restores the objective and checkpoint with continuation disarmed.
 
+Use `/goal start --rounds N <objective>` to cap the total rounds. The goal pauses after round N even when its last turn records a new checkpoint. `/goal resume --rounds N` can authorize a higher total. Without a round limit, continuation still depends on new checkpoints.
+
 The Agent tools `create_goal`, `get_goal`, and `update_goal` use the current goal ID and revision. With `status="checkpoint"`, `update_goal` requires new `progress` and one `next_action`. A successful round can schedule one continuation for that checkpoint. A round without a new checkpoint leaves the next step to the user. Running background jobs defer an eligible continuation until completion. The continuation carries the objective, progress, and next action in a runtime input. Changes emit `GoalChanged` through the application runtime event.
 
 `api/models.py` defines the states, usage stats, and snapshot. The `goal` namespace stores the snapshot, usage baseline, and the last dispatched revision. An interruption, error, or scope close disarms the running instance. A user can resume to authorize one new starting turn. Stats account for goal rounds, tool calls, and model usage.

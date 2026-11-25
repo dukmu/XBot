@@ -53,6 +53,7 @@ from XBotv2.goal.api.models import (
     GoalStats,
     MAX_GOAL_CHECKPOINT_CHARS,
     MAX_GOAL_OBJECTIVE_CHARS,
+    MAX_GOAL_ROUNDS,
     NoGoal,
     PausedGoal,
 )
@@ -83,6 +84,7 @@ class GoalService:
         thread_repository,
         usage: UsagePort,
         jobs: JobsCommandPort | None = None,
+        interactive: bool = True,
         now: Callable[[], float] = time.time,
     ) -> None:
         self._store = store
@@ -91,6 +93,7 @@ class GoalService:
         self._events = events
         self._jobs = jobs
         self._usage = usage
+        self._interactive = interactive
         self._now = now
         self._armed = False
         self._turn_goal_id: str | None = None
@@ -122,7 +125,7 @@ class GoalService:
         await self._thread_repository.ensure()
         await self._store.set("snapshot", record.model_dump(mode="json"))
 
-    async def create_goal(self, objective: str) -> ToolOutcome:
+    async def create_goal(self, objective: str, round_limit: int | None = None) -> ToolOutcome:
         """Create a goal only for an explicitly requested persistent task.
 
         Do not infer a goal merely because work is long. The goal continues in
@@ -131,8 +134,9 @@ class GoalService:
 
         Args:
             objective: The user's concrete completion objective.
+            round_limit: Maximum total rounds when explicitly requested by the user.
         """
-        return await self._create(objective, start_now=False, allow_replace=False)
+        return await self._create(objective, start_now=False, allow_replace=False, round_limit=round_limit)
 
     async def get_goal(self) -> ToolOutcome:
         """Read the exact current goal, revision, activation, and status."""
@@ -206,23 +210,7 @@ class GoalService:
             ):
                 return failed_text("goal_not_active", f"Goal is already {current.kind}")
             current = await self._refresh_stats(current)
-            common = dict(
-                goal_id=current.goal_id,
-                revision=current.revision + 1,
-                objective=current.objective,
-                started_at=current.started_at,
-                stats=current.stats,
-                reason=text,
-                checkpoint=current.checkpoint,
-                next_action=current.next_action,
-                checkpoint_revision=current.checkpoint_revision,
-            )
-            if status == "complete":
-                updated: GoalState = CompleteGoal(finished_at=self._now(), **common)
-            elif status == "blocked":
-                updated = BlockedGoal(blocked_at=self._now(), **common)
-            else:
-                updated = PausedGoal(paused_at=self._now(), **common)
+            updated = self._phase(current, status, text)
             await self._write(
                 updated, usage_baseline=self._usage_snapshot().total_counters
             )
@@ -232,6 +220,21 @@ class GoalService:
             await self._emit(updated)
         return succeeded_text(_format_snapshot(GoalSnapshot(state=updated)))
 
+    def _phase(self, current: ActiveGoal | PausedGoal | BlockedGoal,
+               status: Literal["complete", "blocked", "paused"], reason: str) -> GoalState:
+        common = dict(
+            goal_id=current.goal_id, revision=current.revision + 1, objective=current.objective,
+            started_at=current.started_at, stats=current.stats, reason=reason,
+            checkpoint=current.checkpoint, next_action=current.next_action,
+            checkpoint_revision=current.checkpoint_revision, round_limit=current.round_limit,
+        )
+        now = self._now()
+        if status == "complete":
+            return CompleteGoal(finished_at=now, **common)
+        if status == "blocked":
+            return BlockedGoal(blocked_at=now, **common)
+        return PausedGoal(paused_at=now, **common)
+
     async def command(self, raw_args: str) -> CommandResult:
         text = raw_args.strip()
         lowered = text.lower()
@@ -239,10 +242,23 @@ class GoalService:
             return _command_result(await self.status())
         if lowered in _CLEAR_ALIASES:
             return _command_result(await self.clear(), effects=("thread",))
-        if lowered in {"resume", "continue"}:
-            return _command_result(await self.resume(), effects=("thread",))
         action, *words = text.split(maxsplit=1)
         detail = words[0] if words else ""
+        if action.lower() in {"start", "resume", "continue"}:
+            try:
+                round_limit, detail = _rounds_option(detail)
+            except ValueError as error:
+                return _command_result(failed_text("invalid_round_limit", str(error)))
+            if action.lower() == "start":
+                result = await self._create(
+                    detail, start_now=False, allow_replace=False,
+                    from_tool=False, round_limit=round_limit,
+                )
+            elif detail:
+                result = failed_text("invalid_goal_command", "Usage: /goal resume [--rounds N]")
+            else:
+                result = await self.resume(round_limit=round_limit)
+            return _command_result(result, effects=("thread",))
         if action.lower() in {"pause", "complete"}:
             current = (await self.snapshot()).state
             if isinstance(current, NoGoal):
@@ -252,10 +268,6 @@ class GoalService:
                 current.goal_id, current.revision, phase,
                 detail or ("Paused by user." if phase == "paused" else "Completed by user."),
                 user=True,
-            ), effects=("thread",))
-        if action.lower() == "start":
-            return _command_result(await self._create(
-                detail, start_now=False, allow_replace=False, from_tool=False,
             ), effects=("thread",))
         return _command_result(
             await self._create(text, start_now=True, allow_replace=True),
@@ -278,11 +290,14 @@ class GoalService:
         return succeeded_text(_format_snapshot(snapshot))
 
     async def _create(
-        self, objective: str, *, start_now: bool, allow_replace: bool, from_tool: bool = True,
+        self, objective: str, *, start_now: bool, allow_replace: bool,
+        from_tool: bool = True, round_limit: int | None = None,
     ) -> ToolOutcome:
         text = objective.strip()
         if not text:
             return failed_text("invalid_objective", "Goal objective must not be empty")
+        if round_limit is not None and not 1 <= round_limit <= MAX_GOAL_ROUNDS:
+            return failed_text("invalid_round_limit", "Round limit must be a positive integer")
         if len(text) > MAX_GOAL_OBJECTIVE_CHARS:
             return failed_text(
                 "objective_too_long",
@@ -302,6 +317,7 @@ class GoalService:
                 started_at=self._now(),
                 stats=GoalStats(rounds_started=1 if from_tool and not start_now else 0),
                 seed_pending=start_now,
+                round_limit=round_limit,
             )
             await self._write(
                 state, usage_baseline=self._usage_snapshot().total_counters
@@ -316,13 +332,18 @@ class GoalService:
             await self._queue_continuation()
         return succeeded_text(_format_snapshot(await self.snapshot()))
 
-    async def resume(self) -> ToolOutcome:
+    async def resume(self, *, round_limit: int | None = None) -> ToolOutcome:
         async with self._lock:
             current = await self._read_state()
             if isinstance(current, NoGoal):
                 return failed_text("no_goal", "No goal set")
             if isinstance(current, CompleteGoal):
                 return failed_text("goal_complete", "A complete goal cannot be resumed")
+            limit = current.round_limit if round_limit is None else round_limit
+            if limit is not None and not 1 <= limit <= MAX_GOAL_ROUNDS:
+                return failed_text("invalid_round_limit", "Round limit must be a positive integer")
+            if limit is not None and limit <= current.stats.rounds_started:
+                return failed_text("goal_budget_exhausted", "The round budget is exhausted. Set a higher limit with /goal resume --rounds N.")
             if isinstance(current, ActiveGoal):
                 if self._armed:
                     return failed_text(
@@ -333,6 +354,7 @@ class GoalService:
                         "revision": current.revision + 1,
                         "pending_input_id": None,
                         "seed_pending": True,
+                        "round_limit": limit,
                     }
                 )
             else:
@@ -346,6 +368,7 @@ class GoalService:
                     next_action=current.next_action,
                     checkpoint_revision=current.checkpoint_revision,
                     seed_pending=True,
+                    round_limit=limit,
                 )
             await self._write(
                 updated, usage_baseline=self._usage_snapshot().total_counters
@@ -462,6 +485,10 @@ class GoalService:
                 self._armed = False
                 await self._remove_pending(current)
                 current = current.model_copy(update={"pending_input_id": None, "seed_pending": False})
+            elif isinstance(current, ActiveGoal) and _rounds_exhausted(current):
+                self._armed = False
+                await self._remove_pending(current)
+                current = self._phase(current, "paused", "Goal round budget reached")
             self._turn_goal_id = None
             await self._write(
                 current, usage_baseline=self._usage_snapshot().total_counters
@@ -543,13 +570,15 @@ class GoalService:
         slots.add("goal", state.kind)
         slots.add("goal_activation", snapshot.activation)
         slots.add("goal_objective", _short(state.objective, 120))
-        slots.add("goal_round", str(state.stats.rounds_started))
+        slots.add("goal_round", _rounds_label(state))
         if isinstance(state, (PausedGoal, BlockedGoal, CompleteGoal)):
             slots.add("goal_reason", _short(state.reason, 60))
         if _has_stats(state.stats):
             slots.add("goal_stats", _format_stats(state.stats))
 
     async def _queue_continuation(self) -> None:
+        if not self._interactive:
+            return
         async with self._lock:
             current = await self._read_state()
             if (
@@ -557,6 +586,7 @@ class GoalService:
                 or not self._armed
                 or current.pending_input_id is not None
                 or self._background_running()
+                or _rounds_exhausted(current)
                 or self._turn_goal_id == current.goal_id
                 or (not current.seed_pending and (
                     current.checkpoint_revision != current.revision
@@ -679,7 +709,30 @@ def _format_snapshot(snapshot: GoalSnapshot) -> str:
         lines.append(f"Progress: {state.checkpoint}")
     if state.next_action:
         lines.append(f"Next: {state.next_action}")
+    if state.round_limit is not None:
+        lines.append(f"Rounds: {_rounds_label(state)}")
     return "\n".join(lines)
+
+
+def _rounds_exhausted(goal: ActiveGoal) -> bool:
+    return goal.round_limit is not None and goal.stats.rounds_started >= goal.round_limit
+
+
+def _rounds_label(goal: ActiveGoal | PausedGoal | BlockedGoal | CompleteGoal) -> str:
+    used = str(goal.stats.rounds_started)
+    return f"{used}/{goal.round_limit}" if goal.round_limit is not None else used
+
+
+def _rounds_option(detail: str) -> tuple[int | None, str]:
+    words = detail.split(maxsplit=2)
+    if not words or words[0] != "--rounds":
+        return None, detail
+    if len(words) < 2 or not words[1].isascii() or not words[1].isdigit() or len(words[1]) > 19:
+        raise ValueError("--rounds requires a positive integer")
+    limit = int(words[1])
+    if not 1 <= limit <= MAX_GOAL_ROUNDS:
+        raise ValueError("--rounds requires a positive integer")
+    return limit, words[2] if len(words) == 3 else ""
 
 
 def _format_stats(stats: GoalStats) -> str:
@@ -737,6 +790,7 @@ class GoalPlugin:
             events=ctx,
             jobs=ctx.get(JOBS, strict=False),
             usage=ctx.usage,
+            interactive=ctx.get("interactive", strict=False) is not False,
         )
         ctx.set("goal", service)
         ctx.on(Events.ON_TURN_INPUT, service.on_turn_input)
@@ -758,7 +812,7 @@ class GoalPlugin:
                 description="Manage an explicit same-session goal.",
                 handler=service.command,
                 effects=("thread",),
-                usage="/goal [status|start <objective>|pause|resume|complete|clear]",
+                usage="/goal [status|start [--rounds N] <objective>|pause|resume [--rounds N]|complete|clear]",
                 examples=(
                     "/goal start all tests pass",
                     "/goal pause",
