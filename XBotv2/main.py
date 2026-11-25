@@ -591,7 +591,7 @@ async def _run_shared_once(args, root: Path) -> int:
         try:
             archive = host.require(ARCHIVE)
             if not current and shared.workset is not None:
-                await archive.install_workset(shared.workset, workspace, args.provider, shared.identity)
+                await archive.install_workset(shared.workset, workspace, args.provider, shared.identity, shared.objects)
             shared.invalidate_projection(projection)
             input_id = shared.accept(args.prompt, projection.name, "python")
             if not args.session:
@@ -603,7 +603,7 @@ async def _run_shared_once(args, root: Path) -> int:
                     current or shared.workset is not None, input_id, answers.append,
                 )
                 if result == 0:
-                    workset = await archive.read_workset(shared.identity, "main")
+                    workset = await archive.read_workset(shared.identity, "main", shared.objects)
             except asyncio.CancelledError:
                 shared.finish(input_id, "cancelled")
                 raise

@@ -96,10 +96,10 @@ xbot once --data-dir ./shared-data --provider mock "Start the release notes"
 xbot once --data-dir ./shared-data --session <id> "Continue the release notes"
 ```
 
-Shared stores currently support `once` on the `main` thread with text and tool
-history. The store holds one writer per session and preserves interrupted
-inputs for review. Check any tool side effects before manually resubmitting an
-interrupted prompt.
+Shared stores currently support `once` on the `main` thread with text, tool
+history, and file artifacts. The store keeps complete file contents by SHA-256.
+It holds one writer per session and preserves interrupted inputs for review.
+Check any tool side effects before manually resubmitting an interrupted prompt.
 
 ## Configuration
 

@@ -21,6 +21,8 @@ except ImportError:  # POSIX is the initial shared writer target.
 
 FORMAT = "xbot.session-store"
 CODEC = "xbot.shared-workset/1"
+TEXT_FEATURE = "text-worksets"
+BLOB_FEATURE = "content-blobs"
 _SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
@@ -43,11 +45,11 @@ def init_store(root: Path) -> None:
             raise ValueError("Initialize a shared store in an empty directory")
         write_text_atomic(root / "store.json", _encode({
             "format": FORMAT, "version": 1, "min_reader": 1, "min_writer": 1,
-            "store_id": uuid4().hex, "features": ["text-worksets"],
+            "store_id": uuid4().hex, "features": [TEXT_FEATURE, BLOB_FEATURE],
         }))
 
 
-def read_manifest(root: Path) -> None:
+def read_manifest(root: Path) -> tuple[str, ...]:
     value = json.loads((root / "store.json").read_bytes())
     if (
         not isinstance(value, dict)
@@ -56,9 +58,16 @@ def read_manifest(root: Path) -> None:
         or value.get("min_reader") != 1
         or value.get("min_writer") != 1
         or not isinstance(value.get("store_id"), str)
-        or value.get("features") != ["text-worksets"]
+        or value.get("features") not in ([TEXT_FEATURE], [TEXT_FEATURE, BLOB_FEATURE])
     ):
         raise ValueError("Unsupported shared XBot data format")
+    return tuple(value["features"])
+
+
+def blob_path(objects: Path, digest: str) -> Path:
+    if not re.fullmatch(r"[a-f0-9]{64}", digest):
+        raise ValueError("A shared artifact requires a SHA-256 content identity")
+    return objects / digest[:2] / digest
 
 
 @contextmanager
@@ -75,7 +84,7 @@ def _lock_file(path: Path):
 @contextmanager
 def open_session(root: Path, session_id: str | None):
     """Hold the same writer lock across recovery and publication in either runtime."""
-    read_manifest(root)
+    features = read_manifest(root)
     if fcntl is None:
         raise ValueError("Shared stores require POSIX file locking")
     new = session_id is None
@@ -97,16 +106,18 @@ def open_session(root: Path, session_id: str | None):
             }))
         elif not path.is_file():
             raise ValueError(f"Unknown shared session: {identity}")
-        yield SharedSession(root, identity, path)
+        objects = root / "blobs" / "sha256" if BLOB_FEATURE in features else None
+        yield SharedSession(root, identity, path, objects)
 
 
 class SharedSession:
     """Canonical workset and terminal facts held under a session writer lease."""
 
-    def __init__(self, root: Path, identity: str, path: Path):
+    def __init__(self, root: Path, identity: str, path: Path, objects: Path | None):
         self.root = root
         self.identity = identity
         self.path = path
+        self.objects = objects
         self.sequence = 0
         self.committed_sequence = 0
         self.workspace = ""
