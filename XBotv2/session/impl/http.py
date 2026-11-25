@@ -11,6 +11,7 @@ from XBotv2.core.api.errors import OperationError
 from XBotv2.protocol.api.models import OperationThreadScope, WireModel
 from XBotv2.server.api.contracts import contribute_operations, operation
 from XBotv2.session.api.contracts import (
+    THREAD_EVENTS,
     THREAD_INFO,
     OpenSession,
     OpenThread,
@@ -45,6 +46,12 @@ class ScopeInfo(WireModel):
 
 class ScopeFound(WireModel):
     scope: ScopeInfo
+
+
+class StreamCursor(WireModel):
+    scope: OperationThreadScope
+    first_cursor: int
+    last_event_id: int
 
 
 class ScopeError(WireModel):
@@ -199,6 +206,21 @@ class ScopeOperations:
         await runtime.require(THREAD_REPOSITORY).ensure()
         return await self._scope(key, runtime)
 
+    async def inspect_stream(self, scope: OperationThreadScope) -> StreamCursor | JSONResponse:
+        try:
+            source = (await self.sessions.locate(scope.session_id, scope.thread_id)).require(
+                THREAD_EVENTS
+            )
+        except ThreadNotActive:
+            return ScopeError(
+                status=409, code="scope_inactive", message="Open the scope in resume mode"
+            ).response()
+        except (SessionNotFound, ValueError):
+            return self._not_found(scope)
+        return StreamCursor(
+            scope=scope, first_cursor=source.oldest_sequence - 1, last_event_id=source.sequence
+        )
+
 
 async def mount_scope_operations(ctx: Context, options: SessionConfig) -> None:
     owner = ScopeOperations(ctx.sessions, options)
@@ -222,5 +244,13 @@ async def mount_scope_operations(ctx: Context, options: SessionConfig) -> None:
             3,
             OperationThreadScope,
             owner.activate,
+        ),
+        operation(
+            "server",
+            "server.stream.inspect",
+            "server.streams",
+            2,
+            OperationThreadScope,
+            owner.inspect_stream,
         ),
     )

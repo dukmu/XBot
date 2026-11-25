@@ -112,6 +112,19 @@ terminal status and the available result. A timed-out wait returns HTTP 408
 reopening the scope, the client can fetch a completed result by the same ID.
 The resource routes below continue to serve the Python clients.
 
+For the common stream envelope, add `protocol_version=xbot.v4` to the thread
+events URL. The shared lifecycle events are `turn/start` and `turn/end`.
+Each carries the scope, a sequence, and a typed lifecycle payload. The terminal
+status is `idle`, `cancelled`, or `error`. Other event kinds follow the runtime's
+own plugin contracts.
+
+Use `server.stream.inspect` to read `first_cursor` and `last_event_id` for a
+scope. Add `snapshot=1` to read the retained window and close the response.
+To resume, pass the last SSE event ID in `Last-Event-ID` or set `after`
+explicitly. A cursor outside the retained window returns HTTP 409
+`stream_cursor_expired`. Refresh the scope and read a new snapshot. For
+durable results, use `agent.input.wait` with the original input ID.
+
 | Method | Path | Operation | Result |
 |---|---|---|---|
 | GET | `/sessions/{session_id}/threads/{thread_id}/messages` | `list_messages` | cursor-paginated `HistoryPage[ConversationRecord]` |

@@ -285,6 +285,7 @@ PINNED_SESSION: ServiceKey[SessionKey] = ServiceKey("pinned_session")
 
 class ThreadEvents(Protocol):
     sequence: int
+    oldest_sequence: int
     subscriber_count: int
 
     def publish(self, event: SessionEvent, *, scope: EventScope = ...) -> None: ...

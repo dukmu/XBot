@@ -13,7 +13,7 @@ import logging
 from pathlib import Path
 from traceback import format_exception_only
 from typing import AsyncIterator, Literal
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, Header, Query, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, JsonValue
 from XBotv2.protocol.api.http_util import (
@@ -24,6 +24,9 @@ from XBotv2.protocol.api.http_util import (
 )
 from XBotv2.protocol.api.models import ServerEvent
 from XBotv2.protocol.api.sse import encode_server_event
+from XBotv2.protocol.api.version import PROTOCOL_VERSION, SHARED_HTTP_VERSION
+from XBotv2.agentloop.api.outputs import LoopTurnEnded, LoopTurnStarted, TurnCancelled
+from XBotv2.core.api.domain import SessionScope
 from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.history import HistoryPage
 from XBotv2.session.impl.config import SessionConfig
@@ -121,10 +124,23 @@ async def _session_sse(
     events: SessionEventSubscription,
     session_id: str,
     thread_id: str,
+    *,
+    protocol_version: str = PROTOCOL_VERSION,
+    after: int | None = None,
+    through: int | None = None,
 ) -> AsyncIterator[bytes]:
     try:
+        if through is not None and after is not None and after >= through:
+            return
         async for frame in events:
-            yield _format_sse(frame, session_id=session_id, thread_id=thread_id)
+            yield _format_sse(
+                frame,
+                session_id=session_id,
+                thread_id=thread_id,
+                protocol_version=protocol_version,
+            )
+            if through is not None and frame.sequence >= through:
+                return
     finally:
         await events.aclose()
 
@@ -134,16 +150,37 @@ def _format_sse(
     *,
     session_id: str,
     thread_id: str,
+    protocol_version: str = PROTOCOL_VERSION,
 ) -> bytes:
     """Encode a complete typed session frame at the HTTP boundary."""
+    event = frame.event
+    kind, scope = event.kind, frame.scope
+    if protocol_version == SHARED_HTTP_VERSION and isinstance(
+        event, (LoopTurnStarted, LoopTurnEnded)
+    ):
+        scope = SessionScope()
+        if isinstance(event, LoopTurnStarted):
+            kind, lifecycle = "turn/start", {"turn": event.turn}
+        else:
+            kind = "turn/end"
+            stage = (
+                "cancelled"
+                if isinstance(event.outcome, TurnCancelled)
+                else ("idle" if event.outcome.stop_reason == "completed" else "error")
+            )
+            lifecycle = {"status": stage}
+        payload = {"session_id": session_id, "thread_id": thread_id, "event": lifecycle}
+    else:
+        payload = _session_event_payload(event)
     return encode_server_event(
         ServerEvent(
+            protocol_version=protocol_version,
             session_id=session_id,
             thread_id=thread_id,
             sequence=frame.sequence,
-            scope=frame.scope,
-            kind=frame.event.kind,
-            payload=_session_event_payload(frame.event),
+            scope=scope,
+            kind=kind,
+            payload=payload,
         )
     )
 
@@ -356,15 +393,48 @@ def build_session_router(
     async def session_events(
         session_id: str,
         thread_id: str,
-        after: int | None = Query(default=None, ge=0),
+        after: str | None = Query(default=None),
+        protocol_version: str = Query(default=PROTOCOL_VERSION),
+        snapshot: str | None = Query(default=None),
+        last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
     ) -> Response:
-        try:
-            events = (
-                (await sessions.locate(session_id, thread_id))
-                .require(THREAD_EVENTS)
-                .subscribe(after)
+        version = protocol_version or PROTOCOL_VERSION
+        if version not in (PROTOCOL_VERSION, SHARED_HTTP_VERSION):
+            raise HttpServerError(
+                "unsupported_protocol",
+                f"Supported protocol versions are {PROTOCOL_VERSION} and {SHARED_HTTP_VERSION}",
+                status=426,
             )
+        common = version == SHARED_HTTP_VERSION
+        requested = after if after is not None else last_event_id if common else None
+        cursor = None
+        if requested is not None and (requested or not common):
+            if not requested.isascii() or not requested.isdecimal() or len(requested) > 19:
+                code = "invalid_stream_cursor" if common else "invalid_request"
+                raise HttpServerError(code, "Cursor must be a nonnegative integer", status=400)
+            cursor = int(requested)
+            if common and cursor >= 1 << 63:
+                raise HttpServerError(
+                    "invalid_stream_cursor", "Cursor must be a nonnegative integer", status=400
+                )
+        source = (await sessions.locate(session_id, thread_id)).require(THREAD_EVENTS)
+        through = source.sequence if common and snapshot == "1" else None
+        oldest = source.oldest_sequence
+        expired = HttpServerError(
+            "stream_cursor_expired",
+            "Reload the thread snapshot before subscribing again",
+            status=409,
+            retryable=True,
+        )
+        if cursor is None and through is not None:
+            cursor = oldest - 1
+        if common and cursor is not None and cursor > source.sequence:
+            raise expired
+        try:
+            events = source.subscribe(after=cursor)
         except SessionEventCursorExpired as exc:
+            if common:
+                raise expired from exc
             raise HttpServerError(
                 "session_event_cursor_expired",
                 str(exc),
@@ -374,13 +444,20 @@ def build_session_router(
             ) from exc
         except ValueError as exc:
             raise HttpServerError(
-                "invalid_session_event_cursor",
+                "invalid_stream_cursor" if common else "invalid_session_event_cursor",
                 str(exc),
                 status=400,
             ) from exc
 
         return _sse_response(
-            _session_sse(events, session_id, thread_id),
+            _session_sse(
+                events,
+                session_id,
+                thread_id,
+                protocol_version=version,
+                after=cursor,
+                through=through,
+            ),
         )
 
     @router.post(

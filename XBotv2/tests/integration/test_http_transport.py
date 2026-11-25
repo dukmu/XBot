@@ -719,6 +719,24 @@ async def test_shared_http_input_wait_and_retry_use_one_turn(client: httpx.Async
     request["input"]["content"] = "Attempt a different input with the same identity"
     conflict = await call("agent.input.submit", request)
     assert conflict.status_code == 409 and conflict.json()["code"] == "input_id_conflict"
+    cursors = (await call("server.stream.inspect", scope)).json()
+    assert cursors["first_cursor"] < cursors["last_event_id"]
+    stream = "/sessions/shared-input/threads/main/events?protocol_version=xbot.v4&snapshot=1"
+    replay = await client.get(stream)
+    assert replay.status_code == 200
+    frames = [
+        json.loads(line.removeprefix("data: "))
+        for line in replay.text.splitlines()
+        if line.startswith("data: ")
+    ]
+    assert {item["protocol_version"] for item in frames} == {"xbot.v4"}
+    phases = [item for item in frames if item["kind"] in {"turn/start", "turn/end"}]
+    assert [item["kind"] for item in phases] == ["turn/start", "turn/end"]
+    assert phases[1]["payload"] == {**scope, "event": {"status": "idle"}}
+    resumed = await client.get(stream, headers={"Last-Event-ID": str(phases[0]["sequence"])})
+    assert "event: turn/start" not in resumed.text and "event: turn/end" in resumed.text
+    expired = await client.get(stream, headers={"Last-Event-ID": "9223372036854775807"})
+    assert expired.status_code == 409 and expired.json()["code"] == "stream_cursor_expired"
 
 
 @pytest.mark.asyncio
