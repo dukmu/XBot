@@ -40,7 +40,9 @@ Textual 与 Maya 的输入快捷键已对齐。Enter 排到下一回合，Ctrl+E
 
 两个独立 HTTP 服务已协商 `xbot.v4`。同一客户端从两端发现 `configuration.list/read/validate/apply`，实际交替修改了同一份全局插件 YAML，核对原文、revision、无副作用校验及过期草稿冲突。操作按各自进程已挂载的插件公布。会话与输入操作、SSE 回放仍待对齐。 [HTTP 合同](XBotv2/docs/http-api.md)
 
-同一 HTTP 客户端分别在两个服务打开、检查、激活及恢复各自的作用域。以不同的会话身份定位同一个工作区，Python 保存工作区插件 YAML 后 C++ 读回相同字节与 revision。会话列表、输入和事件还需要共同合同。 [作用域操作](XBotv2/session/impl/http.py)
+同一 HTTP 客户端分别在两个服务打开、检查、激活及恢复各自的作用域。以不同的会话身份定位同一个工作区，Python 保存工作区插件 YAML 后 C++ 读回相同字节与 revision。 [作用域操作](XBotv2/session/impl/http.py)
+
+两端均可通过 `agent.input.submit/inspect/wait` 提交对话、查看队列并取回结果。用同一个客户端重开两个独立进程，分别读回原生持久化答复，再完成一条新输入。重试原 ID 复用已存结果，正文变化返回冲突。会话列表、完整输入操作、跨端回执与事件流继续对齐。 [输入操作](XBotv2/docs/http-api.md#messages-history-queue-and-stream)
 
 Textual 重开此前超时的 Go 会话时显示中断输入数量。共享日志用原输入身份保存中断结果，未再次提交该输入。脚本入口也在标准错误显示恢复信息。 [中断会话](../.cache/xbot-dev-prod/go-product-task-k6m1m1tv/store/sessions/271b8889061c45b394ede886901ed7ef/threads/main/rollout.jsonl)
 
