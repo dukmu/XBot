@@ -169,6 +169,7 @@ class TuiApp(App[None]):
         Binding("ctrl+r", "recall_input", "Recall message", priority=True),
         Binding("f2", "settings", "Settings", priority=True),
         Binding("f3", "sessions", "Sessions", show=False),
+        Binding("f5", "reload_runtime", "Reload session", show=False),
         Binding("ctrl+o", "expand_blocks", "Expand folded content", priority=True),
     ]
 
@@ -218,6 +219,8 @@ class TuiApp(App[None]):
         self._history_loading = False
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        if action == "reload_runtime":
+            return self._active_panel is None and self._can_reload_runtime()
         if self._active_panel is not None and action in {
             "older", "newer", "live", "expand_blocks",
         }:
@@ -310,7 +313,7 @@ class TuiApp(App[None]):
             self.controller.dispatch(
                 LocalNotice(
                     notice_kind="model",
-                    text=f"{self._model_warning} Edit settings with F2, then restart to reconnect.",
+                    text=f"{self._model_warning} Edit settings with F2, then {self._reload_instruction()}.",
                     level="warning",
                 )
             )
@@ -325,6 +328,8 @@ class TuiApp(App[None]):
             # screen they are looking at (and to be able to run /exit), not a
             # traceback out of the alternate screen. The local renderer stays
             # active for settings, drafts and client commands.
+            if self._can_reload_runtime():
+                self._notify("runtime", "Press F5 to reload the local session with your draft.")
             return
         await self._adopt_commands()
         self._tasks.extend(
@@ -729,10 +734,12 @@ class TuiApp(App[None]):
         if target:
             await self._switch_session(target)
             return
-        if self.local_session_navigation is not None:
+        navigation = self.local_session_navigation
+        if navigation is not None and navigation.catalog is not None:
+            catalog = navigation.catalog
 
             async def load():
-                items = self.local_session_navigation.catalog()
+                items = catalog()
                 return session_options(items, current=self._config.session_id)
 
             await self._choose(
@@ -786,14 +793,56 @@ class TuiApp(App[None]):
         self._switch_local_session(None)
 
     def _switch_local_session(self, identity: str | None) -> None:
-        assert (
-            self.local_session_navigation is not None
-            and self.controller is not None
-            and self.view is not None
-        )
+        navigation = self.local_session_navigation
+        assert navigation is not None and navigation.request is not None
         if identity == self._config.session_id:
             self._restore_composer_focus()
             return
+        draft = self._local_handoff_draft("switching sessions")
+        if draft is None:
+            return
+        try:
+            navigation.request(identity, draft)
+        except (OSError, ValueError, RuntimeError) as exc:
+            self._notify("session", f"Could not switch sessions: {exc}", level="warning")
+            return
+        self.exit()
+
+    def _can_reload_runtime(self) -> bool:
+        navigation = self.local_session_navigation
+        return navigation is not None and navigation.reload is not None
+
+    def _reload_instruction(self) -> str:
+        return "press F5 to reload" if self._can_reload_runtime() else "restart to reconnect"
+
+    async def _cmd_reload(self, args: str) -> None:
+        if args.strip():
+            self._notify("reload", "Usage: /reload")
+            return
+        await self.action_reload_runtime()
+
+    async def action_reload_runtime(self) -> None:
+        navigation = self.local_session_navigation
+        if navigation is None or navigation.reload is None or self.controller is None:
+            return
+        draft = self._local_handoff_draft("reloading the session")
+        if draft is None:
+            return
+        state = self.controller.state
+        try:
+            navigation.reload(
+                state.session_id or self._config.session_id,
+                state.thread_id or self._config.thread_id,
+                self.workspace,
+                draft,
+            )
+        except (OSError, ValueError, RuntimeError) as exc:
+            self._notify("reload", f"Could not reload the session: {exc}", level="warning")
+            return
+        self.exit()
+
+    def _local_handoff_draft(self, action: str) -> TerminalDraft | None:
+        assert self.controller is not None and self.view is not None
         state = self.controller.state
         if (
             state.facts.turn_open
@@ -801,23 +850,18 @@ class TuiApp(App[None]):
             or state.pending_submissions
             or state.pending_interactions
             or state.queue
+            or self._queue_edit is not None
             or any(job.state in {"queued", "running"} for job in state.jobs.values())
         ):
             self._notify(
                 "session",
-                "Finish or interrupt active work before switching sessions.",
+                f"Finish or interrupt active work before {action}.",
                 level="warning",
             )
-            return
-        draft = TerminalDraft(
+            return None
+        return TerminalDraft(
             self.view.composer.text, self._recalled_input_is_text, self.controller.attachments
         )
-        try:
-            self.local_session_navigation.request(identity, draft)
-        except (OSError, ValueError, RuntimeError) as exc:
-            self._notify("session", f"Could not switch sessions: {exc}", level="warning")
-            return
-        self.exit()
 
     async def _cmd_settings(self, args: str) -> None:
         if args.strip():
@@ -848,6 +892,7 @@ class TuiApp(App[None]):
                 read=read,
                 save=save,
                 read_only=self.controller.state.read_only,
+                reload_runtime=self._can_reload_runtime(),
             ),
             callback=lambda _: self._restore_composer_focus(),
         )
@@ -934,7 +979,8 @@ class TuiApp(App[None]):
             self._notify("thread", "Back on the main thread")
 
     async def _switch_session(self, session_id: str) -> None:
-        if self.local_session_navigation is not None:
+        navigation = self.local_session_navigation
+        if navigation is not None and navigation.request is not None:
             self._switch_local_session(session_id)
             return
         assert self.controller is not None

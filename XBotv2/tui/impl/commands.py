@@ -107,9 +107,19 @@ def register_client_commands(commands: CommandsPort, app) -> None:
     )
     for command in definitions:
         commands.register(command)
-    if app.local_session_navigation is not None:
+    navigation = app.local_session_navigation
+    if navigation is not None and navigation.request is not None:
         commands.register(
             _client_command("new", "Start a new session in this workspace", "/new", app._cmd_new)
+        )
+    if navigation is not None and navigation.reload is not None:
+        commands.register(
+            _client_command(
+                "reload",
+                "Reload local configuration (F5 keeps the draft)",
+                "/reload",
+                app._cmd_reload,
+            )
         )
 
 

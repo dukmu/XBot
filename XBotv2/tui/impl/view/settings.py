@@ -73,6 +73,7 @@ class SettingsPanel(Widget):
         read: Callable[..., Awaitable[ConfigurationDocument]],
         save: Callable[[ConfigurationDocument], Awaitable[ConfigurationDocument]],
         read_only: bool = False,
+        reload_runtime: bool = False,
     ) -> None:
         super().__init__()
         self.on_result: Callable[[None], None] | None = None
@@ -80,6 +81,7 @@ class SettingsPanel(Widget):
         self.read = read
         self.save = save
         self.read_only = read_only
+        self.reload_runtime = reload_runtime
         self.resource: Any = None
         self.document: Any = None
         self.content: Any = None
@@ -348,7 +350,12 @@ class SettingsPanel(Widget):
             self.document = updated
             self.content = copy.deepcopy(updated.content)
             await self._render_editor()
-            self._message("Saved. " + self.resource.description)
+            description = self.resource.description
+            if self.reload_runtime and self.resource.id.startswith(
+                ("config:overlay", "config:plugin.", "agent:")
+            ):
+                description = "Close settings and press F5 to apply the change."
+            self._message("Saved. " + description)
         self._busy = False
         self._refresh_actions()
 

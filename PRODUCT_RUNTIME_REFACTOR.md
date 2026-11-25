@@ -40,6 +40,8 @@ Textual 输入区接受多行粘贴，保留换行和中文，按 Enter 确认�
 
 本地和共享数据根均通过终端验收。默认供应商名称无法解析时，Textual 显示 `warning(model)` 并保留未发送的输入。F2 可修改对应数据根的全局原始 YAML，重启后采用修正的供应商。断开会话时界面仍可渲染本地提示。 [本地配置](../.cache/xbot-dev-prod/textual-model-recovery-_w47i9if/native/config/plugins.yaml) · [共享配置](../.cache/xbot-dev-prod/textual-model-recovery-_w47i9if/shared/config/plugins.yaml)
 
+原生与共享本地终端现在都能在保存设置后用 F5 重载。本轮两端分别从无法解析的默认供应商开始，在 F2 修改 YAML 后回到原终端重载。四条现场流程都保留了工作区和带中文、换行、缩进的草稿，按 Enter 后才发送，已逐字核对各自原生会话。共享流程维持同一个会话 ID，两端离线校验通过。Maya 原生首次提交前会恢复内存会话原身份，避免重载时要求恢复尚未落盘的会话。 [原生会话](../.cache/xbot-dev-prod/runtime-reload-terminal-oriej_ub/Textual-native/sessions/20261126-042959-c0c0/threads/main/rollout.jsonl) · [共享会话](../.cache/xbot-dev-prod/runtime-reload-terminal-oriej_ub/Textual-shared/sessions/108b28c469e24a618d233a9c10b6e367/threads/main/rollout.jsonl)
+
 连接前的 F2 支持启动工作区，以及已保存或已固定的共享会话的工作区和会话覆盖层。已从不同目录启动 Textual，修正启动工作区的配置。也恢复了原先只由 C++ 写入、尚无 Python 投影的共享会话，F2 修正它的会话 YAML 后，Textual 重开并读回 C++ 的历史。两次现场都核对了全局 YAML 保持原字节。 [工作区配置](../.cache/xbot-dev-prod/scoped-recovery-f_rf6tnf/workspace/.xbot/plugins.yaml) · [共同会话配置](../.cache/xbot-dev-prod/scoped-recovery-f_rf6tnf/shared-session/sessions/01a2132e-b763-7826-b54a-54baca17e0ca/config.yaml)
 
 外部改坏全局 YAML 时，Textual 在本地打开对应文件的编辑页并显示 `warning(config)` 和行列。会话加载工作区 YAML 失败时，正常界面显示同样的诊断，F2 仍可定位原文件。真实终端核对了无效保存保留原文件，修正时保留注释，随后通过常规入口重开。修复页与普通设置共用 revision、文档锁和原子写入。 [全局配置](../.cache/xbot-dev-prod/syntax-repair-l2jmx3ie/textual-global/data/config/plugins.yaml) · [工作区配置](../.cache/xbot-dev-prod/syntax-repair-l2jmx3ie/textual-workspace/workspace/.xbot/plugins.yaml)

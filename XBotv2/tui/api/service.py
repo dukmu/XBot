@@ -29,10 +29,11 @@ class TerminalDraft:
 
 @dataclass(frozen=True, slots=True)
 class LocalSessionNavigation:
-    catalog: Callable[[], tuple[SessionSummary, ...]]
-    request: Callable[[str | None, TerminalDraft], None]
+    catalog: Callable[[], tuple[SessionSummary, ...]] | None = None
+    request: Callable[[str | None, TerminalDraft], None] | None = None
     draft: TerminalDraft | None = None
     notice: str = ""
+    reload: Callable[[str, str, str, TerminalDraft], None] | None = None
 
 
 LOCAL_SESSION_NAVIGATION = ServiceKey[LocalSessionNavigation]("local_session_navigation")

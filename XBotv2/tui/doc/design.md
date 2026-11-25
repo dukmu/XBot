@@ -56,6 +56,8 @@ Images can be attached to a draft via `/attach <path>`; recall restores text onl
 
 The settings panel discovers configuration resources and available scopes from the server. JSON resources with object schemas use field controls, with a full JSON editor available for other shapes and unknown fields; YAML and Markdown resources use a text editor. The resource description explains when changes take effect. Saves use the server's revision and validation; on conflict the draft remains visible until the user explicitly discards it and reloads. Read-only thread views cannot save.
 
+After saving local plugin settings or an Agent definition, close settings and press F5 to reload the runtime in the same terminal. The current workspace, session and unsent composer draft stay available. Use `/reload` when the composer is empty. Wait for the current session's turn, queue, approvals and background work to settle before reloading.
+
 In a YAML resource, use **Nodes** or Ctrl+O to browse the current draft by node.
 Enter takes the cursor to the selected source position. Esc returns to the same
 draft. Ctrl+S in the editor saves the original YAML text.
@@ -68,4 +70,4 @@ Press `m` to add a `key: value` entry to a mapping. Use Shift+M on a key to add
 a sibling, or `d` to remove the selected key and its value. Use the YAML source
 editor for anchors, aliases, and multiline collection layouts.
 
-If an overlay parse error stops local startup, Textual opens that file in the same YAML editor and shows its location. On a server that has already started, a thread's malformed overlay appears as `warning(config)` and F2 remains available. Save the correction and reopen XBot to load it.
+If an overlay parse error stops local startup, Textual opens that file in the same YAML editor and shows its location. On a server that has already started, a thread's malformed overlay appears as `warning(config)` and F2 remains available. After saving that correction, close settings and press F5 in the local terminal.

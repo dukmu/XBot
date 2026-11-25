@@ -356,7 +356,7 @@ class TransportSession:
                 self._emit(
                     LocalNotice(
                         notice_kind="model",
-                        text=f"{exc.message} Edit settings with F2, then restart to reconnect.",
+                        text=f"{exc.message} Edit settings with F2.",
                         level="warning",
                     )
                 )
@@ -364,7 +364,7 @@ class TransportSession:
                 self._emit(
                     LocalNotice(
                         notice_kind="config",
-                        text=f"{exc.message} Edit settings with F2, then reopen XBot.",
+                        text=f"{exc.message} Edit settings with F2.",
                         level="warning",
                     )
                 )

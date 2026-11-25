@@ -386,6 +386,8 @@ async def _serve_shared(args, root: Path) -> None:
 def _run_tui(args) -> None:
     """Run the Textual TUI; auto-spawn server on Unix socket unless --server is given."""
 
+    from XBotv2.tui.api.service import LocalSessionNavigation, repair_overlay
+
     logging.getLogger("xbotv2").info(
         "starting tui mode data_dir=%s workspace=%s provider=%s server=%s log_file=%s log_level=%s",
         args.data_dir,
@@ -396,12 +398,49 @@ def _run_tui(args) -> None:
         args.log_level,
     )
 
-    server_url, uds_path, spawned_server = _local_server(args, "xbotv2")
-    try:
-        overrides = _terminal_overlay(args, server_url, uds_path)
-        asyncio.run(run_terminal(paths=RuntimePaths.from_data_dir(args.data_dir), overrides=overrides))
-    finally:
-        _cleanup_spawned_server(spawned_server, uds_path)
+    pending = None
+    draft = None
+    reloading = False
+
+    def reload(session, thread, workspace, current_draft):
+        nonlocal pending, draft
+        pending = session, thread, workspace
+        draft = current_draft
+
+    while True:
+        pending = None
+        navigation = LocalSessionNavigation(reload=reload, draft=draft) if not args.server else None
+        try:
+            server_url, uds_path, spawned_server = _local_server(args, "xbotv2")
+            try:
+                overrides = _terminal_overlay(args, server_url, uds_path)
+                asyncio.run(
+                    run_terminal(
+                        paths=RuntimePaths.from_data_dir(args.data_dir),
+                        overrides=overrides,
+                        local_navigation=navigation,
+                    )
+                )
+            finally:
+                _cleanup_spawned_server(spawned_server, uds_path)
+        except OverlayYamlError as exc:
+            if not reloading:
+                raise
+            if not asyncio.run(repair_overlay(exc)):
+                raise SystemExit(2)
+            continue
+        if pending is None:
+            return
+        reloading = True
+        session, thread, workspace = pending
+        args = argparse.Namespace(
+            **{
+                **vars(args),
+                "session": session or None,
+                "thread": thread or args.thread,
+                "workspace": workspace or args.workspace,
+            }
+        )
 
 
 def _terminal_overlay(args, server_url, uds_path, *, startup_notice="", model_warning=""):
@@ -888,6 +927,8 @@ async def _open_shared_interactive(args, root: Path, *, repair_model: bool = Fal
 
 
 async def _run_shared_tui(args, root: Path) -> int:
+    from XBotv2.tui.api.service import repair_overlay
+
     launch = args
     drafts = {}
     previous = ""
@@ -895,6 +936,12 @@ async def _run_shared_tui(args, root: Path) -> int:
     while True:
         try:
             handoff = await _open_shared_terminal(args, root, drafts, notice)
+        except OverlayYamlError as exc:
+            if not previous:
+                raise
+            if not await repair_overlay(exc):
+                return 2
+            continue
         except (ValueError, OSError, OperationError, LoadError) as exc:
             if not previous:
                 raise
@@ -913,14 +960,17 @@ async def _run_shared_tui(args, root: Path) -> int:
         if handoff is None:
             return 0
         previous, workspace, target = handoff
+        reloading = target == previous
+        inherit = target is None or reloading
+        source = args if reloading else launch
         notice = ""
         args = argparse.Namespace(
             **{
                 **vars(launch),
                 "session": target,
-                "workspace": workspace if target is None else None,
-                "provider": launch.provider if target is None else None,
-                "agent": launch.agent if target is None else None,
+                "workspace": workspace if inherit else None,
+                "provider": source.provider if inherit else None,
+                "agent": source.agent if inherit else None,
             }
         )
 
@@ -996,10 +1046,8 @@ async def _open_shared_terminal(args, root: Path, drafts, notice: str):
             def request(target, draft):
                 nonlocal handoff
                 if shared.has_live_work():
-                    raise OperationError(
-                        "session_busy", "Finish or interrupt active work before switching sessions."
-                    )
-                if target is not None:
+                    raise OperationError("session_busy", "Finish or interrupt active work first.")
+                if target is not None and target != key.session_id:
                     check_shared_session_switch(root, target)
                 if draft.text or draft.attachments:
                     drafts[key.session_id] = draft
@@ -1011,10 +1059,13 @@ async def _open_shared_terminal(args, root: Path, drafts, notice: str):
                 paths=paths,
                 overrides=overrides,
                 local_navigation=LocalSessionNavigation(
-                    catalog,
-                    request,
-                    drafts.get(key.session_id),
-                    notice,
+                    catalog=catalog,
+                    request=request,
+                    draft=drafts.get(key.session_id),
+                    notice=notice,
+                    reload=lambda _session, _thread, _workspace, draft: request(
+                        key.session_id, draft
+                    ),
                 ),
             )
     finally:
