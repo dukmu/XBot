@@ -83,8 +83,18 @@ class LlmService(LlmServicePort):
         return tuple(self._config.providers)
 
     def catalog(self) -> ProviderCatalog:
+        warnings = [
+            f"Invalid provider {name!r}: {problem}"
+            for name, problem in self._invalid_providers.items()
+        ]
+        default = self.default_name()
+        if self._catalog_error:
+            warnings.append(self._catalog_error)
+        elif default not in self._config.providers and default not in self._invalid_providers:
+            warnings.append(f"Default provider is unavailable: {default}")
         return ProviderCatalog(
-            default=self.default_name(),
+            default=default,
+            warnings=tuple(warnings),
             providers=tuple(
                 ProviderDescription(
                     name=name,

@@ -14,10 +14,16 @@ def build_llm_commands(
     def provider_list() -> CommandResult:
         selected = runtime.current_selection()
         catalog = llm.catalog()
+        names = ", ".join(
+            f"{item.name}{' (current)' if item.name == selected.provider else ''}"
+            for item in catalog.providers
+        )
         return CommandResult(
-            "Providers: " + ", ".join(
-                f"{item.name}{' (current)' if item.name == selected.provider else ''}"
-                for item in catalog.providers
+            "\n".join(
+                (
+                    f"Providers: {names or '(none)'}",
+                    *(f"warning(model) {problem}" for problem in catalog.warnings),
+                )
             )
         )
 

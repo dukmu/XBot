@@ -44,6 +44,11 @@ async def test_mount_rejects_only_the_invalid_provider():
     try:
         assert equivalent_service is service
         assert service.names() == ("test",)
+        catalog = service.catalog()
+        assert [provider.name for provider in catalog.providers] == ["test"]
+        assert len(catalog.warnings) == 1
+        assert "Invalid provider 'broken'" in catalog.warnings[0]
+        assert "default_model" in catalog.warnings[0]
         assert service.provider_config("test").default_model == "one"
         with pytest.raises(InvalidProviderConfig, match="Invalid provider 'broken'.*default_model"):
             service.provider_config("default")

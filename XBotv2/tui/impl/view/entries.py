@@ -205,7 +205,7 @@ _DELIVERY_NOTES: dict[Delivery, str] = {
 _UNFINISHED_TOOL_STATUSES = frozenset({"pending", "running"})
 
 #: Notices the user explicitly asked for: reference output, not chatter.
-_REQUESTED_REPORTS = frozenset({"help", "status", "jobs", "client"})
+_REQUESTED_REPORTS = frozenset({"help", "status", "jobs", "client", "provider"})
 _NOTICE_HEADERS = {
     "interaction:permission": "? Permission required",
     "interaction:user_input": "? Question",

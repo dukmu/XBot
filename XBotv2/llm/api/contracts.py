@@ -181,6 +181,7 @@ class ProviderDescription(BaseModel):
 class ProviderCatalog(BaseModel):
     default: str
     providers: tuple[ProviderDescription, ...] = ()
+    warnings: tuple[str, ...] = ()
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 

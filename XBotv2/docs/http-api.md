@@ -352,6 +352,8 @@ owner resolves its name and interprets its arguments. An empty command returns
 | PUT | `/sessions/{session_id}/threads/{thread_id}/provider` | `select_provider` | `ProviderSelectionResponse` |
 | PUT | `/sessions/{session_id}/threads/{thread_id}/effort` | `select_effort` | `EffortSelectionResponse` |
 
+`ProviderCatalog.providers` lists configurations that passed loading. `warnings` lists provider configuration diagnostics. In a session, `/provider list` reports diagnostics for that session's mounted configuration along with the valid choices.
+
 Agent source documents select global or workspace scope and include raw frontmatter, prompt text, and a revision. Saves validate the definition, reject stale revisions, and refresh the current session's Agent catalogs; an active Agent must be selected again to use the new definition. Other existing sessions retain their mounted catalogs.
 
 ## Policy, Todo, and jobs

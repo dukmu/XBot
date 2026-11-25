@@ -64,6 +64,8 @@ F2 的 YAML 编辑器新增节点视图。Ctrl+O 从当前草稿列出映射和�
 
 LLM 在加载时逐个校验供应商定义。有效的供应商可以继续使用，选中有误的条目时会显示具体配置原因。分别用本地和共享数据根打开 Textual，修正了不在模型目录中的 `default_model`，重启后选中了修正的模型。两种原生应用也分别确认了含错误条目时仍可显式选择另一供应商。 [本地配置](../.cache/xbot-dev-prod/provider-definition-recovery-a3ding94/textual-native/config/plugins.yaml) · [共享配置](../.cache/xbot-dev-prod/provider-definition-recovery-a3ding94/textual-shared/config/plugins.yaml)
 
+`/provider list` 在可用条目旁显示加载时的 `warning(model)`。在同一共享会话中，Textual 用仍可用的 `mock` 启动，通过 F2 修正一个备用供应商，重载后选用它完成回合。Maya 保留该选择并接续修好第二个条目。共享日志保存了两次选择和对应回合，YAML 的其他内容保持原字节。 [共享会话](../.cache/xbot-dev-prod/provider-catalog-warnings-auz_vell/store/sessions/01a214d0-3a61-721e-85a1-b30e4b0d6aed/threads/main/rollout.jsonl)
+
 回合失败和提交失败分别显示 `error(runtime)` 和 `error(input)`。用本地供应商返回 HTTP 401，在 Textual 终端核对了可读错误，详细请求诊断留在运行日志。工具参数和结果各自展开并在块内滚动，宽 40 列时也可读到换行后的尾部，500 行结果展开后占 12 行。 [运行日志](../.cache/xbot-dev-prod/tui-model-failure-2xjophfs/textual/logs/xbotv2.log) · [界面回归](XBotv2/tui/tests/test_view_entries.py)
 
 两端 CLI 可用 `session list` 找到原生会话和共享会话。Python 的 `once` 可执行已注册的运行时命令，例如 `/goal status`，并保留脚本所需的标准输出契约。目标新增用户指定的累计回合上限。达到上限时暂停，用户可用 `/goal resume --rounds N` 提高上限后恢复。`once` 处理一条显式输入，目标的自动续跑使用交互式入口。 [目标契约](XBotv2/goal/doc/design.md)
