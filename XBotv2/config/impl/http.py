@@ -7,6 +7,11 @@ from pathlib import Path
 from xcore.api.context import Context
 
 from XBotv2.config.api.contracts import PluginConfigConflict, PluginConfigScope
+from XBotv2.config.api.overlay import (
+    InvalidOverlayDocument,
+    PluginOverlayDocument,
+    validate_overlay_document,
+)
 from XBotv2.config.api.protocol import (
     OVERLAY_RESOURCE,
     ConfigurationProblem,
@@ -17,10 +22,7 @@ from XBotv2.config.api.protocol import (
 )
 from XBotv2.config.api.resources import ConfigurationCatalog, ConfigurationResource
 from XBotv2.config.impl.plugin_catalog import (
-    InvalidOverlayDocument,
-    PluginOverlayDocument,
     read_overlay_document,
-    validate_overlay_document,
     write_overlay_document,
 )
 from XBotv2.core.api.paths import RuntimePaths

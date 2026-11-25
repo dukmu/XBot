@@ -17,6 +17,7 @@ from xcore.api.errors import ServiceNotFoundError
 from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.paths import RuntimePaths
 from XBotv2.loader.api.contracts import LoadError
+from XBotv2.loader.api.tree import OverlayYamlError
 from XBotv2.agentloop.api.outputs import (
     AssistantCompleted,
     ExecutionEnded,
@@ -260,6 +261,12 @@ def main(argv: list[str] | None = None) -> int:
             return asyncio.run(_run_session_exchange(args))
         else:
             parser.print_help()
+    except OverlayYamlError as exc:
+        if args.command == "tui" and sys.stdin.isatty() and sys.stdout.isatty():
+            from XBotv2.tui.api.service import repair_overlay
+
+            return 0 if asyncio.run(repair_overlay(exc)) else 2
+        parser.exit(2, f"Error: {exc}\n")
     except (ValueError, LoadError) as exc:
         parser.exit(2, f"Error: {exc}\n")
     except ServiceNotFoundError as exc:
@@ -453,14 +460,24 @@ def _local_server(
     )
     args.uds = uds_path
     process = _spawn_server(args)
-    if _wait_for_health("http://localhost", timeout=15.0, uds_path=uds_path):
+    if _wait_for_health("http://localhost", timeout=15.0, uds_path=uds_path, process=process):
         return "http://localhost", uds_path, process
+    error = b""
     if process.poll() is not None:
         _, error = process.communicate(timeout=1)
-        if error:
-            print(error.decode("utf-8", errors="replace"), file=sys.stderr)
     _stop_process(process)
     _cleanup_socket(uds_path)
+    if args.command == "tui":
+        from XBotv2.loader.api.tree import read_overlay_yaml
+
+        try:
+            read_overlay_yaml(
+                RuntimePaths.from_data_dir(args.data_dir).config_dir / "plugins.yaml", "global"
+            )
+        except OSError:
+            pass
+    if error:
+        print(error.decode("utf-8", errors="replace"), file=sys.stderr)
     raise SystemExit(
         f"Error: spawned server at {uds_path} did not become healthy"
     )
@@ -514,6 +531,7 @@ def _wait_for_health(
     timeout: float,
     uds_path: str | None = None,
     path: str = "/health",
+    process: subprocess.Popen | None = None,
 ) -> bool:
     """Poll an HTTP endpoint until it returns 200 or timeout expires."""
 
@@ -527,6 +545,8 @@ def _wait_for_health(
     )
     end = time.time() + timeout
     while time.time() < end:
+        if process is not None and process.poll() is not None:
+            break
         try:
             response = client.get(f"{url}{path}", timeout=1.0)
             if response.status_code == 200:
@@ -950,6 +970,10 @@ async def open_runtime(*, paths: RuntimePaths, profile: str = "server", override
     from XBotv2.loader.api.service import create_loader
     from XBotv2.core.api.runtime_logging import DEFAULT_RUNTIME_LOG
     from XBotv2.session.api.contracts import PINNED_SESSION
+
+    tree = load_process_tree(
+        paths=paths, profile=profile, overrides=overrides, plugin_dirs=plugin_dirs
+    )
     ctx = Context(data_dir=paths.data_dir)
     ctx.set("runtime_paths", paths)
     ctx.set("runtime_log", DEFAULT_RUNTIME_LOG)
@@ -960,7 +984,7 @@ async def open_runtime(*, paths: RuntimePaths, profile: str = "server", override
     ctx.dispose(loader.close)
     ctx.set("plugin_dirs", tuple(plugin_dirs))
     ctx.provide(LOADER, loader)
-    await loader.mount(ctx, load_process_tree(paths=paths, profile=profile, overrides=overrides, plugin_dirs=plugin_dirs), kind="process")
+    await loader.mount(ctx, tree, kind="process")
     return ctx
 
 

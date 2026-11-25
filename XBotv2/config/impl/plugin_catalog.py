@@ -2,10 +2,7 @@
 
 from __future__ import annotations
 
-import hashlib
 from collections.abc import Mapping
-from contextlib import contextmanager
-from dataclasses import dataclass
 from pathlib import Path
 import yaml
 from pydantic import BaseModel, JsonValue
@@ -19,21 +16,16 @@ from XBotv2.config.api.contracts import (
     PluginConfigScope,
     PluginConfigUnavailable,
 )
-from XBotv2.persistence.api.files import lock_text_document, read_text_document, write_text_atomic
+from XBotv2.config.api.overlay import (
+    PluginOverlayDocument,
+    checked_overlay,
+    overlay_revision,
+    read_overlay_file,
+    write_overlay_file,
+)
+from XBotv2.persistence.api.files import write_text_atomic
 from XBotv2.core.api.paths import RuntimePaths
 from XBotv2.loader.api.contracts import PluginEntry, PluginOverlay, load_plugin_yaml
-
-
-@dataclass(frozen=True)
-class PluginOverlayDocument:
-    scope: PluginConfigScope
-    revision: str
-    text: str
-    source: Path | None = None
-
-
-class InvalidOverlayDocument(ValueError):
-    pass
 
 
 def plugin_config_catalog(
@@ -65,7 +57,7 @@ def plugin_config_catalog(
     return PluginConfigCatalog(
         scope=scope,
         workspace_root=str(workspace),
-        revision=_revision(overlay_path),
+        revision=overlay_revision(overlay_path),
         # Session-scope overlays are read live by the settings service
         # (policy/user_context), but a mounted plugin keeps the config it
         # applied with until it is next mounted: the catalog therefore does
@@ -86,7 +78,7 @@ def update_plugin_config(
     """Validate and replace one layer's config object for a declared plugin."""
     workspace = Path(workspace_root).resolve()
     path = _overlay_path(paths, workspace, patch.scope, session_id)
-    actual_revision = _revision(path)
+    actual_revision = overlay_revision(path)
     if patch.revision != actual_revision:
         raise PluginConfigConflict(
             "Plugin configuration changed on disk; reload before saving."
@@ -138,13 +130,7 @@ def update_plugin_config(
 
 def read_overlay_document(paths: RuntimePaths, workspace_root: Path | str, scope: PluginConfigScope, session_id: str | None) -> PluginOverlayDocument:
     path = _overlay_path(paths, Path(workspace_root).resolve(), scope, session_id)
-    content = read_text_document(path)
-    return PluginOverlayDocument(
-        scope=scope,
-        revision=hashlib.sha256(content or b"").hexdigest(),
-        text=content.decode("utf-8") if content is not None else "plugins: []\n",
-        source=path if content is not None else None,
-    )
+    return read_overlay_file(path, scope)
 
 
 def write_overlay_document(
@@ -154,23 +140,7 @@ def write_overlay_document(
     session_id: str | None,
 ) -> PluginOverlayDocument:
     path = _overlay_path(paths, Path(workspace_root).resolve(), document.scope, session_id)
-    with _checked_overlay(path, document.revision):
-        validate_overlay_document(document.text)
-        write_text_atomic(path, document.text)
-        return read_overlay_document(paths, workspace_root, document.scope, session_id)
-
-
-def validate_overlay_document(text: str) -> None:
-    try:
-        document = load_plugin_yaml(text)
-        if document is not None and not isinstance(document, (dict, list)):
-            raise ValueError("Plugin YAML must contain a mapping or a list")
-    except yaml.MarkedYAMLError as exc:
-        mark = exc.problem_mark
-        location = f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""
-        raise InvalidOverlayDocument(f"Invalid plugin YAML{location}: {exc.problem}") from exc
-    except (TypeError, ValueError, yaml.YAMLError) as exc:
-        raise InvalidOverlayDocument(f"Invalid plugin overlay: {exc}") from exc
+    return write_overlay_file(path, document)
 
 
 def _descriptor(
@@ -230,24 +200,9 @@ def _overlay_path(
     return paths.session(session_id).config_file
 
 
-def _revision(path: Path) -> str:
-    return hashlib.sha256(read_text_document(path) or b"").hexdigest()
-
-
 def _publish_overlay(path: Path, revision: str, content: str) -> None:
-    with _checked_overlay(path, revision):
+    with checked_overlay(path, revision):
         write_text_atomic(path, content)
-
-
-@contextmanager
-def _checked_overlay(path: Path, revision: str):
-    try:
-        with lock_text_document(path):
-            if _revision(path) != revision:
-                raise PluginConfigConflict("Plugin overlay changed on disk; reload before saving.")
-            yield
-    except FileExistsError as exc:
-        raise PluginConfigConflict(str(exc)) from exc
 
 
 def _overlay_configs(path: Path) -> dict[str, dict[str, JsonValue]]:

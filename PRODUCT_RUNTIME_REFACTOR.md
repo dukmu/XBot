@@ -38,6 +38,10 @@ Textual 用 `context(source)` 展示上下文注入。收到的客户端诊断�
 
 连接前的 F2 支持启动工作区，以及已保存或已固定的共享会话的工作区和会话覆盖层。已从不同目录启动 Textual，修正启动工作区的配置。也恢复了原先只由 C++ 写入、尚无 Python 投影的共享会话，F2 修正它的会话 YAML 后，Textual 重开并读回 C++ 的历史。两次现场都核对了全局 YAML 保持原字节。 [工作区配置](../.cache/xbot-dev-prod/scoped-recovery-f_rf6tnf/workspace/.xbot/plugins.yaml) · [共同会话配置](../.cache/xbot-dev-prod/scoped-recovery-f_rf6tnf/shared-session/sessions/01a2132e-b763-7826-b54a-54baca17e0ca/config.yaml)
 
+外部改坏全局 YAML 时，Textual 在本地打开对应文件的编辑页并显示 `warning(config)` 和行列。会话加载工作区 YAML 失败时，正常界面显示同样的诊断，F2 仍可定位原文件。真实终端核对了无效保存保留原文件，修正时保留注释，随后通过常规入口重开。修复页与普通设置共用 revision、文档锁和原子写入。 [全局配置](../.cache/xbot-dev-prod/syntax-repair-l2jmx3ie/textual-global/data/config/plugins.yaml) · [工作区配置](../.cache/xbot-dev-prod/syntax-repair-l2jmx3ie/textual-workspace/workspace/.xbot/plugins.yaml)
+
+共享会话层出现 YAML 语法错误时，同样能从修复页保存原文件。真实终端重开后读回了 C++ 写入的历史。两端 `once` 遇到损坏的全局 YAML 都返回退出码 2，并在标准错误指出文件和位置。 [共享会话配置](../.cache/xbot-dev-prod/syntax-repair-j25_tpw0/textual-shared-session/data/sessions/01a21343-04c6-7858-9c2a-3e672fdd1cf1/config.yaml)
+
 LLM 在加载时逐个校验供应商定义。有效的供应商可以继续使用，选中有误的条目时会显示具体配置原因。分别用本地和共享数据根打开 Textual，修正了不在模型目录中的 `default_model`，重启后选中了修正的模型。两种原生应用也分别确认了含错误条目时仍可显式选择另一供应商。 [本地配置](../.cache/xbot-dev-prod/provider-definition-recovery-a3ding94/textual-native/config/plugins.yaml) · [共享配置](../.cache/xbot-dev-prod/provider-definition-recovery-a3ding94/textual-shared/config/plugins.yaml)
 
 回合失败和提交失败分别显示 `error(runtime)` 和 `error(input)`。用本地供应商返回 HTTP 401，在 Textual 终端核对了可读错误，详细请求诊断留在运行日志。工具参数和结果各自展开并在块内滚动，宽 40 列时也可读到换行后的尾部，500 行结果展开后占 12 行。 [运行日志](../.cache/xbot-dev-prod/tui-model-failure-2xjophfs/textual/logs/xbotv2.log) · [界面回归](XBotv2/tui/tests/test_view_entries.py)

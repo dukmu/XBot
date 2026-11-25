@@ -3,12 +3,42 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Literal
+
+import yaml
 from pydantic import JsonValue
 from XBotv2.core.api.paths import RuntimePaths
-from XBotv2.loader.api.contracts import PluginEntry, PluginOverlay, PluginTree
+from XBotv2.loader.api.contracts import (
+    LoadError,
+    PluginEntry,
+    PluginOverlay,
+    PluginTree,
+    load_plugin_yaml,
+)
 
 
 DEFAULT_TREE = Path(__file__).resolve().parents[2] / "xcore.yaml"
+OverlayScope = Literal["global", "workspace", "session"]
+
+
+class OverlayYamlError(LoadError):
+    def __init__(self, path: Path, scope: OverlayScope, reason: str) -> None:
+        super().__init__(f"{path}: {reason}")
+        self.path = path
+        self.scope = scope
+
+
+def read_overlay_yaml(path: Path, scope: OverlayScope):
+    """Read raw YAML before resolving any declaration or environment reference."""
+    with path.open(encoding="utf-8") as stream:
+        try:
+            return load_plugin_yaml(stream)
+        except yaml.MarkedYAMLError as exc:
+            mark = exc.problem_mark
+            location = f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""
+            raise OverlayYamlError(path, scope, f"Invalid YAML{location}: {exc.problem}") from exc
+        except yaml.YAMLError as exc:
+            raise OverlayYamlError(path, scope, f"Invalid YAML: {exc}") from exc
 
 
 def resolve_agent_tree(
@@ -30,14 +60,19 @@ def resolve_agent_tree(
     tree = tree.excluding(excluded)
 
     if include_global:
-        tree = _patch_file(tree, paths.config_dir / "plugins.yaml", excluded, not no_plugins)
+        tree = _patch_file(
+            tree, paths.config_dir / "plugins.yaml", "global", excluded, not no_plugins
+        )
     workspace = Path(workspace_root).resolve()
     if include_workspace:
-        tree = _patch_file(tree, workspace / ".xbot" / "plugins.yaml", excluded, not no_plugins)
+        tree = _patch_file(
+            tree, workspace / ".xbot" / "plugins.yaml", "workspace", excluded, not no_plugins
+        )
     if include_session and session_id is not None:
         tree = _patch_file(
             tree,
             paths.session(session_id).config_file,
+            "session",
             excluded,
             not no_plugins,
         )
@@ -53,12 +88,15 @@ def resolve_agent_tree(
 def _patch_file(
     tree: PluginTree,
     path: Path,
+    scope: OverlayScope,
     excluded: frozenset[str],
     allow_new: bool,
 ) -> PluginTree:
-    if not path.exists():
+    try:
+        document = read_overlay_yaml(path, scope)
+    except FileNotFoundError:
         return tree
-    overlay = PluginOverlay.from_yaml(path)
+    overlay = PluginOverlay.parse(document)
     return tree.patched_with(overlay, excluded=excluded, allow_new=allow_new)
 
 
@@ -85,7 +123,7 @@ def _external_entries(
 
 def load_process_tree(*, paths: RuntimePaths, profile: str = "server", overrides: PluginOverlay | None = None, plugin_dirs=()) -> PluginTree:
     tree = PluginTree([*PluginTree.from_yaml(DEFAULT_TREE).entries, *_external_entries(plugin_dirs, frozenset())])
-    tree = _patch_file(tree, paths.config_dir / "plugins.yaml", frozenset(), True)
+    tree = _patch_file(tree, paths.config_dir / "plugins.yaml", "global", frozenset(), True)
     # Carrier profile selects process facets; thread facets use scope overlays.
     entries = [entry for entry in tree.entries if (profile in (entry.profiles or ()) if profile == "client" else entry.profiles is None or profile in entry.profiles or "agent" in entry.profiles)]
     tree = PluginTree(entries)

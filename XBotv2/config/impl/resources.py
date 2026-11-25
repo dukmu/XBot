@@ -7,7 +7,13 @@ from XBotv2.agentloop.api.contracts import AGENT_LOOP
 from XBotv2.config.api.contracts import GET_POLICY, UPDATE_POLICY, PatchPluginConfig, PatchPolicy
 from XBotv2.config.api.resources import ConfigurationCatalog, ConfigurationDocument, ConfigurationResource, ConfigurationResourceNotFound
 from XBotv2.config.impl.policy import policy_revision
-from XBotv2.config.impl.plugin_catalog import PluginOverlayDocument, plugin_config_catalog, update_plugin_config, read_overlay_document, write_overlay_document
+from XBotv2.config.api.overlay import PluginOverlayDocument
+from XBotv2.config.impl.plugin_catalog import (
+    plugin_config_catalog,
+    update_plugin_config,
+    read_overlay_document,
+    write_overlay_document,
+)
 from XBotv2.core.api.operations import EmptyRequest
 from XBotv2.permissions.api.models import PermissionPolicy
 from XBotv2.sandbox.api.models import SandboxConfig

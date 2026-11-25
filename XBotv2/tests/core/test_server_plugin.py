@@ -319,3 +319,28 @@ async def test_overlay_settings_before_attach_use_launch_or_stored_workspace(
             await booted_server.sessions.locate("stored", "main")
     finally:
         await client.close()
+
+
+@pytest.mark.asyncio
+async def test_broken_workspace_overlay_identifies_the_source_before_attach(
+    booted_server, tmp_path
+):
+    overlay = tmp_path / ".xbot/plugins.yaml"
+    overlay.parent.mkdir()
+    broken = "plugins: [\n"
+    overlay.write_text(broken)
+    transport = httpx.ASGITransport(app=booted_server.server)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        opened = await client.post("/sessions", json={"workspace_root": str(tmp_path)})
+        assert opened.status_code == 400
+        error = opened.json()
+        assert error["code"] == "invalid_overlay_yaml"
+        assert (str(overlay) + ": Invalid YAML at line 2, column 1") in error["message"]
+        reply = await client.post(
+            "/operations",
+            json={
+                "operation": "configuration.read",
+                "request": {"id": "config:overlay", "scope": "workspace"},
+            },
+        )
+        assert reply.json()["document"]["content"] == broken

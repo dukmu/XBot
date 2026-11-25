@@ -39,6 +39,8 @@ Invalid YAML returns `invalid_document` with a line and column when available.
 Runtime plugins interpret their own settings when the saved overlay loads.
 Overlay operations can resolve a stored thread before it attaches. This lets a
 TUI repair settings when model selection prevents the thread from opening.
+When thread creation encounters malformed overlay YAML, it returns HTTP 400
+with `invalid_overlay_yaml`, the source path, and the YAML position when available.
 
 ## Sessions and threads
 

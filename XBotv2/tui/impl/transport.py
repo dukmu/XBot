@@ -352,6 +352,14 @@ class TransportSession:
                         level="warning",
                     )
                 )
+            elif isinstance(exc, XBotClientError) and exc.code == "invalid_overlay_yaml":
+                self._emit(
+                    LocalNotice(
+                        notice_kind="config",
+                        text=f"{exc.message} Edit settings with F2, then reopen XBot.",
+                        level="warning",
+                    )
+                )
             else:
                 self._emit(LoopError(code="connect_failed", message=str(exc)))
             self._emit(ConnectionChanged(Connection.DISCONNECTED, str(exc)))

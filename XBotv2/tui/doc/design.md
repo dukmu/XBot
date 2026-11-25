@@ -31,3 +31,5 @@ The transcript identifies image and non-text artifact references even when an in
 Images can be attached to a draft via `/attach <path>`; recall restores text only. The client does not provide an external-editor command or an atomic operation to replace a message that may already have been consumed. Queue edits remain subject to the server's current queue state.
 
 The settings panel discovers configuration resources and available scopes from the server. JSON resources with object schemas use field controls, with a full JSON editor available for other shapes and unknown fields; YAML and Markdown resources use a text editor. The resource description explains when changes take effect. Saves use the server's revision and validation; on conflict the draft remains visible until the user explicitly discards it and reloads. Read-only thread views cannot save.
+
+If an overlay parse error stops local startup, Textual opens that file in the same YAML editor and shows its location. On a server that has already started, a thread's malformed overlay appears as `warning(config)` and F2 remains available. Save the correction and reopen XBot to load it.

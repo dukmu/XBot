@@ -9,6 +9,7 @@ from xcore.api.context import Context
 
 from XBotv2.core.api.errors import OperationError
 from XBotv2.llm.api.contracts import model_selection_failure
+from XBotv2.loader.api.tree import OverlayYamlError
 from XBotv2.protocol.api.models import OperationThreadScope, WireModel
 from XBotv2.server.api.contracts import contribute_operations, operation
 from XBotv2.session.api.contracts import (
@@ -111,6 +112,8 @@ class ScopeOperations:
             )
         except SessionExists:
             return ScopeError(status=409, code="scope_exists", message=request.thread_id).response()
+        except OverlayYamlError as exc:
+            return ScopeError(status=400, code="invalid_overlay_yaml", message=str(exc)).response()
         except SessionNotFound:
             if request.parent_thread_id and request.mode != "resume":
                 return ScopeError(

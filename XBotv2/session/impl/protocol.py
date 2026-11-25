@@ -30,6 +30,7 @@ from XBotv2.core.api.domain import SessionScope
 from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.history import HistoryPage
 from XBotv2.llm.api.contracts import model_selection_failure
+from XBotv2.loader.api.tree import OverlayYamlError
 from XBotv2.session.impl.config import SessionConfig
 from XBotv2.session.api.events import MessagePublishedEvent
 from XBotv2.session.api.contracts import (
@@ -247,6 +248,9 @@ def build_session_router(
             raise HttpServerError("session_not_found", str(exc), status=404) from exc
         except SessionExists as exc:
             raise HttpServerError("session_exists", str(exc), status=409) from exc
+        except OverlayYamlError as exc:
+            logger.warning("Session configuration invalid: %s", exc)
+            raise HttpServerError("invalid_overlay_yaml", str(exc)) from exc
         except OperationError as exc:
             raise HttpServerError(
                 exc.code,
