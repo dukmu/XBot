@@ -1,12 +1,14 @@
 # XBot Python 产品与架构重构方案
 
-审计基线为 Python `b96d3321` 与本地 C++ `8d261d78`。两端共享交付目标、公开操作和会话格式。Python 侧保留生态集成及 Python 插件开发体验，C++ 侧工程清单见[配套报告](../xbot_cpp/PRODUCT_RUNTIME_REFACTOR.md)。
+审计基线为 Python `b96d3321` 与本地 C++ `8d261d78`。产品由两个独立的 Agent Runtime 组成。各自拥有插件组合、生命周期和执行路径，面向客户端采用同一套 HTTP 合同，底层采用共同的持久化格式和可移植配置。跨端读取并继续一段历史是验证数据互通的用户旅程。C++ 工程清单见[配套报告](../xbot_cpp/PRODUCT_RUNTIME_REFACTOR.md)。
 
 ## `dev-prod` 实施进度
 
 首批闭合本地首启和 `once` 续聊。内置 mock 无需在线凭据，可以用同一数据根重开会话并继续发送。CLI 为每次提交生成独立输入身份，成功退出等待该输入的持久完成事件。失败和取消有各自的退出状态。MiniMax、DeepSeek 通过 `api_key_env` 在使用时读取凭据。回归覆盖无凭据首启、保留已选模型的续聊，以及在模型工具流程中失败后的退出状态。以下现场记录和缺口描述沿用审计基线。
 
 Python 应用 wheel 已内置自研 XCore，保留现有 `xcore` 导入名，发行依赖中已移除单独的 `xcore`。用锁定依赖装配的独立环境通过安装检查，在仓库外的工作目录以安装后的 `xbot` 创建并保存 mock 会话。 [开发与发布](XBotv2/docs/development.md)
+
+从本地提交 `b720d1e9` 导出源码并离线打包。安装环境的 81 项依赖通过兼容性检查，两个安装版在源码仓库外共用同一会话，C++ 继承工作区后成功读取实际文件。 [安装版交接会话](../.cache/xbot-dev-prod/installed-handoff-hxcghsov/store/sessions/57d805a37aab4625afbcedb7b533b6ed/threads/main/rollout.jsonl)
 
 Python 插件可以在自己的 wheel 中声明 `xbot.plugins.v1` 入口与依赖，安装后由用户通过 `pip:<id>` 显式启用。公开的 `PluginFacet` 同时声明配置类型、激活函数和服务依赖。仓外安装的独立插件 wheel 已通过 `pip check`，正式 `xbot` 入口读取了其 Pydantic 配置并执行了插件工具。 [插件入门](XBotv2/docs/getting-start.md)
 
@@ -33,6 +35,10 @@ Textual 与 Maya 的输入快捷键已对齐。Enter 排到下一回合，Ctrl+E
 用 DeepSeek V4.1 Flash 在同一个共享会话完成发布接力。Python 只读执行检查，诊断出文档版本落后。C++ 直接续聊，通过 `edit` 修改唯一版本字段，并执行检查确认退出码为 0。Python 最初的工具说明要求包装预期失败，模型因此在 shell 里自行拼接退出码，工具显示成功。已修改两端 shell 说明与返回值，允许直接执行预期会失败的检查，并保留失败状态、退出码和已采集输出。 [原生共享会话](../.cache/xbot-dev-prod/go-product-task-k6m1m1tv/store/sessions/703c73e0b304450b9a2ce9e554c5a2bd/threads/main/rollout.jsonl) · [Python shell](XBotv2/coretools/impl/shell.py)
 
 两端本地 TUI 可直接打开共享根的 `main` 线程。真实终端验收先在 Textual 排队并中途纠正，主输入和纠正归入同一回合。随后 Maya 直接读历史、沿用工作区并续写，Textual 最后读回 Maya 的回合。终端持有该会话的写锁，退出后交接。`session upgrade` 可为旧共享根开启交互；升级了上述 Go 数据根并核对原有日志哈希不变。多线程、会话级完整审计、跨端审批和任务恢复仍需完成。 [共享终端会话](../.cache/xbot-dev-prod/shared-textual-55w6lllv/store/sessions/9e001837a02348a38008b24d28424164/threads/main/rollout.jsonl)
+
+已有共享根可启用 `history-edits`。实测用 C++ 导入 Python 工作集，Textual 追加再撤销一轮，Maya 读回原消息并清空历史，随后 Python 从空历史继续同一身份。反向由 Python 导入 C++ 工作集并由 C++ 续写，源工作集的文件哈希保持。历史编辑以 `history.replaced` 留在同一日志。 [第一次导入与编辑](../.cache/xbot-dev-prod/shared-history-edits-_crox9m8/store/sessions/01a21227-3104-7616-b7e3-1b9fc93cedce/threads/main/rollout.jsonl) · [反向导入](../.cache/xbot-dev-prod/shared-history-edits-_crox9m8/store/sessions/90be1f56b44149f0a9eba7dcf8b8d888/threads/main/rollout.jsonl)
+
+两个独立 HTTP 服务已协商 `xbot.v4`。同一客户端从两端发现 `configuration.list/read/validate/apply`，实际交替修改了同一份全局插件 YAML，核对原文、revision、无副作用校验及过期草稿冲突。操作按各自进程已挂载的插件公布。会话与输入操作、SSE 回放仍待对齐。 [HTTP 合同](XBotv2/docs/http-api.md)
 
 Textual 重开此前超时的 Go 会话时显示中断输入数量。共享日志用原输入身份保存中断结果，未再次提交该输入。脚本入口也在标准错误显示恢复信息。 [中断会话](../.cache/xbot-dev-prod/go-product-task-k6m1m1tv/store/sessions/271b8889061c45b394ede886901ed7ef/threads/main/rollout.jsonl)
 
@@ -87,6 +93,8 @@ Python 已能完成真实模型对话。当前仍缺干净环境的完整安装�
 
 ### 2.3 自主运行、渐进披露和缓存
 
+模型启动时提交当前 Agent 经常调用且已授权呈现的工具。可选工具先登记名称、用途及可搜索描述，发现时按任务命中加载少量最相关的完整 schema，并在当前工作阶段维持顺序。只有任务确实需要一组能力时才展开整组。Python 和 C++ 各自用真实任务选择默认工具。提交给模型的 schema 数与实际 token 一起衡量，发现动作与工具调用继续各自遵守能力和权限规则。 [Anthropic Tool Search](https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool) · [OpenAI Tool Search](https://developers.openai.com/api/docs/guides/tools-tool-search)
+
 普通对话允许 Agent 在当前任务和授权内连续执行多个步骤。跨回合的自动继续由用户显式启动，界面始终可见，独立于聊天窗口的连接状态。Python 已有持久化 goal、以线程为作用域的自动续跑开关、后台任务结束唤醒以及 `/goal pause/resume/clear`。会话重开会解除自动续跑并清理挂起的自动输入。C++ goal 现阶段是内存状态和上下文提醒。保留 Python 在重新授权前停止自动续跑的语义，把后台唤醒和目标归属升级为可恢复事实。 [Python goal](XBotv2/goal/impl/plugin.py) · [C++ goal](../xbot_cpp/xbot/goal/README.md)
 
 | 能力 | 最终行为 |
@@ -103,7 +111,7 @@ Python 已能完成真实模型对话。当前仍缺干净环境的完整安装�
 
 ### 2.4 公共操作和发布合同
 
-以独立于语言的操作、事件和黄金轨迹作为两端的共同验收。`xbotv2.v3` 目前在两边复用，Python 的资源路径与 C++ 的 `POST /operations` 有不同的请求组织。新协商版本建议为 `xbot.v4`。`hello` 返回支持的版本、实现、按作用域可用的能力和 schema 标识。开发分支的客户端随服务端同步升级。已发布客户端的支持窗口由实际发行需要显式决定。能力缺失或版本不兼容有具名错误和诊断。领域操作仍由 owner 声明和实现。 [Python 版本](XBotv2/protocol/api/version.py) · [HTTP API](XBotv2/docs/http-api.md)
+以独立于语言的操作、事件和轨迹作为共同验收。`POST /hello` 协商 `xbot.v4` 并返回实现和作用域，`GET /operations` 发布已挂载的操作，`POST /operations` 按名称向对应 owner 转发请求。共同的作用域、能力版本、输入幂等、历史游标及事件语义继续通过两端客户端验收。Python 已有的 `xbotv2.v3` 资源路由仍服务原客户端。 [Python 版本](XBotv2/protocol/api/version.py) · [HTTP API](XBotv2/docs/http-api.md)
 
 | 共同旅程 | 合同与验收 |
 | --- | --- |
