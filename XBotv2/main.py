@@ -11,11 +11,14 @@ import sys
 import webbrowser
 from pathlib import Path
 from traceback import format_exception_only
+from uuid import uuid4
 from xcore.api.errors import ServiceNotFoundError
+from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.paths import RuntimePaths
 from XBotv2.loader.api.contracts import LoadError
 from XBotv2.agentloop.api.outputs import (
     AssistantCompleted,
+    ExecutionEnded,
     LoopError,
     LoopTurnEnded,
     ToolCompleted,
@@ -202,7 +205,7 @@ def _parse_args(
     return parser, args
 
 
-def main(argv: list[str] | None = None):
+def main(argv: list[str] | None = None) -> int:
     parser, args = _parse_args(argv)
 
     from XBotv2.log_output import setup_logging
@@ -221,7 +224,7 @@ def main(argv: list[str] | None = None):
         elif args.command == "web":
             _run_web(args)
         elif args.command == "once":
-            asyncio.run(_run_once(args))
+            return asyncio.run(_run_once(args))
         elif args.command == "acp":
             asyncio.run(_run_acp(args))
         else:
@@ -230,6 +233,12 @@ def main(argv: list[str] | None = None):
         parser.exit(2, f"Error: {exc}\n")
     except ServiceNotFoundError as exc:
         parser.exit(2, "Error: " + "".join(format_exception_only(exc)))
+    except OperationError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    return 0
 
 
 def _run_server(args) -> None:
@@ -505,7 +514,7 @@ def _workspace_root(args) -> Path:
     return Path(getattr(args, "workspace", None) or Path.cwd()).resolve()
 
 
-async def _run_once(args):
+async def _run_once(args) -> int:
     """Run a single prompt and exit."""
     from XBotv2.loader.api.contracts import PluginOverlay
     from XBotv2.session.api.contracts import SESSIONS, OpenSession
@@ -537,7 +546,8 @@ async def _run_once(args):
         from XBotv2.session.api.contracts import THREAD_EVENTS
         events = scope.require(THREAD_EVENTS).subscribe()
         try:
-            await runtime.send_message(args.prompt, "once")
+            input_id = f"input-{uuid4().hex}"
+            await runtime.send_message(args.prompt, input_id, delivery="queue")
             async for frame in events:
                 event = frame.event
                 if isinstance(event, AssistantCompleted):
@@ -565,11 +575,24 @@ async def _run_once(args):
                 elif isinstance(event, ClientNotice):
                     print(f"\n[message] {event.message}")
                 elif isinstance(event, LoopError):
-                    print(f"\nError: {event.message}")
-                if isinstance(event, (LoopTurnEnded, LoopError)):
-                    # A failed turn may never reach ``turn_started`` and therefore
-                    # has no lifecycle terminal frame; the typed error ends it.
-                    break
+                    print(f"Error: {event.message}", file=sys.stderr)
+                    return 1
+                elif isinstance(event, LoopTurnEnded):
+                    if isinstance(event.outcome, TurnCancelled):
+                        print(f"Cancelled: {event.outcome.reason}", file=sys.stderr)
+                        return 130
+                    if event.outcome.stop_reason != "completed":
+                        print(f"Error: {event.outcome.stop_reason}", file=sys.stderr)
+                        return 1
+                elif isinstance(event, ExecutionEnded) and input_id in event.execution.input_ids:
+                    if event.execution.status == "completed":
+                        return 0
+                    if event.execution.status == "cancelled":
+                        return 130
+                    print("Error: Input execution failed", file=sys.stderr)
+                    return 1
+            print("Error: Session closed before the input completed", file=sys.stderr)
+            return 1
         finally:
             await events.aclose()
     finally:
@@ -616,4 +639,4 @@ async def run_terminal(*, paths, overrides):
         await ctx.close()
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

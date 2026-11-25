@@ -15,7 +15,7 @@ from XBotv2.core.api.domain import (
     UsageDelta,
 )
 from XBotv2.core.api.parts import ReasoningPart, TextPart
-from XBotv2.core.api.provider import ModelRequest
+from XBotv2.core.api.provider import ModelRequest, ProviderUser
 from XBotv2.llm.impl.base import BaseProvider
 from XBotv2.core.api.providers import InputModality
 from XBotv2.core.api.stream import (
@@ -38,9 +38,11 @@ class MockLLM(BaseProvider):
     supported_input_modalities = frozenset({"text", "image"})
 
     def __init__(self, responses: list[dict[str, JsonValue]] | None = None, *,
-                 input_modalities: list[InputModality] | None = None) -> None:
+                 input_modalities: list[InputModality] | None = None,
+                 echo: bool = False) -> None:
         super().__init__(input_modalities=input_modalities)
         self.responses = responses or []
+        self._echo = echo
         self._state = _MockState()
 
     @property
@@ -52,7 +54,18 @@ class MockLLM(BaseProvider):
         return tuple(self._state.request_history)
 
     async def _astream_once(self, request: ModelRequest) -> AsyncIterator[ModelStreamEvent]:
-        response = self.next_response()
+        if self._echo:
+            user = next(
+                (item for item in reversed(request.messages) if isinstance(item, ProviderUser)),
+                None,
+            )
+            parts = user.parts if user is not None else ()
+            text = "".join(part.text for part in parts if isinstance(part, TextPart))
+            content = f"Mock: {text}"
+            response: dict[str, JsonValue] = {"content": content, "chunks": [content]}
+            self._state.call_count += 1
+        else:
+            response = self.next_response()
         self._state.request_history.append(request)
         final = self.to_response(response)
         chunks = response.get("chunks")
@@ -119,7 +132,8 @@ def normalize_tool_calls(tool_calls: list[dict[str, JsonValue]]) -> list[ToolCal
 
 def create_mock_provider(provider_config, model_config):
     return MockLLM(responses=model_config.mock_responses,
-                   input_modalities=model_config.input_modalities)
+                   input_modalities=model_config.input_modalities,
+                   echo=not model_config.mock_responses)
 
 
 __all__ = ["MockLLM", "create_mock_provider"]

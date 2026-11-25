@@ -65,6 +65,48 @@ def test_once_requires_and_preserves_prompt():
     assert args.prompt == "review this repository"
 
 
+def test_once_resumes_a_mock_session_without_remote_credentials(monkeypatch, tmp_path, capsys):
+    monkeypatch.delenv("MINIMAX_API_TOKEN", raising=False)
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    monkeypatch.delenv("XBOT_PROVIDER", raising=False)
+    data_dir = tmp_path / "data"
+    args = ["once", "--data-dir", str(data_dir),
+            "--workspace", str(tmp_path), "--no-plugins"]
+
+    assert cli.main([*args, "--provider", "mock", "first prompt"]) == 0
+    assert "Mock: first prompt" in capsys.readouterr().out
+    session, = (data_dir / "sessions").iterdir()
+
+    assert cli.main([*args, "--session", session.name, "next prompt"]) == 0
+    assert "Mock: next prompt" in capsys.readouterr().out
+
+
+def test_once_returns_failure_for_a_failed_turn(tmp_path, capsys):
+    data_dir = tmp_path / "data"
+    config_dir = data_dir / "config"
+    config_dir.mkdir(parents=True)
+    (config_dir / "plugins.yaml").write_text("""\
+plugins:
+  - id: llm
+    config:
+      providers:
+        mock:
+          models:
+            - model: mock
+              max_output_tokens: 4096
+              mock_responses:
+                - tool_calls:
+                    - name: nonexistent_tool
+                      args: {}
+""", encoding="utf-8")
+
+    result = cli.main(["once", "--provider", "mock", "--data-dir", str(data_dir),
+                       "--workspace", str(tmp_path), "--no-plugins", "run a tool"])
+
+    assert result == 1
+    assert "MockLLM exhausted" in capsys.readouterr().err
+
+
 def test_xbot_environment_defaults(monkeypatch):
     monkeypatch.setenv("XBOT_PROVIDER", "current")
     monkeypatch.setenv("XBOT_PORT", "4200")

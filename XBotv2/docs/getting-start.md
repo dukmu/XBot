@@ -16,7 +16,7 @@ For a checkout, use `.venv/bin/python`/`.venv/bin/xbot` and set
 explicit data directory and workspace for tests:
 
 ```bash
-xbot once --data-dir ./run-data --workspace ./workspace "List the files"
+xbot once --provider mock --data-dir ./run-data --workspace ./workspace "Hello"
 ```
 
 Interactive terminal use is `xbot tui` (also the default when no subcommand is
@@ -60,6 +60,10 @@ Resuming an existing session is independent of the caller's current directory.
 The server restores the workspace recorded in that session, including its
 workspace plugin configuration and runtime paths. A supplied launch workspace
 sets the default for new sessions; it does not relocate a resumed session.
+
+The bundled `mock` provider echoes input and needs no credentials. To work with
+a real model, use `--provider` and configure that provider's credential. Set
+`api_key_env` to the name of the variable to read when its adapter opens.
 
 Provider `request_timeout_seconds` defaults to 60 seconds and configures SDK
 transport timeouts (connection, read inactivity, write, and pool acquisition).

@@ -64,7 +64,7 @@
       minimax:
         protocol: anthropic
         base_url: https://api.minimax.cn/anthropic
-        api_key: $${env:MINIMAX_API_TOKEN}
+        api_key_env: MINIMAX_API_TOKEN
         default_model: MiniMax-M3
         models:
           - model: MiniMax-M3
@@ -80,7 +80,7 @@
       deepseek:
         protocol: openai
         base_url: https://api.deepseek.com
-        api_key: $${env:DEEPSEEK_API_KEY}
+        api_key_env: DEEPSEEK_API_KEY
         default_model: deepseek-flash
         models:
           - model: deepseek-flash
@@ -140,6 +140,12 @@
           - model: qwen/qwen3-1.7b
             # Set limits and capabilities to match the locally loaded model.
             max_context_tokens: 32768
+      mock:
+        protocol: mock
+        default_model: mock
+        models:
+          - model: mock
+            max_output_tokens: 4096
 
 - id: agentloop
   name: agentloop

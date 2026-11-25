@@ -65,6 +65,10 @@ class ProviderConfig(BaseModel):
     protocol: str = "openai"
     base_url: str | None = None
     api_key: str | None = None
+    api_key_env: str | None = Field(
+        default=None, pattern=r"^[A-Za-z_][A-Za-z0-9_]*$",
+        description="Read this environment variable when the provider is used",
+    )
     default_model: str
     models: list[ModelConfig] = Field(default_factory=list)
     request_timeout_seconds: float | None = Field(

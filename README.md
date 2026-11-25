@@ -52,8 +52,8 @@ uv sync
 # interactive TUI client
 uv run xbot tui --workspace ./output
 
-# one-shot: run one prompt through the full loop and exit
-uv run xbot once --provider minimax "Hello"
+# try a local session without an API key
+uv run xbot once --provider mock "Hello"
 
 # HTTP/SSE API server
 uv run xbot serve
@@ -67,7 +67,10 @@ uv run xbot acp
 
 `xbot once` is non-interactive: `ask_user` and `request_permission` are
 hidden, and permission rules that require confirmation fail closed instead of
-waiting forever. Run `uv run xbot --help` for every mode and option.
+waiting forever. Use `--session <id>` to continue a saved session with a new
+prompt. The exit status is 0 for a completed input, 1 for an execution failure,
+2 for incorrect arguments or startup configuration, and 130 for cancellation.
+Run `uv run xbot --help` for every mode and option.
 
 ## Configuration
 
@@ -88,21 +91,23 @@ tree into `<data-dir>/config/plugins.yaml`, which overlays the bundled
 └── .xbot/plugins.yaml           # workspace plugin overlay
 ```
 
-Provider credentials use the same YAML expansion boundary as other settings:
+To read a provider credential from the environment when the provider is used,
+set `api_key_env` to the name of its variable:
 
 ```yaml
 - id: llm
   config:
     providers:
       minimax:
-        api_key: "$${env:MINIMAX_API_TOKEN}"
+        api_key_env: MINIMAX_API_TOKEN
         request_timeout_seconds: 60
 ```
 
-`$${env:NAME}` is expanded before YAML entries are validated; an unset
-variable is a configuration error. `request_timeout_seconds` bounds the whole
-provider operation, including adapter retries, and reports `provider_timeout`
-through the normal turn error stream.
+The bundled MiniMax and DeepSeek entries use this form. An explicit, nonempty
+`api_key` takes precedence. Use `api_key_env` for optional provider entries.
+The general `$${env:NAME}` syntax still requires the variable at configuration
+load. The provider reports transport timeouts through the normal turn error
+stream.
 
 Provider definitions live in the `llm` plugin's tree config; sessions,
 rollout history, usage, and artifacts are stored per
