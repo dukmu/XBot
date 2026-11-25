@@ -18,7 +18,7 @@ from XBotv2.core.api.artifacts import ArtifactRef
 from XBotv2.core.api.messages import AssistantMessage, HumanInputMessage, RuntimeNoticeMessage, ToolMessage
 from XBotv2.core.api.parts import MediaPart, TextPart
 from XBotv2.core.api.tools import ToolCall, ToolFailed, ToolSucceeded
-from XBotv2.persistence.api.shared_store import blob_path
+from XBotv2.persistence.api.shared_store import blob_path, publish_artifact
 from XBotv2.session.api.contracts import new_session_id
 from XBotv2.session.api.storage import ThreadFacts
 
@@ -144,11 +144,7 @@ async def _publish_blobs(archive, session_id, thread_id, messages, objects):
         for ref in _refs(message):
             if ref in replacements:
                 continue
-            target = blob_path(objects, ref.sha256)
-            if target.is_symlink():
-                raise ValueError("Shared artifact paths must be regular files")
-            if not target.is_file() or target.stat().st_size != ref.size:
-                await artifacts.export_file(ref, target)
+            await publish_artifact(objects, ref, artifacts)
             replacements[ref] = _shared_ref(ref)
     return [_replace_refs(message, replacements) if _refs(message) else message for message in messages]
 

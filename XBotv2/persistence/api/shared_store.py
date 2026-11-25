@@ -9,12 +9,14 @@ import stat
 from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
+from hashlib import file_digest, sha256
 from pathlib import Path
 from time import time
 from uuid import uuid4
 
+from XBotv2.core.api.artifacts import ArtifactRef, ArtifactStorePort
 from XBotv2.core.api.errors import OperationError
-from XBotv2.persistence.api.files import write_text_atomic
+from XBotv2.persistence.api.files import write_bytes_atomic, write_text_atomic
 
 try:
     import fcntl
@@ -29,14 +31,17 @@ INTERACTIVE_FEATURE = "interactive-inputs"
 HISTORY_FEATURE = "history-edits"
 INPUT_CHECKPOINTS_FEATURE = "input-checkpoints"
 TOOL_CHECKPOINTS_FEATURE = "tool-checkpoints"
+TOOL_OUTPUT_FEATURE = "tool-output-references"
 _INTERACTIVE_FEATURES = [TEXT_FEATURE, BLOB_FEATURE, INTERACTIVE_FEATURE]
 _HISTORY_FEATURES = [*_INTERACTIVE_FEATURES, HISTORY_FEATURE]
 _INPUT_FEATURES = [*_HISTORY_FEATURES, INPUT_CHECKPOINTS_FEATURE]
-_CURRENT_FEATURES = [*_INPUT_FEATURES, TOOL_CHECKPOINTS_FEATURE]
+_TOOL_FEATURES = [*_INPUT_FEATURES, TOOL_CHECKPOINTS_FEATURE]
+_CURRENT_FEATURES = [*_TOOL_FEATURES, TOOL_OUTPUT_FEATURE]
 _SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _DELIVERY_TARGETS = ("next-turn", "next-step")
 _HISTORY_OPERATIONS = ("undo", "clear", "import")
 _TOOL_OUTCOMES = ("succeeded", "failed", "denied", "cancelled")
+_TOOL_OUTPUT_PAGE = 4096
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,6 +65,12 @@ class InterruptedInput:
 
 
 @dataclass(frozen=True, slots=True)
+class SharedOutput:
+    sha256: str
+    size: int
+
+
+@dataclass(frozen=True, slots=True)
 class ToolCheckpoint:
     input_id: str
     execution_id: str
@@ -67,6 +78,7 @@ class ToolCheckpoint:
     call_id: str
     outcome: str | None = None
     exit_code: int | None = None
+    output: SharedOutput | None = None
 
 
 @dataclass(slots=True)
@@ -140,6 +152,7 @@ def _read_manifest(root: Path) -> dict:
             _INTERACTIVE_FEATURES,
             _HISTORY_FEATURES,
             _INPUT_FEATURES,
+            _TOOL_FEATURES,
             _CURRENT_FEATURES,
         )
     ):
@@ -155,6 +168,57 @@ def blob_path(objects: Path, digest: str) -> Path:
     if not re.fullmatch(r"[a-f0-9]{64}", digest):
         raise ValueError("A shared artifact requires a SHA-256 content identity")
     return objects / digest[:2] / digest
+
+
+def _published_blob(objects: Path, output: SharedOutput) -> tuple[Path, bool]:
+    target = blob_path(objects, output.sha256)
+    if target.is_symlink() or (target.exists() and not target.is_file()):
+        raise ValueError("Shared artifact paths must be regular files")
+    return target, target.is_file() and target.stat().st_size == output.size
+
+
+async def publish_artifact(
+    objects: Path, ref: ArtifactRef, artifacts: ArtifactStorePort
+) -> SharedOutput:
+    output = SharedOutput(ref.sha256, ref.size)
+    target, present = _published_blob(objects, output)
+    if not present:
+        await artifacts.export_file(ref, target)
+    return output
+
+
+def publish_tool_text(objects: Path, text: str) -> SharedOutput:
+    data = text.encode()
+    output = SharedOutput(sha256(data).hexdigest(), len(data))
+    target, present = _published_blob(objects, output)
+    if not present:
+        write_bytes_atomic(target, data)
+    return output
+
+
+def read_tool_output(objects: Path, output: SharedOutput, offset: int) -> tuple[str, int]:
+    if not 0 <= offset <= output.size:
+        raise ValueError("Output offset is outside the file")
+    path = blob_path(objects, output.sha256)
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size != output.size:
+            raise ValueError("Shared artifact is missing or has the wrong size")
+        if file_digest(stream, "sha256").hexdigest() != output.sha256:
+            raise ValueError("Shared artifact checksum does not match")
+        stream.seek(offset)
+        data = stream.read(_TOOL_OUTPUT_PAGE + 1)
+    end = min(len(data), _TOOL_OUTPUT_PAGE)
+    if len(data) > end:
+        while end > _TOOL_OUTPUT_PAGE - 4 and data[end] & 0xC0 == 0x80:
+            end -= 1
+    text = data[:end].decode(errors="replace")
+    text = "".join(
+        char if char in "\n\t" or ord(char) >= 0x20 and not 0x7F <= ord(char) <= 0x9F else " "
+        for char in text
+    )
+    return text, offset + end
 
 
 def list_sessions(root: Path) -> tuple[str, ...]:
@@ -228,6 +292,7 @@ class SharedSession:
         self.history_edits = HISTORY_FEATURE in features
         self.input_checkpoints = INPUT_CHECKPOINTS_FEATURE in features
         self.tool_checkpoints = TOOL_CHECKPOINTS_FEATURE in features
+        self.tool_output_references = TOOL_OUTPUT_FEATURE in features
         self._pending: dict[str, _PendingInput] = {}
         self._started_input: str | None = None
         self._tool_recovery: deque[ToolCheckpoint] = deque(maxlen=50)
@@ -546,7 +611,23 @@ class SharedSession:
             )
         ):
             raise ValueError("Invalid shared tool completion")
-        return replace(prior, outcome=outcome, exit_code=exit_code)
+        output = None
+        if raw := payload.get("output"):
+            if (
+                not self.tool_output_references
+                or outcome not in {"succeeded", "failed"}
+                or not isinstance(raw, dict)
+                or raw.keys() != {"sha256", "size"}
+                or not isinstance(raw["sha256"], str)
+                or not re.fullmatch(r"[a-f0-9]{64}", raw["sha256"])
+                or type(raw["size"]) is not int
+                or not 0 <= raw["size"] < 2**63
+            ):
+                raise ValueError("Invalid shared tool output reference")
+            output = SharedOutput(raw["sha256"], raw["size"])
+        elif "output" in payload:
+            raise ValueError("Invalid shared tool output reference")
+        return replace(prior, outcome=outcome, exit_code=exit_code, output=output)
 
     def begin_tool(self, name: str, call_id: str) -> tuple[str, str] | None:
         if not self.tool_checkpoints or self._started_input is None:
@@ -559,13 +640,21 @@ class SharedSession:
         )
         return self._started_input, execution_id
 
-    def finish_tool(self, ticket: tuple[str, str], outcome: str, exit_code: int | None) -> None:
+    def finish_tool(
+        self,
+        ticket: tuple[str, str],
+        outcome: str,
+        exit_code: int | None,
+        output: SharedOutput | None = None,
+    ) -> None:
         input_id, execution_id = ticket
         if input_id not in self._pending:
             return
         payload = {"execution_id": execution_id, "outcome": outcome}
         if exit_code is not None:
             payload["exit_code"] = exit_code
+        if output is not None:
+            payload["output"] = {"sha256": output.sha256, "size": output.size}
         self._append("tool.finished", input_id, payload)
 
     def tool_recovery(self) -> tuple[ToolCheckpoint, ...]:

@@ -3,7 +3,14 @@ import json
 import pytest
 
 from XBotv2.core.api.errors import OperationError
-from XBotv2.persistence.api.shared_store import init_store, open_session, upgrade_store
+from XBotv2.persistence.api.shared_store import (
+    blob_path,
+    init_store,
+    open_session,
+    publish_tool_text,
+    read_tool_output,
+    upgrade_store,
+)
 
 
 def test_upgrade_keeps_store_identity_and_recovers_uncommitted_queue(tmp_path):
@@ -31,6 +38,7 @@ def test_upgrade_keeps_store_identity_and_recovers_uncommitted_queue(tmp_path):
             "history-edits",
             "input-checkpoints",
             "tool-checkpoints",
+            "tool-output-references",
         ],
     }
     with open_session(root, identity) as session:
@@ -79,6 +87,7 @@ def test_interruption_distinguishes_execution_and_the_latest_queued_edit(tmp_pat
     manifest = json.loads(manifest_path.read_text())
     manifest["features"].remove("input-checkpoints")
     manifest["features"].remove("tool-checkpoints")
+    manifest["features"].remove("tool-output-references")
     manifest_path.write_text(json.dumps(manifest) + "\n")
     with open_session(root, None) as session:
         identity = session.identity
@@ -92,7 +101,9 @@ def test_interruption_distinguishes_execution_and_the_latest_queued_edit(tmp_pat
         session.accept("Run report", "native", "python", input_id="active", target="next-turn")
         session.start_input("active")
         first = session.begin_tool("shell", "first")
-        session.finish_tool(first, "failed", 7)
+        text = "a" * 4095 + "中\n\x1b tail"
+        output = publish_tool_text(session.objects, text)
+        session.finish_tool(first, "failed", 7, output)
         session.begin_tool("shell", "second")
         session.accept(
             "Draft", "native", "python", input_id="queued", target="next-turn", plain_text=True
@@ -120,3 +131,13 @@ def test_interruption_distinguishes_execution_and_the_latest_queued_edit(tmp_pat
         assert [
             (tool.call_id, tool.outcome, tool.exit_code) for tool in session.tool_recovery()
         ] == [("second", None, None), ("first", "failed", 7)]
+        output = session.tool_recovery()[1].output
+        assert output is not None
+        first, cursor = read_tool_output(session.objects, output, 0)
+        assert (first, cursor) == ("a" * 4095, 4095)
+        tail, end = read_tool_output(session.objects, output, cursor)
+        assert (tail, end) == ("中\n  tail", output.size)
+        blob = blob_path(session.objects, output.sha256)
+        blob.write_bytes(b"X" + blob.read_bytes()[1:])
+        with pytest.raises(ValueError, match="checksum"):
+            read_tool_output(session.objects, output, 0)

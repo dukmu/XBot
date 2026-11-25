@@ -242,7 +242,9 @@ class ToolsService(ToolsPort):
             if self._owner is not None and assistant_message_id is not None:
                 if journal := self._owner.get(TOOL_DISPATCH_JOURNAL, strict=False):
                     scope = self._owner.thread_info
-                    observe_dispatch = partial(journal, scope.session_id, scope.thread_id)
+                    observe_dispatch = partial(
+                        journal, scope.session_id, scope.thread_id, self._owner.artifacts
+                    )
             async for result in execute_tools(
                 tool_calls,
                 self._registry,

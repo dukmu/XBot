@@ -194,7 +194,7 @@ async def _execute_one(
         runtime_log.exception("tool.execute.failed", error_type=type(exc).__name__, tool=call.name)
         outcome = ToolFailed(error=ToolError(code="tool_error", message=str(exc)), output=ToolOutput())
     if record_outcome is not None:
-        record_outcome(outcome)
+        await record_outcome(outcome)
     return call, outcome
 
 

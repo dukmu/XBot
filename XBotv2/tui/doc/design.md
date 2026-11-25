@@ -34,6 +34,12 @@ outcome means the shared journal recorded dispatch before the runtime stopped.
 Check the workspace before retrying. The command reads the same journal after
 additional restarts, including from the other runtime.
 
+Run the output command shown under a tool attempt to read its verified text.
+`/recover-tools <execution-id> [offset]` displays up to 4 KiB and shows the
+next byte offset above the output. New shared stores enable output references
+automatically. Use `xbot session upgrade --data-dir PATH` on older shared
+roots to add them for future results.
+
 Images can be attached to a draft via `/attach <path>`; recall restores text only. The client does not provide an external-editor command or an atomic operation to replace a message that may already have been consumed. Queue edits remain subject to the server's current queue state.
 
 The settings panel discovers configuration resources and available scopes from the server. JSON resources with object schemas use field controls, with a full JSON editor available for other shapes and unknown fields; YAML and Markdown resources use a text editor. The resource description explains when changes take effect. Saves use the server's revision and validation; on conflict the draft remains visible until the user explicitly discards it and reloads. Read-only thread views cannot save.

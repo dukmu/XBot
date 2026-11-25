@@ -29,12 +29,29 @@ from XBotv2.agentloop.api.storage import (
     ExecutionRecord,
     ToolOutcomeRecorder,
 )
-from XBotv2.commands.api.contracts import COMMANDS, Command, CommandResult, command_usage
+from XBotv2.commands.api.contracts import (
+    COMMANDS,
+    Command,
+    CommandResult,
+    command_error,
+    command_usage,
+)
+from XBotv2.core.api.artifacts import ArtifactKind, ArtifactStorePort
 from XBotv2.core.api.errors import OperationError
-from XBotv2.core.api.tools import ToolFailed, ToolOutcome
-from XBotv2.persistence.api.shared_store import SharedInputReceipt, SharedSession
+from XBotv2.core.api.parts import TextPart
+from XBotv2.core.api.tools import ToolFailed, ToolOutcome, ToolSucceeded
+from XBotv2.persistence.api.files import run_file_io
+from XBotv2.persistence.api.shared_store import (
+    SharedInputReceipt,
+    SharedSession,
+    publish_artifact,
+    publish_tool_text,
+    read_tool_output,
+)
 from XBotv2.protocol.api.models import OperationThreadScope
 from XBotv2.session.api.contracts import HISTORY_CHANGED, HistoryChanged
+
+_TOOL_RECOVERY_USAGE = "/recover-tools [execution-id [offset]]"
 
 
 def bind_tool_checkpoints(host: Context, session: SharedSession) -> None:
@@ -42,7 +59,7 @@ def bind_tool_checkpoints(host: Context, session: SharedSession) -> None:
         return
 
     def begin(
-        session_id: str, thread_id: str, name: str, call_id: str
+        session_id: str, thread_id: str, artifacts: ArtifactStorePort, name: str, call_id: str
     ) -> ToolOutcomeRecorder | None:
         if session_id != session.identity or thread_id != "main":
             return None
@@ -50,11 +67,37 @@ def bind_tool_checkpoints(host: Context, session: SharedSession) -> None:
         if ticket is None:
             return None
 
-        def finish(outcome: ToolOutcome) -> None:
+        async def finish(outcome: ToolOutcome) -> None:
             exit_code = (
                 outcome.error.details.get("exit_code") if isinstance(outcome, ToolFailed) else None
             )
-            session.finish_tool(ticket, outcome.kind, exit_code if type(exit_code) is int else None)
+            if type(exit_code) is not int or not -(2**31) <= exit_code < 2**31:
+                exit_code = None
+            output = None
+            if (
+                session.tool_output_references
+                and session.objects is not None
+                and isinstance(outcome, (ToolSucceeded, ToolFailed))
+            ):
+                result = outcome.output
+                try:
+                    if len(result.artifacts) == 1 and (
+                        (ref := result.artifacts[0]).kind is ArtifactKind.TOOL_RESULT
+                        and ref.media_type.startswith("text/")
+                    ):
+                        output = await publish_artifact(session.objects, ref, artifacts)
+                    elif text := "\n".join(
+                        part.text for part in result.parts if isinstance(part, TextPart)
+                    ):
+                        output = await run_file_io(publish_tool_text, session.objects, text)
+                except (OSError, OperationError, ValueError) as exc:
+                    host.runtime_log.warning(
+                        "tool.recovery.output_unavailable",
+                        tool=name,
+                        session_id=session_id,
+                        error_type=type(exc).__name__,
+                    )
+            session.finish_tool(ticket, outcome.kind, exit_code, output)
 
         return finish
 
@@ -78,7 +121,7 @@ class SharedConversation:
                     "recover-tools",
                     "Review tool outcomes from interrupted or stopped work",
                     handler=self._show_tool_recovery,
-                    usage="/recover-tools",
+                    usage=_TOOL_RECOVERY_USAGE,
                     exclusive=False,
                 ),
                 owner=thread,
@@ -93,9 +136,35 @@ class SharedConversation:
         self.session.invalidate_projection(self.projection)
 
     async def _show_tool_recovery(self, args: str) -> CommandResult:
-        if args.strip():
-            return command_usage("/recover-tools")
+        parts = args.split()
+        if len(parts) > 2:
+            return command_usage(_TOOL_RECOVERY_USAGE)
         checkpoints = self.session.tool_recovery()
+        if parts:
+            offset = 0
+            if len(parts) == 2:
+                if not parts[1].isascii() or not parts[1].isdigit() or len(parts[1]) > 19:
+                    return command_usage(_TOOL_RECOVERY_USAGE)
+                offset = int(parts[1])
+                if offset >= 2**63:
+                    return command_usage(_TOOL_RECOVERY_USAGE)
+            tool = next((item for item in checkpoints if item.execution_id == parts[0]), None)
+            if tool is None:
+                return command_error("Unknown tool execution in this recovery list.")
+            output, objects = tool.output, self.session.objects
+            if output is None or objects is None:
+                return command_error("This execution has no available output.")
+            try:
+                page, end = await run_file_io(read_tool_output, objects, output, offset)
+            except (OSError, ValueError) as exc:
+                return command_error(
+                    f"Could not read tool output: {exc.strerror if isinstance(exc, OSError) else exc}"
+                )
+            lines = [f"Tool output · bytes {offset}–{end} of {output.size}"]
+            if end < output.size:
+                lines.append(f"Next: /recover-tools {tool.execution_id} {end}")
+            lines.extend(("", page or "(no output)"))
+            return CommandResult("\n".join(lines))
         if not checkpoints:
             return CommandResult("No tool checkpoints from stopped turns in this thread.")
         lines = ["Recent tool checkpoints from stopped turns"]
@@ -109,6 +178,10 @@ class SharedConversation:
             outcome = tool.outcome or "outcome unavailable; check effects before retrying"
             exit_code = f" (exit {tool.exit_code})" if tool.exit_code is not None else ""
             lines.append(f"  {name} · {outcome}{exit_code}")
+            if tool.output is not None:
+                lines.append(
+                    f"    Output ({tool.output.size} bytes): /recover-tools {tool.execution_id}"
+                )
         return CommandResult("\n".join(lines))
 
     def _list_drafts(self, scope: OperationThreadScope) -> RecoveryDraftList:
