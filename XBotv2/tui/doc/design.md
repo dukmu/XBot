@@ -10,6 +10,8 @@ The TUI uses the full terminal by default and adapts when the terminal is resize
 
 Conversation turns use compact markers, tools and reasoning remain foldable, and the composer stays compact. Markdown code uses ANSI syntax colors without a contrasting background block.
 
+Enter queues a message for the next turn. Ctrl+Enter or Alt+S steers the current turn at its next model step. If the session is disconnected or still opening, submitting preserves the draft in the composer.
+
 Approvals, questions, and selection lists appear inline in the TUI. Ctrl+Q opens queued inputs: choose an input to edit its text in the composer, remove it, or steer it. While editing, Enter saves and Esc cancels; the prior composer draft is restored. Inputs reporting artifacts cannot be edited because the queue does not expose their original text and file identities. Ctrl+R recalls a loaded, accepted user message into a new draft; history is unchanged and files must be reattached. If the full text is externalized, recall reads it before replacing the draft. A change of thread or draft during that read cancels recall.
 
 The `/session` and `/thread` pickers load one page at a time. Its previous and next page rows navigate the catalogue; the filter applies to the current page.

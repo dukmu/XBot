@@ -45,6 +45,7 @@ from XBotv2.tui.impl.view.pickers import (
 )
 from XBotv2.tui.impl.view.selection import Option, SelectionPanel
 from XBotv2.tui.impl.view.settings import SettingsPanel
+from XBotv2.tui.impl.status import Connection
 from XBotv2.tui.impl.view.composer import Composer, ComposerModel, composer_can_submit
 from XBotv2.tui.impl.view.entries import BlockVisibility, block_choice
 from XBotv2.tui.impl.view.footer import FooterBar
@@ -335,6 +336,7 @@ class TuiApp(App[None]):
         between a rule and a silently swallowed keystroke.
         """
         if self.controller is None:
+            self.query_one("#composer", Composer).load_text(text)
             return
         if self._queue_edit is not None:
             session, thread, message_id, draft = self._queue_edit
@@ -354,6 +356,10 @@ class TuiApp(App[None]):
             return
         parsed = self.commands.parse(text)
         if parsed is None:
+            if self.controller.state.facts.connection is not Connection.CONNECTED:
+                self.view.composer.load_text(text)
+                self._notify("composer", "Waiting for the connection. Your draft is preserved.")
+                return
             if not composer_can_submit(self.controller.composer_model(), text=text):
                 self._notify(
                     self.composer_refusal_kind(),

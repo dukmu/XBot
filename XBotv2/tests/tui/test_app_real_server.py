@@ -1704,10 +1704,9 @@ async def test_real_cli_settings_overlay_uses_f2_and_preserves_draft(
                 pass
 
 @pytest.mark.parametrize("base_url", ["queue_stream"], indirect=True)
-async def test_real_cli_enter_steers_during_a_running_turn_and_renders_the_pending_prompt(
+async def test_real_cli_enter_queues_and_alt_s_steers_during_a_running_turn(
     real_client: XBotClient,
     base_url: str,
-    tmp_path: Path,
 ) -> None:
     """The key gesture, server queue, and compact visible strip must agree."""
     if shutil.which("tmux") is None:
@@ -1715,9 +1714,8 @@ async def test_real_cli_enter_steers_during_a_running_turn_and_renders_the_pendi
 
     session_name = f"xbot-queue-{uuid.uuid4().hex[:10]}"
     repo_root = Path(__file__).resolve().parents[3]
-    xbot = Path(sys.executable).with_name("xbot")
     command = shlex.join([
-        str(xbot),
+        sys.executable, "-m", "XBotv2.main",
         "tui",
         "--server",
         base_url,
@@ -1725,8 +1723,6 @@ async def test_real_cli_enter_steers_during_a_running_turn_and_renders_the_pendi
         SESSION_ID,
         "--no-plugins",
     ])
-    captures = tmp_path / "queue-pty-captures"
-    captures.mkdir()
     try:
         await real_client.open_session(
             session_id=SESSION_ID,
@@ -1766,12 +1762,11 @@ async def test_real_cli_enter_steers_during_a_running_turn_and_renders_the_pendi
             session_name,
             lambda screen: (
                 "queued follow-up" in screen
-                and "next-step" in screen
+                and "next-turn" in screen
                 and "Thinking" in screen
             ),
-            description="the steered prompt visible above the composer during the first turn",
+            description="the queued prompt visible above the composer during the first turn",
         )
-        (captures / "queue-strip.txt").write_text(strip, encoding="utf-8")
         pending = await real_client.list_pending_inputs(SESSION_ID, THREAD_ID)
         assert [item.content for item in pending.items] == ["queued follow-up"]
         assert "queued follow-up" in strip
@@ -1790,20 +1785,19 @@ async def test_real_cli_enter_steers_during_a_running_turn_and_renders_the_pendi
                 )
             await asyncio.sleep(0.05)
         assert [(item.content, item.target) for item in pending.items] == [
-            ("queued follow-up", "next-step"),
             ("steer request", "next-step"),
+            ("queued follow-up", "next-turn"),
         ]
         steered = await _wait_for_tmux_screen(
             session_name,
             lambda screen: (
                 "steer request" in screen
                 and "queued follow-up" in screen
-                and "Enter/Alt+S steer" in screen
+                and "Ctrl+Enter/Alt+S steer" in screen
             ),
             description="the accepted Alt+S steer alongside the queued input",
         )
-        (captures / "queue-and-steer.txt").write_text(steered, encoding="utf-8")
-        assert "Enter/Alt+S steer" in steered
+        assert "Enter queue" in steered
     finally:
         try:
             await _stop_tmux_tui(session_name)

@@ -567,7 +567,7 @@ async def test_enter_in_the_composer_sends_a_message() -> None:
         await settle(pilot)
         assert backend.sent, "the message must reach the server"
         assert backend.sent[0]["content"] == "please look at this"
-        assert backend.sent[0]["delivery"] == "steer"
+        assert backend.sent[0]["delivery"] == "queue"
         assert composer.text == ""
 
 
@@ -581,7 +581,7 @@ async def test_ctrl_enter_steers_through_the_production_app_path() -> None:
         await settle(pilot)
         composer = app.query_one("#composer", Composer)
         footer = app.query_one("#footer", FooterBar)
-        assert "Enter/Alt+S steer" in str(footer.content)
+        assert "Enter queue · Ctrl+Enter/Alt+S steer" in str(footer.content)
         composer.load_text("change direction")
         await pilot.press("ctrl+enter")
         await settle(pilot)

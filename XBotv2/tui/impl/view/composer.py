@@ -3,7 +3,7 @@
 The hint is a pure function of the facts (``composer_hint``), so the wording can
 be checked without a terminal. Two things it must get right:
 
-* while a turn runs, Enter and Ctrl+Enter/Alt+S steer the next model step;
+* Enter queues an input; Ctrl+Enter or Alt+S steers the next model step;
 * a blocking prompt outranks the running hint, because that is what the user has
   to act on.
 """
@@ -108,7 +108,7 @@ def composer_hint(model: ComposerModel) -> str:
     if model.pending_images > 0 and running:
         return (
             f"{_attachment_note(model.pending_images)} — "
-            "Enter/Ctrl+Enter/Alt+S steer"
+            "Enter queue · Ctrl+Enter/Alt+S steer"
         )
     if model.pending_images > 0:
         return f"{_attachment_note(model.pending_images)} — Enter sends"
@@ -178,7 +178,7 @@ class ComposerInput(TextArea):
         if event.key == "enter":
             event.stop()
             event.prevent_default()
-            await self.submit(delivery="steer")
+            await self.submit(delivery="queue")
             return
         if event.key == "shift+enter":
             event.stop()
