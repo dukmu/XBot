@@ -120,7 +120,9 @@ LLM 在加载时逐个校验供应商定义。有效的供应商可以继续使�
 
 Textual 重开此前超时的 Go 会话时显示中断输入数量。共享日志用原输入身份保存中断结果，未再次提交该输入。脚本入口也在标准错误显示恢复信息。 [中断会话](../.cache/xbot-dev-prod/go-product-task-k6m1m1tv/store/sessions/271b8889061c45b394ede886901ed7ef/threads/main/rollout.jsonl)
 
-Python 模型可用 `discover_tools` 按需加载浏览器、子 Agent、技能和 MCP 工具的 schema。默认保留文件、shell、搜索、网页读取和目标控制。Agent 明确指定工具名单且未提供发现入口时，按该名单呈现。真实 Go 模型通过发现工具盘点页面操作并交付检查清单。按最新默认目录运行同一浏览器发现流程，首轮提供 24 个工具，发现后只增加 8 个交互式浏览器工具。工具执行继续通过原有权限层。 [工具发现实现](XBotv2/agentloop/impl/tool_presentation.py) · [Go 原生会话](../.cache/xbot-dev-prod/go-product-task-k6m1m1tv/store/sessions/5f89026f29b846f9b69f0ba9482b8cbd/threads/main/rollout.jsonl)
+Python 模型可用 `discover_tools` 按需加载浏览器、子 Agent、技能和 MCP 工具的 schema。默认保留文件、shell、搜索、网页读取和目标控制。Agent 明确指定工具名单且未提供发现入口时，按该名单呈现。真实 Go 模型通过发现工具盘点页面操作并交付检查清单。早期版本重跑浏览器发现流程时，首轮提供 24 个工具，发现后只增加 8 个交互式浏览器工具。工具执行继续通过原有权限层。 [工具发现实现](XBotv2/agentloop/impl/tool_presentation.py) · [Go 原生会话](../.cache/xbot-dev-prod/go-product-task-k6m1m1tv/store/sessions/5f89026f29b846f9b69f0ba9482b8cbd/threads/main/rollout.jsonl)
+
+后续将任务板、主动申请权限与沙箱资源、旧历史、标题和手动压缩移入按需目录。默认从 27 降到 17 个工具。相同配置下，仅工具 schema 的估算从 7,943 降到 5,389 tokens。实际用 Go 的 DeepSeek V4.1 Flash 走完文件检查与任务板流程，模型按需加载四个任务板操作，保存两项完成记录和两份文件的核对结果，源文件字节保持一致。本次记录了十次模型请求，其中四次调用发现入口。现场还记录了一次以文本模式读取目录的失败，最终保存了两份目标文件的核对结果。 [Textual 原生会话](../.cache/xbot-dev-prod/go-planning-textual-xlxr6yrb/data/sessions/20261126-054410-6785/threads/main/rollout.jsonl)
 
 发现工具可跨组按名称或任务搜索，精确名称只加载一个 schema，描述搜索最多加载三个并列最匹配项。较大分组先列工具名，新增 schema 追加到请求末尾。真实 Go 发布审阅从 24 个工具增加至 25 个，发现技能并完成本地清单读取。后续模型请求未在本次 220 秒运行期限内返回，技能执行与最终答复尚未完成。 [本次原生会话](../.cache/xbot-dev-prod/go-ranked-tool-discovery-so3lyly6/data/sessions/20261125-184521-715b/threads/main/rollout.jsonl)
 

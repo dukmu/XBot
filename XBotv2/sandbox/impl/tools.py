@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import secrets
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from typing import TYPE_CHECKING, Literal
 from pydantic import JsonValue
 from XBotv2.core.api.parts import TextPart
@@ -137,7 +138,10 @@ class RequestSandboxAccessTool:
         )
 
     def as_tool(self) -> Tool:
-        return Tool.from_function(self.invoke, name="request_sandbox_access")
+        return replace(
+            Tool.from_function(self.invoke, name="request_sandbox_access"),
+            disclosure_group="access",
+        )
 
 
 def _normalize_request(path: str, access: str) -> tuple[str, PathAccess]:

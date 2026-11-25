@@ -219,14 +219,24 @@ async def test_config_reaches_the_registry_schema_and_the_task_limit(
 ):
     """Plugin config decides both the advertised bounds and the limit."""
     application, llm = await _start(
-        temp_data_dir, temp_workspace,
+        temp_data_dir,
+        temp_workspace,
         [
-            {"tool_calls": [
-                {"id": "first", "name": "task_create",
-                 "args": {"subject": "Only task"}},
-                {"id": "second", "name": "task_create",
-                 "args": {"subject": "One too many"}},
-            ]},
+            {
+                "tool_calls": [
+                    {
+                        "id": "discover",
+                        "name": "discover_tools",
+                        "args": {"group": "planning", "query": "task_create"},
+                    },
+                ]
+            },
+            {
+                "tool_calls": [
+                    {"id": "first", "name": "task_create", "args": {"subject": "Only task"}},
+                    {"id": "second", "name": "task_create", "args": {"subject": "One too many"}},
+                ]
+            },
             {"content": "The list is full."},
         ],
         config={"max_tasks": 1, "max_subject_chars": 80},
@@ -234,7 +244,7 @@ async def test_config_reaches_the_registry_schema_and_the_task_limit(
     try:
         await _run_turn(engine_of(application), "Plan")
         messages = application.loop_state.history.snapshot()
-        request = llm.request_history[0]
+        initial, request = llm.request_history[:2]
     finally:
         await application.root.close()
 
@@ -243,6 +253,7 @@ async def test_config_reaches_the_registry_schema_and_the_task_limit(
         outcomes["first"].outcome
     )
     assert outcomes["second"].outcome.error.code == "task_limit"
+    assert not any(t.name == "task_create" for t in initial.tools)
     # The configured bound is what the registry advertises to the model.
     tool = next(t for t in request.tools if t.name == "task_create")
     assert tool.parameters["properties"]["subject"]["maxLength"] == 80

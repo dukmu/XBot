@@ -79,7 +79,13 @@ def mount_tools(ctx: Context) -> None:
     from XBotv2.core.api.tools import Tool
     from dataclasses import replace
     archive_tools = ArchiveTools(ctx.require(ARCHIVE), ctx.thread_info)
-    tools.register(replace(Tool.from_function(archive_tools.archive_records), kind="read"))
+    tools.register(
+        replace(
+            Tool.from_function(archive_tools.archive_records),
+            kind="read",
+            disclosure_group="session",
+        )
+    )
     tools.register(replace(Tool.from_function(tools.presentation.discover_tools), kind="search"))
     ctx.pre_stop(tools.close)
     ctx.on(LIST_TOOLS.name, ToolsCatalogHandler(registry).list_tools)

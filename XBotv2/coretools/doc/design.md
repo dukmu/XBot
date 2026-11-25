@@ -19,6 +19,12 @@ and `cancel_shell`. Handlers return the shared `ToolOutcome` union
 (`ToolSucceeded`, `ToolFailed`, `ToolDenied`, or `ToolCancelled`), not the
 retired `ToolResult` shape.
 
+The default Agent receives these tools directly. `discover_tools` loads
+task-board operations from `planning`, explicit access requests from
+`access`, and archive, caption and compaction operations from `session`.
+An exact tool name loads one schema on the next model step. The owning
+plugin still applies its existing authorization checks when the tool runs.
+
 `read(path, mode="utf8", ...)` supports bounded text reads, binary content,
 metadata (`stat`), model-visible media (`media`), and bounded directory
 listing (`list`). Media input accepts exactly one of `path`, `url`, or `data`;

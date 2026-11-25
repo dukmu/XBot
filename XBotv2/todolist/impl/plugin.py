@@ -539,7 +539,7 @@ def _task_tool(function, config: TaskConfig) -> Tool:
     derived schema carries ``maxLength`` per text field instead of the bounds
     living only in the validator.
     """
-    tool = replace(Tool.from_function(function), kind="think")
+    tool = replace(Tool.from_function(function), kind="think", disclosure_group="planning")
     schema = copy.deepcopy(tool.parameters)
     properties = schema.get("properties", {})
     bounds = {

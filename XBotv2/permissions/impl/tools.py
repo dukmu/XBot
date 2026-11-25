@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 import secrets
 from XBotv2.core.api.parts import TextPart
 from XBotv2.core.api.tools import Tool, ToolError, ToolFailed, ToolOutput, ToolSucceeded
@@ -85,4 +86,6 @@ class RequestPermissionTool:
         )
 
     def as_tool(self) -> Tool:
-        return Tool.from_function(self.invoke, name="request_permission")
+        return replace(
+            Tool.from_function(self.invoke, name="request_permission"), disclosure_group="access"
+        )

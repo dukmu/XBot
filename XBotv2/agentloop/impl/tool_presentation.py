@@ -65,11 +65,13 @@ class ToolPresentation:
     def discover_tools(self, group: str = "", query: str = "") -> str:
         """Find optional tools by a name or brief task, then load matching schemas.
 
-        Use browser for interactive pages, subagents for delegated work, skills
-        for configured procedures, or mcp for external tool servers. A query
-        searches any family unless a group is given. Leave both blank to list
-        families. A group without a query may show names to choose from. An exact
-        name loads that tool alone. Loaded schemas are visible on the next step.
+        Use planning for task tracking, access for permission or sandbox
+        requests, and session for older history, titles or compaction. Use
+        browser for interactive pages, subagents for delegated work, skills
+        for procedures, or mcp for external tool servers. Leave both blank to
+        list families. A query searches all families unless a group is given.
+        Use the exact name of a tool mentioned in feedback to load that tool
+        alone. Loaded schemas are visible on the next step.
         """
         groups = self._groups()
         group = group.strip().casefold()
