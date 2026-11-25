@@ -776,7 +776,7 @@ class GoalPlugin:
             "usage",
             THREAD_REPOSITORY,
         ],
-        "optional": [JOBS],
+        "optional": [JOBS, "interactive"],
     }
     name = "goal"
 
