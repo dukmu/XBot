@@ -191,9 +191,8 @@ async def shell(
 
     Foreground (default) commands must be non-interactive. Short output is
     returned directly; long output includes a bounded preview and complete artifact.
-    Tool status follows the final exit code; if a nonzero
-    exit is an expected result, the command must verify that condition and
-    then exit zero.
+    Run checks directly. A nonzero exit reports the exit code and any captured
+    output, including when the failure is expected during diagnosis.
 
     With ``background=true`` the command runs as a session-owned job and the
     tool returns only its job ID; use ``wait_shell`` when later work depends
@@ -283,9 +282,10 @@ async def shell(
         exc = ShellTimeoutError(effective_timeout)
         return ToolFailed(error=ToolError(code=exc.code, message=str(exc)), output=output)
     if exit_code:
-        return ToolFailed(error=ToolError(code="command_failed", message=(
-            f"Command failed with exit code {exit_code}"
-        )), output=output)
+        return ToolFailed(error=ToolError(
+            code="command_failed", message=f"Command failed with exit code {exit_code}",
+            details={"exit_code": exit_code},
+        ), output=output)
     return ToolSucceeded(output=output)
 
 

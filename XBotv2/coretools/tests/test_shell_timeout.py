@@ -81,6 +81,8 @@ async def test_short_foreground_output_is_returned_without_artifact(
     if expected_error:
         assert isinstance(result, ToolFailed)
         assert result.error.code == expected_error
+        if expected_error == "command_failed":
+            assert result.error.details == {"exit_code": 7}
     else:
         assert isinstance(result, ToolSucceeded)
 
