@@ -137,6 +137,7 @@ class RuntimeLog:
             event if not suffix else f"{event} {suffix}",
             exc_info=exc_info,
             extra={"xbot_log_fields": frozenset(values)},
+            stacklevel=3,
         )
 
 

@@ -68,10 +68,10 @@ def test_setup_logging_captures_xbot_and_xcore_namespaces(tmp_path) -> None:
 
         contents = log_file.read_text(encoding="utf-8")
         assert re.search(
-            r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z INFO +xbotv2\.tools:", contents, re.M
+            r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z \[INFO\] \[xbotv2\.tools\]", contents, re.M
         )
-        assert "xbotv2.tools: tool.record" in contents
-        assert "xcore.api.plugins: plugin.record" in contents
+        assert "[xbotv2.tools] tool.record (test_runtime_logging.py:" in contents
+        assert "[xcore.api.plugins] plugin.record (test_runtime_logging.py:" in contents
     finally:
         for root, (handlers, level, propagate) in zip(roots, previous, strict=True):
             for handler in root.handlers:
@@ -105,7 +105,9 @@ def test_logging_adds_context_and_honours_category_levels(tmp_path) -> None:
     assert "hidden event" not in contents
     assert "visible detail request_id=\"req-7\" session_id=\"session-3\"" in contents
     assert contents.count('session_id="session-3"') == 2
-    assert 'tool.done session_id="session-3" request_id="req-7"' in contents
+    assert (
+        'tool.done session_id="session-3" request_id="req-7" (test_runtime_logging.py:' in contents
+    )
 
 
 def test_logging_keeps_traceback_but_omits_exception_message(tmp_path) -> None:

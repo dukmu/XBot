@@ -71,6 +71,11 @@ def test_context_overflow_is_explicit() -> None:
     assert "ctx:~5.7k/4.1k!" in shown
 
 
+def test_narrow_status_line_keeps_context_percentage() -> None:
+    model = line(context_window=4096, context_input_tokens=1024, context_input_estimated=True)
+    assert plain(model, width=30) == "deepseek/v4 · ctx ~75% left"
+
+
 def test_status_line_uses_the_configured_order_and_preserves_urgent_state() -> None:
     model = line(
         facts=StatusFacts(connection=Connection.CONNECTED, interaction=Interaction.PERMISSION),

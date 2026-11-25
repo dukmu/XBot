@@ -34,7 +34,7 @@ def footer_hint_text(model: ComposerModel) -> str:
         return (
             "Enter queue · Ctrl+Enter/Alt+S steer · Esc interrupt · Ctrl+Q queue · Ctrl+R recall"
         )
-    return "Ctrl+C copy/quit · Ctrl+P commands · F2 settings · Ctrl+Q queue · Ctrl+R recall"
+    return "Ctrl+C copy/quit · Ctrl+P commands · F2 settings · F3 sessions · Ctrl+Q queue · Ctrl+R recall"
 
 
 def render_footer_hints(model: ComposerModel, *, width: int) -> Text:

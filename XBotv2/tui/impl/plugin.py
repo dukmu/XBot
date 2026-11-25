@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 from XBotv2.commands.api.contracts import COMMANDS
-from XBotv2.tui.api.service import TERMINAL_CLIENT
+from XBotv2.tui.api.service import LOCAL_SESSION_NAVIGATION, TERMINAL_CLIENT
 
 from xcore.api.context import Context
 from XBotv2.commands.api.contracts import CommandsPort
@@ -15,7 +15,10 @@ from XBotv2.tui.impl.transport import SessionBackend
 class TextualTuiPlugin:
     name = "xbot.textual_tui"
     Config = TextualTuiConfig
-    inject = ["client_api", COMMANDS]
+    inject = {
+        "required": ["client_api", COMMANDS],
+        "optional": [LOCAL_SESSION_NAVIGATION],
+    }
 
     def apply(
         self,
@@ -26,6 +29,7 @@ class TextualTuiPlugin:
             backend=ctx.require("client_api"),
             commands=ctx.require(COMMANDS),
             config=config,
+            local_navigation=ctx.get(LOCAL_SESSION_NAVIGATION, strict=False),
         )
         register_client_commands(ctx.require(COMMANDS), terminal.app)
         ctx.set(TERMINAL_CLIENT, terminal)

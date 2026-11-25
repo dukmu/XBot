@@ -96,66 +96,72 @@ def render_status_line(
     width = max(1, width)
     status = derive(model.facts)
     label = status_label(status, model.facts)
-    segments: list[tuple[str, str]] = []
+    segments: list[tuple[str, str, str]] = []
     if status not in {Status.READY, Status.RUNNING} or model.facts.jobs_running:
-        segments.append((label, _BADGE_STYLE[status]))
+        segments.append((label, _BADGE_STYLE[status], ""))
     if model.thread_kind == SUBAGENT_THREAD_KIND:
-        segments.append((f"subagent:{model.thread_id}", "bold"))
+        segments.append((f"subagent:{model.thread_id}", "bold", ""))
     if model.queue_depth:
-        segments.append((f"queued:{model.queue_depth}", "dim"))
+        segments.append((f"queued:{model.queue_depth}", "dim", ""))
     segments.extend(_optional_segments(model, items))
     rendered = Text()
-    for text, style in segments:
+    for text, style, compact in segments:
         remaining = width - cell_len(rendered.plain)
-        separator = 2 if rendered.plain else 0
+        separator = 3 if rendered.plain else 0
         if cell_len(text) + separator > remaining:
-            if not rendered.plain:
-                rendered.append(_clip(text, remaining), style=style)
+            if compact and cell_len(compact) + separator <= remaining:
+                text = compact
+            elif not rendered.plain:
+                rendered.append(_clip(compact or text, remaining), style=style)
                 break
-            continue
+            else:
+                continue
         if separator:
-            rendered.append("  ", style="dim")
+            rendered.append(" · ", style="dim")
         rendered.append(text, style=style)
     return rendered
 
 
 def _optional_segments(
     model: StatusLine, items: tuple[StatusLineItem, ...]
-) -> Iterator[tuple[str, str]]:
+) -> Iterator[tuple[str, str, str]]:
     for item in dict.fromkeys(items):
         match item:
             case "model" if model.provider or model.model:
                 name = "/".join(part for part in (model.provider, model.model) if part)
-                yield (f"{name} ({model.model_mode})" if model.model_mode else name), ""
+                yield (f"{name} ({model.model_mode})" if model.model_mode else name), "", ""
             case "context":
                 if context := _context_segment(model):
                     yield context
             case "workspace" if model.workspace:
-                yield PurePath(model.workspace).name or model.workspace, "dim"
+                yield PurePath(model.workspace).name or model.workspace, "dim", ""
             case "session" if model.session_label:
-                yield f"session:{model.session_label}", "dim"
+                yield f"session:{model.session_label}", "dim", ""
             case "tokens":
                 tokens = model.usage.total_counters
                 if tokens.input or tokens.output:
                     yield (
                         f"in:{_compact_count(tokens.input)} out:{_compact_count(tokens.output)}",
                         "dim",
+                        "",
                     )
             case "plugin":
                 for name, value in model.status_slots.items():
-                    yield f"{name}:{value}", "dim"
+                    yield f"{name}:{value}", "dim", ""
 
 
-def _context_segment(model: StatusLine) -> tuple[str, str] | None:
+def _context_segment(model: StatusLine) -> tuple[str, str, str] | None:
     if model.context_window > 0 and model.context_input_tokens > 0:
         marker = "~" if model.context_input_estimated else ""
         overflow = model.context_input_tokens > model.context_window
         remaining = max(0, 100 - model.context_input_tokens * 100 // model.context_window)
+        short = f"ctx {marker}{remaining}% left{'!' if overflow else ''}"
         return (
             f"ctx:{marker}{_compact_count(model.context_input_tokens)}"
             f"/{_compact_count(model.context_window)}"
             f"{'!' if overflow else ''} · {marker}{remaining}% left",
             "red" if overflow else "",
+            short,
         )
     return None
 

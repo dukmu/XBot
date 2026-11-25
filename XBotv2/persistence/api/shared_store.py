@@ -137,6 +137,13 @@ class SharedStoreVerification:
 
 
 @dataclass(frozen=True, slots=True)
+class SharedSessionEntry:
+    session_id: str
+    title: str
+    workspace: str
+
+
+@dataclass(frozen=True, slots=True)
 class SharedJob:
     id: str
     kind: str
@@ -373,6 +380,53 @@ def list_sessions(root: Path) -> tuple[str, ...]:
     ))
 
 
+def shared_session_catalog(root: Path) -> tuple[SharedSessionEntry, ...]:
+    return tuple(_session_entry(root, identity) for identity in reversed(list_sessions(root)))
+
+
+def _session_entry(root: Path, identity: str) -> SharedSessionEntry:
+    directory = root / "sessions" / identity
+    try:
+        metadata = json.loads((directory / ".catalog.json").read_bytes())
+        if isinstance(metadata, dict) and all(
+            isinstance(metadata.get(key), str) for key in ("title", "workspace")
+        ):
+            return SharedSessionEntry(identity, metadata["title"], metadata["workspace"])
+    except (OSError, ValueError):
+        pass
+    # Older stores lack a summary. Read only the recent complete records.
+    workspace = ""
+    try:
+        with (directory / "threads" / "main" / "rollout.jsonl").open("rb") as stream:
+            start = max(0, stream.seek(0, os.SEEK_END) - 64 * 1024)
+            stream.seek(start)
+            lines = stream.read(64 * 1024).split(b"\n")
+        for line in reversed(lines[bool(start) : -1]):
+            record = json.loads(line)
+            payload = record.get("payload", {})
+            if record.get("type") == "selection.updated" and not workspace:
+                workspace = payload["selection"].get("workspace", "")
+            if record.get("type") in {"history.replaced", "turn.committed"}:
+                return SharedSessionEntry(
+                    identity,
+                    payload["workset"].get("title", ""),
+                    workspace or payload.get("workspace", ""),
+                )
+    except (OSError, ValueError, AttributeError, KeyError, TypeError):
+        pass
+    return SharedSessionEntry(identity, "", workspace)
+
+
+def check_shared_session_switch(root: Path, identity: str) -> None:
+    if len(identity) > 120 or not _SESSION_ID.fullmatch(identity):
+        raise ValueError("Invalid shared session ID")
+    directory = root / "sessions" / identity
+    if directory.is_symlink() or not (directory / "threads" / "main" / "rollout.jsonl").is_file():
+        raise ValueError(f"Unknown shared session: {identity}")
+    with _verification_lock(root / "locks" / "sessions" / f"{identity}.lock"):
+        pass
+
+
 @contextmanager
 def _lock_file(path: Path):
     descriptor = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
@@ -437,6 +491,7 @@ class SharedSession:
         self.selection_sequence = 0
         self.selection = SharedThreadSelection()
         self._selection_write_failed = False
+        self._catalog_metadata: tuple[str, str] | None = None
         self.workspace = ""
         self.workset: dict | None = None
         self.interactive_inputs = INTERACTIVE_FEATURE in features
@@ -544,6 +599,9 @@ class SharedSession:
 
     def pending_inputs(self) -> tuple[str, ...]:
         return tuple(self._pending)
+
+    def has_live_work(self) -> bool:
+        return bool(self._pending or self._active_jobs or self._pending_interactions)
 
     def _record_terminal(self, input_id: str, offset: int) -> None:
         accepted, _, _ = self._input_locations[input_id]
@@ -780,6 +838,22 @@ class SharedSession:
             stream.flush()
             os.fsync(stream.fileno())
         self._apply(record, offset)
+        if kind in {"selection.updated", "turn.committed", "history.replaced"}:
+            self._publish_catalog()
+
+    def _publish_catalog(self) -> None:
+        title = (self.workset or {}).get("title", "")
+        metadata = (title, self.workspace)
+        if metadata == self._catalog_metadata:
+            return
+        try:
+            write_text_atomic(
+                self.path.parents[2] / ".catalog.json",
+                _encode({"title": title, "workspace": self.workspace}),
+            )
+        except OSError:
+            return  # Listing can fall back to the journal after a failed cache update.
+        self._catalog_metadata = metadata
 
     def accept(
         self,

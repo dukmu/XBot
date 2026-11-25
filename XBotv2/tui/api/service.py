@@ -1,6 +1,10 @@
 """Foreground terminal client capability."""
 
+from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Protocol
+from XBotv2.agentloop.api.models import MediaInput
+from XBotv2.session.api.contracts import SessionSummary
 from xcore.api.services import ServiceKey
 from XBotv2.loader.api.tree import OverlayYamlError
 
@@ -14,6 +18,24 @@ class TerminalClient(Protocol):
 
 
 TERMINAL_CLIENT = ServiceKey[TerminalClient]("terminal_client")
+
+
+@dataclass(frozen=True, slots=True)
+class TerminalDraft:
+    text: str
+    literal: bool
+    attachments: tuple[MediaInput, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class LocalSessionNavigation:
+    catalog: Callable[[], tuple[SessionSummary, ...]]
+    request: Callable[[str | None, TerminalDraft], None]
+    draft: TerminalDraft | None = None
+    notice: str = ""
+
+
+LOCAL_SESSION_NAVIGATION = ServiceKey[LocalSessionNavigation]("local_session_navigation")
 
 
 async def repair_overlay(error: OverlayYamlError) -> bool:

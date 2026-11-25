@@ -46,7 +46,8 @@ from XBotv2.tui.impl.view.pickers import (
 )
 from XBotv2.tui.impl.view.selection import Option, SelectionPanel
 from XBotv2.tui.impl.view.settings import SettingsPanel
-from XBotv2.tui.impl.status import Connection
+from XBotv2.tui.impl.status import Connection, ServerTurn
+from XBotv2.tui.api.service import LocalSessionNavigation, TerminalDraft
 from XBotv2.tui.impl.view.composer import Composer, ComposerModel, composer_can_submit
 from XBotv2.tui.impl.view.entries import BlockVisibility, block_choice
 from XBotv2.tui.impl.view.footer import FooterBar
@@ -167,6 +168,7 @@ class TuiApp(App[None]):
         Binding("ctrl+q", "queue_editor", "Edit queue", priority=True),
         Binding("ctrl+r", "recall_input", "Recall message", priority=True),
         Binding("f2", "settings", "Settings", priority=True),
+        Binding("f3", "sessions", "Sessions", show=False),
         Binding("ctrl+o", "expand_blocks", "Expand folded content", priority=True),
     ]
 
@@ -184,6 +186,7 @@ class TuiApp(App[None]):
         transcript_limit: int = 100,
         render_interval: float = 0.1,
         new_input_id: Callable[[], str] | None = None,
+        local_navigation: LocalSessionNavigation | None = None,
     ) -> None:
         # Textual selects its NO_COLOR filter during construction.
         super().__init__(ansi_color=True)
@@ -197,6 +200,7 @@ class TuiApp(App[None]):
         self.transcript_limit = transcript_limit
         self.render_interval = render_interval
         self._new_input_id = new_input_id
+        self.local_session_navigation = local_navigation
         self.controller: TuiController | None = None
         self.view: TextualViewAdapter | None = None
         # The command catalogue is chrome, not session state: it describes what
@@ -277,6 +281,15 @@ class TuiApp(App[None]):
         self.completion.attach(self.query_one("#completion", CompletionPopup))
         self.query_one("#composer", Composer).focus()
         await self._boot()
+        if self.local_session_navigation is not None:
+            navigation = self.local_session_navigation
+            if navigation.draft:
+                self.view.composer.load_text(navigation.draft.text)
+                self._recalled_input_is_text = navigation.draft.literal
+                for attachment in navigation.draft.attachments:
+                    self.controller.attach(attachment)
+            if navigation.notice:
+                self._notify("session", navigation.notice, level="warning")
         self._tasks.append(
             asyncio.create_task(
                 self.controller.flush_loop(self.render_interval),
@@ -448,18 +461,18 @@ class TuiApp(App[None]):
         try:
             result = await self.controller.run_command(f"/{parsed.name} {parsed.args}".strip())
         except Exception as exc:  # noqa: BLE001 — a failed command must be visible
-            self._notify(parsed.name, f"/{parsed.name} failed: {exc}")
+            self._notify(parsed.name, f"/{parsed.name} failed: {exc}", level="error")
             return
         if result.status == "ok" and {"commands", "thread", "agents"} & set(result.effects):
             await self._adopt_commands()
         message = result.message.strip()
         if not message:
             message = f"/{parsed.name}: no output"
-        self._notify(parsed.name, message)
+        self._notify(parsed.name, message, level="error" if result.status == "error" else "info")
 
-    def _notify(self, kind: str, text: str) -> None:
+    def _notify(self, kind: str, text: str, *, level: str = "info") -> None:
         if self.controller is not None:
-            self.controller.dispatch(LocalNotice(notice_kind=kind, text=text))
+            self.controller.dispatch(LocalNotice(notice_kind=kind, text=text, level=level))
 
     @staticmethod
     def _selection_screen(
@@ -716,6 +729,20 @@ class TuiApp(App[None]):
         if target:
             await self._switch_session(target)
             return
+        if self.local_session_navigation is not None:
+
+            async def load():
+                items = self.local_session_navigation.catalog()
+                return session_options(items, current=self._config.session_id)
+
+            await self._choose(
+                title="Sessions",
+                load=load,
+                apply=self._apply_session,
+                initial_value=self._config.session_id,
+            )
+            return
+
         async def show_page(cursor: str | None = None) -> None:
             assert self.controller is not None
             try:
@@ -747,6 +774,50 @@ class TuiApp(App[None]):
             )
 
         await show_page()
+
+    async def action_sessions(self) -> None:
+        if self._active_panel is None and self.controller is not None:
+            await self._cmd_session("")
+
+    async def _cmd_new(self, args: str) -> None:
+        if args.strip():
+            self._notify("new", "Usage: /new")
+            return
+        self._switch_local_session(None)
+
+    def _switch_local_session(self, identity: str | None) -> None:
+        assert (
+            self.local_session_navigation is not None
+            and self.controller is not None
+            and self.view is not None
+        )
+        if identity == self._config.session_id:
+            self._restore_composer_focus()
+            return
+        state = self.controller.state
+        if (
+            state.facts.turn_open
+            or state.facts.server_turn is ServerTurn.RUNNING
+            or state.pending_submissions
+            or state.pending_interactions
+            or state.queue
+            or any(job.state in {"queued", "running"} for job in state.jobs.values())
+        ):
+            self._notify(
+                "session",
+                "Finish or interrupt active work before switching sessions.",
+                level="warning",
+            )
+            return
+        draft = TerminalDraft(
+            self.view.composer.text, self._recalled_input_is_text, self.controller.attachments
+        )
+        try:
+            self.local_session_navigation.request(identity, draft)
+        except (OSError, ValueError, RuntimeError) as exc:
+            self._notify("session", f"Could not switch sessions: {exc}", level="warning")
+            return
+        self.exit()
 
     async def _cmd_settings(self, args: str) -> None:
         if args.strip():
@@ -863,6 +934,9 @@ class TuiApp(App[None]):
             self._notify("thread", "Back on the main thread")
 
     async def _switch_session(self, session_id: str) -> None:
+        if self.local_session_navigation is not None:
+            self._switch_local_session(session_id)
+            return
         assert self.controller is not None
         try:
             await self.controller.switch_session(session_id, "")

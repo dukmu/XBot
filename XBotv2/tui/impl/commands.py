@@ -107,6 +107,10 @@ def register_client_commands(commands: CommandsPort, app) -> None:
     )
     for command in definitions:
         commands.register(command)
+    if app.local_session_navigation is not None:
+        commands.register(
+            _client_command("new", "Start a new session in this workspace", "/new", app._cmd_new)
+        )
 
 
 class CommandRegistry:

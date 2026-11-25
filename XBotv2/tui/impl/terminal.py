@@ -16,6 +16,7 @@ from XBotv2.config.api.resources import (
 )
 from XBotv2.loader.api.tree import OverlayYamlError
 from XBotv2.tui.impl.app import TuiApp
+from XBotv2.tui.api.service import LocalSessionNavigation
 from XBotv2.tui.impl.config import TextualTuiConfig
 from XBotv2.tui.impl.transport import (
     SessionBackend,
@@ -31,6 +32,7 @@ class TextualTerminalClient:
         backend: SessionBackend,
         commands: CommandsPort,
         config: TextualTuiConfig,
+        local_navigation: LocalSessionNavigation | None = None,
     ) -> None:
         session_id = config.session_id
         self.app = TuiApp(
@@ -51,6 +53,7 @@ class TextualTerminalClient:
             status_line=config.status_line,
             transcript_limit=config.transcript_limit,
             render_interval=config.render_interval,
+            local_navigation=local_navigation,
         )
         self.fullscreen = config.fullscreen
 

@@ -14,7 +14,7 @@ Enter queues a message for the next turn. Ctrl+Enter or Alt+S steers the current
 
 Approvals, questions, and selection lists appear inline in the TUI. Ctrl+Q opens queued inputs: choose an input to edit its text in the composer, remove it, or steer it. While editing, Enter saves and Esc cancels; the prior composer draft is restored. Inputs reporting artifacts cannot be edited because the queue does not expose their original text and file identities. Ctrl+R recalls a loaded, accepted user message into a new draft; history is unchanged and files must be reattached. If the full text is externalized, recall reads it before replacing the draft. A change of thread or draft during that read cancels recall.
 
-The `/session` and `/thread` pickers load one page at a time. Its previous and next page rows navigate the catalogue; the filter applies to the current page.
+F3 and `/session` open the session picker. With a shared local store, choose a session there or run `/session <id>`. `/new` opens a fresh session in the current workspace. Switch after the turn, queue, approvals and background work are clear. The terminal remembers each session's unsent draft and attachments while it stays open. The normal server-backed `/session` and `/thread` pickers read one page at a time, with previous and next rows for navigation.
 
 The command palette and completion consume the server's published command
 catalog. Business commands, aliases, and prompt commands dispatch through the
@@ -27,6 +27,8 @@ Scrolling to either end loads adjacent history as needed while retaining the vis
 Text tool-result artifacts appear as separate expandable blocks. Their pages use byte offsets, while conversation text fields use character offsets. Text artifacts decode as UTF-8 with replacement for invalid bytes; the original artifact remains available unchanged for download. Non-text artifacts remain metadata.
 
 The transcript identifies image and non-text artifact references even when an input has no text. In-flight submissions are tracked by input ID; once accepted, queued or steered inputs are shown by the server-owned queue until consumed. `/copy` reads a completed reply's full canonical content on demand when the timeline holds only its preview.
+
+Multiline paste edits the composer or the active queue editor. Enter submits the draft or saves the queue edit. Ctrl+C copies the active selection. `/copy` sends the latest completed reply to the terminal clipboard. The footer keeps approval and connection status visible, and abbreviates the context reading to its remaining percentage when space is tight. Estimated usage carries a `~` marker.
 
 In a shared main thread with tool checkpoints, `/recover-tools` shows the last
 50 tool attempts from interrupted, failed, or cancelled turns. An unavailable

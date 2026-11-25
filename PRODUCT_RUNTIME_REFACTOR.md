@@ -32,11 +32,11 @@ Python 的目标控制新增 `/goal start` 与 `/goal complete`。Agent 通过 `
 
 Textual 与 Maya 的输入快捷键已对齐。Enter 排到下一回合，Ctrl+Enter 进入当前回合的下一模型步骤，Textual 也支持 Alt+S。真实终端验收同时看到排队和中途纠正的两条输入，并核对服务端分别接纳为 `next-turn` 与 `next-step`。连接尚未就绪时，Textual 保留未发送文字。 [Textual 交互说明](XBotv2/tui/doc/design.md)
 
-Textual 用 `context(source)` 展示上下文注入。收到的客户端诊断按级别显示为 `warning(source)`、`error(source)` 或 `debug(source)`。状态栏可在 `textual-tui.config.status_line` 设置顺序，默认是模型、剩余上下文、工作区和插件状态。审批与断线提示始终保留，窄窗口按可用宽度显示其他项目。 [状态栏实现](XBotv2/tui/impl/view/status_bar.py) · [Codex CLI 参考](https://learn.chatgpt.com/docs/developer-commands?surface=cli)
+Textual 用 `context(source)` 展示上下文注入。收到的客户端诊断按级别显示为 `warning(source)`、`error(source)` 或 `debug(source)`。状态栏可在 `textual-tui.config.status_line` 设置顺序，默认是模型、剩余上下文、工作区和插件状态。审批与断线提示始终保留，窄窗口按可用宽度显示其他项目。 窄窗口会用简写保留上下文余量，`~` 标记估算。 [状态栏实现](XBotv2/tui/impl/view/status_bar.py) · [Codex CLI 参考](https://learn.chatgpt.com/docs/developer-commands?surface=cli)
 
 Textual 输入区接受多行粘贴，保留换行和中文，按 Enter 确认后提交。`/copy` 复制最近一条已完成的回复，需要时从产品历史读取全文。Ctrl+C 在有选区时复制选区。 [交互说明](XBotv2/tui/doc/design.md) · [粘贴回归](XBotv2/tui/tests/test_view_composer.py)
 
-应用和传输日志以带毫秒的 UTC 时间开头，便于在两端用相同时间查问题。现有日志轮转、模块级过滤、会话字段和脱敏继续由日志层处理。已从新数据目录用 `once` 读取本地模型请求行。 [日志输出](XBotv2/log_output.py) · [本次原生日志](../.cache/xbot-dev-prod/utc-runtime-logs-1kxqcysj/textual-permitted/logs/xbotv2.log)
+应用和传输日志以带毫秒的 UTC 时间开头，按级别和来源标注，记录末尾显示代码位置。沿用原有轮转、模块级过滤、会话关联字段和脱敏。已在本轮 Textual 终端运行生成的日志中核对新格式。 [日志输出](XBotv2/log_output.py) · [本次原生日志](../.cache/xbot-dev-prod/shared-navigation-terminal-iukq8iuy/store/logs/xbotv2.log)
 
 本地和共享数据根均通过终端验收。默认供应商名称无法解析时，Textual 显示 `warning(model)` 并保留未发送的输入。F2 可修改对应数据根的全局原始 YAML，重启后采用修正的供应商。断开会话时界面仍可渲染本地提示。 [本地配置](../.cache/xbot-dev-prod/textual-model-recovery-_w47i9if/native/config/plugins.yaml) · [共享配置](../.cache/xbot-dev-prod/textual-model-recovery-_w47i9if/shared/config/plugins.yaml)
 
@@ -87,6 +87,8 @@ LLM 在加载时逐个校验供应商定义。有效的供应商可以继续使�
 两端已提供原生数据根的 `session migrate plan`、`apply` 和 `verify`。在关闭源运行时后，用对应版本读取本地快照，校验后将目标目录一次发布。第一主线程沿用原会话 ID，额外主线程分成独立会话，子线程和插件私有数据保存在 `migration/native`，清单列出映射及原文件校验和。实际从 Python 和 C++ 原生文件分别迁出一份会话，保持工作集内模型观察及 50,163 字节的工具产物，由对端重新校验并续聊。两份源树均与迁移前逐文件哈希一致，已有目标受到保护。同尺寸的备份文件损坏也会被识别。回滚时用原 Runtime 打开原根。共享日志当前承载主线程工作集，原生审批、队列、后台作业和子线程仍可在备份中查阅。 [Python 迁移清单](../.cache/xbot-dev-prod/native-migration-terminal-losp2nhl/python/migration/report.json) · [C++ 迁移清单](../.cache/xbot-dev-prod/native-migration-terminal-losp2nhl/cpp/migration/report.json)
 
 共享主线程启用 `thread-selection` 后，模型、推理档位和 Agent 的选择在提交设置时写入共同日志，显式选择的工作区也随之保存。修改选择会使另一端的旧投影失效，重开时从共同选择和历史重建。实际从 Maya 启动并选定工作区 Agent，由 Textual 更换 Agent、模型和推理档位，再交给 Maya 调整模型与档位。两次交接期间没有新回合，随后 Textual 的本地 mock 回合使用移交后的模型与档位。另新建了一份会话，在零回合时退出 Maya，Textual 从另一启动目录按原 ID 恢复同一工作区、Agent、模型和档位。两端都通过该日志检查。早期共享根可用 `session upgrade` 启用，接手端从自己的配置解析同名模型和 Agent。 [双向交接](../.cache/xbot-dev-prod/shared-selection-terminal-hyv1yvoc/store/sessions/01a21434-a2a2-76fa-840e-a2d485192499/threads/main/rollout.jsonl) · [首聊前恢复](../.cache/xbot-dev-prod/shared-selection-terminal-hyv1yvoc/store/sessions/01a21439-652a-7db6-9c72-a771f45b5181/threads/main/rollout.jsonl)
+
+本地 TUI 可以在同一个终端内用 `/session` 或会话选择器切换，也可用 `/new` 在当前工作区新建。真实终端核对了目标会话有活动写锁时保留当前会话、按标题查找、返回后继续编辑未发送草稿，以及新会话在原工作区独立写入首次提交。两端离线检查均通过。草稿随终端进程保留。每次切换会关闭旧会话的本地运行时并获取目标写锁；当前有回合、排队输入、审批或后台任务时先等待或中断。 [Textual 新会话](../.cache/xbot-dev-prod/shared-navigation-terminal-iukq8iuy/store/sessions/3b2ec60d34de4111abbf2f246cd4b226/threads/main/rollout.jsonl) · [Maya 新会话](../.cache/xbot-dev-prod/shared-navigation-terminal-iukq8iuy/store/sessions/01a2144d-f04b-7a1a-8cd5-5db587a14f39/threads/main/rollout.jsonl)
 
 常规 `once` 也实测完成了一个写入文件、退出码为 7 的工具调用，命令退出码保存在共享日志，最终回复按脚本入口输出。 [本端 once 会话](../.cache/xbot-dev-prod/shared-tool-checkpoints-5uan0ntd/textual-once/store/sessions/cc1175c40151464894c4262585d7ee19/threads/main/rollout.jsonl)
 

@@ -375,6 +375,7 @@ async def _serve_shared(args, root: Path) -> None:
         jobs,
         interactions,
         _,
+        _,
     ):
         print(f"Session {key.session_id}", file=sys.stderr)
         if notice := _recovery_notice(interrupted, jobs=jobs, interactions=interactions):
@@ -878,6 +879,7 @@ async def _open_shared_interactive(args, root: Path, *, repair_model: bool = Fal
                 shared.interrupted_jobs,
                 shared.interrupted_interactions,
                 model_warning,
+                shared,
             )
         finally:
             await host.close()
@@ -886,9 +888,53 @@ async def _open_shared_interactive(args, root: Path, *, repair_model: bool = Fal
 
 
 async def _run_shared_tui(args, root: Path) -> int:
+    launch = args
+    drafts = {}
+    previous = ""
+    notice = ""
+    while True:
+        try:
+            handoff = await _open_shared_terminal(args, root, drafts, notice)
+        except (ValueError, OSError, OperationError, LoadError) as exc:
+            if not previous:
+                raise
+            notice = f"Could not open the selected session: {exc}"
+            args = argparse.Namespace(
+                **{
+                    **vars(launch),
+                    "session": previous,
+                    "workspace": None,
+                    "provider": None,
+                    "agent": None,
+                }
+            )
+            previous = ""
+            continue
+        if handoff is None:
+            return 0
+        previous, workspace, target = handoff
+        notice = ""
+        args = argparse.Namespace(
+            **{
+                **vars(launch),
+                "session": target,
+                "workspace": workspace if target is None else None,
+                "provider": launch.provider if target is None else None,
+                "agent": launch.agent if target is None else None,
+            }
+        )
+
+
+async def _open_shared_terminal(args, root: Path, drafts, notice: str):
     from tempfile import gettempdir
 
+    from XBotv2.persistence.api.shared_store import (
+        check_shared_session_switch,
+        shared_session_catalog,
+    )
     from XBotv2.server.api.contracts import HTTP_LISTENER
+    from XBotv2.session.api.contracts import SessionSummary
+    from XBotv2.tui.api.service import LocalSessionNavigation
 
     if args.server:
         raise ValueError("Shared Textual sessions use a local server")
@@ -899,6 +945,7 @@ async def _run_shared_tui(args, root: Path) -> int:
         raise ValueError(f"Local server socket already exists: {socket}")
     socket.parent.mkdir(parents=True, exist_ok=True)
     server = None
+    handoff = None
     try:
         async with _open_shared_interactive(args, root, repair_model=True) as (
             host,
@@ -909,6 +956,7 @@ async def _run_shared_tui(args, root: Path) -> int:
             jobs,
             interactions,
             model_warning,
+            shared,
         ):
             server = asyncio.create_task(host.require(HTTP_LISTENER).serve(uds=str(socket)))
             url = "http://localhost"
@@ -920,10 +968,11 @@ async def _run_shared_tui(args, root: Path) -> int:
                 raise OperationError(
                     "server_start_failed", f"Local server did not start at {socket}"
                 )
-            args.session = key.session_id
-            args.workspace = str(workspace)
+            local_args = argparse.Namespace(
+                **{**vars(args), "session": key.session_id, "workspace": str(workspace)}
+            )
             overrides = _terminal_overlay(
-                args,
+                local_args,
                 url,
                 str(socket),
                 startup_notice=_recovery_notice(
@@ -931,14 +980,50 @@ async def _run_shared_tui(args, root: Path) -> int:
                 ),
                 model_warning=model_warning,
             )
-            await run_terminal(paths=paths, overrides=overrides)
+
+            def catalog():
+                return tuple(
+                    SessionSummary(
+                        session_id=item.session_id,
+                        title=item.title,
+                        workspace_root=item.workspace,
+                        status="active" if item.session_id == key.session_id else "inactive",
+                        blank=not item.title,
+                    )
+                    for item in shared_session_catalog(root)
+                )
+
+            def request(target, draft):
+                nonlocal handoff
+                if shared.has_live_work():
+                    raise OperationError(
+                        "session_busy", "Finish or interrupt active work before switching sessions."
+                    )
+                if target is not None:
+                    check_shared_session_switch(root, target)
+                if draft.text or draft.attachments:
+                    drafts[key.session_id] = draft
+                else:
+                    drafts.pop(key.session_id, None)
+                handoff = (key.session_id, str(workspace), target)
+
+            await run_terminal(
+                paths=paths,
+                overrides=overrides,
+                local_navigation=LocalSessionNavigation(
+                    catalog,
+                    request,
+                    drafts.get(key.session_id),
+                    notice,
+                ),
+            )
     finally:
         try:
             if server is not None:
                 await server
         finally:
             _cleanup_socket(str(socket))
-    return 0
+    return handoff
 
 
 def _recovery_notice(
@@ -1126,7 +1211,15 @@ async def _run_acp(args):
         await root.close()
 
 
-async def open_runtime(*, paths: RuntimePaths, profile: str = "server", overrides=None, plugin_dirs=(), pinned=None):
+async def open_runtime(
+    *,
+    paths: RuntimePaths,
+    profile: str = "server",
+    overrides=None,
+    plugin_dirs=(),
+    pinned=None,
+    local_navigation=None,
+):
     """CLI composition: one XCore root, shared resources and loader."""
     from xcore.api.context import Context
     from XBotv2.loader.api.tree import load_process_tree
@@ -1144,6 +1237,10 @@ async def open_runtime(*, paths: RuntimePaths, profile: str = "server", override
     ctx.set("client_profile", profile == "client")
     if pinned is not None:
         ctx.provide(PINNED_SESSION, pinned)
+    if local_navigation is not None:
+        from XBotv2.tui.api.service import LOCAL_SESSION_NAVIGATION
+
+        ctx.provide(LOCAL_SESSION_NAVIGATION, local_navigation)
     loader = create_loader(plugin_dirs=plugin_dirs)
     ctx.dispose(loader.close)
     ctx.set("plugin_dirs", tuple(plugin_dirs))
@@ -1152,9 +1249,12 @@ async def open_runtime(*, paths: RuntimePaths, profile: str = "server", override
     return ctx
 
 
-async def run_terminal(*, paths, overrides):
+async def run_terminal(*, paths, overrides, local_navigation=None):
     from XBotv2.tui.api.service import TERMINAL_CLIENT
-    ctx = await open_runtime(paths=paths, profile="client", overrides=overrides)
+
+    ctx = await open_runtime(
+        paths=paths, profile="client", overrides=overrides, local_navigation=local_navigation
+    )
     try:
         await ctx.require(TERMINAL_CLIENT).run()
     finally:

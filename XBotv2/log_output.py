@@ -149,7 +149,10 @@ def setup_logging(
         handler.close()
 
     fmt = _ContentSafeFormatter(
-        fmt=("%(asctime)s %(levelname)-7s %(name)s: %(message)s%(runtime_context)s"),
+        fmt=(
+            "%(asctime)s [%(levelname)s] [%(name)s] %(message)s%(runtime_context)s"
+            " (%(filename)s:%(lineno)d)"
+        ),
     )
     context_filter = _RuntimeContextFilter()
 
