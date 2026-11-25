@@ -136,6 +136,7 @@ class NoticeEntry(Entry):
 @dataclass(frozen=True)
 class ErrorEntry(Entry):
     message: str = ""
+    source: str = "runtime"
 
     kind: ClassVar[EntryKind] = EntryKind.ERROR
 

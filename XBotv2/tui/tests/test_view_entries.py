@@ -130,7 +130,7 @@ def test_notice_and_error_headers() -> None:
     assert entry_header(NoticeEntry(
         id="q1", notice_kind="interaction:user_input", text="question"
     )) == "? Question"
-    assert entry_header(ErrorEntry(id="e1", message="boom")) == "error"
+    assert entry_header(ErrorEntry(id="e1", message="boom")) == "error(runtime)"
 
 
 def test_an_unknown_entry_is_rejected_loudly() -> None:

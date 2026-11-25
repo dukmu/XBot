@@ -37,7 +37,12 @@ from textual.strip import Strip
 from textual.widget import Widget
 from textual.widgets import Static
 
-from XBotv2.tui.impl.view.blocks import BLOCK_PREVIEW_LINES, ClampedBlock, LazyBodyBlock
+from XBotv2.tui.impl.view.blocks import (
+    BLOCK_MAX_LINES,
+    BLOCK_PREVIEW_LINES,
+    ClampedBlock,
+    LazyBodyBlock,
+)
 from XBotv2.tui.impl.timeline import (
     AssistantEntry,
     Delivery,
@@ -48,7 +53,8 @@ from XBotv2.tui.impl.timeline import (
     UserEntry,
 )
 
-ENTRY_CSS = """
+ENTRY_CSS = (
+    """
 EntryWidget {
     height: auto;
     width: 1fr;
@@ -75,6 +81,12 @@ EntryWidget ClampedBlock:focus {
 }
 EntryWidget > .reasoning, EntryWidget > .tool-result { color: $text-muted; }
 """
+    + f"""
+EntryWidget > .tool-call, EntryWidget > .tool-result, EntryWidget > .tool-artifact {{
+    max-height: {BLOCK_MAX_LINES};
+}}
+"""
+)
 
 
 @dataclass(frozen=True)
@@ -221,7 +233,7 @@ def entry_header(entry: Entry, *, assistant_label: str = "Assistant") -> str:
             return f"{entry.level}({entry.source or entry.notice_kind})"
         return _NOTICE_HEADERS.get(entry.notice_kind, entry.notice_kind)
     if isinstance(entry, ErrorEntry):
-        return "error"
+        return f"error({entry.source})"
     raise TypeError(f"Unsupported entry: {entry!r}")
 
 

@@ -522,10 +522,14 @@ def reduce(state: SessionState, event: UiEvent, *, now: float | None = None) -> 
         if isinstance(existing, UserEntry):
             _append(state, replace(existing, delivery=Delivery.FAILED))
         state.facts = replace(state.facts, last_error=event.error)
-        _append(state, ErrorEntry(
-            id=state.next_local_id("submit_error"),
-            message=f"Message not delivered: {event.error}",
-        ))
+        _append(
+            state,
+            ErrorEntry(
+                id=state.next_local_id("submit_error"),
+                message=f"Message not delivered: {event.error}",
+                source="input",
+            ),
+        )
 
     elif isinstance(event, HumanInputRecord):
         _publish_user_message(state, event)

@@ -36,6 +36,8 @@ Textual 用 `context(source)` 展示上下文注入。收到的客户端诊断�
 
 本地和共享数据根均通过终端验收。默认供应商名称无法解析时，Textual 显示 `warning(model)` 并保留未发送的输入。F2 可修改对应数据根的全局原始 YAML，重启后采用修正的供应商。断开会话时界面仍可渲染本地提示。当前恢复入口覆盖全局配置，工作区或会话覆盖层仍需有可附着的会话。 [本地配置](../.cache/xbot-dev-prod/textual-model-recovery-_w47i9if/native/config/plugins.yaml) · [共享配置](../.cache/xbot-dev-prod/textual-model-recovery-_w47i9if/shared/config/plugins.yaml)
 
+回合失败和提交失败分别显示 `error(runtime)` 和 `error(input)`。用本地供应商返回 HTTP 401，在 Textual 终端核对了可读错误，详细请求诊断留在运行日志。工具参数和结果各自展开并在块内滚动，宽 40 列时也可读到换行后的尾部，500 行结果展开后占 12 行。 [运行日志](../.cache/xbot-dev-prod/tui-model-failure-2xjophfs/textual/logs/xbotv2.log) · [界面回归](XBotv2/tui/tests/test_view_entries.py)
+
 两端 CLI 可用 `session list` 找到原生会话和共享会话。Python 的 `once` 可执行已注册的运行时命令，例如 `/goal status`，并保留脚本所需的标准输出契约。目标新增用户指定的累计回合上限。达到上限时暂停，用户可用 `/goal resume --rounds N` 提高上限后恢复。`once` 处理一条显式输入，目标的自动续跑使用交互式入口。 [目标契约](XBotv2/goal/doc/design.md)
 
 用 DeepSeek V4.1 Flash 在同一个共享会话完成发布接力。Python 只读执行检查，诊断出文档版本落后。C++ 直接续聊，通过 `edit` 修改唯一版本字段，并执行检查确认退出码为 0。Python 最初的工具说明要求包装预期失败，模型因此在 shell 里自行拼接退出码，工具显示成功。已修改两端 shell 说明与返回值，允许直接执行预期会失败的检查，并保留失败状态、退出码和已采集输出。 [原生共享会话](../.cache/xbot-dev-prod/go-product-task-k6m1m1tv/store/sessions/703c73e0b304450b9a2ce9e554c5a2bd/threads/main/rollout.jsonl) · [Python shell](XBotv2/coretools/impl/shell.py)
