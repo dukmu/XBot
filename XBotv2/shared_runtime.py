@@ -6,9 +6,9 @@ from xcore.api.context import Context
 
 from XBotv2.agentloop.api.contracts import Discarded, Inserted, Removed
 from XBotv2.agentloop.api.events import Events, InputAccepted, ObserveInbox
-from XBotv2.agentloop.api.storage import ConversationArchive, ExecutionRecord
+from XBotv2.agentloop.api.storage import SHARED_INPUT_RECEIPTS, ConversationArchive, ExecutionRecord
 from XBotv2.core.api.errors import OperationError
-from XBotv2.persistence.api.shared_store import SharedSession
+from XBotv2.persistence.api.shared_store import SharedInputReceipt, SharedSession
 from XBotv2.session.api.contracts import HISTORY_CHANGED, HistoryChanged
 
 
@@ -22,12 +22,18 @@ class SharedConversation:
         self._projection_valid = True
 
     def bind(self, host: Context) -> None:
+        host.provide(SHARED_INPUT_RECEIPTS, self._receipt)
         host.on(Events.INBOX_CHANGED, self._inbox_changed, prepend=True, descendants=True)
         host.on(Events.INPUT_ACCEPTED, self._require_acceptance, prepend=True, descendants=True)
         host.on(Events.EXECUTION_STORED, self._execution_stored, descendants=True)
         host.on(Events.BEFORE_HISTORY_EDIT, self._before_history_edit, descendants=True)
         host.on(HISTORY_CHANGED, self._history_changed, prepend=True, descendants=True)
         self.session.invalidate_projection(self.projection)
+
+    def _receipt(self, session_id: str, thread_id: str, input_id: str) -> SharedInputReceipt | None:
+        if session_id == self.session.identity and thread_id == "main":
+            return self.session.input_receipt(input_id)
+        return None
 
     def _inbox_changed(self, event: ObserveInbox) -> None:
         change = event.change

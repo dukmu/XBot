@@ -7,6 +7,7 @@ import os
 import re
 import stat
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from time import time
 from uuid import uuid4
@@ -30,6 +31,16 @@ _CURRENT_FEATURES = [*_INTERACTIVE_FEATURES, HISTORY_FEATURE]
 _SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _DELIVERY_TARGETS = ("next-turn", "next-step")
 _HISTORY_OPERATIONS = ("undo", "clear", "import")
+
+
+@dataclass(frozen=True, slots=True)
+class SharedInputReceipt:
+    text: str
+    status: str
+    turn_message_id: str
+    turn: int
+    history: int = 0
+    messages: tuple[dict, ...] = ()
 
 
 def _encode(value) -> str:
@@ -178,6 +189,8 @@ class SharedSession:
         self.interactive_inputs = INTERACTIVE_FEATURE in features
         self.history_edits = HISTORY_FEATURE in features
         self._pending: dict[str, None] = {}
+        self._input_locations: dict[str, tuple[int, int | None, int]] = {}
+        self._turns = 0
         self._recover()
 
     def _recover(self) -> None:
@@ -197,7 +210,7 @@ class SharedSession:
                     stream.flush()
                     os.fsync(stream.fileno())
                     break
-                self._apply(json.loads(line))
+                self._apply(json.loads(line), stream.tell() - len(line))
         self.interrupted_inputs = tuple(self._pending)
         for identity in self.interrupted_inputs:
             self.finish(identity, "interrupted")
@@ -223,7 +236,35 @@ class SharedSession:
     def pending_inputs(self) -> tuple[str, ...]:
         return tuple(self._pending)
 
-    def _apply(self, record: dict) -> None:
+    def _record_terminal(self, input_id: str, offset: int) -> None:
+        accepted, _, _ = self._input_locations[input_id]
+        self._input_locations[input_id] = accepted, offset, self._turns
+        del self._pending[input_id]
+
+    def input_receipt(self, input_id: str) -> SharedInputReceipt | None:
+        location = self._input_locations.get(input_id)
+        if location is None or location[1] is None:
+            return None
+        accepted, terminal, turn = location
+        with self.path.open("rb") as stream:
+            stream.seek(accepted)
+            text = json.loads(stream.readline())["payload"]["text"]
+            stream.seek(terminal)
+            record = json.loads(stream.readline())
+        payload = record["payload"]
+        if record["type"] == "turn.committed":
+            messages = tuple(payload["workset"]["messages"])
+            return SharedInputReceipt(
+                text,
+                "completed",
+                payload["input_id"],
+                turn,
+                payload["prefix"] + len(messages),
+                messages,
+            )
+        return SharedInputReceipt(text, payload["status"], input_id, turn)
+
+    def _apply(self, record: dict, offset: int) -> None:
         if not isinstance(record, dict) or record.get("format") != 1 or record.get("seq") != self.sequence + 1:
             raise ValueError("Shared session sequence is corrupt")
         payload = record.get("payload")
@@ -241,6 +282,7 @@ class SharedSession:
         if kind == "input.accepted":
             self._check_accept(input_id, payload.get("target"))
             self._pending[input_id] = None
+            self._input_locations[input_id] = offset, None, 0
         elif kind == "turn.committed":
             group = payload.get("input_ids")
             if group is None:
@@ -250,11 +292,12 @@ class SharedSession:
                 raise ValueError("Invalid shared turn input group")
             self._check_completion(tuple(group))
             self._install_history(payload, record["seq"])
+            self._turns += 1
             for identity in group:
-                del self._pending[identity]
+                self._record_terminal(identity, offset)
         elif kind == "input.ended":
             self._check_completion((input_id,))
-            del self._pending[input_id]
+            self._record_terminal(input_id, offset)
         else:
             raise ValueError("Unknown event in the shared session")
         self.sequence += 1
@@ -306,15 +349,20 @@ class SharedSession:
             "payload": payload,
         }
         with self.path.open("ab") as stream:
+            offset = stream.tell()
             stream.write(_encode(record).encode("utf-8"))
             stream.flush()
             os.fsync(stream.fileno())
-        self._apply(record)
+        self._apply(record, offset)
 
     def accept(self, text: str, projection: str, runtime: str, *,
                input_id: str | None = None, target: str | None = None) -> str:
         input_id = f"input-{uuid4().hex}" if input_id is None else input_id
         self._check_accept(input_id, target)
+        if input_id in self._input_locations:
+            raise OperationError(
+                "input_id_conflict", "Input identity was already accepted in this session"
+            )
         payload = {"text": text, "runtime": runtime, "projection": projection}
         if target is not None:
             payload["target"] = target

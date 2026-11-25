@@ -2,6 +2,7 @@ import json
 
 import pytest
 
+from XBotv2.core.api.errors import OperationError
 from XBotv2.persistence.api.shared_store import init_store, open_session, upgrade_store
 
 
@@ -44,6 +45,20 @@ def test_upgrade_keeps_store_identity_and_recovers_uncommitted_queue(tmp_path):
         assert session.workset == {**workset, "messages": []}
         assert session.pending_inputs() == ()
         assert session.interrupted_inputs == ("queued", "later")
+        receipt = session.input_receipt("steering")
+        assert receipt is not None
+        assert (receipt.status, receipt.turn_message_id, receipt.text, receipt.turn) == (
+            "completed",
+            "turn",
+            "steering",
+            1,
+        )
+        assert receipt.messages == ({"id": "turn"}, {"id": "steering"})
+        assert session.input_receipt("queued").status == "interrupted"
+        assert session.input_receipt(primary).status == "cancelled"
+        assert session.input_receipt("unknown") is None
+        with pytest.raises(OperationError, match="already accepted"):
+            session.accept("Same identity", projection.name, "python", input_id="turn")
         facts = [json.loads(line) for line in session.path.read_text().splitlines()[1:]]
         assert [fact["payload"] for fact in facts[-2:]] == [
             {"input_id": "queued", "status": "interrupted"},

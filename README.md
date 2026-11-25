@@ -95,14 +95,17 @@ xbot session init ./shared-data
 xbot once --data-dir ./shared-data --provider mock "Start the release notes"
 xbot session list --data-dir ./shared-data
 xbot tui --data-dir ./shared-data --session <id>
+xbot serve --data-dir ./shared-data --session <id>
 ```
 
-The shared `main` thread supports `once` and the local terminal. Text, tool
-history, and file artifacts carry over. The store keeps one writer per session
-and retains complete file contents by SHA-256. Close the terminal to hand off
-the session. Use `xbot session upgrade --data-dir ./shared-data` to enable the
-terminal on an earlier shared store. Interrupted inputs remain in the journal
-for review before manual resubmission.
+The shared `main` thread supports `once`, the local terminal, and an HTTP
+server scoped to one session. Text, tool history, file artifacts and input
+receipts carry over. Use the original input ID to fetch an existing result
+after a handoff. The store keeps one writer per session and retains complete
+file contents by SHA-256. Stop the active runtime before opening the same
+session in the other runtime. Use `xbot session upgrade --data-dir ./shared-data`
+to enable interactive entry points on an earlier shared store. Interrupted
+inputs remain in the journal for review before manual resubmission.
 
 ## Configuration
 

@@ -1,5 +1,6 @@
 """Canonical conversation archive, independently of an active loop."""
 
+from collections.abc import Callable
 from pathlib import Path
 from typing import Literal, Protocol
 from pydantic import BaseModel, ConfigDict, JsonValue
@@ -12,6 +13,7 @@ from XBotv2.core.api.history import HistoryPage, TrajectoryRead
 from XBotv2.core.api.messages import ConversationMessage
 from XBotv2.core.api.artifacts import ArtifactRef
 from XBotv2.persistence.api.models import ArtifactPayload
+from XBotv2.persistence.api.shared_store import SharedInputReceipt
 
 
 class ExecutionRecord(BaseModel):
@@ -110,3 +112,6 @@ class ConversationArchive(Protocol):
 
 
 ARCHIVE: ServiceKey[ConversationArchive] = ServiceKey("conversation_archive")
+SHARED_INPUT_RECEIPTS: ServiceKey[Callable[[str, str, str], SharedInputReceipt | None]] = (
+    ServiceKey("shared_input_receipts")
+)

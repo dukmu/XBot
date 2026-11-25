@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 import webbrowser
+from contextlib import asynccontextmanager
 from pathlib import Path
 from traceback import format_exception_only
 from uuid import uuid4
@@ -238,11 +239,13 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             if shared and args.action == "import":
                 return asyncio.run(_import_shared_session(args, data_root))
-        if shared and args.command not in {"tui", "once"}:
-            raise ValueError("Use xbot tui, xbot once or xbot session list with a shared conversation store")
+        if shared and args.command not in {"tui", "once", "serve"}:
+            raise ValueError(
+                "Use xbot tui, once, serve or session list with a shared conversation store"
+            )
         setup_logging(data_dir=data_root, level=args.log_level, log_file=args.log_file)
         if args.command == "serve":
-            _run_server(args)
+            _run_server(args, shared_root=data_root if shared else None)
         elif args.command == "tui":
             if shared:
                 return asyncio.run(_run_shared_tui(args, data_root))
@@ -269,7 +272,7 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
-def _run_server(args) -> None:
+def _run_server(args, *, shared_root: Path | None = None) -> None:
     """Run the HTTP/SSE server with uvicorn."""
 
     if not args.uds:
@@ -291,7 +294,7 @@ def _run_server(args) -> None:
         print(f"Error: uvicorn not installed: {exc}", file=sys.stderr)
         sys.exit(2)
 
-    asyncio.run(_serve(args))
+    asyncio.run(_serve(args) if shared_root is None else _serve_shared(args, shared_root))
 
 
 async def _serve(args) -> None:
@@ -312,15 +315,28 @@ async def _serve(args) -> None:
         overrides=PluginOverlay.parse([{"id": "session", "config": session_config}]),
     )
     try:
-        uds = args.uds
-        if uds:
-            uds_path = Path(uds).expanduser()
-            uds_path.parent.mkdir(parents=True, exist_ok=True)
-            uds = str(uds_path)
-        from XBotv2.server.api.contracts import HTTP_LISTENER
-        await root_ctx.require(HTTP_LISTENER).serve(host=args.bind, port=args.port, uds=uds)
+        await _listen(args, root_ctx)
     finally:
         await root_ctx.close()
+
+
+async def _listen(args, host) -> None:
+    from XBotv2.server.api.contracts import HTTP_LISTENER
+
+    uds = None
+    if args.uds:
+        path = Path(args.uds).expanduser()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        uds = str(path)
+    await host.require(HTTP_LISTENER).serve(host=args.bind, port=args.port, uds=uds)
+
+
+async def _serve_shared(args, root: Path) -> None:
+    async with _open_shared_interactive(args, root) as (host, key, _, _, notice):
+        print(f"Session {key.session_id}", file=sys.stderr)
+        if notice:
+            print(notice, file=sys.stderr)
+        await _listen(args, host)
 
 
 def _run_tui(args) -> None:
@@ -674,32 +690,25 @@ async def _run_shared_once(args, root: Path) -> int:
             await host.stop()
 
 
-async def _run_shared_tui(args, root: Path) -> int:
-    from tempfile import gettempdir
-
+@asynccontextmanager
+async def _open_shared_interactive(args, root: Path):
     from XBotv2.agentloop.api.storage import ARCHIVE
     from XBotv2.persistence.api.shared_store import INTERACTIVE_FEATURE, open_session, read_manifest
-    from XBotv2.server.api.contracts import HTTP_LISTENER
     from XBotv2.session.api.contracts import OpenSession, SESSIONS, SessionKey
     from XBotv2.shared_runtime import SharedConversation
 
-    if args.server or args.thread != "main":
-        raise ValueError("Shared Textual sessions use a local server and thread main")
+    if args.thread != "main":
+        raise ValueError("A shared text session uses thread main")
     if INTERACTIVE_FEATURE not in read_manifest(root):
         raise ValueError("Enable interactive sessions with xbot session upgrade --data-dir PATH")
     with open_session(root, args.session) as shared:
         workspace = Path(args.workspace or shared.workspace or Path.cwd()).expanduser().resolve()
         if not workspace.is_dir():
             raise ValueError(f"Workspace does not exist: {workspace}")
-        socket = Path(args.uds or Path(gettempdir()) / f"xbot-shared-{os.getpid()}-{uuid4().hex[:8]}.sock").resolve()
-        if os.path.lexists(socket):
-            raise ValueError(f"Local server socket already exists: {socket}")
-        socket.parent.mkdir(parents=True, exist_ok=True)
         projection, current = shared.projection("python")
         paths = RuntimePaths(projection, settings_root=root)
         key = SessionKey(shared.identity, "main")
         host = await _open_conversation_runtime(args, paths, workspace, pinned=key)
-        server = None
         adapter = None
         try:
             archive = host.require(ARCHIVE)
@@ -719,6 +728,29 @@ async def _run_shared_tui(args, root: Path) -> int:
             ))
             adapter = SharedConversation(shared, archive, workspace, projection)
             adapter.bind(host)
+            yield host, key, paths, workspace, _recovery_notice(shared.interrupted_inputs)
+        finally:
+            await host.close()
+            if adapter is not None:
+                adapter.close()
+
+
+async def _run_shared_tui(args, root: Path) -> int:
+    from tempfile import gettempdir
+
+    from XBotv2.server.api.contracts import HTTP_LISTENER
+
+    if args.server:
+        raise ValueError("Shared Textual sessions use a local server")
+    socket = Path(
+        args.uds or Path(gettempdir()) / f"xbot-shared-{os.getpid()}-{uuid4().hex[:8]}.sock"
+    ).resolve()
+    if os.path.lexists(socket):
+        raise ValueError(f"Local server socket already exists: {socket}")
+    socket.parent.mkdir(parents=True, exist_ok=True)
+    server = None
+    try:
+        async with _open_shared_interactive(args, root) as (host, key, paths, workspace, notice):
             server = asyncio.create_task(host.require(HTTP_LISTENER).serve(uds=str(socket)))
             url = "http://localhost"
             if not await asyncio.to_thread(_wait_for_health, url, timeout=15.0, uds_path=str(socket)):
@@ -728,18 +760,18 @@ async def _run_shared_tui(args, root: Path) -> int:
             args.session = key.session_id
             args.workspace = str(workspace)
             overrides = _terminal_overlay(
-                args, url, str(socket), startup_notice=_recovery_notice(shared.interrupted_inputs),
+                args,
+                url,
+                str(socket),
+                startup_notice=notice,
             )
             await run_terminal(paths=paths, overrides=overrides)
+    finally:
+        try:
+            if server is not None:
+                await server
         finally:
-            try:
-                await host.close()
-                if server is not None:
-                    await server
-                if adapter is not None:
-                    adapter.close()
-            finally:
-                _cleanup_socket(str(socket))
+            _cleanup_socket(str(socket))
     return 0
 
 
