@@ -3846,28 +3846,22 @@ async def test_http_goal_continues_in_session_until_model_marks_it_complete(
     from XBotv2.goal.api.models import CompleteGoal
 
     class CompletingGoalLLM(MockLLM):
-        sent_update = False
-        goal_rounds = 0
-
         async def _astream_once(self, request):
             self._state.request_history.append(request)
-            text = _goal_request_text(request)
-            if 'source="goal" event="continue"' in text and not self.sent_update:
-                self.goal_rounds += 1
-            if self.goal_rounds >= 2 and not self.sent_update:
-                self.sent_update = True
-                identity = re.search(
-                    r'goal_id="([a-f0-9]+)", revision=(\d+)', text
-                )
+            call = len(self.request_history)
+            if call in {1, 3}:
+                goal_id, revision = re.findall(
+                    r'goal_id="([a-f0-9]+)", revision=(\d+)', _goal_request_text(request),
+                )[-1]
+                if call == 1:
+                    action = {"status": "checkpoint", "progress": "Initial checks passed.",
+                              "next_action": "Verify the release result."}
+                else:
+                    action = {"status": "complete", "reason": "API verification passed."}
                 response = {"tool_calls": [{
-                    "id": "finish-goal",
+                    "id": f"goal-{action['status']}",
                     "name": "update_goal",
-                    "args": {
-                        "goal_id": identity.group(1),
-                        "revision": int(identity.group(2)),
-                        "status": "complete",
-                        "reason": "API verification passed.",
-                    },
+                    "args": {"goal_id": goal_id, "revision": int(revision), **action},
                 }], "usage_metadata": {"input_tokens": 7, "output_tokens": 2}}
             else:
                 response = {
@@ -3905,17 +3899,13 @@ async def test_http_goal_continues_in_session_until_model_marks_it_complete(
         assert isinstance(snapshot.state, CompleteGoal)
         assert snapshot.state.reason == "API verification passed."
         assert snapshot.activation == "none"
-        assert llm.goal_rounds == 2
-        assert len(llm.request_history) == 3
-        assert all(
-            "You judge whether a completion condition has been met."
-            not in _goal_request_text(request)
-            for request in llm.request_history
-        )
+        assert snapshot.state.stats.rounds_started == 2
+        assert len(llm.request_history) == 4
+        assert "Verify the release result." in _goal_request_text(llm.request_history[2])
         assert runtime.require(AGENT_LOOP).pending_input_count == 0
-        assert snapshot.state.stats.input_tokens == 17
-        assert snapshot.state.stats.output_tokens == 4
-        assert snapshot.state.stats.tool_calls == 1
+        assert snapshot.state.stats.input_tokens == 24
+        assert snapshot.state.stats.output_tokens == 6
+        assert snapshot.state.stats.tool_calls == 2
         terminal_stats = snapshot.state.stats
         usage_at_completion = runtime.require(USAGE).snapshot().total_counters
         await _submit_turn(
@@ -3947,10 +3937,6 @@ async def test_completed_todos_do_not_implicitly_complete_goal(
     from XBotv2.goal.api.models import ActiveGoal
 
     class TodoGoalLLM(MockLLM):
-        def __init__(self):
-            super().__init__(responses=[])
-            self.continuation_started = asyncio.Event()
-
         async def _astream_once(self, request):
             self._state.request_history.append(request)
             call = len(self.request_history)
@@ -3964,30 +3950,30 @@ async def test_completed_todos_do_not_implicitly_complete_goal(
                     "id": "complete-task", "name": "task_update",
                     "args": {"taskId": "1", "status": "completed"},
                 }]}
-            elif call == 3:
-                response = {"content": "The checklist is complete."}
             else:
-                self.continuation_started.set()
-                await asyncio.Event().wait()
-                return
+                response = {"content": "The checklist is complete."}
             yield ModelCompleted(response=self.to_response(response))
 
-    llm = TodoGoalLLM()
+    llm = TodoGoalLLM(responses=[])
     runtime = await skills_app.state.manager.open_session(
         session_id="goal-todo-not-terminal", thread_id="t",
         provider_name="default", workspace_root=skills_app.state.workspace_root,
         no_plugins=False, llm_override=llm,
     )
+    events = runtime.require(THREAD_EVENTS).subscribe()
     try:
         created = await skills_client.post(
             "/sessions/goal-todo-not-terminal/threads/t/commands",
             json={"raw": "/goal verify the API"},
         )
         assert created.status_code == 200
-        await asyncio.wait_for(llm.continuation_started.wait(), timeout=3)
+        async with asyncio.timeout(3):
+            while not _ends_turn((await anext(events)).event):
+                pass
         snapshot = await runtime.require("goal").snapshot()
         assert isinstance(snapshot.state, ActiveGoal)
         assert snapshot.activation == "armed"
+        assert runtime.require(AGENT_LOOP).pending_input_count == 0
         todos = await skills_client.get(
             "/sessions/goal-todo-not-terminal/threads/t/todos"
         )
@@ -3998,6 +3984,7 @@ async def test_completed_todos_do_not_implicitly_complete_goal(
         )
         assert completed.json()["tasks"][0]["status"] == "completed"
     finally:
+        await events.aclose()
         await skills_client.post(
             "/sessions/goal-todo-not-terminal/threads/t/interrupt"
         )

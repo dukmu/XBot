@@ -10,10 +10,11 @@ import pytest
 from pydantic import TypeAdapter, ValidationError
 from XBotv2.persistence.api.contracts import PERSISTENCE
 from XBotv2.session.api.storage import THREAD_REPOSITORY
-from XBotv2.agentloop.api.contracts import AGENT_LOOP, INBOX, InboxItem, RuntimeInput
+from XBotv2.agentloop.api.contracts import AGENT_LOOP, INBOX, HumanInput, InboxItem, RuntimeInput
 from XBotv2.agentloop.api.events import OnTurnInput, RejectInput, SessionLifecycle, TurnEnded
 from XBotv2.tests.runtime import thread_scope
 from XBotv2.core.api.domain import TokenCounters, UsageSnapshot
+from XBotv2.core.api.domain import InboxTarget
 from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.messages import RuntimeNoticeMessage
 from XBotv2.core.api.parts import TextPart
@@ -74,6 +75,16 @@ def _service(storage, *, jobs=None, usage=None) -> tuple[GoalService, FakeEngine
     ), engine
 
 
+async def _checkpoint(service: GoalService) -> None:
+    state = (await service.snapshot()).state
+    assert isinstance(state, ActiveGoal)
+    result = await service.update_goal(
+        state.goal_id, state.revision, "checkpoint",
+        progress="Verification passed", next_action="Review the result",
+    )
+    assert result.kind == "succeeded"
+
+
 def test_goal_state_is_closed_and_uses_canonical_status_names():
     adapter = TypeAdapter(GoalState)
     goal = adapter.validate_python({
@@ -104,16 +115,41 @@ async def test_command_goal_reserves_one_same_session_continuation(goal_storage)
 
 
 @pytest.mark.asyncio
+async def test_start_waits_for_human_direction_and_complete_accepts_paused_goal(goal_storage):
+    service, engine = _service(goal_storage)
+    assert (await service.command("start inspect the release")).status == "ok"
+    assert (await service.command("start another task")).status == "error"
+    assert engine.pending_inputs == []
+    instruction = InboxItem(target=InboxTarget.NEXT_TURN, input=HumanInput(content="Review the test output"))
+    await service.on_turn_input(OnTurnInput(instruction, ()))
+    await _checkpoint(service)
+    await service.on_turn_end(TurnEnded(history=(), stop_reason="completed"))
+    assert len(engine.pending_inputs) == 1
+    assert (await service.command("pause review pending")).status == "ok"
+    assert engine.pending_inputs == []
+    assert (await service.command("complete user reviewed the result")).status == "ok"
+    snapshot = await service.snapshot()
+    assert snapshot.state.kind == "complete"
+    assert snapshot.state.checkpoint == "Verification passed"
+    assert snapshot.state.reason == "user reviewed the result"
+
+
+@pytest.mark.asyncio
 async def test_admission_counts_round_and_turn_end_queues_only_one_successor(goal_storage):
     service, engine = _service(goal_storage)
     await service.command("tests pass")
     first = engine.pending_inputs.pop()
     assert await service.on_turn_input(OnTurnInput(first, ())) is None
     assert (await service.snapshot()).state.stats.rounds_started == 1
+    await _checkpoint(service)
     event = TurnEnded(history=(), stop_reason="completed")
     await service.on_turn_end(event)
     await service.on_turn_end(event)
     assert len(engine.pending_inputs) == 1
+    assert engine.pending_inputs[0].id != first.id
+    assert await service.on_turn_input(OnTurnInput(engine.pending_inputs.pop(), ())) is None
+    await service.on_turn_end(event)
+    assert engine.pending_inputs == []
 
 
 @pytest.mark.asyncio
@@ -176,6 +212,7 @@ async def test_background_completion_wakes_deferred_goal_once(goal_storage):
     service, engine = _service(goal_storage, jobs=jobs)
     await service.create_goal("background result verified")
     assert (await service.snapshot()).state.stats.rounds_started == 1
+    await _checkpoint(service)
     await service.on_turn_end(TurnEnded(history=(), stop_reason="completed"))
     assert engine.pending_inputs == []
 
@@ -208,6 +245,7 @@ async def test_two_goal_rounds_advance_usage_baseline_without_double_counting(go
     await service.command("tests pass")
     await service.on_turn_input(OnTurnInput(engine.pending_inputs.pop(), ()))
     usage.counters = TokenCounters(input=10)
+    await _checkpoint(service)
     await service.on_turn_end(TurnEnded(history=(), stop_reason="completed"))
     await service.on_turn_input(OnTurnInput(engine.pending_inputs.pop(), ()))
     usage.counters = TokenCounters(input=25)
