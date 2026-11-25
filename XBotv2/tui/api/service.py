@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Protocol
 from XBotv2.agentloop.api.models import MediaInput
 from XBotv2.session.api.contracts import SessionSummary
@@ -37,6 +38,16 @@ class LocalSessionNavigation:
 
 
 LOCAL_SESSION_NAVIGATION = ServiceKey[LocalSessionNavigation]("local_session_navigation")
+
+
+def resolve_local_workspace(current: Path, name: str | None) -> Path:
+    candidate = Path(name) if name is not None else Path(".")
+    if name == "~" or (name is not None and name.startswith("~/")):
+        candidate = candidate.expanduser()
+    workspace = (current / candidate).resolve()
+    if not workspace.is_dir():
+        raise ValueError(f"Workspace does not exist: {workspace}")
+    return workspace
 
 
 async def repair_overlay(error: OverlayYamlError) -> bool:

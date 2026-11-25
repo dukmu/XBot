@@ -47,7 +47,7 @@ from XBotv2.tui.impl.view.pickers import (
 from XBotv2.tui.impl.view.selection import Option, SelectionPanel
 from XBotv2.tui.impl.view.settings import SettingsPanel
 from XBotv2.tui.impl.status import Connection, ServerTurn
-from XBotv2.tui.api.service import LocalSessionNavigation, TerminalDraft
+from XBotv2.tui.api.service import LocalSessionNavigation, TerminalDraft, resolve_local_workspace
 from XBotv2.tui.impl.view.composer import Composer, ComposerModel, composer_can_submit
 from XBotv2.tui.impl.view.entries import BlockVisibility, block_choice
 from XBotv2.tui.impl.view.footer import FooterBar
@@ -217,6 +217,7 @@ class TuiApp(App[None]):
         self._recalled_input_is_text = False
         self._active_panel = None
         self._history_loading = False
+        self._native_drafts: dict[tuple[str, str], TerminalDraft] = {}
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         if action == "reload_runtime":
@@ -332,6 +333,15 @@ class TuiApp(App[None]):
                 self._notify("runtime", "Press F5 to reload the local session with your draft.")
             return
         await self._adopt_commands()
+        self._start_connection_tasks()
+
+    def _start_connection_tasks(self) -> None:
+        assert self.controller is not None
+        if any(task.get_name() == "tui-read" and not task.done() for task in self._tasks):
+            return
+        for task in self._tasks:
+            if task.get_name() == "tui-watch":
+                task.cancel()
         self._tasks.extend(
             [
                 asyncio.create_task(self.controller.run(), name="tui-read"),
@@ -795,7 +805,17 @@ class TuiApp(App[None]):
         if len(parts) > 1 or (parts and not parts[0]):
             self._notify("new", "Usage: /new [workspace]", level="warning")
             return
-        self._switch_local_session(None, workspace=parts[0] if parts else None)
+        workspace = parts[0] if parts else None
+        navigation = self.local_session_navigation
+        if navigation is not None and navigation.request is not None:
+            self._switch_local_session(None, workspace=workspace)
+            return
+        try:
+            directory = resolve_local_workspace(Path(self.workspace or Path.cwd()), workspace)
+        except (OSError, ValueError, RuntimeError) as exc:
+            self._notify("new", str(exc), level="warning")
+            return
+        await self._switch_server_session("", workspace=directory)
 
     def _switch_local_session(self, identity: str | None, *, workspace: str | None = None) -> None:
         navigation = self.local_session_navigation
@@ -989,14 +1009,49 @@ class TuiApp(App[None]):
         if navigation is not None and navigation.request is not None:
             self._switch_local_session(session_id)
             return
-        assert self.controller is not None
+        await self._switch_server_session(session_id)
+
+    async def _switch_server_session(
+        self, session_id: str, *, workspace: Path | None = None
+    ) -> None:
+        assert self.controller is not None and self.view is not None
+        state = self.controller.state
+        source = (state.session_id, state.thread_id)
+        draft = None
+        if self.local_session_navigation is not None:
+            draft = self._local_handoff_draft("switching sessions")
+            if draft is None:
+                return
         try:
-            await self.controller.switch_session(session_id, "")
+            if workspace is None:
+                await self.controller.switch_session(session_id, "")
+            else:
+                await self.controller.switch_session(
+                    "", "main", mode="new", workspace_root=str(workspace)
+                )
         except Exception as exc:  # noqa: BLE001 — a failed switch must be visible
-            self._notify("session", f"Could not switch to {session_id}: {exc}")
+            action = f"switch to {session_id}" if workspace is None else "start a new session"
+            self._notify("session", f"Could not {action}: {exc}", level="warning")
             return
+        destination = (state.session_id, state.thread_id)
+        if draft is not None and source != destination:
+            if any(source) and (draft.text or draft.attachments):
+                self._native_drafts[source] = draft
+            else:
+                self._native_drafts.pop(source, None)
+            pending = self._native_drafts.pop(destination, None)
+            self.view.composer.load_text(pending.text if pending else "")
+            self._recalled_input_is_text = bool(pending and pending.literal)
+            self.controller.clear_attachments()
+            if pending is not None:
+                for item in pending.attachments:
+                    self.controller.attach(item)
         await self._adopt_commands()
-        self._notify("session", f"Switched to {session_id}")
+        self._start_connection_tasks()
+        if workspace is not None:
+            self._notify("session", f"New session in {workspace}")
+        else:
+            self._notify("session", f"Switched to {session_id}")
 
     async def _cmd_thinking(self, args: str) -> None:
         await self._toggle_block("thinking", args)

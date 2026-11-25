@@ -986,7 +986,7 @@ async def _open_shared_terminal(args, root: Path, drafts, notice: str):
     )
     from XBotv2.server.api.contracts import HTTP_LISTENER
     from XBotv2.session.api.contracts import SessionSummary
-    from XBotv2.tui.api.service import LocalSessionNavigation
+    from XBotv2.tui.api.service import LocalSessionNavigation, resolve_local_workspace
 
     if args.server:
         raise ValueError("Shared Textual sessions use a local server")
@@ -1051,14 +1051,11 @@ async def _open_shared_terminal(args, root: Path, drafts, notice: str):
                     raise OperationError("session_busy", "Finish or interrupt active work first.")
                 if target is not None and target != key.session_id:
                     check_shared_session_switch(root, target)
-                workdir = workspace
-                if selected_workspace is not None:
-                    candidate = Path(selected_workspace)
-                    if selected_workspace == "~" or selected_workspace.startswith("~/"):
-                        candidate = candidate.expanduser()
-                    workdir = (workspace / candidate).resolve()
-                    if not workdir.is_dir():
-                        raise ValueError(f"Workspace does not exist: {workdir}")
+                workdir = (
+                    resolve_local_workspace(workspace, selected_workspace)
+                    if selected_workspace is not None
+                    else workspace
+                )
                 if draft.text or draft.attachments:
                     drafts[key.session_id] = draft
                 else:

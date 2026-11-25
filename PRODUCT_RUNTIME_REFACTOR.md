@@ -96,6 +96,8 @@ LLM 在加载时逐个校验供应商定义。有效的供应商可以继续使�
 
 共享本地终端可用 `/new [workspace]` 明确选择目录。支持带引号的相对路径，新会话在首条输入前就保存所选工作区。实测 Textual 从初始目录进入带中文和空格的目录，Maya 重开后从那里新建第三个目录的会话，接着由 Textual 切换并读回。两端的实际文件工具分别读到目标目录的同名文件，模型选择也来自目标目录的 YAML。无效路径在原终端显示警告，两端离线校验通过，初始会话日志字节一致。 [Textual 新工作区](../.cache/xbot-dev-prod/workspace-choose-terminal-pjudwnxp/store/sessions/c0a04887f72d40638bae1552bde57ef4/threads/main/rollout.jsonl) · [Maya 新工作区](../.cache/xbot-dev-prod/workspace-choose-terminal-pjudwnxp/store/sessions/01a2146e-6a2b-7070-a391-2b63a8eef133/threads/main/rollout.jsonl)
 
+原生本地终端也支持 `/new [workspace]`。两端以真实终端在含中文和空格的目录新建任务，加载该目录的模型配置，实际读取本目录的同名文件。返回初始会话后，在会话选择器里各往返一次，原草稿留在所属会话。启动时提供的目录只用于首次连接。原生终端切换已保存会话时，由服务端读取目标工作区。 [Textual 原会话](../.cache/xbot-dev-prod/native-workspace-terminal-yhdhhd6o/Textual/sessions/20261126-045828-a039/threads/main/rollout.jsonl) · [Textual 新工作区](../.cache/xbot-dev-prod/native-workspace-terminal-yhdhhd6o/Textual/sessions/20261126-045833-a7f0/threads/main/rollout.jsonl) · [Textual 连接](XBotv2/tui/impl/transport.py)
+
 常规 `once` 也实测完成了一个写入文件、退出码为 7 的工具调用，命令退出码保存在共享日志，最终回复按脚本入口输出。 [本端 once 会话](../.cache/xbot-dev-prod/shared-tool-checkpoints-5uan0ntd/textual-once/store/sessions/cc1175c40151464894c4262585d7ee19/threads/main/rollout.jsonl)
 
 已有共享根可启用 `history-edits`。实测用 C++ 导入 Python 工作集，Textual 追加再撤销一轮，Maya 读回原消息并清空历史，随后 Python 从空历史继续同一身份。反向由 Python 导入 C++ 工作集并由 C++ 续写，源工作集的文件哈希保持。历史编辑以 `history.replaced` 留在同一日志。 [第一次导入与编辑](../.cache/xbot-dev-prod/shared-history-edits-_crox9m8/store/sessions/01a21227-3104-7616-b7e3-1b9fc93cedce/threads/main/rollout.jsonl) · [反向导入](../.cache/xbot-dev-prod/shared-history-edits-_crox9m8/store/sessions/90be1f56b44149f0a9eba7dcf8b8d888/threads/main/rollout.jsonl)

@@ -347,6 +347,7 @@ class TransportSession:
             opened = await self._open(
                 mode=self._config.mode,
                 session_id=self._session_id or None,
+                workspace_root=self._config.workspace_root,
             )
             await self._adopt(opened)
         except asyncio.CancelledError:
@@ -405,6 +406,7 @@ class TransportSession:
         session_id: str,
         thread_id: str,
         mode: SessionMode = "resume",
+        workspace_root: str | None = None,
     ) -> OpenSessionResponse:
         """Attach to another session without tearing the client down.
 
@@ -414,13 +416,17 @@ class TransportSession:
         if not thread_id:
             thread_id = await self._main_thread(session_id)
         opened = await self._open(
-            mode=mode, session_id=session_id or None, thread_id=thread_id,
+            mode=mode,
+            session_id=session_id or None,
+            thread_id=thread_id,
+            workspace_root=workspace_root,
         )
         self._cursor_recoveries = 0
         self._baseline_rebuilds = 0
         await self._adopt(opened)
         self._restart.set()
         await self.watchdog_once()
+        self._emit(ConnectionChanged(Connection.CONNECTED))
         return opened
 
     async def _main_thread(self, session_id: str) -> str:
@@ -669,6 +675,7 @@ class TransportSession:
         mode: SessionMode,
         session_id: str | None,
         thread_id: str | None = None,
+        workspace_root: str | None = None,
     ) -> OpenSessionResponse:
         """Attach to one thread, window included.
 
@@ -694,7 +701,7 @@ class TransportSession:
         return await self._backend.open_session(
             session_id=session_id,
             thread_id=target_thread,
-            workspace_root=self._config.workspace_root,
+            workspace_root=workspace_root,
             mode=mode,
             agent=self._config.agent or None,
             history_limit=self._config.history_window,

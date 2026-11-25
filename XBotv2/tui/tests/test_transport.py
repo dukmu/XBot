@@ -804,16 +804,20 @@ async def test_attach_asks_the_server_for_a_bounded_window(
     assert backend.opened[-1]["history_limit"] == 40
 
 
-async def test_switching_threads_asks_for_a_bounded_window_too(
+async def test_switching_threads_uses_the_destination_workspace_and_keeps_the_window_bounded(
     backend: ScriptedBackend,
 ) -> None:
     recorder = Recorder()
-    transport = await connected(backend, recorder, history_window=40)
+    transport = await connected(
+        backend, recorder, history_window=40, workspace_root="/launch-workspace"
+    )
+    assert backend.opened[-1]["workspace_root"] == "/launch-workspace"
     backend.threads = (*backend.threads, thread(thread_id="other"))
 
     await transport.switch(session_id="s2", thread_id="other")
 
     assert backend.opened[-1]["history_limit"] == 40
+    assert backend.opened[-1]["workspace_root"] is None
 
 
 async def test_switching_to_a_subagent_uses_the_typed_thread_endpoint(

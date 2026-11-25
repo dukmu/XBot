@@ -309,9 +309,12 @@ class TuiController:
         thread_id: str,
         *,
         mode: str = "resume",
+        workspace_root: str | None = None,
     ) -> None:
         """Attach to another session and redraw from its baseline."""
-        await self.transport.switch(session_id=session_id, thread_id=thread_id, mode=mode)
+        await self.transport.switch(
+            session_id=session_id, thread_id=thread_id, mode=mode, workspace_root=workspace_root
+        )
         await self._refresh_jobs()
         await self.flush()
 
