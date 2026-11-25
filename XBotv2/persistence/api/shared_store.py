@@ -359,12 +359,12 @@ def _lock_file(path: Path):
 
 
 @contextmanager
-def open_session(root: Path, session_id: str | None):
+def open_session(root: Path, session_id: str | None, *, create: bool = False):
     """Hold the same writer lock across recovery and publication in either runtime."""
     features = read_manifest(root)
     if fcntl is None:
         raise ValueError("Shared stores require POSIX file locking")
-    new = session_id is None
+    new = session_id is None or create
     identity = session_id or uuid4().hex
     if len(identity) > 120 or not _SESSION_ID.fullmatch(identity):
         raise ValueError("Invalid shared session ID")
@@ -377,6 +377,8 @@ def open_session(root: Path, session_id: str | None):
             raise OperationError("session_in_use", f"Shared session {identity} has an active writer") from exc
         path = root / "sessions" / identity / "threads" / "main" / "rollout.jsonl"
         if new:
+            if path.exists() or path.is_symlink():
+                raise ValueError(f"Shared session already exists: {identity}")
             write_text_atomic(path, _encode({
                 "format": 1, "codec": CODEC, "session_id": identity, "thread_id": "main",
                 "generation": uuid4().hex,

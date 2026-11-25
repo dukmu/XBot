@@ -113,6 +113,24 @@ session. Verification opens the shared journals and referenced files read-only,
 even in a backup without lock files. It reports damaged journal lines, invalid
 objects, and pending work. Close the runtime before checking an active store.
 
+To convert a native Python data root on Linux, close its running instances and
+choose a new destination. Use the C++ executable for a native C++ root.
+
+```sh
+xbot session migrate plan ./shared-data --data-dir ./old-data
+xbot session migrate apply ./shared-data --data-dir ./old-data
+xbot session migrate verify --data-dir ./shared-data
+```
+
+`plan` validates the migration in a temporary directory. `apply` publishes the
+verified store in one step. Use `--session <id>` to transfer a single session,
+or `--provider <name>` to select a provider available in the destination runtime.
+Each primary thread retains its session ID. Extra main threads receive separate
+IDs listed in `migration/report.json`. The backup at `migration/native` retains
+the original files, including subthreads and plugin state. Both executables can
+verify this backup and continue migrated main threads. To roll back, reopen the
+original data directory with its native runtime.
+
 ## Configuration
 
 Runtime data defaults to `~/.xbot` (`XBOT_DATA_DIR` / `XBOT_HOME` /

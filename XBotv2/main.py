@@ -188,9 +188,12 @@ def _build_parser() -> argparse.ArgumentParser:
 
     session = commands.add_parser("session", parents=[common], help="manage a conversation store or portable workset")
     session.add_argument(
-        "action", choices=["init", "list", "upgrade", "verify", "export", "import"]
+        "action", choices=["init", "list", "upgrade", "verify", "export", "import", "migrate"]
     )
     session.add_argument("archive", nargs="?", type=Path, help="shared store directory or workset JSON file")
+    session.add_argument(
+        "destination", nargs="?", type=Path, help="new data directory for migrate plan/apply"
+    )
 
     acp = commands.add_parser(
         "acp", parents=[common], help="run the Agent Client Protocol adapter"
@@ -226,6 +229,12 @@ def main(argv: list[str] | None = None) -> int:
         data_root = RuntimePaths.from_data_dir(args.data_dir).data_dir
         shared = (data_root / "store.json").exists()
         if args.command == "session":
+            if args.action == "migrate":
+                from XBotv2.session_migrate import run_migration
+
+                return asyncio.run(run_migration(args, data_root, open_runtime))
+            if args.destination is not None:
+                raise ValueError("Unexpected second session argument")
             if args.action == "list":
                 if args.archive is not None:
                     raise ValueError("Use --data-dir with session list")
