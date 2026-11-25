@@ -27,6 +27,11 @@ class PluginOverlayDocument:
     scope: PluginConfigScope
     revision: str
     text: str
+    source: Path | None = None
+
+
+class InvalidOverlayDocument(ValueError):
+    pass
 
 
 def plugin_config_catalog(
@@ -136,18 +141,23 @@ def read_overlay_document(paths: RuntimePaths, workspace_root: Path | str, scope
         scope=scope,
         revision=hashlib.sha256(content or b"").hexdigest(),
         text=content.decode("utf-8") if content is not None else "plugins: []\n",
+        source=path if content is not None else None,
     )
 
 
 def write_overlay_document(paths: RuntimePaths, workspace_root: Path | str, document: PluginOverlayDocument, session_id: str | None) -> PluginOverlayDocument:
     path = _overlay_path(paths, Path(workspace_root).resolve(), document.scope, session_id)
-    try:
-        value = load_plugin_yaml(document.text)
-        PluginOverlay.parse(value)
-    except (TypeError, ValueError, yaml.YAMLError) as exc:
-        raise ValueError(f"Invalid plugin overlay: {exc}") from exc
+    validate_overlay_document(document.text)
     _publish_overlay(path, document.revision, document.text)
     return read_overlay_document(paths, workspace_root, document.scope, session_id)
+
+
+def validate_overlay_document(text: str) -> None:
+    try:
+        value = load_plugin_yaml(text)
+        PluginOverlay.parse(value)
+    except (TypeError, ValueError, yaml.YAMLError) as exc:
+        raise InvalidOverlayDocument(f"Invalid plugin overlay: {exc}") from exc
 
 
 def _descriptor(

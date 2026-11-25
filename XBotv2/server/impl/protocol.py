@@ -9,7 +9,7 @@ from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.operations import EmptyRequest
 from XBotv2.protocol.api.http_util import HttpServerError
 from XBotv2.protocol.api.models import HealthResponse, HelloRequest, HelloResponse
-from XBotv2.protocol.api.version import PROTOCOL_VERSION
+from XBotv2.protocol.api.version import PROTOCOL_VERSION, SHARED_HTTP_VERSION
 from XBotv2.server.api.contracts import QUERY_STATUS, ServerInfo, ServerStatus
 
 
@@ -39,17 +39,19 @@ def build_core_router(
 
     @router.post("/hello", operation_id="hello")
     async def hello(payload: HelloRequest) -> HelloResponse:
-        if payload.protocol_version != PROTOCOL_VERSION:
+        version = payload.protocol_version
+        if version not in (PROTOCOL_VERSION, SHARED_HTTP_VERSION):
             raise HttpServerError(
                 "unsupported_protocol",
-                f"Protocol {payload.protocol_version!r} is not supported; "
-                f"expected {PROTOCOL_VERSION!r}",
+                f"Supported protocol versions are {PROTOCOL_VERSION} and {SHARED_HTTP_VERSION}",
                 status=426,
             )
+        whitespace = " \t\r\n\f\v" if version == SHARED_HTTP_VERSION else None
         return HelloResponse(
             server_name=info.name,
-            session_id=(payload.session_id or "").strip(),
-            thread_id=payload.thread_id.strip() or "main",
+            protocol_version=version,
+            session_id=(payload.session_id or "").strip(whitespace),
+            thread_id=payload.thread_id.strip(whitespace) or "main",
         )
 
     return router

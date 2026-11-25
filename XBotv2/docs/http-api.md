@@ -16,6 +16,24 @@ protocol handshake is `POST /hello`.
 |---|---|---|---|
 | GET | `/health` | `health` | `HealthResponse` |
 | POST | `/hello` | `hello` | `HelloResponse`; rejects unsupported protocol versions with 426 |
+| GET | `/operations` | Discover operations | Owner catalog |
+| POST | `/operations` | Invoke an operation | Owner result |
+
+For a client that can connect to either runtime, send
+`{"protocol_version":"xbot.v4"}` to `POST /hello`. The reply includes the
+selected version and runtime name. An omitted or blank thread selects `main`.
+Existing Python clients can continue to use `xbotv2.v3` and the resource routes
+below. The operation catalog reflects the plugins available in this process.
+
+Send `{"operation":"configuration.read","request":{"id":"config:overlay","scope":"global"}}`
+to read the plugin YAML. `configuration.list` accepts a thread selector, or `{}`
+for the global document. `configuration.read` accepts a document key. For
+`workspace` and `session` scopes, the key includes an explicit `thread` with
+`session_id` and `thread_id`. `configuration.validate` and `configuration.apply`
+accept `key`, the revision from the read result, and the proposed YAML `content`.
+Validation leaves the file untouched. Apply compares the revision under the
+document lock. Both return `document` or `error`. A stale draft returns
+`revision_conflict`, and malformed YAML returns `invalid_document`.
 
 ## Sessions and threads
 

@@ -184,3 +184,37 @@ async def test_router_contribution_is_routed_through_xcore(booted_server) -> Non
     assert "/event-owned" in {path for _method, path in route_keys(booted_server.server)}
     dispose()
     assert "/event-owned" not in {path for _method, path in route_keys(booted_server.server)}
+
+
+@pytest.mark.asyncio
+async def test_shared_http_configuration_edits_use_the_disk_revision(booted_server) -> None:
+    transport = httpx.ASGITransport(app=booted_server.server)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+
+        async def call(name, request):
+            return await client.post("/operations", json={"operation": name, "request": request})
+
+        hello = await client.post(
+            "/hello", json={"protocol_version": "xbot.v4", "session_id": " sample ", "thread_id": " \t"}
+        )
+        assert hello.status_code == 200
+        assert (hello.json()["protocol_version"], hello.json()["session_id"], hello.json()["thread_id"]) == (
+            "xbot.v4", "sample", "main"
+        )
+        catalog = (await client.get("/operations")).json()["operations"]
+        assert {"configuration.list", "configuration.read", "configuration.validate", "configuration.apply"} <= {
+            row["name"] for row in catalog
+        }
+        assert (await call("configuration.unavailable", {})).status_code == 404
+        assert (await call("configuration.read", {"id": []})).status_code == 400
+        key = {"id": "config:overlay", "scope": "global"}
+        before = (await call("configuration.read", key)).json()["document"]
+        draft = {"key": key, "revision": before["revision"], "content": "# Revised\nplugins: []\n"}
+        path = Path(before["source"])
+        assert (await call("configuration.validate", draft)).json()["document"] == before
+        assert path.read_text(encoding="utf-8") == before["content"]
+
+        saved = (await call("configuration.apply", draft)).json()["document"]
+        assert saved["revision"] != before["revision"]
+        assert saved["content"] == path.read_text(encoding="utf-8") == draft["content"]
+        assert (await call("configuration.apply", draft)).json()["error"]["code"] == "revision_conflict"

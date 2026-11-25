@@ -18,7 +18,13 @@ from fastapi import APIRouter, FastAPI
 from starlette.routing import BaseRoute
 from xcore.api.context import Context
 from xcore.api.events import Disposer
-from XBotv2.server.api.contracts import REGISTER_ROUTE, RouteContribution, ServerInfo
+from XBotv2.server.api.contracts import (
+    REGISTER_OPERATIONS,
+    REGISTER_ROUTE,
+    RouteContribution,
+    ServerInfo,
+)
+from XBotv2.server.impl.operations import OperationRegistry
 from XBotv2.server.impl.protocol import build_core_router
 
 
@@ -149,8 +155,11 @@ class ServerComponent:
         info = ServerInfo(name="xbotv2", started_at=time.monotonic())
         app = create_app(server_name=info.name, runtime_log=ctx.runtime_log)
         carrier = WebServer(app)
+        operations = OperationRegistry()
 
         ctx.on(REGISTER_ROUTE, carrier.register_contribution)
+        ctx.on(REGISTER_OPERATIONS, operations.register)
+        ctx.dispose(carrier.register(operations.router()))
         ctx.set("server_info", info)
         ctx.set("server", app)
         listener = HttpListener(ctx, app)
