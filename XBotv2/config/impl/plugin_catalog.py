@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,15 +18,9 @@ from XBotv2.config.api.contracts import (
     PluginConfigScope,
     PluginConfigUnavailable,
 )
-from XBotv2.persistence.api.files import write_text_atomic
+from XBotv2.persistence.api.files import lock_text_document, read_text_document, write_text_atomic
 from XBotv2.core.api.paths import RuntimePaths
 from XBotv2.loader.api.contracts import PluginEntry, PluginOverlay, load_plugin_yaml
-
-try:
-    import fcntl
-except ImportError:
-    fcntl = None
-
 
 @dataclass(frozen=True)
 class PluginOverlayDocument:
@@ -138,7 +131,7 @@ def update_plugin_config(
 
 def read_overlay_document(paths: RuntimePaths, workspace_root: Path | str, scope: PluginConfigScope, session_id: str | None) -> PluginOverlayDocument:
     path = _overlay_path(paths, Path(workspace_root).resolve(), scope, session_id)
-    content = _read_overlay(path)
+    content = read_text_document(path)
     return PluginOverlayDocument(
         scope=scope,
         revision=hashlib.sha256(content or b"").hexdigest(),
@@ -215,36 +208,17 @@ def _overlay_path(
 
 
 def _revision(path: Path) -> str:
-    return hashlib.sha256(_read_overlay(path) or b"").hexdigest()
-
-
-def _read_overlay(path: Path) -> bytes | None:
-    if path.is_symlink():
-        raise ValueError("Configuration documents must be regular files")
-    try:
-        if not path.is_file() and path.exists():
-            raise ValueError("Configuration documents must be regular files")
-        return path.read_bytes()
-    except FileNotFoundError:
-        return None
+    return hashlib.sha256(read_text_document(path) or b"").hexdigest()
 
 
 def _publish_overlay(path: Path, revision: str, content: str) -> None:
-    if fcntl is None:
-        raise ValueError("Configuration editing requires POSIX file locking")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = path.with_name(f".{path.name}.lock")
-    descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
-        try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise PluginConfigConflict("The configuration document is in use") from exc
-        if _revision(path) != revision:
-            raise PluginConfigConflict("Plugin overlay changed on disk; reload before saving.")
-        write_text_atomic(path, content)
-    finally:
-        os.close(descriptor)
+        with lock_text_document(path):
+            if _revision(path) != revision:
+                raise PluginConfigConflict("Plugin overlay changed on disk; reload before saving.")
+            write_text_atomic(path, content)
+    except FileExistsError as exc:
+        raise PluginConfigConflict(str(exc)) from exc
 
 
 def _overlay_configs(path: Path) -> dict[str, dict[str, JsonValue]]:

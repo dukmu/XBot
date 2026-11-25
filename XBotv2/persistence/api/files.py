@@ -5,7 +5,41 @@ from __future__ import annotations
 import os
 import asyncio
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
+
+@contextmanager
+def lock_text_document(path: Path):
+    """Serialize edits of one document across local runtime processes."""
+    if fcntl is None:
+        raise ValueError("Configuration editing requires POSIX file locking")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_name(f".{path.name}.lock")
+    descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise FileExistsError("The configuration document is in use") from exc
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def read_text_document(path: Path) -> bytes | None:
+    """Read one revision of a regular document, including its original line endings."""
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise ValueError("Configuration documents must be regular files")
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
 
 
 def write_text_atomic(path: Path, content: str) -> None:

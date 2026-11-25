@@ -1,13 +1,54 @@
 """Agent definition and registry contract tests."""
 
+import os
+
 import pytest
 from XBotv2.agents.impl.builtins import BUILTIN_AGENT_DEFINITIONS
-from XBotv2.agents.api.contracts import AgentDefinition
+from XBotv2.agents.api.contracts import AGENT_CATALOG, AgentDefinition
 from XBotv2.agentloop.api.contracts import AllTools
 from XBotv2.core.api.variables import RuntimeVariables
 from XBotv2.agents.impl.catalog import AgentCatalog
 from XBotv2.permissions.impl.system import PermissionSystem
 from XBotv2.agents.impl.loader import load_definition
+from XBotv2.config.api.resources import CONFIG_RESOURCES
+from XBotv2.core.api.paths import RuntimePaths
+from XBotv2.llm.impl.mock import MockLLM
+from XBotv2.persistence.api.files import lock_text_document
+from XBotv2.tests.runtime import thread_scope
+
+
+@pytest.mark.asyncio
+async def test_agent_editor_uses_shared_settings_and_rejects_same_stat_edit(tmp_path):
+    settings = tmp_path / "shared"
+    source = settings / ".agents" / "reviewer.md"
+    source.parent.mkdir(parents=True)
+    original = "---\r\ndescription: First reviewer\r\n---\r\nReview the work.\r\n"
+    source.write_bytes(original.encode())
+    paths = RuntimePaths(tmp_path / "projection", settings_root=settings)
+    scope = await thread_scope(paths=paths, llm_override=MockLLM(), selected_agent="reviewer")
+    try:
+        resources = scope.root.require(CONFIG_RESOURCES)
+        draft = await resources.read(scope, "agent:reviewer", "global")
+        assert draft.content == original
+        replacement = draft.model_copy(update={"content": original.replace("First", "Third")})
+        with lock_text_document(source), pytest.raises(FileExistsError, match="in use"):
+            await resources.save(scope, replacement)
+
+        stat = source.stat()
+        external_edit = original.replace("First", "Other")
+        source.write_bytes(external_edit.encode())
+        os.utime(source, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        with pytest.raises(FileExistsError, match="changed on disk"):
+            await resources.save(scope, replacement)
+        assert source.read_bytes() == external_edit.encode()
+
+        current = await resources.read(scope, "agent:reviewer", "global")
+        saved = await resources.save(scope, replacement.model_copy(update={"revision": current.revision}))
+        assert source.read_bytes() == replacement.content.encode()
+        assert saved.content == replacement.content
+        assert scope.require(AGENT_CATALOG).get("reviewer").description == "Third reviewer"
+    finally:
+        await scope.root.close()
 
 
 def test_agent_definition_requires_stable_name_and_description():

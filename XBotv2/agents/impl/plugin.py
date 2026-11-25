@@ -47,7 +47,7 @@ _AGENT_SOURCES: ServiceKey[AgentSources] = ServiceKey("agents.sources")
 
 _CATALOG_DEPENDENCIES = [
     _AGENT_SOURCES,
-    "data_root",
+    "runtime_paths",
     "variables",
     "workspace_root",
 ]
@@ -76,6 +76,7 @@ _RUNTIME_DEPENDENCIES = [
 
 def mount_catalog(ctx: Context) -> None:
     sources = ctx.require(_AGENT_SOURCES)
+    paths = ctx.require("runtime_paths")
     catalog = AgentCatalog(sources=sources)
     definitions = {
         definition.name: definition for definition in BUILTIN_AGENT_DEFINITIONS
@@ -84,7 +85,7 @@ def mount_catalog(ctx: Context) -> None:
         {
             definition.name: definition
             for definition in load_definitions(
-                Path(ctx.data_root) / ".agents",
+                (paths.settings_root or paths.data_dir) / ".agents",
                 ctx.variables,
                 sources=sources,
             )

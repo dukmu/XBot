@@ -43,8 +43,17 @@ def load_definition(
     *,
     sources: AgentSources | None = None,
 ) -> AgentDefinition:
-    variables = variables or RuntimeVariables()
     raw_metadata, prompt_text = sources.parse(path) if sources else _parse_source(path)
+    return _build_definition(path, variables, raw_metadata, prompt_text)
+
+
+def parse_definition(path: Path, text: str, variables: RuntimeVariables) -> AgentDefinition:
+    metadata, prompt = _parse_frontmatter(path, text.replace("\r\n", "\n"))
+    return _build_definition(path, variables, metadata, prompt)
+
+
+def _build_definition(path, variables, raw_metadata, prompt_text) -> AgentDefinition:
+    variables = variables or RuntimeVariables()
     expanded_metadata = variables.expand_config(
         raw_metadata,
         source=f"Agent frontmatter in {path}",
@@ -139,7 +148,10 @@ class AgentSources:
 
 
 def _parse_source(path: Path):
-    text = path.read_text(encoding="utf-8")
+    return _parse_frontmatter(path, path.read_text(encoding="utf-8"))
+
+
+def _parse_frontmatter(path: Path, text: str):
     if not text.startswith(f"{_FRONTMATTER}\n"):
         raise ValueError(f"Agent definition requires YAML frontmatter: {path}")
     marker = text.find(f"\n{_FRONTMATTER}\n", len(_FRONTMATTER) + 1)
