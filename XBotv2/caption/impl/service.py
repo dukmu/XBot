@@ -59,24 +59,13 @@ def caption_request(
     )
 
 
-def _fallback_title(request: CaptionRequest, max_chars: int) -> str:
-    """A deterministic caption when the auxiliary model returns no text.
-
-    Thinking models routinely spend a small output budget on reasoning and
-    emit no content, which would leave sessions untitled. The first human
-    message is the best signal the session already holds.
-    """
-    latest = " ".join(
-        "".join(part.text for part in message.parts if isinstance(part, TextPart))
-        for message in request.messages
-        if isinstance(message, HumanInputMessage)
-    ).strip()
-    if not latest:
-        return ""
-    title = " ".join(latest.split())
-    if len(title) > max_chars:
-        title = title[: max_chars - 1].rstrip() + "…"
-    return title
+def _local_title(request: CaptionRequest, max_chars: int) -> str:
+    for message in request.messages:
+        if isinstance(message, HumanInputMessage):
+            text = "".join(part.text for part in message.parts if isinstance(part, TextPart))
+            if text.strip():
+                return _clean_title(text, max_chars)
+    return ""
 
 
 def _clean_title(raw: str, max_chars: int) -> str:
@@ -132,7 +121,7 @@ class CaptionService:
         )
 
     async def _on_before_context(self, event: BeforeContextBuild) -> None:
-        """Try one independent caption request per turn until one succeeds."""
+        """Name a new conversation before its first normal model request."""
         if not self.config.auto or not self._needs_caption(event):
             return
         self._last_attempted_turn = event.request.turn
@@ -140,6 +129,11 @@ class CaptionService:
             messages=tuple(event.request.history),
             current_title=self.title,
         )
+        if not self.config.model_caption:
+            title = _local_title(caption, self.config.max_chars)
+            if title:
+                await self._apply_title(CaptionResult(title=title))
+            return
         request = caption_request(
             caption,
             self.config.max_chars,
@@ -184,7 +178,7 @@ class CaptionService:
         )
         title = _clean_title(text, self.config.max_chars)
         if not title:
-            title = _fallback_title(
+            title = _local_title(
                 caption,
                 self.config.max_chars,
             )

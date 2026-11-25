@@ -11,11 +11,10 @@ class CaptionConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    # Whether the first user message triggers an independent LLM caption
-    # request (the request itself is never stored as conversation). On by
-    # default so every session gets a readable title; an explicit model
-    # override (a temporary binding) never triggers it.
+    # Automatically name a new conversation from the first user message.
     auto: bool = True
+    # Opt in to an auxiliary model request instead of using a local preview.
+    model_caption: bool = False
     # Whether the main agent is granted the caption tool. Exposed means
     # writable; when disabled the title is human-facing only.
     allow_access: bool = True

@@ -12,7 +12,7 @@ from XBotv2.caption.api.models import CaptionConfig, CaptionRequest, CaptionResu
 from XBotv2.caption.impl.service import (
     CaptionService,
     _clean_title,
-    _fallback_title,
+    _local_title,
     caption_request,
 )
 from XBotv2.context_builder.api.events import ContextBuildRequest
@@ -83,14 +83,14 @@ def test_caption_request_bounds_large_input_without_mutating_message():
 def test_title_cleaning_and_fallback_are_deterministic():
     assert _clean_title('  "Billing   plan"  ', 80) == "Billing plan"
     assert _clean_title("abcdefgh", 5) == "abcd…"
-    assert _fallback_title(
+    assert _local_title(
         CaptionRequest(
             messages=(_human("  first   message  "),),
             current_title="session-1",
         ),
         80,
     ) == "first message"
-    assert _fallback_title(
+    assert _local_title(
         CaptionRequest(messages=(), current_title="session-1"), 80
     ) == ""
 
@@ -146,6 +146,7 @@ async def test_caption_agent_tool_uses_typed_results_in_the_standard_agent_loop(
         thread_id="main",
         workspace_root=temp_workspace,
         llm_override=llm,
+        extra_plugins=[{"id": "caption", "config": {"model_caption": True}}],
     )
     application.permissions.replace_policies((PermissionPolicy(
         default_decision="allow",
@@ -177,14 +178,16 @@ async def test_caption_agent_tool_uses_typed_results_in_the_standard_agent_loop(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("auto", "allow_access"),
-    [(True, True), (True, False), (False, True), (False, False)],
+    ("auto", "allow_access", "model_caption"),
+    [(True, True, True), (True, False, True), (False, True, True),
+     (False, False, True), (True, False, False)],
 )
 async def test_caption_auto_and_tool_access_are_independent_application_options(
     temp_data_dir,
     temp_workspace,
     auto,
     allow_access,
+    model_caption,
 ):
     from XBotv2.agentloop.api.contracts import HumanInput, InboxItem
     from XBotv2.core.api.domain import InboxTarget
@@ -193,7 +196,7 @@ async def test_caption_auto_and_tool_access_are_independent_application_options(
     from XBotv2.permissions.api.models import PermissionPolicy
 
     responses = []
-    if auto:
+    if auto and model_caption:
         responses.append({"content": "Automatically titled"})
     if allow_access:
         responses.append({
@@ -213,7 +216,7 @@ async def test_caption_auto_and_tool_access_are_independent_application_options(
         llm_override=llm,
         extra_plugins=[{
             "id": "caption",
-            "config": {"auto": auto, "allow_access": allow_access},
+            "config": {"auto": auto, "allow_access": allow_access, "model_caption": model_caption},
         }],
     )
     application.permissions.replace_policies((PermissionPolicy(
@@ -232,10 +235,9 @@ async def test_caption_auto_and_tool_access_are_independent_application_options(
         await application.stop()
 
     assert not [event for event in events if isinstance(event, LoopError)]
-    assert title == (
-        "Automatically titled" if auto else "caption-config-matrix"
-    )
-    assert len(requests) == 1 + int(auto) + int(allow_access)
+    expected = "Automatically titled" if model_caption else "Explain the option matrix."
+    assert title == (expected if auto else "caption-config-matrix")
+    assert len(requests) == 1 + int(auto and model_caption) + int(allow_access)
     exposed_tools = {
         tool.name for request in requests for tool in request.tools
     }
@@ -300,7 +302,6 @@ async def test_caption_tool_rejects_titles_that_normalize_to_empty(
     from XBotv2.permissions.api.models import PermissionPolicy
 
     llm = MockLLM(responses=[
-        {"content": "Automatic title"},
         {"tool_calls": [{
             "id": "caption-empty-after-cleaning",
             "name": "caption",
@@ -336,7 +337,7 @@ async def test_caption_tool_rejects_titles_that_normalize_to_empty(
     assert not [event for event in events if isinstance(event, LoopError)]
     assert isinstance(caption_outcome, ToolFailed)
     assert caption_outcome.error.code == "caption_empty_title"
-    assert title == "Automatic title"
+    assert title == "Please rename this session."
 
 
 def test_auto_caption_retries_after_provider_failure_on_a_later_turn():
@@ -402,7 +403,7 @@ def test_auto_caption_retries_after_provider_failure_on_a_later_turn():
             sessions=Sessions(),
             usage=UsageRecorder(),
             session_id="session-1",
-            config=CaptionConfig(auto=True, allow_access=False),
+            config=CaptionConfig(auto=True, model_caption=True, allow_access=False),
         )
 
         def before_context(turn: int) -> BeforeContextBuild:
@@ -436,7 +437,7 @@ def test_auto_caption_retries_after_provider_failure_on_a_later_turn():
             sessions=Sessions(),
             usage=UsageRecorder(),
             session_id="session-1",
-            config=CaptionConfig(auto=True, allow_access=False),
+            config=CaptionConfig(auto=True, model_caption=True, allow_access=False),
         )
         await untouched_service._on_before_context(before_context(1))
         assert untouched_model.calls == 0

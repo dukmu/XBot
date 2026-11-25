@@ -18,6 +18,10 @@ Python 插件可以在自己的 wheel 中声明 `xbot.plugins.v1` 入口与依�
 
 `xbot session init` 可以创建 `xbot.session-store/1` 文本数据根。Python 和 C++ 的常规 `once` 用同一会话 ID 交替写入，C++ 回合的文件读取结果随后被 Python 继续使用。验收还覆盖两端竞争同一写锁，以及 Python 接管 C++ 会话时恢复部分写入的末尾并标记未完成输入。当前共享功能覆盖 `main` 线程和已完成的文本与工具工作集。原生运行时保留各自的审计投影，TUI、跨端审批和后台任务仍按第 6 节推进。 [共享日志](../.cache/xbot-dev-prod/shared-python-J2SE13/store/sessions/b4dc96f2429c467c862a93a5ea19a350/threads/main/rollout.jsonl) · [共享存储实现](XBotv2/persistence/api/shared_store.py)
 
+Python 的目标控制新增 `/goal start` 与 `/goal complete`。Agent 通过 `update_goal` 保存具体进展和下一步，成功回合的同一检查点只调度一次。完成普通待办仍需 Agent 或用户明确结束目标。已覆盖重启停启、后台任务等待、压缩后继续及各步模型用量归属。 [目标契约](XBotv2/goal/doc/design.md)
+
+新会话默认以首条用户消息生成本地标题。需要模型标题时可显式开启 `model_caption`。真实 Textual 终端验证了首轮直接执行当前工作请求，shell 获批后才产生文件，交互与工具结果保存在原会话。 [标题配置](XBotv2/caption/doc/design.md) · [终端会话](../.cache/xbot-dev-prod/textual-workflow-qckijqza/data/sessions/20261125-141939-b786/threads/main/rollout.jsonl)
+
 ## 1. 发布判断
 
 Python 已能完成真实模型对话。当前仍缺干净环境的完整安装、只配置一个供应商即可启动、可安装的插件 SDK、完整配置提交语义和跨实现续聊。建议先发布 Linux 本地单用户运行时，支持 CLI、TUI、HTTP/SSE 和 ACP。Web、浏览器、MCP 等按发行包声明可用能力及系统前置。以可执行验收矩阵决定其他平台和组件的发布状态。 [README](README.md) · [开发文档](XBotv2/docs/development.md) · [HTTP API](XBotv2/docs/http-api.md)
