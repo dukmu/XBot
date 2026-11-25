@@ -22,6 +22,10 @@ class DocumentChange(WireModel):
     content: str = ""
 
 
+class OutlineRequest(WireModel):
+    content: str = ""
+
+
 class OverlayDocument(BaseModel):
     id: str
     scope: PluginConfigScope

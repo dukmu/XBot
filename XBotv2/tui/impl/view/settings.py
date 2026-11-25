@@ -14,6 +14,7 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widget import Widget
 from textual.widgets import Button, Checkbox, Input, OptionList, Select, Static, TextArea
 
+from XBotv2.config.api.outline import OutlineNode, document_outline
 from XBotv2.tui.impl.view.plugin_config import SchemaField, schema_fields
 
 if TYPE_CHECKING:
@@ -33,12 +34,14 @@ SettingsPanel { width: 100%; height: 1fr; }
 #settings-scope { height: 3; }
 #settings-editor { height: 1fr; }
 #settings-editor TextArea { height: 1fr; min-height: 6; }
+#settings-outline { height: 1fr; min-height: 4; }
 #settings-fields { height: 1fr; }
 .settings-field-label { height: auto; margin-top: 1; }
 .settings-field-action { height: 1; min-height: 1; }
 #settings-message { height: auto; }
 #settings-actions { height: auto; align-horizontal: right; }
 #settings-actions Button { min-width: 6; }
+#settings-actions #settings-mode { width: 9; }
 #settings-help { height: 1; color: $text-muted; }
 """
 
@@ -47,7 +50,11 @@ class SettingsPanel(Widget):
     """Browse and edit server-described configuration without resource-specific logic."""
 
     DEFAULT_CSS = SETTINGS_CSS
-    BINDINGS = [("escape", "cancel", "Close"), ("ctrl+s", "save", "Save")]
+    BINDINGS = [
+        ("escape", "cancel", "Close"),
+        ("ctrl+s", "save", "Save"),
+        ("ctrl+o", "outline", "Nodes"),
+    ]
 
     def __init__(
         self,
@@ -68,6 +75,7 @@ class SettingsPanel(Widget):
         self.content: Any = None
         self._filtered = list(catalog.resources)
         self._raw_mode = False
+        self._outline: tuple[OutlineNode, ...] = ()
         self._invalid: set[str] = set()
         self._fields: dict[str, SchemaField] = {}
         self._controls: dict[str, SchemaField] = {}
@@ -89,7 +97,7 @@ class SettingsPanel(Widget):
                         yield Static("Select a resource to edit.")
                     yield Static("", id="settings-message", markup=False)
                     with Horizontal(id="settings-actions"):
-                        yield Button("JSON", id="settings-mode", disabled=True)
+                        yield Button("Nodes", id="settings-mode", disabled=True)
                         yield Button("Discard", id="settings-reload", disabled=True)
                         yield Button("Save", id="settings-save", disabled=True)
             yield Static("Enter select · Tab controls · Ctrl+S save · Esc close", id="settings-help")
@@ -157,6 +165,7 @@ class SettingsPanel(Widget):
         self.content = copy.deepcopy(document.content)
         self._invalid.clear()
         self._raw_mode = False
+        self._outline = ()
         self._conflict = False
         selector = self.query_one("#settings-scope", Select)
         selector.set_options([(scope.title(), scope) for scope in resource.scopes])
@@ -221,6 +230,9 @@ class SettingsPanel(Widget):
         elif name == "settings-reload" and self.document is not None:
             await self._load(self.resource, self.document.scope)
         elif name == "settings-mode" and self.document is not None:
+            if self.resource.format == "yaml":
+                await self.action_outline()
+                return
             if self._invalid:
                 self._message("Correct the invalid value before switching editor.")
                 return
@@ -291,7 +303,18 @@ class SettingsPanel(Widget):
         return self.document is not None and self.content != self.document.content
 
     async def _save(self) -> None:
-        if self._busy or self.document is None or self.read_only or self._invalid or self._conflict or not self._dirty():
+        if (
+            self._busy
+            or self.document is None
+            or self.read_only
+            or self._invalid
+            or self._conflict
+            or self._outline
+        ):
+            return
+        if self.resource.format != "json":
+            self.content = self.query_one("#settings-text", TextArea).text
+        if not self._dirty():
             return
         self._busy = True
         self._refresh_actions()
@@ -320,13 +343,78 @@ class SettingsPanel(Widget):
 
     def _refresh_actions(self) -> None:
         save = self.query_one("#settings-save", Button)
-        save.disabled = self.read_only or self._busy or self.document is None or not self._dirty() or bool(self._invalid) or self._conflict
+        save.disabled = (
+            self.read_only
+            or self._busy
+            or self.document is None
+            or not self._dirty()
+            or bool(self._invalid)
+            or self._conflict
+            or bool(self._outline)
+        )
         self.query_one("#settings-reload", Button).disabled = self._busy or self.document is None
         mode = self.query_one("#settings-mode", Button)
+        if self.resource is not None and self.resource.format == "yaml":
+            mode.disabled = self._busy
+            mode.label = "YAML" if self._outline else "Nodes"
+            return
         mode.disabled = self._busy or self.document is None or self.resource.format != "json" or not schema_fields(self.document.config_schema) or not isinstance(self.content, dict)
         mode.label = "Form" if self._raw_mode else "JSON"
 
-    def action_cancel(self) -> None:
+    async def action_outline(self) -> None:
+        if self._busy or self.resource is None or self.resource.format != "yaml":
+            return
+        if self._outline:
+            await self._open_yaml()
+            return
+        editor = self.query_one("#settings-text", TextArea)
+        self.content = editor.text
+        outline = document_outline(self.content)
+        if outline.error is not None:
+            self._message(outline.error.message)
+        elif not outline.nodes:
+            self._message("This document has no YAML nodes.")
+        else:
+            self._outline = outline.nodes
+            listing = OptionList(
+                *(
+                    f"{'  ' * node.depth}{node.label}  ·  {node.line + 1}:{node.column + 1}"
+                    for node in self._outline
+                ),
+                id="settings-outline",
+                markup=False,
+            )
+            editor.display = False
+            await self.query_one("#settings-editor", VerticalScroll).mount(listing)
+            listing.highlighted = 0
+            listing.focus()
+            self._refresh_actions()
+            self._message(
+                "Showing part of the document. Use YAML to edit the rest."
+                if outline.truncated
+                else "Enter jumps to the selected node."
+            )
+
+    @on(OptionList.OptionSelected, "#settings-outline")
+    async def select_outline_node(self, event: OptionList.OptionSelected) -> None:
+        if event.option_index < len(self._outline):
+            await self._open_yaml(self._outline[event.option_index])
+
+    async def _open_yaml(self, node: OutlineNode | None = None) -> None:
+        self._outline = ()
+        await self.query_one("#settings-outline", OptionList).remove()
+        editor = self.query_one("#settings-text", TextArea)
+        editor.display = True
+        editor.focus()
+        if node is not None:
+            editor.move_cursor((node.line, node.column))
+        self._message("")
+        self._refresh_actions()
+
+    async def action_cancel(self) -> None:
+        if self._outline:
+            await self._open_yaml()
+            return
         if self.on_result is not None:
             self.on_result(None)
 

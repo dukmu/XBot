@@ -57,6 +57,40 @@ class Harness(App):
         yield self.panel
 
 
+async def test_yaml_nodes_follow_the_unsaved_source_and_jump_to_the_key():
+    backend = Backend()
+    backend.catalog = ConfigurationCatalog(
+        resources=(
+            ConfigurationResource(
+                id="config:overlay", title="Plugin overlay", scopes=("global",), format="yaml"
+            ),
+        )
+    )
+    backend.documents[("config:overlay", "global")] = ConfigurationDocument(
+        id="config:overlay",
+        scope="global",
+        revision="r1",
+        content="plugins: []\n",
+    )
+    app = Harness(backend)
+    async with app.run_test(size=(75, 25)) as pilot:
+        await pilot.pause()
+        editor = app.query_one("#settings-text", TextArea)
+        draft = "# keep this comment\nplugins: [{名: true, endpoint: 'draft'}]\n"
+        editor.load_text(draft)
+        editor.focus()
+        await pilot.press("ctrl+o")
+        await pilot.pause()
+        listing = app.query_one("#settings-outline", OptionList)
+        listing.highlighted = 3
+        await pilot.press("enter")
+        await pilot.pause()
+        editor = app.query_one("#settings-text", TextArea)
+        assert editor.text == draft
+        assert editor.cursor_location == (1, draft.splitlines()[1].index("endpoint"))
+        assert backend.calls == [("read", "config:overlay", "global")]
+
+
 async def test_generic_form_saves_changed_values_and_preserves_unknown_keys():
     backend = Backend()
     app = Harness(backend)

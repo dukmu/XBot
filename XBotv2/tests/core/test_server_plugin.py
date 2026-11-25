@@ -213,6 +213,7 @@ async def test_shared_http_configuration_edits_use_the_disk_revision(booted_serv
         assert {
             "configuration.list",
             "configuration.read",
+            "configuration.outline",
             "configuration.validate",
             "configuration.apply",
         } <= {row["name"] for row in catalog}
@@ -229,6 +230,10 @@ async def test_shared_http_configuration_edits_use_the_disk_revision(booted_serv
             ),
         }
         path = Path(before["source"])
+        outline = (await call("configuration.outline", {"content": draft["content"]})).json()
+        assert outline.get("error") is None
+        assert outline["nodes"][-1] == {"label": "api_key", "depth": 3, "line": 4, "column": 6}
+        assert "XBOT_FORMAT_ONLY_TEST" not in str(outline)
         assert (await call("configuration.validate", draft)).json()["document"] == before
         assert path.read_text(encoding="utf-8") == before["content"]
         syntax = (await call("configuration.validate", {**draft, "content": "plugins: ["})).json()

@@ -12,12 +12,14 @@ from XBotv2.config.api.overlay import (
     PluginOverlayDocument,
     validate_overlay_document,
 )
+from XBotv2.config.api.outline import DocumentOutline, document_outline
 from XBotv2.config.api.protocol import (
     OVERLAY_RESOURCE,
     ConfigurationProblem,
     DocumentChange,
     DocumentKey,
     DocumentReply,
+    OutlineRequest,
     OverlayDocument,
 )
 from XBotv2.config.api.resources import ConfigurationCatalog, ConfigurationResource
@@ -40,6 +42,10 @@ from XBotv2.session.api.contracts import (
 
 def problem(code: str, message: str) -> DocumentReply:
     return DocumentReply(error=ConfigurationProblem(code=code, message=message))
+
+
+async def outline(request: OutlineRequest) -> DocumentOutline:
+    return document_outline(request.content)
 
 
 def reply(document: PluginOverlayDocument) -> DocumentReply:
@@ -174,6 +180,9 @@ async def mount_operations(ctx: Context) -> None:
         ),
         operation(
             "config", "configuration.read", "configuration.resources", 1, DocumentKey, owner.read
+        ),
+        operation(
+            "config", "configuration.outline", "configuration.resources", 1, OutlineRequest, outline
         ),
         operation(
             "config",

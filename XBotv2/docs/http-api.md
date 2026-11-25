@@ -42,6 +42,11 @@ TUI repair settings when model selection prevents the thread from opening.
 When thread creation encounters malformed overlay YAML, it returns HTTP 400
 with `invalid_overlay_yaml`, the source path, and the YAML position when available.
 
+`configuration.outline` accepts a YAML draft in `content` and returns an ordered
+list of node labels, nesting depths, and zero-based line and character positions.
+It reads the supplied draft and leaves the saved revision untouched. A large
+outline can return a partial list with `truncated` set to true.
+
 ## Sessions and threads
 
 The common operation catalog exposes `session.scope.open`,
