@@ -299,6 +299,20 @@ class ArchiveService:
         async with self.backend.use(session_id):
             await export_workset(self, session_id, thread_id, destination)
 
+    async def read_workset(self, session_id, thread_id):
+        from XBotv2.agentloop.impl.workset_exchange import read_workset
+
+        async with self.backend.use(session_id):
+            return (await read_workset(self, session_id, thread_id)).model_dump(mode="json")
+
+    async def install_workset(self, document, workspace, provider, target_id):
+        from XBotv2.agentloop.impl.workset_exchange import WorksetDocument, install_workset
+
+        async with self.backend.use():
+            return await install_workset(
+                self, WorksetDocument.model_validate(document), workspace, provider, target_id,
+            )
+
     async def import_workset(self, source, workspace, provider=None):
         from XBotv2.agentloop.impl.workset_exchange import import_workset
 

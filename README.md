@@ -85,6 +85,22 @@ provider installed on the destination. The source stays intact. The file
 contains the active conversation workset and model observations. Attachments,
 queued inputs, approvals, and the full audit trail stay with the source data.
 
+For live handoff on Linux, initialize an empty directory once and give both
+implementations the same store path. The first run prints the session ID on
+stderr. Either implementation can continue with that ID. The stored workspace
+and provider carry forward, and `--workspace` and `--provider` override them.
+
+```bash
+xbot session init ./shared-data
+xbot once --data-dir ./shared-data --provider mock "Start the release notes"
+xbot once --data-dir ./shared-data --session <id> "Continue the release notes"
+```
+
+Shared stores currently support `once` on the `main` thread with text and tool
+history. The store holds one writer per session and preserves interrupted
+inputs for review. Check any tool side effects before manually resubmitting an
+interrupted prompt.
+
 ## Configuration
 
 Runtime data defaults to `~/.xbot` (`XBOT_DATA_DIR` / `XBOT_HOME` /

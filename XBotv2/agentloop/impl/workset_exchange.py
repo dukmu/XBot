@@ -90,7 +90,7 @@ def _write_workset(destination: Path, document: WorksetDocument) -> None:
             staged.unlink(missing_ok=True)
 
 
-async def export_workset(archive, session_id: str, thread_id: str, destination: Path) -> None:
+async def read_workset(archive, session_id: str, thread_id: str) -> WorksetDocument:
     store = archive._store(session_id, thread_id)
     facts = await store.thread_repository.load()
     if facts is None:
@@ -107,18 +107,28 @@ async def export_workset(archive, session_id: str, thread_id: str, destination: 
         messages=[_serialize(message) for message in messages],
     )
     _messages(document)
+    return document
+
+
+async def export_workset(archive, session_id: str, thread_id: str, destination: Path) -> None:
+    document = await read_workset(archive, session_id, thread_id)
     await io(_write_workset, destination.expanduser().resolve(), document)
 
 
 async def import_workset(archive, source: Path, workspace: Path, provider: str | None) -> str:
     document = WorksetDocument.model_validate(json.loads(await io(source.read_bytes)))
+    return await install_workset(archive, document, workspace, provider)
+
+
+async def install_workset(archive, document: WorksetDocument, workspace: Path,
+                          provider: str | None, target_id: str | None = None) -> str:
     messages = _messages(document)
     if not messages:
         raise ValueError("The workset has no conversation to import")
     workspace = workspace.expanduser().resolve()
     if not workspace.is_dir():
         raise ValueError("Import requires an existing workspace")
-    target_id = new_session_id()
+    target_id = target_id or new_session_id()
     thread_id = "main"
     async with archive.backend.prepare_session(target_id) as prepared:
         store = archive._store(target_id, thread_id)

@@ -180,9 +180,9 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     once.add_argument("prompt", help="prompt to run")
 
-    session = commands.add_parser("session", parents=[common], help="exchange a conversation workset")
-    session.add_argument("action", choices=["export", "import"])
-    session.add_argument("archive", type=Path, help="path to the workset JSON file")
+    session = commands.add_parser("session", parents=[common], help="manage a conversation store or portable workset")
+    session.add_argument("action", choices=["init", "export", "import"])
+    session.add_argument("archive", type=Path, help="shared store directory or workset JSON file")
 
     acp = commands.add_parser(
         "acp", parents=[common], help="run the Agent Client Protocol adapter"
@@ -214,13 +214,18 @@ def main(argv: list[str] | None = None) -> int:
 
     from XBotv2.log_output import setup_logging
 
-    setup_logging(
-        data_dir=args.data_dir,
-        level=args.log_level,
-        log_file=args.log_file,
-    )
-
     try:
+        if args.command == "session" and args.action == "init":
+            from XBotv2.persistence.api.shared_store import init_store
+
+            init_store(args.archive)
+            return 0
+
+        data_root = RuntimePaths.from_data_dir(args.data_dir).data_dir
+        shared = (data_root / "store.json").exists()
+        if shared and args.command != "once":
+            raise ValueError("Use xbot once with a shared text conversation store")
+        setup_logging(data_dir=data_root, level=args.log_level, log_file=args.log_file)
         if args.command == "serve":
             _run_server(args)
         elif args.command == "tui":
@@ -228,7 +233,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "web":
             _run_web(args)
         elif args.command == "once":
-            return asyncio.run(_run_once(args))
+            return asyncio.run(_run_shared_once(args, data_root) if shared else _run_once(args))
         elif args.command == "acp":
             asyncio.run(_run_acp(args))
         elif args.command == "session":
@@ -239,7 +244,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.exit(2, f"Error: {exc}\n")
     except ServiceNotFoundError as exc:
         parser.exit(2, "Error: " + "".join(format_exception_only(exc)))
-    except OperationError as exc:
+    except (OperationError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
@@ -542,100 +547,155 @@ async def _run_session_exchange(args) -> int:
     return 0
 
 
-async def _run_once(args) -> int:
-    """Run a single prompt and exit."""
+async def _open_once_runtime(args, paths, workspace):
     from XBotv2.loader.api.contracts import PluginOverlay
-    from XBotv2.session.api.contracts import SESSIONS, OpenSession
 
-    paths = RuntimePaths.from_data_dir(args.data_dir)
-    workspace = str(_workspace_root(args))
-    host = await open_runtime(
+    return await open_runtime(
         paths=paths,
         overrides=PluginOverlay.parse([{"id": "session", "config": {
             "provider_name": args.provider,
-            "workspace_root": workspace,
+            "workspace_root": str(workspace),
             "no_plugins": args.no_plugins,
         }}]),
     )
+
+
+async def _run_once(args) -> int:
+    """Run a single prompt and exit."""
+    paths = RuntimePaths.from_data_dir(args.data_dir)
+    workspace = _workspace_root(args)
+    host = await _open_once_runtime(args, paths, workspace)
     try:
-        session_id = getattr(args, "session", None)
-        scope = await host.require(SESSIONS).open(OpenSession(
-            session_id=session_id,
-            thread_id=getattr(args, "thread", "main"),
-            provider_name=args.provider,
-            workspace_root=args.workspace if session_id else workspace,
-            selected_agent=getattr(args, "agent", None),
-            mode="resume" if session_id else "new",
-            no_plugins=args.no_plugins,
-            interactive=False,
-        ))
-        from XBotv2.agentloop.api.contracts import AGENT_LOOP
-        runtime = scope.require(AGENT_LOOP)
-        from XBotv2.session.api.contracts import THREAD_EVENTS
-        events = scope.require(THREAD_EVENTS).subscribe()
-        try:
-            input_id = f"input-{uuid4().hex}"
-            final_answer = None
-            await runtime.send_message(args.prompt, input_id, delivery="queue")
-            async for frame in events:
-                event = frame.event
-                if isinstance(event, AssistantCompleted):
-                    content = "".join(
-                        part.text for part in event.message.parts
-                        if isinstance(part, TextPart)
-                    )
-                    if not any(isinstance(part, ToolCall) for part in event.message.parts):
-                        final_answer = (event.message.id, content)
-                    elif content:
-                        print(content, file=sys.stderr)
-                elif isinstance(event, ToolCompleted):
-                    outcome = event.execution.message.outcome
-                    if isinstance(outcome, (ToolSucceeded, ToolFailed)):
-                        content = "".join(
-                            part.text
-                            for part in outcome.output.parts
-                            if isinstance(part, TextPart)
-                        )
-                    elif isinstance(outcome, (ToolDenied, ToolCancelled)):
-                        content = outcome.reason
-                    else:
-                        raise TypeError(
-                            f"Unsupported tool outcome: {type(outcome).__name__}"
-                        )
-                    print(f"[{event.execution.message.call.id}]: {content[:300]}", file=sys.stderr)
-                elif isinstance(event, ClientNotice):
-                    print(f"[message] {event.message}", file=sys.stderr)
-                elif isinstance(event, LoopError):
-                    print(f"Error: {event.message}", file=sys.stderr)
-                    return 1
-                elif isinstance(event, LoopTurnEnded):
-                    if isinstance(event.outcome, TurnCancelled):
-                        print(f"Cancelled: {event.outcome.reason}", file=sys.stderr)
-                        return 130
-                    if event.outcome.stop_reason != "completed":
-                        print(f"Error: {event.outcome.stop_reason}", file=sys.stderr)
-                        return 1
-                elif isinstance(event, ExecutionEnded) and input_id in event.execution.input_ids:
-                    if event.execution.status == "completed":
-                        if (
-                            final_answer
-                            and final_answer[0] == event.execution.final_message_id
-                            and final_answer[1]
-                        ):
-                            print(final_answer[1])
-                        return 0
-                    if event.execution.status == "cancelled":
-                        return 130
-                    print("Error: Input execution failed", file=sys.stderr)
-                    return 1
-            print("Error: Session closed before the input completed", file=sys.stderr)
-            return 1
-        finally:
-            await events.aclose()
+        return await _run_once_input(
+            host, args, args.session, args.workspace if args.session else str(workspace),
+            bool(args.session), f"input-{uuid4().hex}", print,
+        )
     finally:
         await host.stop()
 
 
+async def _run_shared_once(args, root: Path) -> int:
+    from XBotv2.agentloop.api.storage import ARCHIVE
+    from XBotv2.persistence.api.shared_store import open_session
+
+    if args.thread != "main":
+        raise ValueError("A shared text session uses thread main")
+    if args.prompt.lstrip().startswith("/"):
+        raise ValueError("A shared text session accepts conversation prompts")
+    with open_session(root, args.session) as shared:
+        workspace = Path(args.workspace or shared.workspace or Path.cwd()).expanduser().resolve()
+        if not workspace.is_dir():
+            raise ValueError(f"Workspace does not exist: {workspace}")
+        projection, current = shared.projection("python")
+        host = await _open_once_runtime(args, RuntimePaths(projection, settings_root=root), workspace)
+        try:
+            archive = host.require(ARCHIVE)
+            if not current and shared.workset is not None:
+                await archive.install_workset(shared.workset, workspace, args.provider, shared.identity)
+            shared.invalidate_projection(projection)
+            input_id = shared.accept(args.prompt, projection.name, "python")
+            if not args.session:
+                print(f"Session {shared.identity}", file=sys.stderr)
+            answers = []
+            try:
+                result = await _run_once_input(
+                    host, args, shared.identity, str(workspace),
+                    current or shared.workset is not None, input_id, answers.append,
+                )
+                if result == 0:
+                    workset = await archive.read_workset(shared.identity, "main")
+            except asyncio.CancelledError:
+                shared.finish(input_id, "cancelled")
+                raise
+            except Exception:
+                shared.finish(input_id, "failed")
+                raise
+            if result == 0:
+                shared.commit(input_id, workset, workspace)
+                shared.remember_projection(projection)
+                for answer in answers:
+                    print(answer)
+            else:
+                shared.finish(input_id, "cancelled" if result == 130 else "failed")
+            return result
+        finally:
+            await host.stop()
+
+
+async def _run_once_input(host, args, session_id, workspace, resume, input_id, write_answer):
+    from XBotv2.session.api.contracts import SESSIONS, OpenSession, THREAD_EVENTS
+    from XBotv2.agentloop.api.contracts import AGENT_LOOP
+
+    scope = await host.require(SESSIONS).open(OpenSession(
+        session_id=session_id,
+        thread_id=args.thread,
+        provider_name=args.provider,
+        workspace_root=workspace,
+        selected_agent=args.agent,
+        mode="resume" if resume else "new",
+        no_plugins=args.no_plugins,
+        interactive=False,
+    ))
+    runtime = scope.require(AGENT_LOOP)
+    events = scope.require(THREAD_EVENTS).subscribe()
+    try:
+        final_answer = None
+        await runtime.send_message(args.prompt, input_id, delivery="queue")
+        async for frame in events:
+            event = frame.event
+            if isinstance(event, AssistantCompleted):
+                content = "".join(
+                    part.text for part in event.message.parts
+                    if isinstance(part, TextPart)
+                )
+                if not any(isinstance(part, ToolCall) for part in event.message.parts):
+                    final_answer = (event.message.id, content)
+                elif content:
+                    print(content, file=sys.stderr)
+            elif isinstance(event, ToolCompleted):
+                outcome = event.execution.message.outcome
+                if isinstance(outcome, (ToolSucceeded, ToolFailed)):
+                    content = "".join(
+                        part.text
+                        for part in outcome.output.parts
+                        if isinstance(part, TextPart)
+                    )
+                elif isinstance(outcome, (ToolDenied, ToolCancelled)):
+                    content = outcome.reason
+                else:
+                    raise TypeError(
+                        f"Unsupported tool outcome: {type(outcome).__name__}"
+                    )
+                print(f"[{event.execution.message.call.id}]: {content[:300]}", file=sys.stderr)
+            elif isinstance(event, ClientNotice):
+                print(f"[message] {event.message}", file=sys.stderr)
+            elif isinstance(event, LoopError):
+                print(f"Error: {event.message}", file=sys.stderr)
+                return 1
+            elif isinstance(event, LoopTurnEnded):
+                if isinstance(event.outcome, TurnCancelled):
+                    print(f"Cancelled: {event.outcome.reason}", file=sys.stderr)
+                    return 130
+                if event.outcome.stop_reason != "completed":
+                    print(f"Error: {event.outcome.stop_reason}", file=sys.stderr)
+                    return 1
+            elif isinstance(event, ExecutionEnded) and input_id in event.execution.input_ids:
+                if event.execution.status == "completed":
+                    if (
+                        final_answer
+                        and final_answer[0] == event.execution.final_message_id
+                        and final_answer[1]
+                    ):
+                        write_answer(final_answer[1])
+                    return 0
+                if event.execution.status == "cancelled":
+                    return 130
+                print("Error: Input execution failed", file=sys.stderr)
+                return 1
+        print("Error: Session closed before the input completed", file=sys.stderr)
+        return 1
+    finally:
+        await events.aclose()
 
 
 async def _run_acp(args):

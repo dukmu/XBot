@@ -21,6 +21,7 @@ class RuntimePaths:
     """Filesystem roots shared by one XBot server process."""
 
     data_dir: Path
+    settings_root: Path | None = None
 
     @classmethod
     def from_data_dir(cls, data_dir: Path | str) -> "RuntimePaths":
@@ -28,7 +29,7 @@ class RuntimePaths:
 
     @property
     def config_dir(self) -> Path:
-        return self.data_dir / "config"
+        return (self.settings_root or self.data_dir) / "config"
 
     @property
     def sessions_dir(self) -> Path:
@@ -67,7 +68,8 @@ class SessionPaths:
 
     @property
     def config_file(self) -> Path:
-        return self.root / "config.yaml"
+        settings = self.runtime.settings_root
+        return (settings / "sessions" / self.session_id if settings else self.root) / "config.yaml"
 
     @property
     def threads_dir(self) -> Path:
