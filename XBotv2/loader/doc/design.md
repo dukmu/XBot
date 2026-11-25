@@ -16,6 +16,12 @@ integrations may still declare an exact module or supply a plugin directory.
 The installed entry-point path uses the environment's package manager and
 keeps import paths intact.
 
+Installed plugins can declare a typed `PluginFacet` using `XBotv2.sdk`. A
+facet names its configuration model, activation callable and typed service
+dependencies. XCore reads the declaration during activation, and the Loader
+uses the same facet to expose schema and check service publication. The
+resolved module is reused for later scopes within the same runtime.
+
 The process owns one XCore root. A business scope uses `Context.scope` and
 isolates the services declared for that scope, including declarations from
 disabled facets. A missing private service cannot fall through to a parent
