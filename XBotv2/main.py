@@ -851,6 +851,8 @@ async def _open_shared_interactive(args, root: Path, *, repair_model: bool = Fal
         raise ValueError("A shared text session uses thread main")
     if INTERACTIVE_FEATURE not in read_manifest(root):
         raise ValueError("Enable interactive sessions with xbot session upgrade --data-dir PATH")
+    if args.workspace and not Path(args.workspace).expanduser().is_dir():
+        raise ValueError(f"Workspace does not exist: {args.workspace}")
     with open_session(root, args.session) as shared:
         workspace = Path(args.workspace or shared.workspace or Path.cwd()).expanduser().resolve()
         if not workspace.is_dir():
@@ -1043,17 +1045,25 @@ async def _open_shared_terminal(args, root: Path, drafts, notice: str):
                     for item in shared_session_catalog(root)
                 )
 
-            def request(target, draft):
+            def request(target, draft, selected_workspace=None):
                 nonlocal handoff
                 if shared.has_live_work():
                     raise OperationError("session_busy", "Finish or interrupt active work first.")
                 if target is not None and target != key.session_id:
                     check_shared_session_switch(root, target)
+                workdir = workspace
+                if selected_workspace is not None:
+                    candidate = Path(selected_workspace)
+                    if selected_workspace == "~" or selected_workspace.startswith("~/"):
+                        candidate = candidate.expanduser()
+                    workdir = (workspace / candidate).resolve()
+                    if not workdir.is_dir():
+                        raise ValueError(f"Workspace does not exist: {workdir}")
                 if draft.text or draft.attachments:
                     drafts[key.session_id] = draft
                 else:
                     drafts.pop(key.session_id, None)
-                handoff = (key.session_id, str(workspace), target)
+                handoff = (key.session_id, str(workdir), target)
 
             await run_terminal(
                 paths=paths,

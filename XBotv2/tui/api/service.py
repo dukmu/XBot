@@ -30,7 +30,7 @@ class TerminalDraft:
 @dataclass(frozen=True, slots=True)
 class LocalSessionNavigation:
     catalog: Callable[[], tuple[SessionSummary, ...]] | None = None
-    request: Callable[[str | None, TerminalDraft], None] | None = None
+    request: Callable[[str | None, TerminalDraft, str | None], None] | None = None
     draft: TerminalDraft | None = None
     notice: str = ""
     reload: Callable[[str, str, str, TerminalDraft], None] | None = None

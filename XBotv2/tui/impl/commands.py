@@ -110,7 +110,9 @@ def register_client_commands(commands: CommandsPort, app) -> None:
     navigation = app.local_session_navigation
     if navigation is not None and navigation.request is not None:
         commands.register(
-            _client_command("new", "Start a new session in this workspace", "/new", app._cmd_new)
+            _client_command(
+                "new", "Start a new session in a workspace", "/new [workspace]", app._cmd_new
+            )
         )
     if navigation is not None and navigation.reload is not None:
         commands.register(

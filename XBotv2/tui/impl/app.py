@@ -787,12 +787,17 @@ class TuiApp(App[None]):
             await self._cmd_session("")
 
     async def _cmd_new(self, args: str) -> None:
-        if args.strip():
-            self._notify("new", "Usage: /new")
+        try:
+            parts = split_command_args(args)
+        except ValueError as error:
+            self._notify("new", str(error), level="warning")
             return
-        self._switch_local_session(None)
+        if len(parts) > 1 or (parts and not parts[0]):
+            self._notify("new", "Usage: /new [workspace]", level="warning")
+            return
+        self._switch_local_session(None, workspace=parts[0] if parts else None)
 
-    def _switch_local_session(self, identity: str | None) -> None:
+    def _switch_local_session(self, identity: str | None, *, workspace: str | None = None) -> None:
         navigation = self.local_session_navigation
         assert navigation is not None and navigation.request is not None
         if identity == self._config.session_id:
@@ -802,9 +807,10 @@ class TuiApp(App[None]):
         if draft is None:
             return
         try:
-            navigation.request(identity, draft)
+            navigation.request(identity, draft, workspace)
         except (OSError, ValueError, RuntimeError) as exc:
-            self._notify("session", f"Could not switch sessions: {exc}", level="warning")
+            operation = "start a new session" if identity is None else "switch sessions"
+            self._notify("session", f"Could not {operation}: {exc}", level="warning")
             return
         self.exit()
 
