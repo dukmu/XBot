@@ -452,7 +452,8 @@ class AgentsService(AgentRuntimePort):
         the provider client is rebuilt with the new tier.
         """
         engine = self._require_engine()
-        runtime = self._state.metadata.value.runtime_selection
+        state = self._state
+        runtime = state.metadata.value.runtime_selection
         provider_name = runtime.model.route.provider
         model_name = runtime.model.route.model
         entry = self._providers.provider_config(provider_name)

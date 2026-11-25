@@ -6,6 +6,7 @@ from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.goal_checkpoint import GoalCheckpoint, GoalCounters
 from XBotv2.persistence.api.shared_store import (
     SharedJob,
+    SharedModelSelection,
     blob_path,
     init_store,
     open_session,
@@ -46,6 +47,38 @@ def test_verify_store_reports_pending_and_rejects_damage_without_recovery(tmp_pa
     with pytest.raises(ValueError, match=rf"Line 3: Object {output.sha256}: .*checksum"):
         verify_store(tmp_path, identity)
     assert obj.read_bytes() == b"Kept output"
+
+
+def test_shared_selection_updates_invalidate_foreign_projections_without_a_turn(
+    tmp_path, monkeypatch
+):
+    init_store(tmp_path)
+    with open_session(tmp_path, None) as session:
+        identity = session.identity
+        projection, _ = session.projection("cpp")
+        projection.mkdir(parents=True)
+        session.remember_projection(projection)
+        session.save_selection(model=SharedModelSelection(provider="preview", model="draft"))
+        session.save_selection(agent="review")
+        session.save_selection(agent="review")
+        assert session.sequence == 2 and session.workset is None
+
+    with open_session(tmp_path, identity) as session:
+        assert session.selection.agent == "review"
+        assert session.selection.model.model == "draft"
+        assert not session.projection("cpp")[1]
+        assert session.committed_sequence == 0
+        projection, _ = session.projection("python")
+        projection.mkdir(parents=True)
+
+        def disk_full(*args):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(session, "_append", disk_full)
+        with pytest.raises(OSError, match="disk full"):
+            session.save_selection(agent="other")
+        session.remember_projection(projection)
+        assert not session.projection("python")[1]
 
 
 def test_shared_goal_distinguishes_legacy_absence_and_explicit_clear(tmp_path):
@@ -165,6 +198,7 @@ def test_upgrade_keeps_store_identity_and_recovers_uncommitted_queue(tmp_path):
             "job-history",
             "interaction-history",
             "goal-checkpoint",
+            "thread-selection",
         ],
     }
     with open_session(root, identity) as session:
@@ -218,6 +252,7 @@ def test_interruption_distinguishes_execution_and_the_latest_queued_edit(tmp_pat
     manifest["features"].remove("job-history")
     manifest["features"].remove("interaction-history")
     manifest["features"].remove("goal-checkpoint")
+    manifest["features"].remove("thread-selection")
     manifest_path.write_text(json.dumps(manifest) + "\n")
     with open_session(root, None) as session:
         identity = session.identity

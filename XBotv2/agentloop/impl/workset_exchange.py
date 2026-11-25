@@ -188,6 +188,7 @@ async def install_workset(
     objects: Path | None = None,
     *,
     allow_empty: bool = False,
+    effort: str | None = None,
 ) -> str:
     messages = _messages(document, allow_artifacts=objects is not None)
     if not messages and not allow_empty:
@@ -199,11 +200,17 @@ async def install_workset(
     thread_id = "main"
     async with archive.backend.prepare_session(target_id) as prepared:
         store = archive._store(target_id, thread_id)
-        await store.thread_repository.remember(ThreadFacts(
-            workspace_root=str(workspace), title=document.title,
-            provider_override=provider or document.provider or None,
-            model_override=(document.model or None) if not provider or provider == document.provider else None,
-        ))
+        await store.thread_repository.remember(
+            ThreadFacts(
+                workspace_root=str(workspace),
+                title=document.title,
+                provider_override=provider or document.provider or None,
+                model_override=(document.model or None)
+                if not provider or provider == document.provider
+                else None,
+                effort_override=effort,
+            )
+        )
         await store.thread_repository.ensure()
         if objects is not None:
             artifacts = archive.backend.artifacts(target_id, thread_id)

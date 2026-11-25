@@ -62,6 +62,7 @@ class ConversationArchive(Protocol):
         objects: Path | None = None,
         *,
         allow_empty: bool = False,
+        effort: str | None = None,
     ) -> str: ...
     async def export_workset(self, session_id: str, thread_id: str, destination: Path) -> None: ...
     async def import_workset(self, source: Path, workspace: Path,

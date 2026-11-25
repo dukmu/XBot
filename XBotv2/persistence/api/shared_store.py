@@ -15,6 +15,8 @@ from pathlib import Path
 from time import time
 from uuid import uuid4
 
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
 from XBotv2.core.api.artifacts import ArtifactRef, ArtifactStorePort
 from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.goal_checkpoint import GoalCheckpoint
@@ -40,6 +42,7 @@ FILE_CHANGE_FEATURE = "file-change-references"
 JOB_HISTORY_FEATURE = "job-history"
 INTERACTION_HISTORY_FEATURE = "interaction-history"
 GOAL_CHECKPOINT_FEATURE = "goal-checkpoint"
+SELECTION_FEATURE = "thread-selection"
 _INTERACTIVE_FEATURES = [TEXT_FEATURE, BLOB_FEATURE, INTERACTIVE_FEATURE]
 _HISTORY_FEATURES = [*_INTERACTIVE_FEATURES, HISTORY_FEATURE]
 _INPUT_FEATURES = [*_HISTORY_FEATURES, INPUT_CHECKPOINTS_FEATURE]
@@ -48,7 +51,8 @@ _OUTPUT_FEATURES = [*_TOOL_FEATURES, TOOL_OUTPUT_FEATURE]
 _FILE_CHANGE_FEATURES = [*_OUTPUT_FEATURES, FILE_CHANGE_FEATURE]
 _JOB_FEATURES = [*_FILE_CHANGE_FEATURES, JOB_HISTORY_FEATURE]
 _INTERACTION_FEATURES = [*_JOB_FEATURES, INTERACTION_HISTORY_FEATURE]
-_CURRENT_FEATURES = [*_INTERACTION_FEATURES, GOAL_CHECKPOINT_FEATURE]
+_GOAL_FEATURES = [*_INTERACTION_FEATURES, GOAL_CHECKPOINT_FEATURE]
+_CURRENT_FEATURES = [*_GOAL_FEATURES, SELECTION_FEATURE]
 _SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _DELIVERY_TARGETS = ("next-turn", "next-step")
 _HISTORY_OPERATIONS = ("undo", "clear", "import")
@@ -101,6 +105,27 @@ class InterruptedInput:
 class SharedOutput:
     sha256: str
     size: int
+
+
+class SharedModelSelection(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    provider: str = Field(min_length=1)
+    model: str = Field(min_length=1)
+    effort: str | None = None
+
+
+class SharedThreadSelection(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    model: SharedModelSelection | None = None
+    agent: str | None = Field(default=None, min_length=1)
+    workspace: str | None = None
+
+    @field_validator("workspace")
+    @classmethod
+    def _absolute_workspace(cls, value: str | None) -> str | None:
+        if value is not None and not Path(value).is_absolute():
+            raise ValueError("A shared workspace must use an absolute path")
+        return value
 
 
 @dataclass(frozen=True, slots=True)
@@ -224,6 +249,7 @@ def _read_manifest(root: Path) -> dict:
             _FILE_CHANGE_FEATURES,
             _JOB_FEATURES,
             _INTERACTION_FEATURES,
+            _GOAL_FEATURES,
             _CURRENT_FEATURES,
         )
     ):
@@ -408,6 +434,9 @@ class SharedSession:
         self.objects = objects
         self.sequence = 0
         self.committed_sequence = 0
+        self.selection_sequence = 0
+        self.selection = SharedThreadSelection()
+        self._selection_write_failed = False
         self.workspace = ""
         self.workset: dict | None = None
         self.interactive_inputs = INTERACTIVE_FEATURE in features
@@ -419,6 +448,7 @@ class SharedSession:
         self.job_history_enabled = JOB_HISTORY_FEATURE in features
         self.interaction_history_enabled = INTERACTION_HISTORY_FEATURE in features
         self.goal_checkpoint_enabled = GOAL_CHECKPOINT_FEATURE in features
+        self.selection_enabled = SELECTION_FEATURE in features
         self.goal_checkpoint: GoalCheckpoint | None = None
         self.has_goal_checkpoint = False
         self._pending_interactions: dict[str, SharedInteraction] = {}
@@ -572,6 +602,21 @@ class SharedSession:
         kind = record.get("type")
         if not isinstance(payload, dict):
             raise ValueError("Invalid shared session input record")
+        if kind == "selection.updated":
+            if not self.selection_enabled or set(payload) != {"selection"}:
+                raise ValueError("Shared thread selection is unavailable or invalid")
+            self.selection = SharedThreadSelection.model_validate(payload["selection"])
+            if (
+                self.selection.model is None
+                and self.selection.agent is None
+                and self.selection.workspace is None
+            ):
+                raise ValueError("Shared thread selection is empty")
+            if self.selection.workspace:
+                self.workspace = self.selection.workspace
+            self.sequence += 1
+            self.selection_sequence = self.sequence
+            return
         if kind == "goal.updated":
             self.goal_checkpoint = self._read_goal_checkpoint(payload)
             self.has_goal_checkpoint = True
@@ -1028,13 +1073,40 @@ class SharedSession:
         self._check_completion((input_id,))
         self._append("input.ended", input_id, {"status": status})
 
-    def projection(self, runtime: str) -> tuple[Path, bool]:
+    def save_selection(
+        self,
+        *,
+        model: SharedModelSelection | None = None,
+        agent: str | None = None,
+        workspace: str | None = None,
+    ) -> None:
+        if not self.selection_enabled:
+            return
+        selected = SharedThreadSelection(
+            model=model or self.selection.model,
+            agent=agent or self.selection.agent,
+            workspace=workspace or self.selection.workspace,
+        )
+        if selected != self.selection:
+            try:
+                self._append(
+                    "selection.updated", None, {"selection": selected.model_dump(exclude_none=True)}
+                )
+            except OSError:
+                self._selection_write_failed = True
+                raise
+
+    def projection(self, runtime: str, *, rebuild: bool = False) -> tuple[Path, bool]:
         directory = self.root / ".native" / runtime / self.identity
+        if rebuild:
+            return directory / uuid4().hex, False
         try:
             head = json.loads((directory / "head.json").read_bytes())
         except (FileNotFoundError, ValueError):
             head = None
-        if isinstance(head, dict) and head.get("seq") == self.committed_sequence:
+        if isinstance(head, dict) and head.get("seq") == max(
+            self.committed_sequence, self.selection_sequence
+        ):
             generation = head.get("generation")
             if isinstance(generation, str) and re.fullmatch(r"[a-f0-9-]{32,36}", generation):
                 path = directory / generation
@@ -1048,9 +1120,17 @@ class SharedSession:
             write_text_atomic(head, _encode(None))
 
     def remember_projection(self, path: Path) -> None:
-        write_text_atomic(path.parent / "head.json", _encode({
-            "seq": self.committed_sequence, "generation": path.name,
-        }))
+        if self._selection_write_failed:
+            return
+        write_text_atomic(
+            path.parent / "head.json",
+            _encode(
+                {
+                    "seq": max(self.committed_sequence, self.selection_sequence),
+                    "generation": path.name,
+                }
+            ),
+        )
 
 
 @contextmanager

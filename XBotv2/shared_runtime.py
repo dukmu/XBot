@@ -15,6 +15,7 @@ from XBotv2.agentloop.api.contracts import (
     Retargeted,
 )
 from XBotv2.agentloop.api.events import Events, InputAccepted, ObserveInbox
+from XBotv2.agentloop.api.state import LOOP_STATE
 from XBotv2.agentloop.api.protocol import (
     RECOVERY_DRAFTS,
     ReadRecoveryDraft,
@@ -42,6 +43,7 @@ from XBotv2.core.api.artifacts import ArtifactKind, ArtifactRef, ArtifactStorePo
 from pydantic import TypeAdapter
 from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.goal_checkpoint import GoalCheckpoint
+from XBotv2.core.api.metadata import THREAD_METADATA_CHANGED, ThreadMetadata, ThreadMetadataChanged
 from XBotv2.core.api.parts import TextPart
 from XBotv2.core.api.tools import FileChangeOutput, ToolFailed, ToolOutcome, ToolSucceeded
 from XBotv2.goal.api.models import GoalState, NoGoal, SHARED_GOAL_STATE, SharedGoalState
@@ -58,6 +60,7 @@ from XBotv2.persistence.api.shared_store import (
     SharedFileChange,
     SharedInputReceipt,
     SharedJob,
+    SharedModelSelection,
     SharedOutput,
     SharedSession,
     publish_artifact,
@@ -85,6 +88,59 @@ _INTERACTION_LABELS = {
     "unavailable": "response unavailable",
     "interrupted": "interrupted before a response was recorded",
 }
+
+
+def shared_open_selection(session: SharedSession, provider: str | None, agent: str | None):
+    """Return the native projection inputs for the current shared choices."""
+    selected = session.selection
+    workset = session.workset
+    old_provider = selected.model.provider if selected.model else (workset or {}).get("provider")
+    rebuild = session.selection_enabled and (
+        (provider is not None and provider != old_provider)
+        or (agent is not None and agent != selected.agent)
+    )
+    effort = None
+    if selected.model and (provider is None or provider == selected.model.provider):
+        if workset is None:
+            workset = {
+                "format": "xbot.session-workset",
+                "version": 1,
+                "source_session": session.identity,
+                "source_thread": "main",
+                "title": "",
+                "messages": [],
+            }
+        workset = {**workset, "provider": selected.model.provider, "model": selected.model.model}
+        effort = selected.model.effort
+    return workset, agent or selected.agent, effort, rebuild
+
+
+def bind_thread_selection(thread: Context, session: SharedSession, *, seed: bool = False) -> None:
+    if not session.selection_enabled:
+        return
+
+    def selection(metadata: ThreadMetadata) -> tuple[str, SharedModelSelection]:
+        active = metadata.runtime_selection
+        route = active.model.route
+        return active.agent_name, SharedModelSelection(
+            provider=route.provider,
+            model=route.model,
+            effort=metadata.effort_override,
+        )
+
+    def changed(change: ThreadMetadataChanged) -> None:
+        previous, current = selection(change.previous), selection(change.current)
+        if previous != current:
+            agent, model = current
+            session.save_selection(
+                model=model, agent=agent or None, workspace=change.current.workspace_root
+            )
+
+    if seed:
+        metadata = thread.require(LOOP_STATE).metadata.value
+        agent, model = selection(metadata)
+        session.save_selection(model=model, agent=agent or None, workspace=metadata.workspace_root)
+    thread.on(THREAD_METADATA_CHANGED, changed)
 
 
 def _review_selection(args: str | tuple[str, ...]) -> tuple[str, int]:

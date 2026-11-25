@@ -331,7 +331,15 @@ class ArchiveService:
             return document.model_dump(mode="json")
 
     async def install_workset(
-        self, document, workspace, provider, target_id, objects=None, *, allow_empty=False
+        self,
+        document,
+        workspace,
+        provider,
+        target_id,
+        objects=None,
+        *,
+        allow_empty=False,
+        effort=None,
     ):
         from XBotv2.agentloop.impl.workset_exchange import WorksetDocument, install_workset
 
@@ -344,6 +352,7 @@ class ArchiveService:
                 target_id,
                 objects,
                 allow_empty=allow_empty,
+                effort=effort,
             )
 
     async def import_workset(self, source, workspace, provider=None):

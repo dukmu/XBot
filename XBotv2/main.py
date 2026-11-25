@@ -698,7 +698,9 @@ async def _run_shared_once(args, root: Path) -> int:
         bind_goal_state,
         bind_interaction_history,
         bind_job_history,
+        bind_thread_selection,
         bind_tool_checkpoints,
+        shared_open_selection,
     )
 
     if args.thread != "main":
@@ -715,7 +717,18 @@ async def _run_shared_once(args, root: Path) -> int:
         workspace = Path(args.workspace or shared.workspace or Path.cwd()).expanduser().resolve()
         if not workspace.is_dir():
             raise ValueError(f"Workspace does not exist: {workspace}")
-        projection, current = shared.projection("python")
+        workset, agent, effort, rebuild = shared_open_selection(shared, args.provider, args.agent)
+        seed_selection = bool(args.agent or args.provider or args.workspace)
+        args = argparse.Namespace(**{**vars(args), "agent": agent})
+        projection, current = shared.projection(
+            "python",
+            rebuild=rebuild
+            or (
+                shared.selection_enabled
+                and bool(args.workspace)
+                and str(workspace) != shared.workspace
+            ),
+        )
         host = await _open_conversation_runtime(
             args, RuntimePaths(projection, settings_root=root), workspace
         )
@@ -724,14 +737,15 @@ async def _run_shared_once(args, root: Path) -> int:
             bind_interaction_history(host, shared)
             bind_job_history(host, shared)
             archive = host.require(ARCHIVE)
-            if not current and shared.workset is not None:
+            if not current and workset is not None:
                 await archive.install_workset(
-                    shared.workset,
+                    workset,
                     workspace,
                     args.provider,
                     shared.identity,
                     shared.objects,
                     allow_empty=True,
+                    effort=effort,
                 )
             shared.invalidate_projection(projection)
             input_id = shared.accept(
@@ -751,9 +765,12 @@ async def _run_shared_once(args, root: Path) -> int:
                     args,
                     shared.identity,
                     str(workspace),
-                    current or shared.workset is not None,
+                    current or workset is not None,
                     input_id,
                     answers.append,
+                    on_open=lambda thread: bind_thread_selection(
+                        thread, shared, seed=seed_selection
+                    ),
                 )
                 if result == 0:
                     workset = await archive.read_workset(shared.identity, "main", shared.objects)
@@ -786,6 +803,8 @@ async def _open_shared_interactive(args, root: Path, *, repair_model: bool = Fal
         bind_goal_state,
         bind_interaction_history,
         bind_job_history,
+        bind_thread_selection,
+        shared_open_selection,
     )
 
     if args.thread != "main":
@@ -796,7 +815,16 @@ async def _open_shared_interactive(args, root: Path, *, repair_model: bool = Fal
         workspace = Path(args.workspace or shared.workspace or Path.cwd()).expanduser().resolve()
         if not workspace.is_dir():
             raise ValueError(f"Workspace does not exist: {workspace}")
-        projection, current = shared.projection("python")
+        workset, agent, effort, rebuild = shared_open_selection(shared, args.provider, args.agent)
+        projection, current = shared.projection(
+            "python",
+            rebuild=rebuild
+            or (
+                shared.selection_enabled
+                and bool(args.workspace)
+                and str(workspace) != shared.workspace
+            ),
+        )
         paths = RuntimePaths(projection, settings_root=root)
         key = SessionKey(shared.identity, "main")
         host = await _open_conversation_runtime(args, paths, workspace, pinned=key)
@@ -808,24 +836,25 @@ async def _open_shared_interactive(args, root: Path, *, repair_model: bool = Fal
             archive = host.require(ARCHIVE)
             model_warning = ""
             try:
-                if not current and shared.workset is not None:
+                if not current and workset is not None:
                     await archive.install_workset(
-                        shared.workset,
+                        workset,
                         workspace,
                         args.provider,
                         key.session_id,
                         shared.objects,
                         allow_empty=True,
+                        effort=effort,
                     )
-                await host.require(SESSIONS).open(
+                thread = await host.require(SESSIONS).open(
                     OpenSession(
                         session_id=key.session_id,
                         thread_id=key.thread_id,
                         workspace_root=str(workspace),
                         provider_name=args.provider,
-                        mode="resume" if current or shared.workset is not None else "new",
+                        mode="resume" if current or workset is not None else "new",
                         no_plugins=args.no_plugins,
-                        selected_agent=args.agent,
+                        selected_agent=agent,
                     )
                 )
             except Exception as exc:
@@ -835,10 +864,11 @@ async def _open_shared_interactive(args, root: Path, *, repair_model: bool = Fal
                 model_warning = str(failure)
                 logging.getLogger("xbotv2.llm").warning("Session model unavailable: %s", failure)
             else:
-                adapter = SharedConversation(shared, archive, workspace, projection)
-                adapter.bind(
-                    host, await host.require(SESSIONS).locate(key.session_id, key.thread_id)
+                bind_thread_selection(
+                    thread, shared, seed=bool(args.agent or args.provider or args.workspace)
                 )
+                adapter = SharedConversation(shared, archive, workspace, projection)
+                adapter.bind(host, thread)
             yield (
                 host,
                 key,
@@ -986,7 +1016,9 @@ async def _import_shared_session(args, root: Path) -> int:
     return 0
 
 
-async def _run_once_input(host, args, session_id, workspace, resume, input_id, write_answer):
+async def _run_once_input(
+    host, args, session_id, workspace, resume, input_id, write_answer, *, on_open=None
+):
     from XBotv2.session.api.contracts import SESSIONS, OpenSession, THREAD_EVENTS, THREAD_INFO
     from XBotv2.agentloop.api.contracts import AGENT_LOOP
     from XBotv2.commands.api.contracts import COMMANDS, EXECUTE_COMMAND, ExecuteCommand
@@ -1002,6 +1034,8 @@ async def _run_once_input(host, args, session_id, workspace, resume, input_id, w
         interactive=False,
     ))
     runtime = scope.require(AGENT_LOOP)
+    if on_open is not None:
+        on_open(scope)
     if session_id is None:
         print(f"Session {scope.require(THREAD_INFO).session_id}", file=sys.stderr)
     if args.prompt.startswith("/"):
