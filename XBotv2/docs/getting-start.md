@@ -38,7 +38,25 @@ weather-plugin/
 └── tests/
 ```
 
-Register it through a data/workspace `plugins.yaml` overlay. The complete
+Publish a wheel and declare the plugin ID in its `pyproject.toml`:
+
+```toml
+[project.entry-points."xbot.plugins.v1"]
+"example.weather" = "weather_plugin.impl.plugin"
+```
+
+Install the wheel into the same Python environment as XBot with `pip` or `uv`.
+The package manager resolves the dependencies declared in the plugin's own
+project. Enable it explicitly in a data or workspace `plugins.yaml` overlay:
+
+```yaml
+plugins:
+  - id: weather
+    name: pip:example.weather
+    optional: true
+```
+
+An entry point identifies the module exposing the plugin's scope facets. The complete
 XCore plugin lifecycle, plugin-owned Pydantic config models, test harness, package-data rules, and
 overlay semantics are in the skill's [first-plugin guide](../.agents/skills/xbot-plugin-development/references/first-plugin.md).
 

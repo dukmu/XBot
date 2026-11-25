@@ -9,9 +9,12 @@ Every module exposes one or more ordinary functions named `mount_process`,
 `mount_session`, `mount_thread`. Each declares `inject` and `provide`; `Config`
 may name its Pydantic configuration model. Functions without a facet for the
 current scope are skipped. A module with no facets is a configuration error.
-Builtins resolve to `XBotv2.<owner>.impl.plugin`; external entries use their
-exact module name. A plugin directory discovers `<package>/impl/plugin.py`.
-There is no package-root export or old entry fallback.
+Builtins resolve to `XBotv2.<owner>.impl.plugin`. An enabled `pip:<id>` entry
+resolves a module through the installed distribution's `xbot.plugins.v1`
+entry point. Duplicate names fail with distribution names. Local source
+integrations may still declare an exact module or supply a plugin directory.
+The installed entry-point path uses the environment's package manager and
+keeps import paths intact.
 
 The process owns one XCore root. A business scope uses `Context.scope` and
 isolates the services declared for that scope, including declarations from

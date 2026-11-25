@@ -350,6 +350,43 @@ mount_thread.provide = ("extension.private",)
         await root.close()
 
 
+async def test_installed_plugin_entry_point_activates_only_when_selected(tmp_path, monkeypatch):
+    installed = tmp_path / "site-packages"
+    metadata = installed / "xbot_installed_probe-1.0.dist-info"
+    metadata.mkdir(parents=True)
+    (metadata / "METADATA").write_text("Name: xbot-installed-probe\nVersion: 1.0\n", encoding="utf-8")
+    (metadata / "entry_points.txt").write_text(
+        "[xbot.plugins.v1]\nexample.installed-probe = xbot_installed_probe\n", encoding="utf-8",
+    )
+    (installed / "xbot_installed_probe.py").write_text("""\
+def mount_thread(ctx, config):
+    ctx.provide('installed.probe', config['value'])
+
+mount_thread.inject = ()
+mount_thread.provide = ('installed.probe',)
+""", encoding="utf-8")
+    monkeypatch.syspath_prepend(str(installed))
+    paths = RuntimePaths.from_data_dir(tmp_path / "data")
+    paths.config_dir.mkdir(parents=True)
+    (paths.config_dir / "plugins.yaml").write_text("""\
+plugins:
+  - id: installed-probe
+    name: pip:example.installed-probe
+    config: {value: installed}
+  - id: disabled-probe
+    name: pip:example.not-installed
+    disabled: true
+""", encoding="utf-8")
+
+    root = await open_runtime(paths=paths)
+    try:
+        assert not root.has("installed.probe")
+        scope = await root.require(SESSIONS).open(request("installed", tmp_path))
+        assert scope.require("installed.probe") == "installed"
+    finally:
+        await root.close()
+
+
 async def test_failed_pre_stop_retains_scope_and_lock_until_retry(tmp_path):
     paths = RuntimePaths.from_data_dir(tmp_path / "data")
     root, competitor = await open_runtime(paths=paths), await open_runtime(paths=paths)
