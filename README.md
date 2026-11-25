@@ -222,6 +222,9 @@ uv run pytest XCore/tests -q # plugin runtime suite
 PYTHONPATH=.:XCore uv run python scripts/check_architecture.py
 ```
 
+Use Ruff to format changed Python files. Run `ruff format <files>` to apply the
+style in `pyproject.toml` and `ruff format --check <files>` to check it.
+
 The architecture check fails when loop/tool code crosses plugin ownership
 boundaries — run it before committing refactors. Documentation starts at
 [`XBotv2/docs/README.md`](XBotv2/docs/README.md), with the
