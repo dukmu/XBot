@@ -22,6 +22,7 @@ from XBotv2.interactions.impl.interactions import InteractionWaiter
 from XBotv2.interactions.impl.router import ClientEventRouter
 from XBotv2.interactions.api.contracts import (
     INTERACTIONS,
+    INTERACTION_JOURNAL,
     InteractionReceipt,
     InteractionRegistration,
     InteractionResolution,
@@ -134,7 +135,10 @@ class InteractionsService(InteractionsPort):
 class InteractionsComponent:
     """Register the interactions service as ``ctx.interactions``."""
 
-    inject = [TOOLS, "interactive", SESSIONS, THREAD_INFO]
+    inject = {
+        "required": [TOOLS, "interactive", SESSIONS, THREAD_INFO],
+        "optional": [INTERACTION_JOURNAL],
+    }
     name = "xbot.interactions"
 
     async def apply(
@@ -145,7 +149,14 @@ class InteractionsComponent:
         if info.parent_thread_id:
             owner = await ctx.require(SESSIONS).locate(info.session_id, info.parent_thread_id)
             parent = owner.require(CLIENT_EVENTS)
-        client_events = ClientEventRouter(parent, owner=ctx)
+
+        def journal():
+            value = ctx.get(INTERACTION_JOURNAL, strict=False)
+            if value is not None and value.scope == (info.session_id, info.thread_id):
+                return value
+            return None
+
+        client_events = ClientEventRouter(parent, owner=ctx, journal=journal)
         ctx.set("client_events", client_events)
         service = InteractionsService(ctx, client_events)
         ctx.set(INTERACTIONS, service)

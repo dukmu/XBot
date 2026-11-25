@@ -14,6 +14,30 @@ from XBotv2.persistence.api.shared_store import (
 )
 
 
+def test_shared_interaction_recovers_open_request_and_keeps_recorded_decision(tmp_path):
+    init_store(tmp_path)
+    with open_session(tmp_path, None) as session:
+        identity = session.identity
+        session.start_interaction("permission", "permission", "shell")
+        session.start_interaction("question", "question", "ask_user")
+        with pytest.raises(ValueError, match="Invalid shared interaction update"):
+            session.finish_interaction("question", "allowed_once")
+        session.finish_interaction("permission", "allowed_once")
+        session.finish_interaction("permission", "denied")
+
+    with open_session(tmp_path, identity) as session:
+        assert session.interrupted_interactions == 1
+        assert [(item.id, item.state) for item in session.interaction_history()] == [
+            ("question", "interrupted"),
+            ("permission", "allowed_once"),
+        ]
+        facts = session.path.read_bytes()
+
+    with open_session(tmp_path, identity) as session:
+        assert session.interrupted_interactions == 0
+        assert session.path.read_bytes() == facts
+
+
 def test_reopening_jobs_preserves_confirmed_results_and_distinguishes_queue_from_running(tmp_path):
     init_store(tmp_path)
     with open_session(tmp_path, None) as session:
@@ -67,6 +91,7 @@ def test_upgrade_keeps_store_identity_and_recovers_uncommitted_queue(tmp_path):
             "tool-output-references",
             "file-change-references",
             "job-history",
+            "interaction-history",
         ],
     }
     with open_session(root, identity) as session:
@@ -118,6 +143,7 @@ def test_interruption_distinguishes_execution_and_the_latest_queued_edit(tmp_pat
     manifest["features"].remove("tool-output-references")
     manifest["features"].remove("file-change-references")
     manifest["features"].remove("job-history")
+    manifest["features"].remove("interaction-history")
     manifest_path.write_text(json.dumps(manifest) + "\n")
     with open_session(root, None) as session:
         identity = session.identity

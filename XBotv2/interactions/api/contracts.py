@@ -41,6 +41,16 @@ class InteractionReceipt:
     pending_ids: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True, slots=True)
+class InteractionJournal:
+    scope: tuple[str, str]
+    start: Callable[[InteractionRequest], None]
+    finish: Callable[[str, InteractionResolution | None, str], None]
+
+
+INTERACTION_JOURNAL = ServiceKey[InteractionJournal]("interactions.journal")
+
+
 InteractionRecordedFactory = Callable[[InteractionReceipt], BaseModel]
 InteractionTimeout = Callable[[InteractionRequest], float | None]
 

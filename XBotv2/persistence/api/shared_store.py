@@ -34,19 +34,32 @@ TOOL_CHECKPOINTS_FEATURE = "tool-checkpoints"
 TOOL_OUTPUT_FEATURE = "tool-output-references"
 FILE_CHANGE_FEATURE = "file-change-references"
 JOB_HISTORY_FEATURE = "job-history"
+INTERACTION_HISTORY_FEATURE = "interaction-history"
 _INTERACTIVE_FEATURES = [TEXT_FEATURE, BLOB_FEATURE, INTERACTIVE_FEATURE]
 _HISTORY_FEATURES = [*_INTERACTIVE_FEATURES, HISTORY_FEATURE]
 _INPUT_FEATURES = [*_HISTORY_FEATURES, INPUT_CHECKPOINTS_FEATURE]
 _TOOL_FEATURES = [*_INPUT_FEATURES, TOOL_CHECKPOINTS_FEATURE]
 _OUTPUT_FEATURES = [*_TOOL_FEATURES, TOOL_OUTPUT_FEATURE]
 _FILE_CHANGE_FEATURES = [*_OUTPUT_FEATURES, FILE_CHANGE_FEATURE]
-_CURRENT_FEATURES = [*_FILE_CHANGE_FEATURES, JOB_HISTORY_FEATURE]
+_JOB_FEATURES = [*_FILE_CHANGE_FEATURES, JOB_HISTORY_FEATURE]
+_CURRENT_FEATURES = [*_JOB_FEATURES, INTERACTION_HISTORY_FEATURE]
 _SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _DELIVERY_TARGETS = ("next-turn", "next-step")
 _HISTORY_OPERATIONS = ("undo", "clear", "import")
 _TOOL_OUTCOMES = ("succeeded", "failed", "denied", "cancelled")
 _TOOL_OUTPUT_PAGE = 4096
 _ACTIVE_JOB_STATES = {"queued", "running"}
+_INTERACTION_STATES = {
+    "pending",
+    "allowed_once",
+    "allowed_session",
+    "denied",
+    "answered",
+    "cancelled",
+    "timeout",
+    "unavailable",
+    "interrupted",
+}
 _TERMINAL_JOB_STATES = {
     "succeeded",
     "failed_before_start",
@@ -91,6 +104,14 @@ class SharedJob:
     state: str
     exit_code: int | None = None
     output: SharedOutput | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SharedInteraction:
+    id: str
+    kind: str
+    subject: str
+    state: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -187,6 +208,7 @@ def _read_manifest(root: Path) -> dict:
             _TOOL_FEATURES,
             _OUTPUT_FEATURES,
             _FILE_CHANGE_FEATURES,
+            _JOB_FEATURES,
             _CURRENT_FEATURES,
         )
     ):
@@ -365,6 +387,9 @@ class SharedSession:
         self.tool_output_references = TOOL_OUTPUT_FEATURE in features
         self.file_change_references = FILE_CHANGE_FEATURE in features
         self.job_history_enabled = JOB_HISTORY_FEATURE in features
+        self.interaction_history_enabled = INTERACTION_HISTORY_FEATURE in features
+        self._pending_interactions: dict[str, SharedInteraction] = {}
+        self._interaction_history: deque[SharedInteraction] = deque(maxlen=50)
         self._active_jobs: dict[str, SharedJob] = {}
         self._finished_jobs: deque[SharedJob] = deque(maxlen=50)
         self._pending: dict[str, _PendingInput] = {}
@@ -411,6 +436,9 @@ class SharedSession:
         self.interrupted_jobs = len(self._active_jobs)
         for job in sorted(self._active_jobs.values(), key=lambda item: item.id):
             self.record_job(SharedJob(job.id, job.kind, f"interrupted_{job.state}"))
+        self.interrupted_interactions = len(self._pending_interactions)
+        for identity in sorted(self._pending_interactions):
+            self.finish_interaction(identity, "interrupted")
 
     def _check_accept(self, input_id: str, target: str | None) -> None:
         if (not input_id.strip(" \t\r\n") or input_id in self._pending
@@ -490,6 +518,15 @@ class SharedSession:
         kind = record.get("type")
         if not isinstance(payload, dict):
             raise ValueError("Invalid shared session input record")
+        if kind == "interaction.updated":
+            item = self._interaction_update(payload)
+            if item.state == "pending":
+                self._pending_interactions[item.id] = item
+            else:
+                del self._pending_interactions[item.id]
+                self._interaction_history.append(item)
+            self.sequence += 1
+            return
         if kind == "job.updated":
             job = self._job_update(payload)
             if job.state in _ACTIVE_JOB_STATES:
@@ -617,6 +654,8 @@ class SharedSession:
     def _append(self, kind: str, input_id: str | None, payload: dict) -> None:
         if kind == "job.updated":
             self._job_update(payload)
+        if kind == "interaction.updated":
+            self._interaction_update(payload)
         if input_id is not None:
             payload = {"input_id": input_id, **payload}
             if kind in {"tool.dispatched", "tool.finished"}:
@@ -801,6 +840,57 @@ class SharedSession:
             *sorted(self._active_jobs.values(), key=lambda job: job.id),
             *reversed(self._finished_jobs),
         )
+
+    def _interaction_update(self, payload: dict) -> SharedInteraction:
+        identity, kind, subject, state = (
+            payload.get(key) for key in ("interaction_id", "kind", "subject", "state")
+        )
+        if (
+            not self.interaction_history_enabled
+            or not all(
+                isinstance(value, str) and value for value in (identity, kind, subject, state)
+            )
+            or kind not in {"permission", "question"}
+            or state not in _INTERACTION_STATES
+            or (kind == "permission" and state == "answered")
+            or (kind == "question" and state in {"allowed_once", "allowed_session", "denied"})
+        ):
+            raise ValueError("Invalid shared interaction update")
+        prior = self._pending_interactions.get(identity)
+        if state == "pending":
+            if prior is not None or any(item.id == identity for item in self._interaction_history):
+                raise ValueError("Shared interaction is already recorded")
+        elif prior is None or prior.kind != kind or prior.subject != subject:
+            raise ValueError("Shared interaction has no matching pending request")
+        return SharedInteraction(identity, kind, subject, state)
+
+    def start_interaction(self, identity: str, kind: str, subject: str) -> None:
+        self._append(
+            "interaction.updated",
+            None,
+            {
+                "interaction_id": identity,
+                "kind": kind,
+                "subject": subject,
+                "state": "pending",
+            },
+        )
+
+    def finish_interaction(self, identity: str, state: str) -> None:
+        if (prior := self._pending_interactions.get(identity)) is not None:
+            self._append(
+                "interaction.updated",
+                None,
+                {
+                    "interaction_id": identity,
+                    "kind": prior.kind,
+                    "subject": prior.subject,
+                    "state": state,
+                },
+            )
+
+    def interaction_history(self) -> tuple[SharedInteraction, ...]:
+        return (*self._pending_interactions.values(), *reversed(self._interaction_history))
 
     def update_input(
         self,

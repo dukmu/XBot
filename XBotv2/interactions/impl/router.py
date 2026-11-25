@@ -8,6 +8,7 @@ feature plugin that may need a client response.
 
 from __future__ import annotations
 import asyncio
+from contextlib import suppress
 
 from collections.abc import Callable
 from functools import partial
@@ -17,6 +18,7 @@ from XBotv2.interactions.api.contracts import ClientEventSink
 from XBotv2.interactions.api.contracts import InteractionWaiterPort
 from XBotv2.interactions.api.contracts import ClientEventsPort
 from XBotv2.interactions.api.contracts import (
+    InteractionJournal,
     InteractionNotPending,
     InteractionReceipt,
     InteractionRegistration,
@@ -28,7 +30,13 @@ from XBotv2.interactions.api.contracts import (
 class ClientEventRouter(ClientEventsPort):
     """Route client events without coupling transports to feature services."""
 
-    def __init__(self, parent: ClientEventsPort | None = None, *, owner: Context | None = None) -> None:
+    def __init__(
+        self,
+        parent: ClientEventsPort | None = None,
+        *,
+        owner: Context | None = None,
+        journal: Callable[[], InteractionJournal | None] | None = None,
+    ) -> None:
         self._parent = parent
         self._owner = owner
         self._closing = False
@@ -36,6 +44,7 @@ class ClientEventRouter(ClientEventsPort):
         self._sink: ClientEventSink | None = None
         self._interactions: dict[str, InteractionRegistration] = {}
         self._pending: dict[str, InteractionRequest] = {}
+        self._journal = journal
 
     def install(self, sink: ClientEventSink | None) -> Callable[[], None]:
         """Install one live sink and return its disposer.
@@ -72,9 +81,25 @@ class ClientEventRouter(ClientEventsPort):
             request_id = event.interaction_id
             if request_id in self._pending:
                 raise InteractionNotPending(f"Duplicate pending interaction request: {request_id}")
+            journal = self._journal() if self._journal is not None else None
+            if journal is not None:
+                journal.start(event)
             self._pending[request_id] = event
             try:
-                return await self._sink(event)
+                resolution = await self._sink(event)
+                if journal is not None:
+                    journal.finish(request_id, resolution, "unavailable")
+                return resolution
+            except BaseException as exc:
+                if journal is not None:
+                    with suppress(OSError, ValueError):
+                        status = (
+                            "cancelled"
+                            if isinstance(exc, asyncio.CancelledError)
+                            else "unavailable"
+                        )
+                        journal.finish(request_id, None, status)
+                raise
             finally:
                 self._pending.pop(request_id, None)
         finally:
@@ -164,6 +189,10 @@ class ClientEventRouter(ClientEventsPort):
     ) -> InteractionReceipt:
         _request, registration = self._pending_registration(interaction_id)
         self._validate_resolution(registration, resolution)
+        if self._journal is not None and (journal := self._journal()) is not None:
+            if interaction_id not in registration.waiter.pending_request_ids():
+                raise InteractionNotPending(f"No live interaction request: {interaction_id}")
+            journal.finish(interaction_id, resolution, "unavailable")
         registration.waiter.resolve(interaction_id, resolution)
         return InteractionReceipt(
             interaction_id=interaction_id,

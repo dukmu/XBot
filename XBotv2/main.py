@@ -343,9 +343,18 @@ async def _listen(args, host) -> None:
 
 
 async def _serve_shared(args, root: Path) -> None:
-    async with _open_shared_interactive(args, root) as (host, key, _, _, interrupted, jobs, _):
+    async with _open_shared_interactive(args, root) as (
+        host,
+        key,
+        _,
+        _,
+        interrupted,
+        jobs,
+        interactions,
+        _,
+    ):
         print(f"Session {key.session_id}", file=sys.stderr)
-        if notice := _recovery_notice(interrupted, jobs=jobs):
+        if notice := _recovery_notice(interrupted, jobs=jobs, interactions=interactions):
             print(notice, file=sys.stderr)
         await _listen(args, host)
 
@@ -662,14 +671,22 @@ async def _run_once(args) -> int:
 async def _run_shared_once(args, root: Path) -> int:
     from XBotv2.agentloop.api.storage import ARCHIVE
     from XBotv2.persistence.api.shared_store import open_session
-    from XBotv2.shared_runtime import bind_job_history, bind_tool_checkpoints
+    from XBotv2.shared_runtime import (
+        bind_interaction_history,
+        bind_job_history,
+        bind_tool_checkpoints,
+    )
 
     if args.thread != "main":
         raise ValueError("A shared text session uses thread main")
     if args.prompt.lstrip().startswith("/"):
         raise ValueError("A shared text session accepts conversation prompts")
     with open_session(root, args.session) as shared:
-        if notice := _recovery_notice(shared.interrupted, jobs=shared.interrupted_jobs):
+        if notice := _recovery_notice(
+            shared.interrupted,
+            jobs=shared.interrupted_jobs,
+            interactions=shared.interrupted_interactions,
+        ):
             print(notice, file=sys.stderr)
         workspace = Path(args.workspace or shared.workspace or Path.cwd()).expanduser().resolve()
         if not workspace.is_dir():
@@ -679,6 +696,7 @@ async def _run_shared_once(args, root: Path) -> int:
             args, RuntimePaths(projection, settings_root=root), workspace
         )
         try:
+            bind_interaction_history(host, shared)
             archive = host.require(ARCHIVE)
             if not current and shared.workset is not None:
                 await archive.install_workset(
@@ -738,7 +756,7 @@ async def _open_shared_interactive(args, root: Path, *, repair_model: bool = Fal
     from XBotv2.llm.api.contracts import model_selection_failure
     from XBotv2.persistence.api.shared_store import INTERACTIVE_FEATURE, open_session, read_manifest
     from XBotv2.session.api.contracts import OpenSession, SESSIONS, SessionKey
-    from XBotv2.shared_runtime import SharedConversation
+    from XBotv2.shared_runtime import SharedConversation, bind_interaction_history
 
     if args.thread != "main":
         raise ValueError("A shared text session uses thread main")
@@ -754,6 +772,7 @@ async def _open_shared_interactive(args, root: Path, *, repair_model: bool = Fal
         host = await _open_conversation_runtime(args, paths, workspace, pinned=key)
         adapter = None
         try:
+            bind_interaction_history(host, shared)
             archive = host.require(ARCHIVE)
             model_warning = ""
             try:
@@ -795,6 +814,7 @@ async def _open_shared_interactive(args, root: Path, *, repair_model: bool = Fal
                 workspace,
                 shared.interrupted,
                 shared.interrupted_jobs,
+                shared.interrupted_interactions,
                 model_warning,
             )
         finally:
@@ -825,6 +845,7 @@ async def _run_shared_tui(args, root: Path) -> int:
             workspace,
             interrupted,
             jobs,
+            interactions,
             model_warning,
         ):
             server = asyncio.create_task(host.require(HTTP_LISTENER).serve(uds=str(socket)))
@@ -843,7 +864,9 @@ async def _run_shared_tui(args, root: Path) -> int:
                 args,
                 url,
                 str(socket),
-                startup_notice=_recovery_notice(interrupted, previews=True, jobs=jobs),
+                startup_notice=_recovery_notice(
+                    interrupted, previews=True, jobs=jobs, interactions=interactions
+                ),
                 model_warning=model_warning,
             )
             await run_terminal(paths=paths, overrides=overrides)
@@ -861,14 +884,22 @@ def _recovery_notice(
     *,
     previews=False,
     jobs: int = 0,
+    interactions: int = 0,
 ) -> str:
     job_notice = (
         f"Recovered {jobs} interrupted background {'job' if jobs == 1 else 'jobs'}. Use /jobs history to review."
         if jobs
         else ""
     )
+    interaction_notice = (
+        f"Closed {interactions} interrupted {'interaction' if interactions == 1 else 'interactions'}. "
+        "Use /recover-interactions to review."
+        if interactions
+        else ""
+    )
+    extra = [notice for notice in (job_notice, interaction_notice) if notice]
     if not interrupted_inputs:
-        return job_notice
+        return " ".join(extra)
     count = len(interrupted_inputs)
     noun = "input" if count == 1 else "inputs"
     lines = [f"Recovered {count} interrupted {noun}."]
@@ -889,8 +920,7 @@ def _recovery_notice(
         lines.append(f"Tool checkpoints: {tools}. Outcomes unavailable: {unresolved}.")
         if previews:
             lines.append("Use /recover-tools to review.")
-    if job_notice:
-        lines.append(job_notice)
+    lines.extend(extra)
     summary = " ".join(lines)
     if not previews:
         return summary

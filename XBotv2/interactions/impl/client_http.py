@@ -39,6 +39,10 @@ async def _interaction_response(sessions, session_id, thread_id, request_id, res
         value = scope.require(CLIENT_EVENTS).resolve(request_id, resolution)
     except (InteractionNotPending, TypeError) as exc:
         raise HttpServerError("interaction_no_longer_pending", str(exc), status=410) from exc
+    except OSError as exc:
+        raise HttpServerError(
+            "interaction_persistence_failed", "Could not save the response.", status=500
+        ) from exc
     return InteractionResponse(request_id=value.interaction_id, pending_interactions=list(value.pending_ids))
 
 def build_router(*, sessions, persistence=None):

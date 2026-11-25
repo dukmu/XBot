@@ -16,3 +16,11 @@ answer = await ctx.require(INTERACTIONS).request_user_input(
 ```
 
 Clients respond through `/sessions/{session_id}/threads/{thread_id}/interactions/user-input`. Shared models and service contracts live in `api`; waiters, registration, routing and tools live in `impl`.
+
+When the shared `main` thread supplies an interaction journal, the router
+records requests before presenting them and persists accepted client replies
+before releasing the live waiter. `/recover-interactions` shows waiting
+requests and up to 50 recent outcomes. The common record contains the interaction
+ID, subject tool and state. The live interaction owners retain the payloads and
+enforce permissions. After a crash, reopening closes unanswered requests as
+interrupted, and the user can issue fresh instructions from the transcript.

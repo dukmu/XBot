@@ -42,7 +42,14 @@ from XBotv2.core.api.artifacts import ArtifactKind, ArtifactRef, ArtifactStorePo
 from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.parts import TextPart
 from XBotv2.core.api.tools import FileChangeOutput, ToolFailed, ToolOutcome, ToolSucceeded
+from XBotv2.interactions.api.contracts import (
+    INTERACTION_JOURNAL,
+    InteractionJournal,
+    InteractionRequest,
+    InteractionResolution,
+)
 from XBotv2.jobs.api.contracts import JOB_HISTORY, Job, JobHistoryJournal, JobHistoryReply
+from XBotv2.permissions.api.models import Allowed, Denied, NamedPermission, PermissionRequest
 from XBotv2.persistence.api.files import run_file_io
 from XBotv2.persistence.api.shared_store import (
     SharedFileChange,
@@ -60,6 +67,19 @@ from XBotv2.session.api.contracts import HISTORY_CHANGED, HistoryChanged
 _TOOL_RECOVERY_USAGE = "/recover-tools [execution-id [offset]]"
 _CHANGES_USAGE = "/changes [execution-id [offset]]"
 _JOB_HISTORY_USAGE = "/jobs history [id [offset]]"
+_INTERACTION_HISTORY_COMMAND = "recover-interactions"
+
+_INTERACTION_LABELS = {
+    "pending": "awaiting response",
+    "allowed_once": "approved once",
+    "allowed_session": "session approval recorded",
+    "denied": "denied",
+    "answered": "answered",
+    "cancelled": "cancelled",
+    "timeout": "timed out",
+    "unavailable": "response unavailable",
+    "interrupted": "interrupted before a response was recorded",
+}
 
 
 def _review_selection(args: str | tuple[str, ...]) -> tuple[str, int]:
@@ -96,6 +116,32 @@ async def _review_page(
         lines.append(f"Next: {command} {end}")
     lines.extend(("", page or "(no output)"))
     return CommandResult("\n".join(lines))
+
+
+def bind_interaction_history(host: Context, session: SharedSession) -> None:
+    if not session.interaction_history_enabled:
+        return
+
+    def start(request: InteractionRequest) -> None:
+        if isinstance(request, PermissionRequest):
+            subject = request.subject
+            tool = subject.tool if isinstance(subject, NamedPermission) else subject.tool_call.name
+            session.start_interaction(request.interaction_id, "permission", tool)
+        elif request.kind == "user_input_required":
+            session.start_interaction(request.interaction_id, "question", "ask_user")
+
+    def finish(identity: str, resolution: InteractionResolution | None, fallback: str) -> None:
+        state = fallback if resolution is None else resolution.kind
+        if isinstance(resolution, Allowed):
+            state = f"allowed_{resolution.scope}"
+        elif isinstance(resolution, Denied):
+            if resolution.reason in {"cancelled", "session_closed"}:
+                state = "cancelled"
+            elif resolution.reason in {"unavailable", "notification failed"}:
+                state = "unavailable"
+        session.finish_interaction(identity, state)
+
+    host.provide(INTERACTION_JOURNAL, InteractionJournal((session.identity, "main"), start, finish))
 
 
 def bind_job_history(host: Context, session: SharedSession) -> None:
@@ -245,6 +291,17 @@ class SharedConversation:
     def bind(self, host: Context, thread: Context) -> None:
         bind_tool_checkpoints(host, self.session)
         bind_job_history(host, self.session)
+        if self.session.interaction_history_enabled:
+            thread.require(COMMANDS).register(
+                Command(
+                    _INTERACTION_HISTORY_COMMAND,
+                    "Review saved approvals and questions",
+                    handler=self._show_interaction_history,
+                    usage=f"/{_INTERACTION_HISTORY_COMMAND}",
+                    exclusive=False,
+                ),
+                owner=thread,
+            )
         if self.session.tool_checkpoints:
             thread.require(COMMANDS).register(
                 Command(
@@ -275,6 +332,20 @@ class SharedConversation:
         host.on(Events.BEFORE_HISTORY_EDIT, self._before_history_edit, descendants=True)
         host.on(HISTORY_CHANGED, self._history_changed, prepend=True, descendants=True)
         self.session.invalidate_projection(self.projection)
+
+    async def _show_interaction_history(self, args: str) -> CommandResult:
+        if args.strip():
+            return command_usage(f"/{_INTERACTION_HISTORY_COMMAND}")
+        history = self.session.interaction_history()
+        if not history:
+            return CommandResult("No saved approvals or questions in this thread.")
+        lines = ["Recent approvals and questions"]
+        for item in history:
+            subject = "".join(char for char in item.subject if char.isprintable())[:120]
+            lines.append(f"  {subject} · {_INTERACTION_LABELS[item.state]} · {item.id}")
+        if any(item.state == "interrupted" for item in history):
+            lines.append("Interrupted requests are closed. Submit a new request to continue.")
+        return CommandResult("\n".join(lines))
 
     async def _show_tool_recovery(self, args: str) -> CommandResult:
         try:
