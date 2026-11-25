@@ -12,6 +12,8 @@ Python 插件可以在自己的 wheel 中声明 `xbot.plugins.v1` 入口与依�
 
 插件 YAML 的原文和 revision 来自同一次读取，Python 与 C++ 使用相同的文档锁文件和 SHA-256 revision。保存前校验并在持锁时比较 revision，保留注释和引用，拒绝重名键和过期草稿。 [配置实现](XBotv2/config/impl/plugin_catalog.py)
 
+Python 的 Agent Markdown 编辑沿用文档锁，revision 绑定读到的源字节。已核对并发锁、文件大小和时间戳均相同的外部编辑，以及保留 CRLF 的原文保存。共享会话中的全局 Agent 定义从共享根读取和保存。 [Agent 编辑](XBotv2/agents/impl/resources.py)
+
 默认目录加入 `opencode-go`。Go 请求使用当前会话身份生成 `x-opencode-session`，同一会话共享适配器，不同会话使用各自的请求头。使用正式 CLI 和 DeepSeek V4.1 Flash 完成了工作区文件读取任务，工具执行与最终答复均由运行时保存。 [本轮会话](../.cache/xbot-dev-prod/python-go/sessions/20261125-125049-0fd7/threads/main/rollout.jsonl)
 
 `xbot session export/import` 已支持两端迁移文本与工具工作集。用原生 Go 会话的已存历史双向验收，目标端以本地 mock 续聊。导入生成新会话，保留消息、工具身份和模型观察。附件、审批、后台任务及完整审计留在源数据。`once` 的标准输出现在只包含已完成的最终答复，执行过程走标准错误和原生会话。 [工作集实现](XBotv2/agentloop/impl/workset_exchange.py)

@@ -768,20 +768,23 @@ async def _run_once_input(host, args, session_id, workspace, resume, input_id, w
                 elif content:
                     print(content, file=sys.stderr)
             elif isinstance(event, ToolCompleted):
-                outcome = event.execution.message.outcome
+                tool = event.execution.message
+                outcome = tool.outcome
                 if isinstance(outcome, (ToolSucceeded, ToolFailed)):
                     content = "".join(
                         part.text
                         for part in outcome.output.parts
                         if isinstance(part, TextPart)
                     )
+                    if isinstance(outcome, ToolFailed):
+                        content = f"{outcome.error.message}\n{content}".rstrip()
                 elif isinstance(outcome, (ToolDenied, ToolCancelled)):
                     content = outcome.reason
                 else:
                     raise TypeError(
                         f"Unsupported tool outcome: {type(outcome).__name__}"
                     )
-                print(f"[{event.execution.message.call.id}]: {content[:300]}", file=sys.stderr)
+                print(f"[{tool.call.name} {outcome.kind}] {content[:300]}", file=sys.stderr)
             elif isinstance(event, ClientNotice):
                 print(f"[message] {event.message}", file=sys.stderr)
             elif isinstance(event, LoopError):
