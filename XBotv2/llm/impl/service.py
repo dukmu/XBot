@@ -117,6 +117,8 @@ class LlmService(LlmServicePort):
         self,
         provider_config: ProviderConfig,
         model_config: ModelConfig | None = None,
+        *,
+        session_id: str = "",
     ) -> "ProviderLease":
         if self._closing:
             raise RuntimeError("provider directory is closed")
@@ -124,6 +126,13 @@ class LlmService(LlmServicePort):
         factory = self._factories.get(provider_config.protocol)
         if factory is None:
             raise ValueError(f"Unknown protocol implementation: {provider_config.protocol!r}")
+        if header := provider_config.session_header:
+            if not session_id:
+                raise ValueError(f"Provider header {header!r} needs an active session ID")
+            provider_config = provider_config.model_copy(update={
+                "headers": {**provider_config.headers, header: session_id},
+                "session_header": None,
+            })
         key = (provider_config.model_dump_json(), model_config.model_dump_json())
         entry = self._clients.get(key)
         if entry is None:

@@ -8,6 +8,8 @@
 
 Python 应用 wheel 已内置自研 XCore，保留现有 `xcore` 导入名，发行依赖中已移除单独的 `xcore`。用锁定依赖装配的独立环境通过安装检查，在仓库外的工作目录以安装后的 `xbot` 创建并保存 mock 会话。 [开发与发布](XBotv2/docs/development.md)
 
+默认目录加入 `opencode-go`。Go 请求使用当前会话身份生成 `x-opencode-session`，同一会话共享适配器，不同会话使用各自的请求头。使用正式 CLI 和 DeepSeek V4.1 Flash 完成了工作区文件读取任务，工具执行与最终答复均由运行时保存。 [本轮会话](../.cache/xbot-dev-prod/python-go/sessions/20261125-125049-0fd7/threads/main/rollout.jsonl)
+
 ## 1. 发布判断
 
 Python 已能完成真实模型对话。当前仍缺干净环境的完整安装、只配置一个供应商即可启动、可安装的插件 SDK、完整配置提交语义和跨实现续聊。建议先发布 Linux 本地单用户运行时，支持 CLI、TUI、HTTP/SSE 和 ACP。Web、浏览器、MCP 等按发行包声明可用能力及系统前置。以可执行验收矩阵决定其他平台和组件的发布状态。 [README](README.md) · [开发文档](XBotv2/docs/development.md) · [HTTP API](XBotv2/docs/http-api.md)

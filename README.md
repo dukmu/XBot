@@ -109,6 +109,11 @@ The general `$${env:NAME}` syntax still requires the variable at configuration
 load. The provider reports transport timeouts through the normal turn error
 stream.
 
+Set `OPENCODEGO_API_KEY` and select `--provider opencode-go` to use DeepSeek
+V4.1 Flash through OpenCode Go. The provider's `session_header` uses the
+current XBot session ID for `x-opencode-session` on each request, including
+requests made after reopening the session.
+
 Provider definitions live in the `llm` plugin's tree config; sessions,
 rollout history, usage, and artifacts are stored per
 thread and are resumable.

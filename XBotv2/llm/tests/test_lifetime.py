@@ -30,6 +30,29 @@ def config(name="one"):
 
 
 @pytest.mark.asyncio
+async def test_session_header_is_stable_and_shared_only_within_its_session():
+    directories = ProviderDirectories()
+    observed = []
+
+    def factory(provider, model):
+        observed.append(provider.headers)
+        return BlockingProvider()
+
+    directories._factories = {"fake": factory}
+    cfg = config()
+    route = cfg.providers["test"].model_copy(update={"session_header": "X-Session"})
+    service = directories.acquire(cfg)
+    first = service.acquire(route, session_id="first")
+    follow_up = service.acquire(route, session_id="first")
+    other = service.acquire(route, session_id="other")
+
+    assert observed == [{"X-Session": "first"}, {"X-Session": "other"}]
+    for lease in (first, follow_up, other):
+        await lease.close()
+    await directories.close()
+
+
+@pytest.mark.asyncio
 async def test_shared_bindings_streams_churn_and_shutdown():
     directories = ProviderDirectories()
     made = []

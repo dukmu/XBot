@@ -79,9 +79,19 @@ class ProviderConfig(BaseModel):
     # ``x-opencode-session: "$${session_id}"`` (expanded automatically with the
     # session's runtime variables by the config-load boundary).
     headers: dict[str, str] = Field(default_factory=dict)
+    session_header: str | None = Field(
+        default=None,
+        pattern=r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$",
+        description="HTTP header name whose value is the current XBot session ID",
+    )
 
     @model_validator(mode="after")
     def _validate_catalog(self) -> "ProviderConfig":
+        if self.session_header and self.session_header.lower() in {
+            "authorization", "x-api-key", "cookie", "content-type", "accept",
+            *(name.lower() for name in self.headers),
+        }:
+            raise ValueError("session_header must name a distinct provider header")
         if not self.models:
             raise ValueError("models must list at least one model")
         names = {model.model for model in self.models}
@@ -193,6 +203,7 @@ class LlmServicePort(LlmCatalogPort, Protocol):
     def provider_config(self, name: str) -> ProviderConfig: ...
     def acquire(
         self, provider_config: ProviderConfig, model_config: ModelConfig | None = None,
+        *, session_id: str = "",
     ) -> ProviderUse: ...
 
 
