@@ -46,6 +46,8 @@ Textual 与 Maya 的输入快捷键已对齐。Enter 排到下一回合，Ctrl+E
 
 两端 `serve` 可接入共同数据根中选定的 `main` 线程。用真实本机 HTTP 客户端由 Python 接收输入，C++ 继承工作区并读取文件，Python 再打开时读到了工具结果。随后双方均用原输入 ID 获取另一 Runtime 的答复，重试检查保持日志字节一致。回执由共同日志重建，查找只保留记录位置。 [共同原生轨迹](../.cache/xbot-dev-prod/shared-headless-53yjksz5/store/sessions/b57b87686c094c46b9be149ac1024eef/threads/main/rollout.jsonl)
 
+从公共配置 API 保存了一个 `llm` provider 和 model。两边各自新建作用域，均从同一份 YAML 选择 `release-preview` 并返回配好的本地 mock 答复。共同 SSE 客户端在两个独立作用域读取 `turn/start` 和 `turn/end`，用 `Last-Event-ID` 取回后续事件，游标超出保留窗口时收到可恢复冲突。流式文本、审批、作业和各插件事件还有各自的原生合同。 [配置源文件](../.cache/xbot-dev-prod/shared-headless-53yjksz5/store/config/plugins.yaml) · [HTTP/SSE 合同](XBotv2/docs/http-api.md#messages-history-queue-and-stream)
+
 Textual 重开此前超时的 Go 会话时显示中断输入数量。共享日志用原输入身份保存中断结果，未再次提交该输入。脚本入口也在标准错误显示恢复信息。 [中断会话](../.cache/xbot-dev-prod/go-product-task-k6m1m1tv/store/sessions/271b8889061c45b394ede886901ed7ef/threads/main/rollout.jsonl)
 
 Python 模型可用 `discover_tools` 按需加载浏览器、子 Agent、技能和 MCP 工具的 schema。默认保留文件、shell、搜索、网页读取和目标控制。Agent 明确指定工具名单且未提供发现入口时，按该名单呈现。真实 Go 模型通过发现工具盘点页面操作并交付检查清单。按最新默认目录运行同一浏览器发现流程，首轮提供 24 个工具，发现后只增加 8 个交互式浏览器工具。工具执行继续通过原有权限层。 [工具发现实现](XBotv2/agentloop/impl/tool_presentation.py) · [Go 原生会话](../.cache/xbot-dev-prod/go-product-task-k6m1m1tv/store/sessions/5f89026f29b846f9b69f0ba9482b8cbd/threads/main/rollout.jsonl)
