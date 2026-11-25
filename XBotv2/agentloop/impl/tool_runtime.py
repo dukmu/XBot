@@ -23,6 +23,7 @@ from XBotv2.agentloop.api.events import (
     ReplaceToolCall,
     ToolBatchObserved,
 )
+from XBotv2.agentloop.api.storage import ToolDispatchObserver
 from xcore.api.events import EventDispatch
 from XBotv2.agentloop.impl.tool_registry import ToolRegistry
 from XBotv2.core.api.domain import MessageId, ToolTiming
@@ -66,6 +67,7 @@ async def execute_tools(
     runtime_log: RuntimeLog = _DEFAULT_TOOL_LOG,
     approval_layer_active: bool = False,
     assistant_message_id: MessageId | None = None,
+    observe_dispatch: ToolDispatchObserver | None = None,
 ) -> AsyncIterator[ToolExecution]:
     observed: list[ToolCall] = []
     executions: list[ToolExecution] = []
@@ -80,8 +82,17 @@ async def execute_tools(
         else:
             invocation = (ToolInvocation(assistant_message_id, call.id)
                           if assistant_message_id is not None else None)
-            call, outcome = await _execute_one(call, entry, registry, events, guards,
-                                         runtime_log, approval_layer_active, invocation)
+            call, outcome = await _execute_one(
+                call,
+                entry,
+                registry,
+                events,
+                guards,
+                runtime_log,
+                approval_layer_active,
+                invocation,
+                observe_dispatch,
+            )
         message = ToolMessage(
             id=MessageId(f"tool-{call.id}-{uuid4().hex}"),
             call=ToolCallRef(id=call.id, name=call.name),
@@ -127,6 +138,7 @@ async def _execute_one(
     runtime_log: RuntimeLog,
     approval_layer_active: bool,
     invocation: ToolInvocation | None,
+    observe_dispatch: ToolDispatchObserver | None,
 ) -> tuple[ToolCall, ToolOutcome]:
     tool = entry.tool
     args = dict(call.args)
@@ -169,6 +181,7 @@ async def _execute_one(
             if not isinstance(decision, GuardDecision):
                 raise TypeError("tool guards must return GuardDecision or None")
             return call, ToolDenied(reason=decision.reason or f"Tool denied: {call.name}")
+    record_outcome = observe_dispatch(call.name, str(call.id)) if observe_dispatch else None
     try:
         value = await _invoke_tool(tool, args, call, entry.timeout_seconds, invocation)
         if isinstance(value, (ToolSucceeded, ToolFailed, ToolDenied, ToolCancelled)):
@@ -180,6 +193,8 @@ async def _execute_one(
     except Exception as exc:
         runtime_log.exception("tool.execute.failed", error_type=type(exc).__name__, tool=call.name)
         outcome = ToolFailed(error=ToolError(code="tool_error", message=str(exc)), output=ToolOutput())
+    if record_outcome is not None:
+        record_outcome(outcome)
     return call, outcome
 
 

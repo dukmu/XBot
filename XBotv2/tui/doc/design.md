@@ -28,6 +28,12 @@ Text tool-result artifacts appear as separate expandable blocks. Their pages use
 
 The transcript identifies image and non-text artifact references even when an input has no text. In-flight submissions are tracked by input ID; once accepted, queued or steered inputs are shown by the server-owned queue until consumed. `/copy` reads a completed reply's full canonical content on demand when the timeline holds only its preview.
 
+In a shared main thread with tool checkpoints, `/recover-tools` shows the last
+50 tool attempts from interrupted, failed, or cancelled turns. An unavailable
+outcome means the shared journal recorded dispatch before the runtime stopped.
+Check the workspace before retrying. The command reads the same journal after
+additional restarts, including from the other runtime.
+
 Images can be attached to a draft via `/attach <path>`; recall restores text only. The client does not provide an external-editor command or an atomic operation to replace a message that may already have been consumed. Queue edits remain subject to the server's current queue state.
 
 The settings panel discovers configuration resources and available scopes from the server. JSON resources with object schemas use field controls, with a full JSON editor available for other shapes and unknown fields; YAML and Markdown resources use a text editor. The resource description explains when changes take effect. Saves use the server's revision and validation; on conflict the draft remains visible until the user explicitly discards it and reloads. Read-only thread views cannot save.

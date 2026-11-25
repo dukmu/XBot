@@ -662,6 +662,7 @@ async def _run_once(args) -> int:
 async def _run_shared_once(args, root: Path) -> int:
     from XBotv2.agentloop.api.storage import ARCHIVE
     from XBotv2.persistence.api.shared_store import open_session
+    from XBotv2.shared_runtime import bind_tool_checkpoints
 
     if args.thread != "main":
         raise ValueError("A shared text session uses thread main")
@@ -687,7 +688,14 @@ async def _run_shared_once(args, root: Path) -> int:
                     allow_empty=True,
                 )
             shared.invalidate_projection(projection)
-            input_id = shared.accept(args.prompt, projection.name, "python")
+            input_id = shared.accept(
+                args.prompt,
+                projection.name,
+                "python",
+                target="next-turn" if shared.tool_checkpoints else None,
+            )
+            shared.start_input(input_id)
+            bind_tool_checkpoints(host, shared)
             if not args.session:
                 print(f"Session {shared.identity}", file=sys.stderr)
             answers = []
@@ -769,7 +777,9 @@ async def _open_shared_interactive(args, root: Path, *, repair_model: bool = Fal
                 logging.getLogger("xbotv2.llm").warning("Session model unavailable: %s", failure)
             else:
                 adapter = SharedConversation(shared, archive, workspace, projection)
-                adapter.bind(host)
+                adapter.bind(
+                    host, await host.require(SESSIONS).locate(key.session_id, key.thread_id)
+                )
             yield (
                 host,
                 key,
@@ -849,6 +859,12 @@ def _recovery_notice(interrupted_inputs: tuple[InterruptedInput, ...], *, previe
         lines.append(f"Execution phase unavailable: {unknown}.")
     if started or unknown:
         lines.append("Check previous tool effects before retrying.")
+    tools = sum(item.tool_count for item in interrupted_inputs)
+    if tools:
+        unresolved = sum(item.unresolved_tools for item in interrupted_inputs)
+        lines.append(f"Tool checkpoints: {tools}. Outcomes unavailable: {unresolved}.")
+        if previews:
+            lines.append("Use /recover-tools to review.")
     summary = " ".join(lines)
     if not previews:
         return summary

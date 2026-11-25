@@ -6,8 +6,9 @@ import json
 import os
 import re
 import stat
+from collections import deque
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from time import time
 from uuid import uuid4
@@ -27,12 +28,15 @@ BLOB_FEATURE = "content-blobs"
 INTERACTIVE_FEATURE = "interactive-inputs"
 HISTORY_FEATURE = "history-edits"
 INPUT_CHECKPOINTS_FEATURE = "input-checkpoints"
+TOOL_CHECKPOINTS_FEATURE = "tool-checkpoints"
 _INTERACTIVE_FEATURES = [TEXT_FEATURE, BLOB_FEATURE, INTERACTIVE_FEATURE]
 _HISTORY_FEATURES = [*_INTERACTIVE_FEATURES, HISTORY_FEATURE]
-_CURRENT_FEATURES = [*_HISTORY_FEATURES, INPUT_CHECKPOINTS_FEATURE]
+_INPUT_FEATURES = [*_HISTORY_FEATURES, INPUT_CHECKPOINTS_FEATURE]
+_CURRENT_FEATURES = [*_INPUT_FEATURES, TOOL_CHECKPOINTS_FEATURE]
 _SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _DELIVERY_TARGETS = ("next-turn", "next-step")
 _HISTORY_OPERATIONS = ("undo", "clear", "import")
+_TOOL_OUTCOMES = ("succeeded", "failed", "denied", "cancelled")
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,6 +55,18 @@ class InterruptedInput:
     text: str
     phase: str
     plain_text: bool
+    tool_count: int = 0
+    unresolved_tools: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class ToolCheckpoint:
+    input_id: str
+    execution_id: str
+    name: str
+    call_id: str
+    outcome: str | None = None
+    exit_code: int | None = None
 
 
 @dataclass(slots=True)
@@ -60,6 +76,7 @@ class _PendingInput:
     phase: str
     plain_text: bool
     offset: int
+    tools: dict[str, ToolCheckpoint] = field(default_factory=dict)
 
 
 def _encode(value) -> str:
@@ -122,6 +139,7 @@ def _read_manifest(root: Path) -> dict:
             [TEXT_FEATURE, BLOB_FEATURE],
             _INTERACTIVE_FEATURES,
             _HISTORY_FEATURES,
+            _INPUT_FEATURES,
             _CURRENT_FEATURES,
         )
     ):
@@ -209,7 +227,10 @@ class SharedSession:
         self.interactive_inputs = INTERACTIVE_FEATURE in features
         self.history_edits = HISTORY_FEATURE in features
         self.input_checkpoints = INPUT_CHECKPOINTS_FEATURE in features
+        self.tool_checkpoints = TOOL_CHECKPOINTS_FEATURE in features
         self._pending: dict[str, _PendingInput] = {}
+        self._started_input: str | None = None
+        self._tool_recovery: deque[ToolCheckpoint] = deque(maxlen=50)
         self._input_locations: dict[str, tuple[int, int | None, int]] = {}
         self._recovery_drafts: dict[str, tuple[int, str]] = {}
         self._turns = 0
@@ -234,7 +255,14 @@ class SharedSession:
                     break
                 self._apply(json.loads(line), stream.tell() - len(line))
         self.interrupted = tuple(
-            InterruptedInput(identity, item.text, item.phase, item.plain_text)
+            InterruptedInput(
+                identity,
+                item.text,
+                item.phase,
+                item.plain_text,
+                len(item.tools),
+                sum(tool.outcome is None for tool in item.tools.values()),
+            )
             for identity, item in self._pending.items()
         )
         self.interrupted_inputs = tuple(item.id for item in self.interrupted)
@@ -266,6 +294,11 @@ class SharedSession:
         accepted, _, _ = self._input_locations[input_id]
         self._input_locations[input_id] = accepted, offset, self._turns
         del self._pending[input_id]
+        if self._started_input == input_id:
+            self._started_input = next(
+                (identity for identity, item in self._pending.items() if item.phase == "started"),
+                None,
+            )
 
     def input_receipt(self, input_id: str) -> SharedInputReceipt | None:
         location = self._input_locations.get(input_id)
@@ -346,6 +379,8 @@ class SharedSession:
                 if payload.get("started") is not True:
                     raise ValueError("Invalid shared input checkpoint")
                 item.phase = "started"
+                if self._started_input is None:
+                    self._started_input = input_id
             else:
                 text, target = payload.get("replacement_text"), payload.get("target")
                 if not isinstance(text, str) or target not in _DELIVERY_TARGETS:
@@ -356,6 +391,9 @@ class SharedSession:
                     if not isinstance(payload["plain_text"], bool):
                         raise ValueError("Invalid shared input update")
                     item.plain_text = payload["plain_text"]
+        elif kind in {"tool.dispatched", "tool.finished"}:
+            checkpoint = self._tool_checkpoint(kind, input_id, payload)
+            self._pending[input_id].tools[checkpoint.execution_id] = checkpoint
         elif kind == "turn.committed":
             group = payload.get("input_ids")
             if group is None:
@@ -371,6 +409,8 @@ class SharedSession:
         elif kind == "input.ended":
             self._check_completion((input_id,))
             item = self._pending[input_id]
+            if payload.get("status") in {"interrupted", "failed", "cancelled"}:
+                self._tool_recovery.extend(item.tools.values())
             if (
                 payload.get("status") == "interrupted"
                 and item.phase == "queued"
@@ -423,6 +463,8 @@ class SharedSession:
     def _append(self, kind: str, input_id: str | None, payload: dict) -> None:
         if input_id is not None:
             payload = {"input_id": input_id, **payload}
+            if kind in {"tool.dispatched", "tool.finished"}:
+                self._tool_checkpoint(kind, input_id, payload)
         record = {
             "format": 1,
             "seq": self.sequence + 1,
@@ -473,6 +515,61 @@ class SharedSession:
         item = self._pending.get(input_id)
         if item is not None and item.phase == "queued":
             self._append("input.started", input_id, {"started": True})
+
+    def _tool_checkpoint(self, event: str, input_id: str, payload: dict) -> ToolCheckpoint:
+        item = self._pending.get(input_id)
+        execution_id = payload.get("execution_id")
+        if not self.tool_checkpoints or item is None or item.phase != "started":
+            raise ValueError("A tool checkpoint requires a started shared input")
+        if not isinstance(execution_id, str) or not execution_id:
+            raise ValueError("Invalid shared tool execution identity")
+        if event == "tool.dispatched":
+            name, call_id = payload.get("name"), payload.get("call_id")
+            if (
+                execution_id in item.tools
+                or not isinstance(name, str)
+                or not name
+                or not isinstance(call_id, str)
+                or not call_id
+            ):
+                raise ValueError("Invalid shared tool dispatch")
+            return ToolCheckpoint(input_id, execution_id, name, call_id)
+        prior = item.tools.get(execution_id)
+        outcome, exit_code = payload.get("outcome"), payload.get("exit_code")
+        if (
+            prior is None
+            or prior.outcome is not None
+            or outcome not in _TOOL_OUTCOMES
+            or (
+                exit_code is not None
+                and (type(exit_code) is not int or not -(2**31) <= exit_code < 2**31)
+            )
+        ):
+            raise ValueError("Invalid shared tool completion")
+        return replace(prior, outcome=outcome, exit_code=exit_code)
+
+    def begin_tool(self, name: str, call_id: str) -> tuple[str, str] | None:
+        if not self.tool_checkpoints or self._started_input is None:
+            return None
+        execution_id = uuid4().hex
+        self._append(
+            "tool.dispatched",
+            self._started_input,
+            {"execution_id": execution_id, "name": name, "call_id": call_id},
+        )
+        return self._started_input, execution_id
+
+    def finish_tool(self, ticket: tuple[str, str], outcome: str, exit_code: int | None) -> None:
+        input_id, execution_id = ticket
+        if input_id not in self._pending:
+            return
+        payload = {"execution_id": execution_id, "outcome": outcome}
+        if exit_code is not None:
+            payload["exit_code"] = exit_code
+        self._append("tool.finished", input_id, payload)
+
+    def tool_recovery(self) -> tuple[ToolCheckpoint, ...]:
+        return tuple(reversed(self._tool_recovery))
 
     def update_input(
         self,

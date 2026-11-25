@@ -58,6 +58,10 @@ LLM 在加载时逐个校验供应商定义。有效的供应商可以继续使�
 
 以斜杠开头的恢复草稿也能作为普通消息发送。Textual 接手时用 `/exit` 开头的多行草稿验证。反向在 Textual 的队列编辑器粘贴 36 行，Maya 接手后从同一日志找回并发送，多行正文与原文逐字一致，随后仍可输入 `/exit` 退出。 [Maya 到 Textual](../.cache/xbot-dev-prod/shared-input-checkpoints-2mf56u0u/maya-to-textual/store/sessions/01a2136f-07b1-7737-a38e-286e38b871fa/threads/main/rollout.jsonl) · [Textual 到 Maya](../.cache/xbot-dev-prod/shared-input-checkpoints-o7hpwhu9/textual-to-maya/store/sessions/01a21377-3b5d-711e-9425-f9f36be66ccf/threads/main/rollout.jsonl)
 
+共享根启用 `tool-checkpoints` 后，模型工具在权限通过、交给执行器前写入 `tool.dispatched`，返回后再写 `tool.finished`。`/recover-tools` 可查看共享 `main` 中已中断、取消或失败回合的最近 50 条工具记录，展示已确认的结果及可用退出码。只有派发记录时显示结果未知。真实终端双向验收中，第一次 shell 写入文件并返回 7，第二次写入文件后在返回前终止进程。对端两次重开都读到了两项事实，两个文件各写入一次。审查视图目前展示执行元数据，命令正文、输出和实际文件差异需要独立查看。 [Maya 到 Textual](../.cache/xbot-dev-prod/shared-tool-checkpoints-6n7b8xbp/maya-to-textual/store/sessions/01a21386-d88a-765a-9583-063703a953a2/threads/main/rollout.jsonl) · [Textual 到 Maya](../.cache/xbot-dev-prod/shared-tool-checkpoints-oxv_chdx/textual-to-maya/store/sessions/01a21387-cba0-798d-9c80-1941b15143c7/threads/main/rollout.jsonl)
+
+常规 `once` 也实测完成了一个写入文件、退出码为 7 的工具调用，命令退出码保存在共享日志，最终回复按脚本入口输出。 [本端 once 会话](../.cache/xbot-dev-prod/shared-tool-checkpoints-5uan0ntd/textual-once/store/sessions/cc1175c40151464894c4262585d7ee19/threads/main/rollout.jsonl)
+
 已有共享根可启用 `history-edits`。实测用 C++ 导入 Python 工作集，Textual 追加再撤销一轮，Maya 读回原消息并清空历史，随后 Python 从空历史继续同一身份。反向由 Python 导入 C++ 工作集并由 C++ 续写，源工作集的文件哈希保持。历史编辑以 `history.replaced` 留在同一日志。 [第一次导入与编辑](../.cache/xbot-dev-prod/shared-history-edits-_crox9m8/store/sessions/01a21227-3104-7616-b7e3-1b9fc93cedce/threads/main/rollout.jsonl) · [反向导入](../.cache/xbot-dev-prod/shared-history-edits-_crox9m8/store/sessions/90be1f56b44149f0a9eba7dcf8b8d888/threads/main/rollout.jsonl)
 
 两个独立 HTTP 服务已协商 `xbot.v4`。同一客户端从两端发现 `configuration.list/read/validate/apply`，实际交替修改了同一份全局插件 YAML，核对原文、revision、无副作用校验及过期草稿冲突。操作按各自进程已挂载的插件公布。 [HTTP 合同](XBotv2/docs/http-api.md)

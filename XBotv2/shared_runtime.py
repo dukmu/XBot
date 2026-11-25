@@ -22,11 +22,43 @@ from XBotv2.agentloop.api.protocol import (
     RecoveryDraftSource,
     RecoveryDraftSummary,
 )
-from XBotv2.agentloop.api.storage import SHARED_INPUT_RECEIPTS, ConversationArchive, ExecutionRecord
+from XBotv2.agentloop.api.storage import (
+    SHARED_INPUT_RECEIPTS,
+    TOOL_DISPATCH_JOURNAL,
+    ConversationArchive,
+    ExecutionRecord,
+    ToolOutcomeRecorder,
+)
+from XBotv2.commands.api.contracts import COMMANDS, Command, CommandResult, command_usage
 from XBotv2.core.api.errors import OperationError
+from XBotv2.core.api.tools import ToolFailed, ToolOutcome
 from XBotv2.persistence.api.shared_store import SharedInputReceipt, SharedSession
 from XBotv2.protocol.api.models import OperationThreadScope
 from XBotv2.session.api.contracts import HISTORY_CHANGED, HistoryChanged
+
+
+def bind_tool_checkpoints(host: Context, session: SharedSession) -> None:
+    if not session.tool_checkpoints:
+        return
+
+    def begin(
+        session_id: str, thread_id: str, name: str, call_id: str
+    ) -> ToolOutcomeRecorder | None:
+        if session_id != session.identity or thread_id != "main":
+            return None
+        ticket = session.begin_tool(name, call_id)
+        if ticket is None:
+            return None
+
+        def finish(outcome: ToolOutcome) -> None:
+            exit_code = (
+                outcome.error.details.get("exit_code") if isinstance(outcome, ToolFailed) else None
+            )
+            session.finish_tool(ticket, outcome.kind, exit_code if type(exit_code) is int else None)
+
+        return finish
+
+    host.provide(TOOL_DISPATCH_JOURNAL, begin)
 
 
 class SharedConversation:
@@ -38,7 +70,19 @@ class SharedConversation:
         self.projection = projection
         self._projection_valid = True
 
-    def bind(self, host: Context) -> None:
+    def bind(self, host: Context, thread: Context) -> None:
+        bind_tool_checkpoints(host, self.session)
+        if self.session.tool_checkpoints:
+            thread.require(COMMANDS).register(
+                Command(
+                    "recover-tools",
+                    "Review tool outcomes from interrupted or stopped work",
+                    handler=self._show_tool_recovery,
+                    usage="/recover-tools",
+                    exclusive=False,
+                ),
+                owner=thread,
+            )
         host.provide(SHARED_INPUT_RECEIPTS, self._receipt)
         host.provide(RECOVERY_DRAFTS, RecoveryDraftSource(self._list_drafts, self._read_draft))
         host.on(Events.INBOX_CHANGED, self._inbox_changed, prepend=True, descendants=True)
@@ -47,6 +91,25 @@ class SharedConversation:
         host.on(Events.BEFORE_HISTORY_EDIT, self._before_history_edit, descendants=True)
         host.on(HISTORY_CHANGED, self._history_changed, prepend=True, descendants=True)
         self.session.invalidate_projection(self.projection)
+
+    async def _show_tool_recovery(self, args: str) -> CommandResult:
+        if args.strip():
+            return command_usage("/recover-tools")
+        checkpoints = self.session.tool_recovery()
+        if not checkpoints:
+            return CommandResult("No tool checkpoints from stopped turns in this thread.")
+        lines = ["Recent tool checkpoints from stopped turns"]
+        last_input = None
+        for tool in checkpoints:
+            if tool.input_id != last_input:
+                identity = "".join(char for char in tool.input_id if char.isprintable())
+                lines.append(f"Input {identity}")
+                last_input = tool.input_id
+            name = "".join(char for char in tool.name if char.isprintable())
+            outcome = tool.outcome or "outcome unavailable; check effects before retrying"
+            exit_code = f" (exit {tool.exit_code})" if tool.exit_code is not None else ""
+            lines.append(f"  {name} · {outcome}{exit_code}")
+        return CommandResult("\n".join(lines))
 
     def _list_drafts(self, scope: OperationThreadScope) -> RecoveryDraftList:
         if scope.session_id != self.session.identity or scope.thread_id != "main":

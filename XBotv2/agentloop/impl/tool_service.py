@@ -26,6 +26,7 @@ from XBotv2.agentloop.api.contracts import (
     ToolsPort,
 )
 from xcore.api.events import EventDispatch
+from XBotv2.agentloop.api.storage import TOOL_DISPATCH_JOURNAL
 from XBotv2.agentloop.impl.tool_registry import ToolRegistry
 from XBotv2.agentloop.impl.tool_presentation import ToolPresentation
 from XBotv2.agentloop.impl.tool_runtime import execute_tools
@@ -237,10 +238,20 @@ class ToolsService(ToolsPort):
         task = asyncio.current_task()
         self._calls.add(task)
         try:
+            observe_dispatch = None
+            if self._owner is not None and assistant_message_id is not None:
+                if journal := self._owner.get(TOOL_DISPATCH_JOURNAL, strict=False):
+                    scope = self._owner.thread_info
+                    observe_dispatch = partial(journal, scope.session_id, scope.thread_id)
             async for result in execute_tools(
-                tool_calls, self._registry, events=self.events, guards=self.guards(),
-                runtime_log=self._log, approval_layer_active=self.approval_layer_active(),
+                tool_calls,
+                self._registry,
+                events=self.events,
+                guards=self.guards(),
+                runtime_log=self._log,
+                approval_layer_active=self.approval_layer_active(),
                 assistant_message_id=assistant_message_id,
+                observe_dispatch=observe_dispatch,
             ):
                 yield result
         finally:

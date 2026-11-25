@@ -11,9 +11,17 @@ from XBotv2.agentloop.api.contracts import InboxItem
 from XBotv2.core.api.domain import Cursor, InboxTarget
 from XBotv2.core.api.history import HistoryPage, TrajectoryRead
 from XBotv2.core.api.messages import ConversationMessage
+from XBotv2.core.api.tools import ToolOutcome
 from XBotv2.core.api.artifacts import ArtifactRef
 from XBotv2.persistence.api.models import ArtifactPayload
 from XBotv2.persistence.api.shared_store import SharedInputReceipt
+
+
+ToolOutcomeRecorder = Callable[[ToolOutcome], None]
+ToolDispatchObserver = Callable[[str, str], ToolOutcomeRecorder | None]
+TOOL_DISPATCH_JOURNAL: ServiceKey[Callable[[str, str, str, str], ToolOutcomeRecorder | None]] = (
+    ServiceKey("tool.dispatch.journal")
+)
 
 
 class ExecutionRecord(BaseModel):

@@ -25,7 +25,13 @@ def test_upgrade_keeps_store_identity_and_recovers_uncommitted_queue(tmp_path):
     upgrade_store(root)
     assert json.loads(manifest.read_text()) == {
         **old,
-        "features": [*old["features"], "interactive-inputs", "history-edits", "input-checkpoints"],
+        "features": [
+            *old["features"],
+            "interactive-inputs",
+            "history-edits",
+            "input-checkpoints",
+            "tool-checkpoints",
+        ],
     }
     with open_session(root, identity) as session:
         projection, _ = session.projection("python")
@@ -72,6 +78,7 @@ def test_interruption_distinguishes_execution_and_the_latest_queued_edit(tmp_pat
     manifest_path = root / "store.json"
     manifest = json.loads(manifest_path.read_text())
     manifest["features"].remove("input-checkpoints")
+    manifest["features"].remove("tool-checkpoints")
     manifest_path.write_text(json.dumps(manifest) + "\n")
     with open_session(root, None) as session:
         identity = session.identity
@@ -84,6 +91,9 @@ def test_interruption_distinguishes_execution_and_the_latest_queued_edit(tmp_pat
         assert [(item.id, item.phase) for item in session.interrupted] == [("old", "unknown")]
         session.accept("Run report", "native", "python", input_id="active", target="next-turn")
         session.start_input("active")
+        first = session.begin_tool("shell", "first")
+        session.finish_tool(first, "failed", 7)
+        session.begin_tool("shell", "second")
         session.accept(
             "Draft", "native", "python", input_id="queued", target="next-turn", plain_text=True
         )
@@ -98,6 +108,8 @@ def test_interruption_distinguishes_execution_and_the_latest_queued_edit(tmp_pat
         ]
         assert session.input_receipt("queued").text == "Draft"
         assert session.input_receipt("active").status == "interrupted"
+        assert session.interrupted[0].tool_count == 2
+        assert session.interrupted[0].unresolved_tools == 1
 
     with open_session(root, identity) as session:
         assert session.interrupted == ()
@@ -105,3 +117,6 @@ def test_interruption_distinguishes_execution_and_the_latest_queued_edit(tmp_pat
         assert session.read_recovery_draft("queued") == "Edited draft"
         assert session.read_recovery_draft("active") is None
         assert session.read_recovery_draft("old") is None
+        assert [
+            (tool.call_id, tool.outcome, tool.exit_code) for tool in session.tool_recovery()
+        ] == [("second", None, None), ("first", "failed", 7)]
