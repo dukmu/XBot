@@ -9,6 +9,7 @@ from XBotv2.agentloop.api.contracts import AGENT_LOOP
 from XBotv2.commands.api.contracts import COMMANDS
 
 import json
+from functools import partial
 from xcore.api.context import Context
 from XBotv2.agentloop.api.events import RUNTIME_EVENT
 from XBotv2.agentloop.api.events import RuntimeEvent
@@ -22,6 +23,7 @@ from XBotv2.jobs.impl.commands import build_jobs_commands
 from XBotv2.jobs.api.contracts import (
     JOBS,
     JOB_COMPLETED,
+    JOB_HISTORY,
     JOB_UPDATED,
     JobsConfig,
     LIST_JOBS,
@@ -55,6 +57,7 @@ async def mount_http(ctx: Context) -> None:
 class JobsRuntimeComponent:
     inject = {
         "required": [COMMANDS, "agent_loop", JOB_REGISTRY, LOOP_STATE],
+        "optional": [JOB_HISTORY, "artifacts"],
     }
     """Register the job registry as ``ctx.jobs``."""
 
@@ -66,9 +69,25 @@ class JobsRuntimeComponent:
         # component subscribes with fiber-owned listeners, so notifications
         # are delivered whenever the registry runs — never by assignment
         # order inside apply.
-        registry = ctx.require(JOB_REGISTRY).bind(ctx.require(LOOP_STATE).session.key, ctx, ctx.require(AGENT_LOOP).inbox)
+        scope = ctx.require(LOOP_STATE).session.key
+
+        def history():
+            journal = ctx.get(JOB_HISTORY, strict=False)
+            return (
+                journal
+                if journal is not None and journal.scope == (scope.session_id, scope.thread_id)
+                else None
+            )
+
+        def recorder():
+            journal = history()
+            return partial(journal.record, artifacts=ctx.artifacts) if journal is not None else None
+
+        registry = ctx.require(JOB_REGISTRY).bind(
+            scope, ctx, ctx.require(AGENT_LOOP).inbox, recorder
+        )
         ctx.set(JOBS, registry)
-        for command in build_jobs_commands(registry):
+        for command in build_jobs_commands(registry, history):
             ctx.require(COMMANDS).register(command)
         handlers = JobHandlers(registry, ctx.require(AGENT_LOOP), ctx)
         ctx.on(JOB_UPDATED, handlers.publish_update)
@@ -156,6 +175,7 @@ async def mount_thread(ctx, config):
             raise ValueError(f"jobs.{field} is process-scoped and cannot be overridden per thread")
     await ctx.plugin(JobsRuntimeComponent(), config)
 
+
 mount_thread.inject = (JOB_REGISTRY,)
 mount_thread.provide = (JOBS,)
 mount_thread.Config = JobsConfig
@@ -168,6 +188,7 @@ def mount_process(ctx, config):
     ctx.provide(JOB_REGISTRY, registry)
     ctx.dispose(registry.shutdown)
     ctx.inject(["server", "sessions"], mount_http)
+
 
 mount_process.inject = ()
 mount_process.provide = (JOB_REGISTRY,)

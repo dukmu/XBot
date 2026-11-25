@@ -38,14 +38,16 @@ from XBotv2.commands.api.contracts import (
     command_error,
     command_usage,
 )
-from XBotv2.core.api.artifacts import ArtifactKind, ArtifactStorePort
+from XBotv2.core.api.artifacts import ArtifactKind, ArtifactRef, ArtifactStorePort
 from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.parts import TextPart
 from XBotv2.core.api.tools import FileChangeOutput, ToolFailed, ToolOutcome, ToolSucceeded
+from XBotv2.jobs.api.contracts import JOB_HISTORY, Job, JobHistoryJournal, JobHistoryReply
 from XBotv2.persistence.api.files import run_file_io
 from XBotv2.persistence.api.shared_store import (
     SharedFileChange,
     SharedInputReceipt,
+    SharedJob,
     SharedOutput,
     SharedSession,
     publish_artifact,
@@ -57,10 +59,11 @@ from XBotv2.session.api.contracts import HISTORY_CHANGED, HistoryChanged
 
 _TOOL_RECOVERY_USAGE = "/recover-tools [execution-id [offset]]"
 _CHANGES_USAGE = "/changes [execution-id [offset]]"
+_JOB_HISTORY_USAGE = "/jobs history [id [offset]]"
 
 
-def _review_selection(args: str) -> tuple[str, int]:
-    parts = args.split()
+def _review_selection(args: str | tuple[str, ...]) -> tuple[str, int]:
+    parts = args.split() if isinstance(args, str) else args
     if len(parts) > 2:
         raise ValueError
     if len(parts) == 2:
@@ -69,6 +72,94 @@ def _review_selection(args: str) -> tuple[str, int]:
             raise ValueError
         return parts[0], int(value)
     return (parts[0] if parts else ""), 0
+
+
+async def _review_page(
+    session: SharedSession,
+    output: SharedOutput,
+    offset: int,
+    title: str,
+    command: str,
+    header: tuple[str, ...] = (),
+) -> CommandResult:
+    objects = session.objects
+    if objects is None:
+        return command_error("This session has no available content objects.")
+    try:
+        page, end = await run_file_io(read_tool_output, objects, output, offset)
+    except (OSError, ValueError) as exc:
+        return command_error(
+            f"Could not read {title.lower()}: {exc.strerror if isinstance(exc, OSError) else exc}"
+        )
+    lines = [f"{title} · bytes {offset}–{end} of {output.size}", *header]
+    if end < output.size:
+        lines.append(f"Next: {command} {end}")
+    lines.extend(("", page or "(no output)"))
+    return CommandResult("\n".join(lines))
+
+
+def bind_job_history(host: Context, session: SharedSession) -> None:
+    if not session.job_history_enabled:
+        return
+
+    async def record(job: Job, artifacts: ArtifactStorePort) -> None:
+        output, exit_code = None, None
+        if job.kind == "shell" and job.result is not None:
+            result = job.result
+            code = getattr(result, "exit_code", None)
+            if type(code) is int and -(2**31) <= code < 2**31:
+                exit_code = code
+            ref = getattr(result, "output_ref", None)
+            if isinstance(ref, ArtifactRef) and session.objects is not None:
+                try:
+                    output = await publish_artifact(session.objects, ref, artifacts)
+                except (OSError, OperationError, ValueError) as exc:
+                    host.runtime_log.warning(
+                        "job.history.output_unavailable",
+                        job_id=job.id,
+                        error_type=type(exc).__name__,
+                    )
+        session.record_job(SharedJob(job.id, job.kind, job.status, exit_code, output))
+
+    def summary(job: SharedJob) -> str:
+        kind = "".join(char for char in job.kind if char.isprintable())
+        status = job.state
+        if status == "interrupted_queued":
+            status = "interrupted while queued"
+        elif status == "interrupted_running":
+            status = "interrupted while running · outcome unavailable"
+        exit_code = f" (exit {job.exit_code})" if job.exit_code is not None else ""
+        return f"{kind} {job.id} · {status}{exit_code}"
+
+    async def review(parts: tuple[str, ...]) -> JobHistoryReply:
+        try:
+            identity, offset = _review_selection(parts)
+        except ValueError:
+            return JobHistoryReply(f"Usage: {_JOB_HISTORY_USAGE}", False)
+        jobs = session.job_history()
+        if not identity:
+            if not jobs:
+                return JobHistoryReply("No saved background jobs in this thread.")
+            lines = ["Saved background jobs"]
+            for job in jobs:
+                lines.append(f"  {summary(job)} · /jobs history {job.id}")
+            return JobHistoryReply("\n".join(lines))
+        job = next((item for item in jobs if item.id == identity), None)
+        if job is None:
+            return JobHistoryReply("Unknown job in this thread's history.", False)
+        if job.output is None:
+            advice = (
+                " Check the workspace before retrying."
+                if job.state == "interrupted_running"
+                else ""
+            )
+            return JobHistoryReply(summary(job) + "\nNo saved output." + advice)
+        page = await _review_page(
+            session, job.output, offset, "Job output", f"/jobs history {job.id}", (summary(job),)
+        )
+        return JobHistoryReply(page.message, page.status == "ok")
+
+    host.provide(JOB_HISTORY, JobHistoryJournal((session.identity, "main"), record, review))
 
 
 def bind_tool_checkpoints(host: Context, session: SharedSession) -> None:
@@ -153,6 +244,7 @@ class SharedConversation:
 
     def bind(self, host: Context, thread: Context) -> None:
         bind_tool_checkpoints(host, self.session)
+        bind_job_history(host, self.session)
         if self.session.tool_checkpoints:
             thread.require(COMMANDS).register(
                 Command(
@@ -196,8 +288,8 @@ class SharedConversation:
                 return command_error("Unknown tool execution in this recovery list.")
             if tool.output is None:
                 return command_error("This execution has no available output.")
-            return await self._review_page(
-                tool.output, offset, "Tool output", f"/recover-tools {execution_id}"
+            return await _review_page(
+                self.session, tool.output, offset, "Tool output", f"/recover-tools {execution_id}"
             )
         if not checkpoints:
             return CommandResult("No tool checkpoints from stopped turns in this thread.")
@@ -229,7 +321,8 @@ class SharedConversation:
             if tool is None or tool.change is None:
                 return command_error("Unknown file change in this session.")
             change = tool.change
-            return await self._review_page(
+            return await _review_page(
+                self.session,
                 change.diff,
                 offset,
                 "File diff",
@@ -255,29 +348,6 @@ class SharedConversation:
             )
             path = json.dumps(change.path, ensure_ascii=False)
             lines.append(f"  {kind} {path} · /changes {tool.execution_id}")
-        return CommandResult("\n".join(lines))
-
-    async def _review_page(
-        self,
-        output: SharedOutput,
-        offset: int,
-        title: str,
-        command: str,
-        header: tuple[str, ...] = (),
-    ) -> CommandResult:
-        objects = self.session.objects
-        if objects is None:
-            return command_error("This session has no available content objects.")
-        try:
-            page, end = await run_file_io(read_tool_output, objects, output, offset)
-        except (OSError, ValueError) as exc:
-            return command_error(
-                f"Could not read {title.lower()}: {exc.strerror if isinstance(exc, OSError) else exc}"
-            )
-        lines = [f"{title} · bytes {offset}–{end} of {output.size}", *header]
-        if end < output.size:
-            lines.append(f"Next: {command} {end}")
-        lines.extend(("", page or "(no output)"))
         return CommandResult("\n".join(lines))
 
     def _list_drafts(self, scope: OperationThreadScope) -> RecoveryDraftList:

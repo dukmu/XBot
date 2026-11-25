@@ -33,17 +33,29 @@ INPUT_CHECKPOINTS_FEATURE = "input-checkpoints"
 TOOL_CHECKPOINTS_FEATURE = "tool-checkpoints"
 TOOL_OUTPUT_FEATURE = "tool-output-references"
 FILE_CHANGE_FEATURE = "file-change-references"
+JOB_HISTORY_FEATURE = "job-history"
 _INTERACTIVE_FEATURES = [TEXT_FEATURE, BLOB_FEATURE, INTERACTIVE_FEATURE]
 _HISTORY_FEATURES = [*_INTERACTIVE_FEATURES, HISTORY_FEATURE]
 _INPUT_FEATURES = [*_HISTORY_FEATURES, INPUT_CHECKPOINTS_FEATURE]
 _TOOL_FEATURES = [*_INPUT_FEATURES, TOOL_CHECKPOINTS_FEATURE]
 _OUTPUT_FEATURES = [*_TOOL_FEATURES, TOOL_OUTPUT_FEATURE]
-_CURRENT_FEATURES = [*_OUTPUT_FEATURES, FILE_CHANGE_FEATURE]
+_FILE_CHANGE_FEATURES = [*_OUTPUT_FEATURES, FILE_CHANGE_FEATURE]
+_CURRENT_FEATURES = [*_FILE_CHANGE_FEATURES, JOB_HISTORY_FEATURE]
 _SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _DELIVERY_TARGETS = ("next-turn", "next-step")
 _HISTORY_OPERATIONS = ("undo", "clear", "import")
 _TOOL_OUTCOMES = ("succeeded", "failed", "denied", "cancelled")
 _TOOL_OUTPUT_PAGE = 4096
+_ACTIVE_JOB_STATES = {"queued", "running"}
+_TERMINAL_JOB_STATES = {
+    "succeeded",
+    "failed_before_start",
+    "failed_running",
+    "cancelled_before_start",
+    "cancelled_running",
+    "interrupted_queued",
+    "interrupted_running",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,6 +82,15 @@ class InterruptedInput:
 class SharedOutput:
     sha256: str
     size: int
+
+
+@dataclass(frozen=True, slots=True)
+class SharedJob:
+    id: str
+    kind: str
+    state: str
+    exit_code: int | None = None
+    output: SharedOutput | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -165,6 +186,7 @@ def _read_manifest(root: Path) -> dict:
             _INPUT_FEATURES,
             _TOOL_FEATURES,
             _OUTPUT_FEATURES,
+            _FILE_CHANGE_FEATURES,
             _CURRENT_FEATURES,
         )
     ):
@@ -342,6 +364,9 @@ class SharedSession:
         self.tool_checkpoints = TOOL_CHECKPOINTS_FEATURE in features
         self.tool_output_references = TOOL_OUTPUT_FEATURE in features
         self.file_change_references = FILE_CHANGE_FEATURE in features
+        self.job_history_enabled = JOB_HISTORY_FEATURE in features
+        self._active_jobs: dict[str, SharedJob] = {}
+        self._finished_jobs: deque[SharedJob] = deque(maxlen=50)
         self._pending: dict[str, _PendingInput] = {}
         self._started_input: str | None = None
         self._tool_recovery: deque[ToolCheckpoint] = deque(maxlen=50)
@@ -383,6 +408,9 @@ class SharedSession:
         self.interrupted_inputs = tuple(item.id for item in self.interrupted)
         for item in self.interrupted:
             self.finish(item.id, "interrupted")
+        self.interrupted_jobs = len(self._active_jobs)
+        for job in sorted(self._active_jobs.values(), key=lambda item: item.id):
+            self.record_job(SharedJob(job.id, job.kind, f"interrupted_{job.state}"))
 
     def _check_accept(self, input_id: str, target: str | None) -> None:
         if (not input_id.strip(" \t\r\n") or input_id in self._pending
@@ -462,6 +490,15 @@ class SharedSession:
         kind = record.get("type")
         if not isinstance(payload, dict):
             raise ValueError("Invalid shared session input record")
+        if kind == "job.updated":
+            job = self._job_update(payload)
+            if job.state in _ACTIVE_JOB_STATES:
+                self._active_jobs[job.id] = job
+            else:
+                del self._active_jobs[job.id]
+                self._finished_jobs.append(job)
+            self.sequence += 1
+            return
         if kind == "history.replaced":
             self._check_history_edit(payload.get("operation"))
             self._install_history(payload, record["seq"])
@@ -578,6 +615,8 @@ class SharedSession:
         self.committed_sequence = sequence
 
     def _append(self, kind: str, input_id: str | None, payload: dict) -> None:
+        if kind == "job.updated":
+            self._job_update(payload)
         if input_id is not None:
             payload = {"input_id": input_id, **payload}
             if kind in {"tool.dispatched", "tool.finished"}:
@@ -716,6 +755,52 @@ class SharedSession:
 
     def file_changes(self) -> tuple[ToolCheckpoint, ...]:
         return tuple(reversed(self._file_changes))
+
+    def _job_update(self, payload: dict) -> SharedJob:
+        identity, kind, state = payload.get("job_id"), payload.get("kind"), payload.get("state")
+        exit_code = payload.get("exit_code")
+        if (
+            not self.job_history_enabled
+            or not isinstance(identity, str)
+            or not identity
+            or not isinstance(kind, str)
+            or not kind
+            or not isinstance(state, str)
+            or state not in _ACTIVE_JOB_STATES | _TERMINAL_JOB_STATES
+            or (
+                exit_code is not None
+                and (type(exit_code) is not int or not -(2**31) <= exit_code < 2**31)
+            )
+            or (state in _ACTIVE_JOB_STATES and ("output" in payload or exit_code is not None))
+        ):
+            raise ValueError("Invalid shared job update")
+        prior = self._active_jobs.get(identity)
+        if prior is None:
+            if state != "queued" or any(job.id == identity for job in self._finished_jobs):
+                raise ValueError("A shared job must be queued before advancing")
+        elif (
+            prior.kind != kind
+            or state == "queued"
+            or prior.state == state
+            or (state.startswith("interrupted_") and state != f"interrupted_{prior.state}")
+        ):
+            raise ValueError("Invalid shared job transition")
+        output = _read_output_reference(payload["output"]) if "output" in payload else None
+        return SharedJob(identity, kind, state, exit_code, output)
+
+    def record_job(self, job: SharedJob) -> None:
+        payload = {"job_id": job.id, "kind": job.kind, "state": job.state}
+        if job.exit_code is not None:
+            payload["exit_code"] = job.exit_code
+        if job.output is not None:
+            payload["output"] = {"sha256": job.output.sha256, "size": job.output.size}
+        self._append("job.updated", None, payload)
+
+    def job_history(self) -> tuple[SharedJob, ...]:
+        return (
+            *sorted(self._active_jobs.values(), key=lambda job: job.id),
+            *reversed(self._finished_jobs),
+        )
 
     def update_input(
         self,

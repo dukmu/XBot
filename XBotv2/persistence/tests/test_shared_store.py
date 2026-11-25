@@ -4,6 +4,7 @@ import pytest
 
 from XBotv2.core.api.errors import OperationError
 from XBotv2.persistence.api.shared_store import (
+    SharedJob,
     blob_path,
     init_store,
     open_session,
@@ -11,6 +12,31 @@ from XBotv2.persistence.api.shared_store import (
     read_tool_output,
     upgrade_store,
 )
+
+
+def test_reopening_jobs_preserves_confirmed_results_and_distinguishes_queue_from_running(tmp_path):
+    init_store(tmp_path)
+    with open_session(tmp_path, None) as session:
+        identity = session.identity
+        for job_id in ("waiting", "started", "finished"):
+            session.record_job(SharedJob(job_id, "shell", "queued"))
+        session.record_job(SharedJob("started", "shell", "running"))
+        session.record_job(SharedJob("finished", "shell", "running"))
+        session.record_job(SharedJob("finished", "shell", "succeeded", exit_code=0))
+
+    with open_session(tmp_path, identity) as session:
+        assert session.interrupted_jobs == 2
+        history = {job.id: job for job in session.job_history()}
+        assert history == {
+            "waiting": SharedJob("waiting", "shell", "interrupted_queued"),
+            "started": SharedJob("started", "shell", "interrupted_running"),
+            "finished": SharedJob("finished", "shell", "succeeded", exit_code=0),
+        }
+        recovered = session.path.read_bytes()
+
+    with open_session(tmp_path, identity) as session:
+        assert session.interrupted_jobs == 0
+        assert session.path.read_bytes() == recovered
 
 
 def test_upgrade_keeps_store_identity_and_recovers_uncommitted_queue(tmp_path):
@@ -40,6 +66,7 @@ def test_upgrade_keeps_store_identity_and_recovers_uncommitted_queue(tmp_path):
             "tool-checkpoints",
             "tool-output-references",
             "file-change-references",
+            "job-history",
         ],
     }
     with open_session(root, identity) as session:
@@ -90,6 +117,7 @@ def test_interruption_distinguishes_execution_and_the_latest_queued_edit(tmp_pat
     manifest["features"].remove("tool-checkpoints")
     manifest["features"].remove("tool-output-references")
     manifest["features"].remove("file-change-references")
+    manifest["features"].remove("job-history")
     manifest_path.write_text(json.dumps(manifest) + "\n")
     with open_session(root, None) as session:
         identity = session.identity

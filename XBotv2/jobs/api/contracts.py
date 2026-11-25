@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Literal, Protocol
 from XBotv2.core.api.operations import EmptyRequest, Operation
+from XBotv2.core.api.artifacts import ArtifactStorePort
 from pydantic import BaseModel, ConfigDict, Field
 from xcore.api.services import ServiceKey
 from xcore.api.events import EventKey
@@ -15,6 +17,7 @@ class JobsConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
     completed_limit: int = Field(default=100, ge=1)
     completed_bytes: int = Field(default=8 * 1024 * 1024, ge=1)
+
 
 JobId = str
 JobStateName = Literal[
@@ -176,6 +179,25 @@ class JobView(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
+JobRecorder = Callable[[Job], Awaitable[None]]
+
+
+@dataclass(frozen=True, slots=True)
+class JobHistoryReply:
+    message: str
+    ok: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class JobHistoryJournal:
+    scope: tuple[str, str]
+    record: Callable[[Job, ArtifactStorePort], Awaitable[None]]
+    review: Callable[[tuple[str, ...]], Awaitable[JobHistoryReply]]
+
+
+JOB_HISTORY = ServiceKey[JobHistoryJournal]("jobs.history")
+
+
 @dataclass(frozen=True, slots=True)
 class WaitResult:
     ready: tuple[JobView, ...]
@@ -193,6 +215,8 @@ class CancelResult:
 
 
 class JobNotFound(KeyError): pass
+
+
 class JobRegistryClosed(RuntimeError): pass
 
 

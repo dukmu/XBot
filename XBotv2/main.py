@@ -343,9 +343,9 @@ async def _listen(args, host) -> None:
 
 
 async def _serve_shared(args, root: Path) -> None:
-    async with _open_shared_interactive(args, root) as (host, key, _, _, interrupted, _):
+    async with _open_shared_interactive(args, root) as (host, key, _, _, interrupted, jobs, _):
         print(f"Session {key.session_id}", file=sys.stderr)
-        if notice := _recovery_notice(interrupted):
+        if notice := _recovery_notice(interrupted, jobs=jobs):
             print(notice, file=sys.stderr)
         await _listen(args, host)
 
@@ -662,20 +662,22 @@ async def _run_once(args) -> int:
 async def _run_shared_once(args, root: Path) -> int:
     from XBotv2.agentloop.api.storage import ARCHIVE
     from XBotv2.persistence.api.shared_store import open_session
-    from XBotv2.shared_runtime import bind_tool_checkpoints
+    from XBotv2.shared_runtime import bind_job_history, bind_tool_checkpoints
 
     if args.thread != "main":
         raise ValueError("A shared text session uses thread main")
     if args.prompt.lstrip().startswith("/"):
         raise ValueError("A shared text session accepts conversation prompts")
     with open_session(root, args.session) as shared:
-        if notice := _recovery_notice(shared.interrupted):
+        if notice := _recovery_notice(shared.interrupted, jobs=shared.interrupted_jobs):
             print(notice, file=sys.stderr)
         workspace = Path(args.workspace or shared.workspace or Path.cwd()).expanduser().resolve()
         if not workspace.is_dir():
             raise ValueError(f"Workspace does not exist: {workspace}")
         projection, current = shared.projection("python")
-        host = await _open_conversation_runtime(args, RuntimePaths(projection, settings_root=root), workspace)
+        host = await _open_conversation_runtime(
+            args, RuntimePaths(projection, settings_root=root), workspace
+        )
         try:
             archive = host.require(ARCHIVE)
             if not current and shared.workset is not None:
@@ -696,13 +698,19 @@ async def _run_shared_once(args, root: Path) -> int:
             )
             shared.start_input(input_id)
             bind_tool_checkpoints(host, shared)
+            bind_job_history(host, shared)
             if not args.session:
                 print(f"Session {shared.identity}", file=sys.stderr)
             answers = []
             try:
                 result = await _run_once_input(
-                    host, args, shared.identity, str(workspace),
-                    current or shared.workset is not None, input_id, answers.append,
+                    host,
+                    args,
+                    shared.identity,
+                    str(workspace),
+                    current or shared.workset is not None,
+                    input_id,
+                    answers.append,
                 )
                 if result == 0:
                     workset = await archive.read_workset(shared.identity, "main", shared.objects)
@@ -786,6 +794,7 @@ async def _open_shared_interactive(args, root: Path, *, repair_model: bool = Fal
                 paths,
                 workspace,
                 shared.interrupted,
+                shared.interrupted_jobs,
                 model_warning,
             )
         finally:
@@ -815,21 +824,26 @@ async def _run_shared_tui(args, root: Path) -> int:
             paths,
             workspace,
             interrupted,
+            jobs,
             model_warning,
         ):
             server = asyncio.create_task(host.require(HTTP_LISTENER).serve(uds=str(socket)))
             url = "http://localhost"
-            if not await asyncio.to_thread(_wait_for_health, url, timeout=15.0, uds_path=str(socket)):
+            if not await asyncio.to_thread(
+                _wait_for_health, url, timeout=15.0, uds_path=str(socket)
+            ):
                 if server.done():
                     await server
-                raise OperationError("server_start_failed", f"Local server did not start at {socket}")
+                raise OperationError(
+                    "server_start_failed", f"Local server did not start at {socket}"
+                )
             args.session = key.session_id
             args.workspace = str(workspace)
             overrides = _terminal_overlay(
                 args,
                 url,
                 str(socket),
-                startup_notice=_recovery_notice(interrupted, previews=True),
+                startup_notice=_recovery_notice(interrupted, previews=True, jobs=jobs),
                 model_warning=model_warning,
             )
             await run_terminal(paths=paths, overrides=overrides)
@@ -842,9 +856,19 @@ async def _run_shared_tui(args, root: Path) -> int:
     return 0
 
 
-def _recovery_notice(interrupted_inputs: tuple[InterruptedInput, ...], *, previews=False) -> str:
+def _recovery_notice(
+    interrupted_inputs: tuple[InterruptedInput, ...],
+    *,
+    previews=False,
+    jobs: int = 0,
+) -> str:
+    job_notice = (
+        f"Recovered {jobs} interrupted background {'job' if jobs == 1 else 'jobs'}. Use /jobs history to review."
+        if jobs
+        else ""
+    )
     if not interrupted_inputs:
-        return ""
+        return job_notice
     count = len(interrupted_inputs)
     noun = "input" if count == 1 else "inputs"
     lines = [f"Recovered {count} interrupted {noun}."]
@@ -865,6 +889,8 @@ def _recovery_notice(interrupted_inputs: tuple[InterruptedInput, ...], *, previe
         lines.append(f"Tool checkpoints: {tools}. Outcomes unavailable: {unresolved}.")
         if previews:
             lines.append("Use /recover-tools to review.")
+    if job_notice:
+        lines.append(job_notice)
     summary = " ".join(lines)
     if not previews:
         return summary
@@ -1037,6 +1063,7 @@ async def run_terminal(*, paths, overrides):
         await ctx.require(TERMINAL_CLIENT).run()
     finally:
         await ctx.close()
+
 
 if __name__ == "__main__":
     sys.exit(main())

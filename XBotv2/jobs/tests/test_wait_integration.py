@@ -26,14 +26,13 @@ async def test_model_wait_yields_to_pending_steer_and_consumes_it(tmp_path):
 
     class Provider(MockLLM):
         async def _astream_once(self, request):
-            if self.call_count == 1:
+            if self.call_count == 0:
                 generating.set()
                 await finish_generation.wait()
             async for event in super()._astream_once(request):
                 yield event
 
     provider = Provider(responses=[
-        {"content": "title"},
         {"tool_calls": [{"id": "wait", "name": "wait_shell", "args": {}}]},
         {"content": "acknowledged"},
     ])

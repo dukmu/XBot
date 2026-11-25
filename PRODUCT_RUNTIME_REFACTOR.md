@@ -34,6 +34,8 @@ Textual 与 Maya 的输入快捷键已对齐。Enter 排到下一回合，Ctrl+E
 
 Textual 用 `context(source)` 展示上下文注入。收到的客户端诊断按级别显示为 `warning(source)`、`error(source)` 或 `debug(source)`。状态栏可在 `textual-tui.config.status_line` 设置顺序，默认是模型、剩余上下文、工作区和插件状态。审批与断线提示始终保留，窄窗口按可用宽度显示其他项目。 [状态栏实现](XBotv2/tui/impl/view/status_bar.py) · [Codex CLI 参考](https://learn.chatgpt.com/docs/developer-commands?surface=cli)
 
+Textual 输入区接受多行粘贴，保留换行和中文，按 Enter 确认后提交。`/copy` 复制最近一条已完成的回复，需要时从产品历史读取全文。Ctrl+C 在有选区时复制选区。 [交互说明](XBotv2/tui/doc/design.md) · [粘贴回归](XBotv2/tui/tests/test_view_composer.py)
+
 应用和传输日志以带毫秒的 UTC 时间开头，便于在两端用相同时间查问题。现有日志轮转、模块级过滤、会话字段和脱敏继续由日志层处理。已从新数据目录用 `once` 读取本地模型请求行。 [日志输出](XBotv2/log_output.py) · [本次原生日志](../.cache/xbot-dev-prod/utc-runtime-logs-1kxqcysj/textual-permitted/logs/xbotv2.log)
 
 本地和共享数据根均通过终端验收。默认供应商名称无法解析时，Textual 显示 `warning(model)` 并保留未发送的输入。F2 可修改对应数据根的全局原始 YAML，重启后采用修正的供应商。断开会话时界面仍可渲染本地提示。 [本地配置](../.cache/xbot-dev-prod/textual-model-recovery-_w47i9if/native/config/plugins.yaml) · [共享配置](../.cache/xbot-dev-prod/textual-model-recovery-_w47i9if/shared/config/plugins.yaml)
@@ -63,6 +65,8 @@ LLM 在加载时逐个校验供应商定义。有效的供应商可以继续使�
 共享根新增 `tool-output-references`。已返回的单个文本输出文件直接发布到共享内容对象，内联文本也存为按 SHA-256 寻址的对象。完成记录只含哈希和字节数。用 `/recover-tools <execution-id> [offset]` 分页读取前会校验大小和哈希。双向崩溃接手均核对了实际 shell 产生的 56,136 字节、跨页中文、文件尾和退出码 7。第二个调用在返回前中断，界面仍显示结果未知。两端的 `once` 也实测保留了已返回的短输出。 [Maya 到 Textual](../.cache/xbot-dev-prod/shared-tool-output-g90veq0m/maya-to-textual/store/sessions/01a21395-161a-7750-96d5-06a0856398bf/threads/main/rollout.jsonl) · [Textual 到 Maya](../.cache/xbot-dev-prod/shared-tool-output-bqgrwn74/textual-to-maya/store/sessions/01a21399-2698-721b-8d54-f8a9936ded93/threads/main/rollout.jsonl)
 
 共享根启用 `file-change-references` 后，`/changes` 列出本会话最近 50 次有证据的原生工作区编辑。`/changes <execution-id> [offset]` 显示具体文件、编辑前后的 SHA-256 和分页差异，打开差异时校验内容对象。Maya 完成创建和修改后，Textual 展开并核对了历史差异。Textual 随后保留 CRLF 修改同一文件，用补丁删除另一文件，并在最终回复前中断。Maya 接手后读到了两项记录。之后人工改写当前文件，历史差异仍对应工具实际写入的字节。证据覆盖工作区内可读的原生 UTF-8 文件修改，shell 和路径管理工具的写入仍需要单独检查。 [双向交接原生日志](../.cache/xbot-dev-prod/shared-file-changes-iweej8rq/store/sessions/01a213a6-8c27-7401-b2bf-6dbe158eb9bc/threads/main/rollout.jsonl)
+
+共享根启用 `job-history` 后，`/jobs history` 可查看 `main` 线程的排队、执行和确认终态，最近 50 个终态可按 ID 查阅。`/jobs history <id> [offset]` 校验并分页显示可用的 shell 输出。实际终端中，Textual 读到了 Maya 失败作业的退出码 7、54,036 字节的输出尾部及已取消作业。Maya 读回 Textual 成功作业的输出，并将进程中断前仍在运行的作业标为结果未知。原工作区标记只写入一次。旧共享根可用 `session upgrade` 启用，原日志继续保留。进程接管与历史作业的续跑仍待完成。 [双向交接原生日志](../.cache/xbot-dev-prod/shared-job-history-mzvpqrcj/store/sessions/01a213bf-c32e-717f-b827-007ef1122d11/threads/main/rollout.jsonl)
 
 常规 `once` 也实测完成了一个写入文件、退出码为 7 的工具调用，命令退出码保存在共享日志，最终回复按脚本入口输出。 [本端 once 会话](../.cache/xbot-dev-prod/shared-tool-checkpoints-5uan0ntd/textual-once/store/sessions/cc1175c40151464894c4262585d7ee19/threads/main/rollout.jsonl)
 
