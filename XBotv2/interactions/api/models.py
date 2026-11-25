@@ -48,7 +48,7 @@ UserInputResolution: TypeAlias = Answered | InputTimedOut | InputCancelled
 class ClientNotice(_InteractionModel):
     kind: Literal["client_message"] = "client_message"
     message: str = Field(min_length=1)
-    level: Literal["info", "warning", "error"] = "info"
+    level: Literal["debug", "info", "warning", "error"] = "info"
     source: str = Field(min_length=1)
     tool_call_id: str = ""
 

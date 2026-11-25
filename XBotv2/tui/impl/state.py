@@ -282,12 +282,16 @@ def reduce(state: SessionState, event: UiEvent, *, now: float | None = None) -> 
                 state.timeline.remove(item.message_id)
 
     elif isinstance(event, ClientNotice):
-        _append(state, NoticeEntry(
-            id=state.next_local_id("client_message"),
-            notice_kind="client_message",
-            text=event.message,
-            level=event.level,
-        ))
+        _append(
+            state,
+            NoticeEntry(
+                id=state.next_local_id("client_message"),
+                notice_kind="client_message",
+                text=event.message,
+                level=event.level,
+                source=event.source,
+            ),
+        )
 
     elif isinstance(event, TranscriptCleared):
         state.timeline = Timeline()
@@ -816,7 +820,15 @@ def _rebuild_display_items(state: SessionState, items) -> None:
             args, result = fields["args"], fields["result"]
             entry = ToolEntry(id=item.id, name=item.tool_name, call_id=item.call_id, status={"succeeded": "success", "failed": "error"}.get(item.outcome, item.outcome), result=result.preview, args_ref=args, result_ref=result, artifacts=item.artifacts, media=item.media, finished_at=item.duration_ms / 1000)
         elif item.kind == "runtime_notice":
-            entry = NoticeEntry(id=item.id, notice_kind="context", text=f"Context · {item.source} · {item.event}", detail=fields["content"].preview, body_ref=fields["content"], media=item.media, artifacts=item.artifacts)
+            entry = NoticeEntry(
+                id=item.id,
+                notice_kind="context",
+                text=f"context({item.source}) · {item.event}",
+                detail=fields["content"].preview,
+                body_ref=fields["content"],
+                media=item.media,
+                artifacts=item.artifacts,
+            )
         else:
             entry = NoticeEntry(id=item.id, notice_kind="compaction", text=fields["summary"].preview, body_ref=fields["summary"], body_field="summary")
         state.timeline.upsert(entry)
@@ -837,10 +849,11 @@ def _context_notice(item: RuntimeNoticeRecord) -> NoticeEntry:
     return NoticeEntry(
         id=item.id,
         notice_kind="context",
-        text=f"Context · {item.source} · {item.event}",
+        text=f"context({item.source}) · {item.event}",
         detail=item.content[:512],
         body_ref=DisplayBody(preview=item.content[:512], length=len(item.content)),
-        media=item.media, artifacts=item.artifacts,
+        media=item.media,
+        artifacts=item.artifacts,
     )
 
 

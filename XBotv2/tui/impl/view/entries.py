@@ -217,6 +217,8 @@ def entry_header(entry: Entry, *, assistant_label: str = "Assistant") -> str:
     if isinstance(entry, NoticeEntry):
         if entry.notice_kind in _NOTICE_HEADERS:
             return _interaction_summary(entry)
+        if entry.level in {"warning", "error", "debug"}:
+            return f"{entry.level}({entry.source or entry.notice_kind})"
         return _NOTICE_HEADERS.get(entry.notice_kind, entry.notice_kind)
     if isinstance(entry, ErrorEntry):
         return "error"
@@ -673,7 +675,9 @@ def looks_like_markdown(text: str) -> bool:
 
 
 def _header(entry: Entry, assistant_label: str) -> Text:
-    return Text(entry_header(entry, assistant_label=assistant_label))
+    colors = {"debug": "dim", "warning": "yellow", "error": "red"}
+    style = colors.get(entry.level, "") if isinstance(entry, NoticeEntry) else ""
+    return Text(entry_header(entry, assistant_label=assistant_label), style=style)
 
 
 def _tool_call_label(entry: ToolEntry) -> str:

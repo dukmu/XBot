@@ -53,6 +53,7 @@ from XBotv2.tui.impl.view.jobs import JobPanel
 from XBotv2.tui.impl.view.interaction import InteractionInputPanel
 from XBotv2.tui.impl.view.queue import QueuePanel
 from XBotv2.tui.impl.view.status_bar import StatusBar, StatusLine
+from XBotv2.tui.impl.config import DEFAULT_STATUS_LINE, StatusLineItem
 from XBotv2.tui.impl.view.transcript import TranscriptScroll, TranscriptView
 
 class TextualViewAdapter:
@@ -176,6 +177,7 @@ class TuiApp(App[None]):
         config: TransportConfig | None = None,
         workspace: str = "",
         startup_notice: str = "",
+        status_line: tuple[StatusLineItem, ...] = DEFAULT_STATUS_LINE,
         assistant_label: str = "Assistant",
         transcript_limit: int = 100,
         render_interval: float = 0.1,
@@ -187,6 +189,7 @@ class TuiApp(App[None]):
         self._config = config or TransportConfig()
         self._workspace = workspace
         self._startup_notice = startup_notice
+        self._status_line = status_line
         self.assistant_label = assistant_label
         self.transcript_limit = transcript_limit
         self.render_interval = render_interval
@@ -240,7 +243,7 @@ class TuiApp(App[None]):
         # transient status, then context-sensitive key hints.
         yield CompletionPopup(id="completion", registry=self.commands)
         yield Composer(id="composer", on_submit=self._submit, completion=self.completion)
-        yield StatusBar(id="status")
+        yield StatusBar(items=self._status_line, id="status")
         yield FooterBar(id="footer")
 
     async def on_mount(self) -> None:

@@ -1,9 +1,13 @@
 """Validated settings owned by the Textual client plugin."""
 
+from typing import Literal
+
 from pydantic import BaseModel, ConfigDict, Field
 
 DEFAULT_HISTORY_WINDOW = 50
 DEFAULT_HISTORY_RETENTION = 2000
+StatusLineItem = Literal["model", "context", "workspace", "session", "tokens", "plugin"]
+DEFAULT_STATUS_LINE: tuple[StatusLineItem, ...] = ("model", "context", "workspace", "plugin")
 
 
 class TextualTuiConfig(BaseModel):
@@ -19,6 +23,7 @@ class TextualTuiConfig(BaseModel):
     history_retention: int = Field(default=DEFAULT_HISTORY_RETENTION, gt=0)
     fullscreen: bool = True
     startup_notice: str = ""
+    status_line: tuple[StatusLineItem, ...] = DEFAULT_STATUS_LINE
 
 
 __all__ = ["TextualTuiConfig"]

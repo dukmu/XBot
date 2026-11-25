@@ -71,6 +71,19 @@ def test_context_overflow_is_explicit() -> None:
     assert "ctx:~5.7k/4.1k!" in shown
 
 
+def test_status_line_uses_the_configured_order_and_preserves_urgent_state() -> None:
+    model = line(
+        facts=StatusFacts(connection=Connection.CONNECTED, interaction=Interaction.PERMISSION),
+        workspace="/home/dev/project",
+        context_window=1000,
+        context_input_tokens=250,
+    )
+    shown = render_status_line(model, width=100, items=("workspace", "context", "model")).plain
+    assert shown.startswith("Approval required")
+    assert shown.index("project") < shown.index("75% left") < shown.index("deepseek/v4")
+    assert render_status_line(model, width=100, items=()).plain == "Approval required"
+
+
 @pytest.mark.parametrize("width", range(1, 120))
 def test_status_line_fits_terminal_cells(width: int) -> None:
     model = line(

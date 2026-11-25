@@ -124,6 +124,7 @@ class NoticeEntry(Entry):
     text: str = ""
     detail: str = ""
     level: str = "info"
+    source: str = ""
     body_ref: DisplayBody | None = None
     body_field: str = "content"
     media: tuple[ArtifactRef, ...] = ()

@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import PurePath
 from typing import Iterator, Mapping
 import regex
 from rich.text import Text
 from rich.cells import cell_len
 from textual.widgets import Static
 from XBotv2.core.api.domain import ProviderMeasured, UsageSnapshot
+from XBotv2.tui.impl.config import DEFAULT_STATUS_LINE, StatusLineItem
 from XBotv2.tui.impl.state import SUBAGENT_THREAD_KIND, SessionState
 from XBotv2.tui.impl.status import Status, StatusFacts, derive, status_label
 
@@ -87,7 +89,9 @@ def status_line_for(
     )
 
 
-def render_status_line(model: StatusLine, *, width: int) -> Text:
+def render_status_line(
+    model: StatusLine, *, width: int, items: tuple[StatusLineItem, ...] = DEFAULT_STATUS_LINE
+) -> Text:
     """Render one row of at most ``width`` columns."""
     width = max(1, width)
     status = derive(model.facts)
@@ -95,7 +99,11 @@ def render_status_line(model: StatusLine, *, width: int) -> Text:
     segments: list[tuple[str, str]] = []
     if status not in {Status.READY, Status.RUNNING} or model.facts.jobs_running:
         segments.append((label, _BADGE_STYLE[status]))
-    segments.extend(_optional_segments(model))
+    if model.thread_kind == SUBAGENT_THREAD_KIND:
+        segments.append((f"subagent:{model.thread_id}", "bold"))
+    if model.queue_depth:
+        segments.append((f"queued:{model.queue_depth}", "dim"))
+    segments.extend(_optional_segments(model, items))
     rendered = Text()
     for text, style in segments:
         remaining = width - cell_len(rendered.plain)
@@ -103,37 +111,50 @@ def render_status_line(model: StatusLine, *, width: int) -> Text:
         if cell_len(text) + separator > remaining:
             if not rendered.plain:
                 rendered.append(_clip(text, remaining), style=style)
-            break
+                break
+            continue
         if separator:
             rendered.append("  ", style="dim")
         rendered.append(text, style=style)
     return rendered
 
 
-def _optional_segments(model: StatusLine) -> Iterator[tuple[str, str]]:
-    if model.thread_kind == SUBAGENT_THREAD_KIND:
-        yield f"subagent:{model.thread_id}", "bold"
-    if model.queue_depth:
-        yield f"queued:{model.queue_depth}", "dim"
-    if model.provider or model.model:
-        yield "/".join(x for x in (model.provider, model.model) if x), ""
-    if model.model_mode:
-        yield model.model_mode, "dim"
-    context = _context_segment(model)
-    if context is not None:
-        yield context
-    for name, value in model.status_slots.items():
-        yield f"{name}:{value}", "dim"
+def _optional_segments(
+    model: StatusLine, items: tuple[StatusLineItem, ...]
+) -> Iterator[tuple[str, str]]:
+    for item in dict.fromkeys(items):
+        match item:
+            case "model" if model.provider or model.model:
+                name = "/".join(part for part in (model.provider, model.model) if part)
+                yield (f"{name} ({model.model_mode})" if model.model_mode else name), ""
+            case "context":
+                if context := _context_segment(model):
+                    yield context
+            case "workspace" if model.workspace:
+                yield PurePath(model.workspace).name or model.workspace, "dim"
+            case "session" if model.session_label:
+                yield f"session:{model.session_label}", "dim"
+            case "tokens":
+                tokens = model.usage.total_counters
+                if tokens.input or tokens.output:
+                    yield (
+                        f"in:{_compact_count(tokens.input)} out:{_compact_count(tokens.output)}",
+                        "dim",
+                    )
+            case "plugin":
+                for name, value in model.status_slots.items():
+                    yield f"{name}:{value}", "dim"
 
 
 def _context_segment(model: StatusLine) -> tuple[str, str] | None:
     if model.context_window > 0 and model.context_input_tokens > 0:
         marker = "~" if model.context_input_estimated else ""
         overflow = model.context_input_tokens > model.context_window
+        remaining = max(0, 100 - model.context_input_tokens * 100 // model.context_window)
         return (
             f"ctx:{marker}{_compact_count(model.context_input_tokens)}"
             f"/{_compact_count(model.context_window)}"
-            f"{'!' if overflow else ''}",
+            f"{'!' if overflow else ''} · {marker}{remaining}% left",
             "red" if overflow else "",
         )
     return None
@@ -180,8 +201,14 @@ class StatusBar(Static):
 
     DEFAULT_CSS = STATUS_BAR_CSS
 
+    def __init__(
+        self, *, items: tuple[StatusLineItem, ...] = DEFAULT_STATUS_LINE, id: str | None = None
+    ):
+        super().__init__(id=id)
+        self.items = items
+
     def show(self, model: StatusLine, *, width: int | None = None) -> None:
-        content = render_status_line(model, width=width or self.size.width or 80)
+        content = render_status_line(model, width=width or self.size.width or 80, items=self.items)
         if self.content != content:
             self.update(content)
 

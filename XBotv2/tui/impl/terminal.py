@@ -36,6 +36,7 @@ class TextualTerminalClient:
             ),
             workspace=config.workspace or "",
             startup_notice=config.startup_notice,
+            status_line=config.status_line,
             transcript_limit=config.transcript_limit,
             render_interval=config.render_interval,
         )

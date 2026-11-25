@@ -589,7 +589,7 @@ def test_runtime_input_history_is_an_inspectable_context_notice() -> None:
     assert kinds(state) == [EntryKind.NOTICE]
     notice = state.timeline.get("notice-1")
     assert isinstance(notice, NoticeEntry)
-    assert notice.text == "Context · goal · round"
+    assert notice.text == "context(goal) · round"
     assert notice.detail == "reminder"
 
 
