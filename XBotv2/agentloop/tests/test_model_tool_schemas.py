@@ -1,3 +1,4 @@
+from dataclasses import replace
 from types import SimpleNamespace
 
 from XBotv2.agentloop.api.contracts import AllTools
@@ -60,3 +61,34 @@ async def test_requests_reuse_schemas_and_follow_tool_changes():
     tools.restrict(AllTools())
     tools.unregister("second")
     assert [item.name for item in (await request()).tools] == ["first"]
+
+
+def test_discovery_keeps_core_schemas_stable_and_respects_tool_selection():
+    def read(path: str) -> str:
+        return path
+
+    def browser_open(url: str) -> str:
+        return url
+
+    def browser_close() -> None:
+        pass
+
+    tools = ToolsService(ToolRegistry(), ownership="caller")
+    tools.register(Tool.from_function(tools.presentation.discover_tools))
+    tools.register(Tool.from_function(read))
+    for function in (browser_open, browser_close):
+        tools.register(replace(Tool.from_function(function), disclosure_group="browser"))
+    initial = tools.schemas()
+    assert [schema.name for schema in initial] == ["discover_tools", "read"]
+    assert tools.resolve("browser_open") is not None
+    assert "browser (2)" in tools.presentation.discover_tools()
+    assert "browser_open" in tools.presentation.discover_tools("browser", "open")
+    revealed = tools.schemas()
+    assert [schema.name for schema in revealed] == ["discover_tools", "read", "browser_open"]
+    assert revealed[1] is initial[1]
+
+    tools.restrict(("discover_tools", "read", "browser_close"))
+    assert "browser_open" not in tools.presentation.discover_tools("browser")
+    assert [schema.name for schema in tools.schemas()] == ["discover_tools", "read", "browser_close"]
+    tools.restrict(("read", "browser_open"))
+    assert [schema.name for schema in tools.schemas()] == ["read", "browser_open"]

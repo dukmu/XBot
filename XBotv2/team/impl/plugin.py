@@ -44,7 +44,9 @@ def mount_thread(ctx, config):
     tools = TeamTools(ctx.require(TEAM), ctx.require('artifacts'), info.thread_id)
     for name in ('team_members', 'team_add_member', 'team_remove_member', 'team_count',
                  'team_latest', 'team_after', 'team_get', 'team_publish', 'team_retry'):
-        ctx.require(TOOLS).register(replace(Tool.from_function(getattr(tools, name)), kind='other'))
+        ctx.require(TOOLS).register(replace(
+            Tool.from_function(getattr(tools, name)), kind="other", disclosure_group="subagents",
+        ))
 
 
 mount_thread.inject = (TEAM, THREAD_INFO, 'artifacts', TOOLS)

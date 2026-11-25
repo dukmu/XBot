@@ -172,6 +172,8 @@ class Tool:
     #: scalar argument", which is the conservative fallback.
     grant_selectors: tuple[str, ...] = ()
     tool_invocation_parameter: str | None = None
+    # Group whose schemas are shown after explicit model discovery.
+    disclosure_group: str | None = None
 
     @classmethod
     def from_function(

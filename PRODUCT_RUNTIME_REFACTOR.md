@@ -34,6 +34,10 @@ Textual 与 Maya 的输入快捷键已对齐。Enter 排到下一回合，Ctrl+E
 
 两端本地 TUI 可直接打开共享根的 `main` 线程。真实终端验收先在 Textual 排队并中途纠正，主输入和纠正归入同一回合。随后 Maya 直接读历史、沿用工作区并续写，Textual 最后读回 Maya 的回合。终端持有该会话的写锁，退出后交接。`session upgrade` 可为旧共享根开启交互；升级了上述 Go 数据根并核对原有日志哈希不变。多线程、会话级完整审计、跨端审批和任务恢复仍需完成。 [共享终端会话](../.cache/xbot-dev-prod/shared-textual-55w6lllv/store/sessions/9e001837a02348a38008b24d28424164/threads/main/rollout.jsonl)
 
+Textual 重开此前超时的 Go 会话时显示中断输入数量。共享日志用原输入身份保存中断结果，未再次提交该输入。脚本入口也在标准错误显示恢复信息。 [中断会话](../.cache/xbot-dev-prod/go-product-task-k6m1m1tv/store/sessions/271b8889061c45b394ede886901ed7ef/threads/main/rollout.jsonl)
+
+Python 模型可用 `discover_tools` 按需加载浏览器、子 Agent、技能和 MCP 工具的 schema。默认保留文件、shell、搜索、网页读取和目标控制。Agent 明确指定工具名单且未提供发现入口时，按该名单呈现。真实 Go 模型通过发现工具盘点页面操作并交付检查清单。按最新默认目录运行同一浏览器发现流程，首轮提供 24 个工具，发现后只增加 8 个交互式浏览器工具。工具执行继续通过原有权限层。 [工具发现实现](XBotv2/agentloop/impl/tool_presentation.py) · [Go 原生会话](../.cache/xbot-dev-prod/go-product-task-k6m1m1tv/store/sessions/5f89026f29b846f9b69f0ba9482b8cbd/threads/main/rollout.jsonl)
+
 ## 1. 发布判断
 
 Python 已能完成真实模型对话。当前仍缺干净环境的完整安装、只配置一个供应商即可启动、可安装的插件 SDK、完整配置提交语义和跨实现续聊。建议先发布 Linux 本地单用户运行时，支持 CLI、TUI、HTTP/SSE 和 ACP。Web、浏览器、MCP 等按发行包声明可用能力及系统前置。以可执行验收矩阵决定其他平台和组件的发布状态。 [README](README.md) · [开发文档](XBotv2/docs/development.md) · [HTTP API](XBotv2/docs/http-api.md)

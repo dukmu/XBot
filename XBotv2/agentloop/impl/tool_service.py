@@ -27,6 +27,7 @@ from XBotv2.agentloop.api.contracts import (
 )
 from xcore.api.events import EventDispatch
 from XBotv2.agentloop.impl.tool_registry import ToolRegistry
+from XBotv2.agentloop.impl.tool_presentation import ToolPresentation
 from XBotv2.agentloop.impl.tool_runtime import execute_tools
 from XBotv2.core.api.runtime_logging import DEFAULT_RUNTIME_LOG, RuntimeLog
 from XBotv2.core.api.domain import MessageId
@@ -55,6 +56,7 @@ class ToolsService(ToolsPort):
         owner: Context | None = None,
     ) -> None:
         self._registry = registry
+        self.presentation = ToolPresentation(registry)
         self.events = events
         self._log = runtime_log.bind("tools")
         # Composition-level default for registrations made outside a plugin
@@ -174,7 +176,7 @@ class ToolsService(ToolsPort):
         return tuple(self._registry.get_all())
 
     def schemas(self) -> tuple[ToolSchema, ...]:
-        return self._registry.schemas()
+        return self.presentation.schemas()
 
     def resolve(self, name: str, *, include_disabled: bool = False) -> Tool | None:
         entry = (

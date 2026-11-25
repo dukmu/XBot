@@ -191,7 +191,7 @@
       - {tool_pattern: '(?:list_shells|wait_shell|read_shell|cancel_shell)', decision: allow}
       - {tool_pattern: '(?:spawn_subagent|list_subagents|wait_subagent|read_subagent|cancel_subagent|close_subagent)', decision: allow}
       - {tool_pattern: '(?:notify_user|send_message|followup_task|ask_user|request_permission)', decision: allow}
-      - {tool_pattern: search, decision: allow}
+      - {tool_pattern: '(?:search|discover_tools)', decision: allow}
       - {tool_pattern: '(?:web_search|web_fetch|browser_open|browser_snapshot|browser_screenshot|browser_close)', decision: allow}
       - {tool_pattern: '(?:task_create|task_get|task_update|task_list)', decision: allow}
       - {tool_pattern: read, decision: allow}

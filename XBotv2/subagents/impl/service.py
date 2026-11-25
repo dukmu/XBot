@@ -8,7 +8,7 @@ import uuid
 from dataclasses import dataclass, field
 from weakref import WeakValueDictionary
 
-from XBotv2.agentloop.api.contracts import AGENT_LOOP, InboxItem, RuntimeInput
+from XBotv2.agentloop.api.contracts import AGENT_LOOP, InboxItem, RuntimeInput, ToolsPort
 from XBotv2.agentloop.api.outputs import ExecutionEnded
 from XBotv2.agentloop.api.wait import wait_for_targets
 from XBotv2.agents.api.contracts import AgentDefinition, AgentCatalogPort
@@ -443,10 +443,13 @@ class SubagentTools:
 
 
 class SubagentCatalogPrompt:
-    def __init__(self, catalog: AgentCatalogPort) -> None:
+    def __init__(self, catalog: AgentCatalogPort, tools: ToolsPort) -> None:
         self._catalog = catalog
+        self._tools = tools
 
     def contribute(self, event: BuiltContext) -> None:
+        if self._tools.resolve("spawn_subagent") is None:
+            return
         visible = [
             definition
             for definition in self._catalog.definitions()
@@ -454,10 +457,11 @@ class SubagentCatalogPrompt:
         ]
         if not visible:
             return
-        lines = [
-            "Available subagents for spawn_subagent; use the returned thread id "
-            "with send_message or followup_task:"
-        ]
+        lines = []
+        if self._tools.resolve("discover_tools") is not None:
+            lines.append("Use discover_tools with group subagents to load delegation tools.")
+        lines.append("Pass the thread ID from spawn_subagent to send_message or followup_task.")
+        lines.append("Available subagents:")
         lines.extend(
             f"- {definition.name}: {definition.description}" for definition in visible
         )

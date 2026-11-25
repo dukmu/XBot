@@ -46,7 +46,10 @@ class BrowserPlugin:
             self.browser_close,
         ):
             # Owners declare the model-facing category (web access).
-            ctx.require(TOOLS).register(replace(Tool.from_function(function), kind="fetch"))
+            ctx.require(TOOLS).register(replace(
+                Tool.from_function(function), kind="fetch",
+                disclosure_group="browser" if function.__name__.startswith("browser_") else None,
+            ))
 
     async def web_search(
         self,

@@ -1,6 +1,7 @@
 """Register subagent tools and prompt contributions."""
 
 from __future__ import annotations
+from dataclasses import replace
 from XBotv2.agents.api.contracts import AGENT_CATALOG, AGENT_RUNTIME
 
 from XBotv2.agentloop.api.contracts import TOOLS, INBOX
@@ -37,7 +38,7 @@ class SubagentsRuntimeComponent:
         # static prompt component registered from an out-of-apply listener.
         ctx.on(
             CONTEXT_COMPONENTS_BUILT,
-            SubagentCatalogPrompt(ctx.require(AGENT_CATALOG)).contribute,
+            SubagentCatalogPrompt(ctx.require(AGENT_CATALOG), ctx.require(TOOLS)).contribute,
         )
         launcher = SubagentLauncher(
             catalog=ctx.require(AGENT_CATALOG),
@@ -54,7 +55,7 @@ class SubagentsRuntimeComponent:
         )
         ctx.pre_stop(launcher.close)
         ctx.require(TOOLS).register(
-            Tool.from_function(handlers.spawn_subagent),
+            replace(Tool.from_function(handlers.spawn_subagent), disclosure_group="subagents"),
             timeout_seconds=timeout_seconds,
         )
         for handler in (
@@ -66,7 +67,9 @@ class SubagentsRuntimeComponent:
             handlers.cancel_subagent,
             handlers.close_subagent,
         ):
-            ctx.require(TOOLS).register(Tool.from_function(handler))
+            ctx.require(TOOLS).register(replace(
+                Tool.from_function(handler), disclosure_group="subagents",
+            ))
 
 
 async def mount_thread(ctx, config):
