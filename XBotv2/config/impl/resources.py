@@ -83,7 +83,13 @@ class ConfigResources:
         session_id, workspace = ctx.thread_info.session_id, ctx.thread_info.workspace_root
         if resource_id == "config:overlay":
             doc = read_overlay_document(self.paths, workspace, scope, session_id)
-            return ConfigurationDocument(id=resource_id, scope=scope, revision=doc.revision, content=doc.text)
+            return ConfigurationDocument(
+                id=resource_id,
+                scope=scope,
+                revision=doc.revision,
+                content=doc.text,
+                source=str(doc.source) if doc.source is not None else None,
+            )
         if resource_id.startswith("config:plugin."):
             catalog = self._catalog(ctx, scope)
             plugin = next(p for p in catalog.plugins if p.plugin_id == resource_id.removeprefix("config:plugin."))
@@ -101,7 +107,16 @@ class ConfigResources:
         if document.id == "config:overlay":
             if not isinstance(document.content, str):
                 raise ValueError("Plugin overlay must be YAML text")
-            write_overlay_document(self.paths, workspace, PluginOverlayDocument(scope=document.scope, revision=document.revision, text=document.content), session_id)
+            write_overlay_document(
+                self.paths,
+                workspace,
+                PluginOverlayDocument(
+                    scope=document.scope, revision=document.revision, text=document.content
+                ),
+                session_id,
+                loader=self.loader,
+                plugin_dirs=ctx.get("plugin_dirs", strict=False) or (),
+            )
         elif document.id.startswith("config:plugin."):
             if not isinstance(document.content, dict):
                 raise ValueError("Plugin configuration must be an object")

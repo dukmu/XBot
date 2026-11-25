@@ -80,8 +80,10 @@ class Loader:
             module = self._modules[name] = _module(name)
         return module
 
-    def config_schema(self, entry):
-        module = self._module(entry.name)
+    def config_schema(self, entry, *, loaded_only=False):
+        module = self._modules.get(entry.name) if loaded_only else self._module(entry.name)
+        if module is None:
+            return None
         for kind in ("thread", "session", "process"):
             facet = _facet(module, kind)
             if facet is not None:

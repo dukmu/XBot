@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 import yaml
-from pydantic import BaseModel, JsonValue
+from pydantic import BaseModel, JsonValue, ValidationError
 from XBotv2.loader.api.configuration import plugin_config_json_schema, validate_plugin_config
 from XBotv2.loader.api.tree import resolve_agent_tree
 from XBotv2.config.api.contracts import (
@@ -21,6 +22,8 @@ from XBotv2.config.api.contracts import (
 from XBotv2.persistence.api.files import lock_text_document, read_text_document, write_text_atomic
 from XBotv2.core.api.paths import RuntimePaths
 from XBotv2.loader.api.contracts import PluginEntry, PluginOverlay, load_plugin_yaml
+from XBotv2.loader.api.service import ScopeLoader
+
 
 @dataclass(frozen=True)
 class PluginOverlayDocument:
@@ -145,19 +148,67 @@ def read_overlay_document(paths: RuntimePaths, workspace_root: Path | str, scope
     )
 
 
-def write_overlay_document(paths: RuntimePaths, workspace_root: Path | str, document: PluginOverlayDocument, session_id: str | None) -> PluginOverlayDocument:
+def write_overlay_document(
+    paths: RuntimePaths,
+    workspace_root: Path | str,
+    document: PluginOverlayDocument,
+    session_id: str | None,
+    *,
+    loader: ScopeLoader,
+    plugin_dirs: Sequence[Path | str] = (),
+) -> PluginOverlayDocument:
     path = _overlay_path(paths, Path(workspace_root).resolve(), document.scope, session_id)
-    validate_overlay_document(document.text)
-    _publish_overlay(path, document.revision, document.text)
-    return read_overlay_document(paths, workspace_root, document.scope, session_id)
+    with _checked_overlay(path, document.revision):
+        validate_overlay_document(
+            paths, workspace_root, document, loader=loader, plugin_dirs=plugin_dirs
+        )
+        write_text_atomic(path, document.text)
+        return read_overlay_document(paths, workspace_root, document.scope, session_id)
 
 
-def validate_overlay_document(text: str) -> None:
+def validate_overlay_document(
+    paths: RuntimePaths,
+    workspace_root: Path | str,
+    document: PluginOverlayDocument,
+    *,
+    loader: ScopeLoader,
+    plugin_dirs: Sequence[Path | str] = (),
+) -> None:
     try:
-        value = load_plugin_yaml(text)
-        PluginOverlay.parse(value)
+        overlay = PluginOverlay.parse(load_plugin_yaml(document.text))
+        lower = resolve_agent_tree(
+            paths=paths,
+            workspace_root=workspace_root,
+            no_plugins=False,
+            plugin_dirs=list(plugin_dirs),
+            extra_plugins=None,
+            include_global=document.scope != "global",
+            include_workspace=document.scope == "session",
+            include_session=False,
+            profile=None,
+        )
+        tree = lower.patched_with(overlay)
+    except yaml.MarkedYAMLError as exc:
+        mark = exc.problem_mark
+        location = f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""
+        raise InvalidOverlayDocument(f"Invalid plugin YAML{location}: {exc.problem}") from exc
     except (TypeError, ValueError, yaml.YAMLError) as exc:
         raise InvalidOverlayDocument(f"Invalid plugin overlay: {exc}") from exc
+
+    edited = {patch.id for patch in overlay.patches}
+    for entry in tree.entries:
+        if entry.id not in edited or entry.disabled:
+            continue
+        schema = loader.config_schema(entry, loaded_only=True)
+        try:
+            validate_plugin_config(schema, entry.config)
+        except ValidationError as exc:
+            diagnostics = []
+            for item in exc.errors(include_url=False, include_context=False, include_input=False):
+                path = ".".join(("plugins", entry.id, "config", *map(str, item["loc"])))
+                message = item["msg"].removeprefix("Value error, ")
+                diagnostics.append(f"{path}: {message}")
+            raise InvalidOverlayDocument("\n".join(diagnostics)) from exc
 
 
 def _descriptor(
@@ -222,11 +273,17 @@ def _revision(path: Path) -> str:
 
 
 def _publish_overlay(path: Path, revision: str, content: str) -> None:
+    with _checked_overlay(path, revision):
+        write_text_atomic(path, content)
+
+
+@contextmanager
+def _checked_overlay(path: Path, revision: str):
     try:
         with lock_text_document(path):
             if _revision(path) != revision:
                 raise PluginConfigConflict("Plugin overlay changed on disk; reload before saving.")
-            write_text_atomic(path, content)
+            yield
     except FileExistsError as exc:
         raise PluginConfigConflict(str(exc)) from exc
 

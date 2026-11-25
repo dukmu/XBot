@@ -22,6 +22,7 @@ def resolve_agent_tree(
     include_global: bool = True,
     include_workspace: bool = True,
     include_session: bool = True,
+    profile: str | None = "agent",
 ) -> PluginTree:
     """Resolve base, global, workspace, session, then memory overlays."""
     external_entries = _external_entries(plugin_dirs, frozenset())
@@ -47,7 +48,7 @@ def resolve_agent_tree(
             excluded=excluded,
             allow_new=False,
         )
-    return tree.for_profile("agent")
+    return tree if profile is None else tree.for_profile(profile)
 
 
 def _patch_file(

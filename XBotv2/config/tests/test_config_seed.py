@@ -7,6 +7,7 @@ from XBotv2.config.impl.plugin_catalog import read_overlay_document, write_overl
 from XBotv2.config.impl.seed import ensure_initial_config
 from XBotv2.core.api.paths import RuntimePaths
 from XBotv2.loader.api.contracts import PluginOverlay, load_plugin_yaml
+from XBotv2.loader.api.service import create_loader
 
 
 def test_initial_config_materializes_packaged_plugin_skill(tmp_path: Path) -> None:
@@ -51,11 +52,14 @@ def test_plugin_yaml_keeps_quoted_scalars_and_reports_duplicate_keys() -> None:
 def test_overlay_saves_exact_yaml_and_rejects_a_stale_draft(tmp_path: Path) -> None:
     paths = RuntimePaths.from_data_dir(tmp_path / "data")
     document = read_overlay_document(paths, tmp_path, "global", None)
+    loader = create_loader()
     raw = "# Source comment\nplugins: []\n"
-    saved = write_overlay_document(paths, tmp_path, replace(document, text=raw), None)
+    saved = write_overlay_document(
+        paths, tmp_path, replace(document, text=raw), None, loader=loader
+    )
 
     assert saved.text == raw
     assert saved.revision != document.revision
     with pytest.raises(PluginConfigConflict):
-        write_overlay_document(paths, tmp_path, document, None)
+        write_overlay_document(paths, tmp_path, document, None, loader=loader)
     assert read_overlay_document(paths, tmp_path, "global", None).text == raw

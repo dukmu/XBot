@@ -158,8 +158,6 @@ class SettingsPanel(Widget):
         self._invalid.clear()
         self._raw_mode = False
         self._conflict = False
-        heading = self.query_one("#settings-heading", Static)
-        heading.update(f"{resource.title}\n{resource.description}")
         selector = self.query_one("#settings-scope", Select)
         selector.set_options([(scope.title(), scope) for scope in resource.scopes])
         selector.disabled = len(resource.scopes) < 2
@@ -177,6 +175,13 @@ class SettingsPanel(Widget):
         await editor.remove_children()
         if self.document is None:
             return
+        self.query_one("#settings-heading", Static).update(
+            "\n".join(
+                part
+                for part in (self.resource.title, self.document.source, self.resource.description)
+                if part
+            )
+        )
         fields = schema_fields(self.document.config_schema)
         if self.resource.format == "json" and isinstance(self.content, dict) and fields and not self._raw_mode:
             widgets: list[Widget] = []
@@ -295,9 +300,13 @@ class SettingsPanel(Widget):
         except Exception as exc:
             if getattr(exc, "status_code", None) == 409:
                 self._conflict = True
-                self._message("Configuration changed on the server. Draft retained; Discard reloads latest and loses this draft.")
+                self._message(
+                    "Configuration changed on the server. Draft retained. "
+                    "Discard clears the draft and reloads the latest version."
+                )
             else:
-                self._message(f"Save failed: {exc}. Your draft is retained.")
+                message = getattr(exc, "message", str(exc)).rstrip(".")
+                self._message(f"Save failed. {message}. Draft retained.")
         else:
             self.document = updated
             self.content = copy.deepcopy(updated.content)

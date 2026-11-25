@@ -138,6 +138,12 @@ class LlmConfig(BaseModel):
     default_provider: str = "default"
     providers: dict[str, ProviderConfig] = Field(default_factory=dict)
 
+    @model_validator(mode="after")
+    def _validate_default_provider(self) -> "LlmConfig":
+        if self.providers and self.default_provider not in self.providers:
+            raise ValueError("default_provider must name a configured provider")
+        return self
+
 
 class ModelDescription(BaseModel):
     model: str = Field(min_length=1)

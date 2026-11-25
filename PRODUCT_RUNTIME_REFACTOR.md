@@ -14,6 +14,8 @@ Python 插件可以在自己的 wheel 中声明 `xbot.plugins.v1` 入口与依�
 
 插件 YAML 的原文和 revision 来自同一次读取，Python 与 C++ 使用相同的文档锁文件和 SHA-256 revision。保存前校验并在持锁时比较 revision，保留注释和引用，拒绝重名键和过期草稿。 [配置实现](XBotv2/config/impl/plugin_catalog.py)
 
+公开配置操作与 Textual 的原始 YAML 编辑共用保存校验。草稿先与下层配置合并，再校验已加载插件的 schema。Textual 实际拒绝了一个不存在的默认供应商，显示配置路径并保留草稿，修正后才写入。随后 Maya 从共同文件选中了该配置指定的 mock 供应商。新模块在挂载时验证，依赖图和跨资源提交仍按第 5 节推进。 [配置操作](XBotv2/docs/http-api.md#plugin-configuration)
+
 Python 的 Agent Markdown 编辑沿用文档锁，revision 绑定读到的源字节。已核对并发锁、文件大小和时间戳均相同的外部编辑，以及保留 CRLF 的原文保存。共享会话中的全局 Agent 定义从共享根读取和保存。 [Agent 编辑](XBotv2/agents/impl/resources.py)
 
 默认目录加入 `opencode-go`。Go 请求使用当前会话身份生成 `x-opencode-session`，同一会话共享适配器，不同会话使用各自的请求头。使用正式 CLI 和 DeepSeek V4.1 Flash 完成了工作区文件读取任务，工具执行与最终答复均由运行时保存。 [本轮会话](../.cache/xbot-dev-prod/python-go/sessions/20261125-125049-0fd7/threads/main/rollout.jsonl)

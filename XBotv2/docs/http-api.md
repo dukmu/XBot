@@ -31,9 +31,13 @@ for the global document. `configuration.read` accepts a document key. For
 `workspace` and `session` scopes, the key includes an explicit `thread` with
 `session_id` and `thread_id`. `configuration.validate` and `configuration.apply`
 accept `key`, the revision from the read result, and the proposed YAML `content`.
-Validation leaves the file untouched. Apply compares the revision under the
+Validation leaves the file untouched. It parses the overlay, merges lower
+layers, and checks changed, enabled entries with the schemas of already loaded
+plugins. Apply repeats these checks after comparing the revision under the
 document lock. Both return `document` or `error`. A stale draft returns
-`revision_conflict`, and malformed YAML returns `invalid_document`.
+`revision_conflict`. YAML or owner validation errors return `invalid_document`
+with a line and column when YAML parsing identifies them, or the plugin field
+path when a schema rejects a value. Saved overlays apply on the next mount.
 
 ## Sessions and threads
 
@@ -331,7 +335,7 @@ The policy PATCH accepts `replace_permissions` and `replace_sandbox` for complet
 
 ## Plugin configuration
 
-Configuration resource owners publish a catalog at `GET /sessions/{session_id}/threads/{thread_id}/configuration`. Each resource supplies its id, title, supported scopes, format, and a description of when changes apply. Read and replace a document using `GET` and `PUT /sessions/{session_id}/threads/{thread_id}/configuration/{resource_id}?scope=...`. A document contains `id`, `scope`, `revision`, `content`, and optional `config_schema`. The PUT body is the document returned by GET with edited content. Stale revisions return 409; unknown resources return 404. The raw plugin overlay resource validates loader structure before an atomic write; plugin-specific configuration is validated when its plugin next mounts.
+Configuration resource owners publish a catalog at `GET /sessions/{session_id}/threads/{thread_id}/configuration`. Each resource supplies its id, title, supported scopes, format, and a description of when changes apply. Read and replace a document using `GET` and `PUT /sessions/{session_id}/threads/{thread_id}/configuration/{resource_id}?scope=...`. A document contains `id`, `scope`, `revision`, `content`, and optional `config_schema`. The PUT body is the document returned by GET with edited content. Stale revisions return 409; unknown resources return 404. The raw plugin overlay uses the same merge and validation path as `configuration.apply` before writing. Its `source` identifies the file being edited.
 
 | Method | Path | Operation | Result |
 |---|---|---|---|

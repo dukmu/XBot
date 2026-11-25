@@ -31,6 +31,7 @@ class ConfigurationDocument(BaseModel):
     revision: str
     content: JsonValue
     config_schema: dict[str, JsonValue] | None = None
+    source: str | None = None
 
 
 class ConfigurationProvider(Protocol):
