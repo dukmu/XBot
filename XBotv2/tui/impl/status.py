@@ -79,6 +79,7 @@ class StatusFacts:
     interrupt: Interrupt = Interrupt.NONE
     jobs_running: int = 0
     last_error: str | None = None
+    model_unavailable: bool = False
 
 
 _LABELS: dict[Status, str] = {
@@ -124,6 +125,8 @@ def status_label(status: Status, facts: StatusFacts) -> str:
     than only in a separate Tasks panel that can contradict this line.
     """
     label = _LABELS[status]
+    if status is Status.DISCONNECTED and facts.model_unavailable:
+        label = "Model unavailable · F2 settings"
     if facts.jobs_running <= 0:
         return label
     noun = "task" if facts.jobs_running == 1 else "tasks"

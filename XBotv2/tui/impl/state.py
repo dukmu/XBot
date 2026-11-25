@@ -232,7 +232,11 @@ def reduce(state: SessionState, event: UiEvent, *, now: float | None = None) -> 
     clock = time.monotonic() if now is None else now
 
     if isinstance(event, ConnectionChanged):
-        state.facts = replace(state.facts, connection=event.connection)
+        state.facts = replace(
+            state.facts,
+            connection=event.connection,
+            model_unavailable=event.model_unavailable,
+        )
 
     elif isinstance(event, OpenSessionResponse):
         _adopt_snapshot(state, event)

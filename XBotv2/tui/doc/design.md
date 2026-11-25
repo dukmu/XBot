@@ -30,6 +30,8 @@ The transcript identifies image and non-text artifact references even when an in
 
 Multiline paste edits the composer or the active queue editor. Enter submits the draft or saves the queue edit. Ctrl+C copies the active selection. `/copy` sends the latest completed reply to the terminal clipboard. The footer keeps approval and connection status visible, and abbreviates the context reading to its remaining percentage when space is tight. Estimated usage carries a `~` marker.
 
+If the session cannot load its provider or model, `warning(model)` explains the failure and the status line points to F2 settings. After fixing a local configuration, F5 reloads the runtime with the current draft.
+
 In a shared main thread with tool checkpoints, `/recover-tools` shows the last
 50 tool attempts from interrupted, failed, or cancelled turns. An unavailable
 outcome means the shared journal recorded dispatch before the runtime stopped.

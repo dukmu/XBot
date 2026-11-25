@@ -62,6 +62,7 @@ InteractionRequest = Union[PermissionRequest, UserInputRequest]
 class ConnectionChanged:
     connection: Connection
     reason: str = ""
+    model_unavailable: bool = False
 
 
 @dataclass(frozen=True)

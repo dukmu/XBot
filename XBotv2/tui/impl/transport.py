@@ -353,7 +353,10 @@ class TransportSession:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            if isinstance(exc, XBotClientError) and exc.code in MODEL_SELECTION_ERROR_CODES:
+            model_unavailable = (
+                isinstance(exc, XBotClientError) and exc.code in MODEL_SELECTION_ERROR_CODES
+            )
+            if model_unavailable:
                 self._emit(
                     LocalNotice(
                         notice_kind="model",
@@ -371,7 +374,11 @@ class TransportSession:
                 )
             else:
                 self._emit(LoopError(code="connect_failed", message=str(exc)))
-            self._emit(ConnectionChanged(Connection.DISCONNECTED, str(exc)))
+            self._emit(
+                ConnectionChanged(
+                    Connection.DISCONNECTED, str(exc), model_unavailable=model_unavailable
+                )
+            )
             raise
         # The descriptor carries no turn answer, so the thread read is what
         # settles whether a turn is already running on attach.

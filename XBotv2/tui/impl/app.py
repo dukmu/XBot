@@ -309,7 +309,9 @@ class TuiApp(App[None]):
         assert self.controller is not None
         if self._model_warning:
             self.controller.dispatch(
-                ConnectionChanged(Connection.DISCONNECTED, self._model_warning)
+                ConnectionChanged(
+                    Connection.DISCONNECTED, self._model_warning, model_unavailable=True
+                )
             )
             self.controller.dispatch(
                 LocalNotice(

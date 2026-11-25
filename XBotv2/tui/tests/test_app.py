@@ -101,6 +101,24 @@ def transcript_text(app: TuiApp) -> str:
 # --- booting --------------------------------------------------------------
 
 
+@pytest.mark.parametrize("startup_warning", [True, False])
+async def test_unavailable_model_points_to_settings_in_the_status_line(
+    startup_warning: bool,
+) -> None:
+    message = "Provider 'future' is unavailable"
+    backend = ScriptedBackend()
+    if not startup_warning:
+        backend.open_error = XBotClientError(
+            400, ErrorResponse(code="provider_not_found", message=message)
+        )
+    app = tui_app(backend, model_warning=message if startup_warning else "")
+    async with app.run_test(size=(70, 24)) as pilot:
+        await settle(pilot)
+        assert "Model unavailable · F2 settings" in status_text(app)
+        assert "warning(model)" in transcript_text(app)
+        assert message in transcript_text(app)
+
+
 async def test_attached_session_uses_saved_workspace_for_ui_and_relative_paths() -> None:
     backend = ScriptedBackend(threads=(thread(workspace_root="/saved/workspace"),))
     app = app_for(backend, workspace="/launch/directory")

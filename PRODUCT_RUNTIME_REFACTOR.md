@@ -34,11 +34,11 @@ Textual 与 Maya 的输入快捷键已对齐。Enter 排到下一回合，Ctrl+E
 
 Textual 用 `context(source)` 展示上下文注入。收到的客户端诊断按级别显示为 `warning(source)`、`error(source)` 或 `debug(source)`。状态栏可在 `textual-tui.config.status_line` 设置顺序，默认是模型、剩余上下文、工作区和插件状态。审批与断线提示始终保留，窄窗口按可用宽度显示其他项目。 窄窗口会用简写保留上下文余量，`~` 标记估算。 [状态栏实现](XBotv2/tui/impl/view/status_bar.py) · [Codex CLI 参考](https://learn.chatgpt.com/docs/developer-commands?surface=cli)
 
-Textual 输入区接受多行粘贴，保留换行和中文，按 Enter 确认后提交。`/copy` 复制最近一条已完成的回复，需要时从产品历史读取全文。Ctrl+C 在有选区时复制选区。 [交互说明](XBotv2/tui/doc/design.md) · [粘贴回归](XBotv2/tui/tests/test_view_composer.py)
+Textual 输入区接受多行粘贴，保留换行和中文，按 Enter 确认后提交。`/copy` 复制最近一条已完成的回复，需要时从产品历史读取全文。Ctrl+C 在有选区时复制选区。 实际在 70×24 终端一次粘贴 1,002 行文本，共 111,035 个 UTF-8 字节。输入区始终在草稿内显示光标附近，按 Enter 后只接纳一次。完整原文保存为共享文件对象，已核对中文、emoji、Tab 和最后一个换行。用 tmux 剪贴板核对了 `/copy` 的完整中英文回复。 [本次会话](../.cache/xbot-dev-prod/long-paste-terminal-sso58mq1/Textual/sessions/198cb1f9d38c47fca616c49e40b599e2/threads/main/rollout.jsonl) · [交互说明](XBotv2/tui/doc/design.md) · [粘贴回归](XBotv2/tui/tests/test_view_composer.py)
 
 应用和传输日志以带毫秒的 UTC 时间开头，按级别和来源标注，记录末尾显示代码位置。沿用原有轮转、模块级过滤、会话关联字段和脱敏。已在本轮 Textual 终端运行生成的日志中核对新格式。 [日志输出](XBotv2/log_output.py) · [本次原生日志](../.cache/xbot-dev-prod/shared-navigation-terminal-iukq8iuy/store/logs/xbotv2.log)
 
-本地和共享数据根均通过终端验收。默认供应商名称无法解析时，Textual 显示 `warning(model)` 并保留未发送的输入。F2 可修改对应数据根的全局原始 YAML，重启后采用修正的供应商。断开会话时界面仍可渲染本地提示。 [本地配置](../.cache/xbot-dev-prod/textual-model-recovery-_w47i9if/native/config/plugins.yaml) · [共享配置](../.cache/xbot-dev-prod/textual-model-recovery-_w47i9if/shared/config/plugins.yaml)
+本地和共享数据根均通过终端验收。默认供应商名称无法解析时，Textual 显示 `warning(model)`，底栏持续显示 `Model unavailable · F2 settings`，并保留未发送的输入。F2 可修改对应数据根的全局 YAML，F5 重载后采用修正的供应商。断开会话时界面仍可渲染本地提示。 [修复后会话](../.cache/xbot-dev-prod/runtime-reload-terminal-tmxp4z73/Textual-native/sessions/20261126-052329-ba1c/threads/main/rollout.jsonl) · [本地配置](../.cache/xbot-dev-prod/textual-model-recovery-_w47i9if/native/config/plugins.yaml) · [共享配置](../.cache/xbot-dev-prod/textual-model-recovery-_w47i9if/shared/config/plugins.yaml)
 
 原生与共享本地终端现在都能在保存设置后用 F5 重载。本轮两端分别从无法解析的默认供应商开始，在 F2 修改 YAML 后回到原终端重载。四条现场流程都保留了工作区和带中文、换行、缩进的草稿，按 Enter 后才发送，已逐字核对各自原生会话。共享流程维持同一个会话 ID，两端离线校验通过。Maya 原生首次提交前会恢复内存会话原身份，避免重载时要求恢复尚未落盘的会话。 [原生会话](../.cache/xbot-dev-prod/runtime-reload-terminal-oriej_ub/Textual-native/sessions/20261126-042959-c0c0/threads/main/rollout.jsonl) · [共享会话](../.cache/xbot-dev-prod/runtime-reload-terminal-oriej_ub/Textual-shared/sessions/108b28c469e24a618d233a9c10b6e367/threads/main/rollout.jsonl)
 
@@ -96,7 +96,7 @@ LLM 在加载时逐个校验供应商定义。有效的供应商可以继续使�
 
 共享本地终端可用 `/new [workspace]` 明确选择目录。支持带引号的相对路径，新会话在首条输入前就保存所选工作区。实测 Textual 从初始目录进入带中文和空格的目录，Maya 重开后从那里新建第三个目录的会话，接着由 Textual 切换并读回。两端的实际文件工具分别读到目标目录的同名文件，模型选择也来自目标目录的 YAML。无效路径在原终端显示警告，两端离线校验通过，初始会话日志字节一致。 [Textual 新工作区](../.cache/xbot-dev-prod/workspace-choose-terminal-pjudwnxp/store/sessions/c0a04887f72d40638bae1552bde57ef4/threads/main/rollout.jsonl) · [Maya 新工作区](../.cache/xbot-dev-prod/workspace-choose-terminal-pjudwnxp/store/sessions/01a2146e-6a2b-7070-a391-2b63a8eef133/threads/main/rollout.jsonl)
 
-原生本地终端也支持 `/new [workspace]`。两端以真实终端在含中文和空格的目录新建任务，加载该目录的模型配置，实际读取本目录的同名文件。返回初始会话后，在会话选择器里各往返一次，原草稿留在所属会话。启动时提供的目录只用于首次连接。原生终端切换已保存会话时，由服务端读取目标工作区。 [Textual 原会话](../.cache/xbot-dev-prod/native-workspace-terminal-yhdhhd6o/Textual/sessions/20261126-045828-a039/threads/main/rollout.jsonl) · [Textual 新工作区](../.cache/xbot-dev-prod/native-workspace-terminal-yhdhhd6o/Textual/sessions/20261126-045833-a7f0/threads/main/rollout.jsonl) · [Textual 连接](XBotv2/tui/impl/transport.py)
+原生本地终端也支持 `/new [workspace]`。两端以真实终端在含中文和空格的目录新建任务，加载该目录的模型配置，实际读取本目录的同名文件。返回初始会话后，在会话选择器里各往返一次，原草稿留在所属会话。新开会话时可以指定目录。原生终端切换已保存会话时，由服务端读取目标工作区。 [Textual 原会话](../.cache/xbot-dev-prod/native-workspace-terminal-yhdhhd6o/Textual/sessions/20261126-045828-a039/threads/main/rollout.jsonl) · [Textual 新工作区](../.cache/xbot-dev-prod/native-workspace-terminal-yhdhhd6o/Textual/sessions/20261126-045833-a7f0/threads/main/rollout.jsonl) · [Textual 连接](XBotv2/tui/impl/transport.py)
 
 原生 `tui --session` 与 `once --session` 启动时先读取已保存的工作区，再加载配置。实际从含损坏插件 YAML 的无关目录启动，两个入口均选用原工作区的模型，并通过文件工具读取了该目录的文件。显式传入冲突的 `--workspace` 时返回退出码 2。 [原生会话](../.cache/xbot-dev-prod/native-workspace-terminal-yhdhhd6o/Textual/sessions/20261126-045828-a039/threads/main/rollout.jsonl) · [启动入口](XBotv2/main.py)
 
@@ -173,7 +173,7 @@ Python 模型可用 `discover_tools` 按需加载浏览器、子 Agent、技能�
 
 模型启动时提交当前 Agent 经常调用且已授权呈现的工具。可选工具先登记名称、用途及可搜索描述，发现时按任务命中加载少量最相关的完整 schema，并在当前工作阶段维持顺序。只有任务确实需要一组能力时才展开整组。Python 和 C++ 各自用真实任务选择默认工具。提交给模型的 schema 数与实际 token 一起衡量，发现动作与工具调用继续各自遵守能力和权限规则。 [Anthropic Tool Search](https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool) · [OpenAI Tool Search](https://developers.openai.com/api/docs/guides/tools-tool-search)
 
-普通对话允许 Agent 在当前任务和授权内连续执行多个步骤。跨回合的自动继续由用户显式启动，界面始终可见，独立于聊天窗口的连接状态。Python 已有持久化 goal、以线程为作用域的自动续跑开关、后台任务结束唤醒以及 `/goal pause/resume/clear`。会话重开会解除自动续跑并清理挂起的自动输入。C++ goal 现阶段是内存状态和上下文提醒。保留 Python 在重新授权前停止自动续跑的语义，把后台唤醒和目标归属升级为可恢复事实。 [Python goal](XBotv2/goal/impl/plugin.py) · [C++ goal](../xbot_cpp/xbot/goal/README.md)
+普通对话允许 Agent 在当前任务和授权内连续执行多个步骤。跨回合的自动继续由用户显式启动，界面始终可见，独立于聊天窗口的连接状态。两端按线程持久化目标并支持后台任务结束后唤醒。重开会话时暂停自动续跑，等待用户明确恢复。启用 `goal-checkpoint` 的共同数据根已经能交换目标检查点与累计计数。跨端恢复仍需覆盖挂起的作业、审批与预算来源。 [Python goal](XBotv2/goal/impl/plugin.py) · [C++ goal](../xbot_cpp/xbot/goal/README.md)
 
 | 能力 | 最终行为 |
 | --- | --- |
@@ -209,9 +209,9 @@ Python 模型可用 `discover_tools` 按需加载浏览器、子 Agent、技能�
 | 功能 | 当前产品差距 | 对齐后的归属 |
 | --- | --- | --- |
 | 启动、选择模型和客户端 | Python 有 `web`，C++ 有 `repl`，两边都有 `once/tui/serve/acp`，参数、profile 与默认线程不同。 | 共享会话定位、退出语义、遥测和能力发现。Web 和 REPL 可以独立交付，能在共享操作上继续同一任务。 |
-| 人工操作和长会话 | 两端的键位、运行状态及续跑不同。Python 有 F2 设置入口，C++ 的 `/config` 主要用于检查。 | 编目定义用户动作、参数、作用域和副作用，两端设置访问同一套 canonical 资源。已接纳输入和运行状态可跨重启、跨客户端找回。 |
+| 人工操作和长会话 | 两端都可用 F2 修改 YAML 和资源，用 F5 重载本地运行时。待处理作业、审批和更细的历史操作仍按各 runtime 能力提供。 | 编目定义用户动作、参数、作用域和副作用，两端设置访问同一套 canonical 资源。已接纳输入和运行状态可跨重启、跨客户端找回。 |
 | 文件、工具与审批 | C++ 直接暴露 `read/write/edit`，Python 用 `read/edit/path/search` 编组。工具形态、文件冲突、任务通知和权限事件仍各自解释。 | 接口按同一文件/作业/审批能力定义可观察语义，模型 schema 从实际工具选择生成。共同承诺覆盖空目录、长输出、相对路径、文件已变化和明确授权撤回。 |
-| Goal、队列与协作 | Python goal 可持久化并自动续跑。C++ goal 存于内存；两端已有队列、子代理、团队与任务板的部分设施。 | 主任务具有可恢复的工作进度，支持监督、停止和现场接管。导入未知可选协作能力时保留并展示事实，写入依赖可用性。 |
+| Goal、队列与协作 | 原生目标都可持久化并自动续跑。共享目标支持交接检查点与回合预算。两端已有队列、子代理、团队与任务板的部分设施。 | 主任务具有可恢复的工作进度，支持监督、停止和现场接管。导入未知可选协作能力时保留并展示事实，写入依赖可用性。 |
 | 扩展、媒体和远程连接 | Python 扩展走工作区模块与内置集成，C++ 原生插件有 ABI 要求。浏览器、远程插件、媒介的可用范围依配置和平台。 | 第三方扩展有安装来源、兼容性和生命周期。两边都能以进程插件协议消费适配的扩展；MCP、浏览器、各媒体分别公布运行要求及可诊断降级。 |
 | 持久化与跨端继续 | 两边实际生成的 history codec 和 SQLite 布局不同。 | 共同事实流、结构化状态与 blob 引用。读端可以查看原始事实，即使某个能力暂不可执行。 |
 
