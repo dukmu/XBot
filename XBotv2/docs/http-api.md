@@ -27,18 +27,18 @@ below. The operation catalog reflects the plugins available in this process.
 
 Send `{"operation":"configuration.read","request":{"id":"config:overlay","scope":"global"}}`
 to read the plugin YAML. `configuration.list` accepts a thread selector, or `{}`
-for the global document. `configuration.read` accepts a document key. For
-`workspace` and `session` scopes, the key includes an explicit `thread` with
-`session_id` and `thread_id`. `configuration.validate` and `configuration.apply`
+for the global and launch workspace overlays. With a `thread` containing
+`session_id` and `thread_id`, `configuration.read` uses the workspace of that
+thread. The session scope requires the same thread selector. An omitted selector
+for the workspace scope uses the server's launch workspace. `configuration.validate` and `configuration.apply`
 accept `key`, the revision from the read result, and the proposed YAML `content`.
 Validation checks YAML and the plugin declaration format, leaving the file
 untouched. Apply checks the document revision and writes the original text.
 Both return `document` or `error`. A stale draft returns `revision_conflict`.
 Invalid YAML returns `invalid_document` with a line and column when available.
 Runtime plugins interpret their own settings when the saved overlay loads.
-The global overlay operations are available before a session is open. A TUI
-can use them to repair the global settings if model selection prevents a
-session from opening.
+Overlay operations can resolve a stored thread before it attaches. This lets a
+TUI repair settings when model selection prevents the thread from opening.
 
 ## Sessions and threads
 

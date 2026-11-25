@@ -34,7 +34,9 @@ Textual 与 Maya 的输入快捷键已对齐。Enter 排到下一回合，Ctrl+E
 
 Textual 用 `context(source)` 展示上下文注入。收到的客户端诊断按级别显示为 `warning(source)`、`error(source)` 或 `debug(source)`。状态栏可在 `textual-tui.config.status_line` 设置顺序，默认是模型、剩余上下文、工作区和插件状态。审批与断线提示始终保留，窄窗口按可用宽度显示其他项目。 [状态栏实现](XBotv2/tui/impl/view/status_bar.py) · [Codex CLI 参考](https://learn.chatgpt.com/docs/developer-commands?surface=cli)
 
-本地和共享数据根均通过终端验收。默认供应商名称无法解析时，Textual 显示 `warning(model)` 并保留未发送的输入。F2 可修改对应数据根的全局原始 YAML，重启后采用修正的供应商。断开会话时界面仍可渲染本地提示。当前恢复入口覆盖全局配置，工作区或会话覆盖层仍需有可附着的会话。 [本地配置](../.cache/xbot-dev-prod/textual-model-recovery-_w47i9if/native/config/plugins.yaml) · [共享配置](../.cache/xbot-dev-prod/textual-model-recovery-_w47i9if/shared/config/plugins.yaml)
+本地和共享数据根均通过终端验收。默认供应商名称无法解析时，Textual 显示 `warning(model)` 并保留未发送的输入。F2 可修改对应数据根的全局原始 YAML，重启后采用修正的供应商。断开会话时界面仍可渲染本地提示。 [本地配置](../.cache/xbot-dev-prod/textual-model-recovery-_w47i9if/native/config/plugins.yaml) · [共享配置](../.cache/xbot-dev-prod/textual-model-recovery-_w47i9if/shared/config/plugins.yaml)
+
+连接前的 F2 支持启动工作区，以及已保存或已固定的共享会话的工作区和会话覆盖层。已从不同目录启动 Textual，修正启动工作区的配置。也恢复了原先只由 C++ 写入、尚无 Python 投影的共享会话，F2 修正它的会话 YAML 后，Textual 重开并读回 C++ 的历史。两次现场都核对了全局 YAML 保持原字节。 [工作区配置](../.cache/xbot-dev-prod/scoped-recovery-f_rf6tnf/workspace/.xbot/plugins.yaml) · [共同会话配置](../.cache/xbot-dev-prod/scoped-recovery-f_rf6tnf/shared-session/sessions/01a2132e-b763-7826-b54a-54baca17e0ca/config.yaml)
 
 LLM 在加载时逐个校验供应商定义。有效的供应商可以继续使用，选中有误的条目时会显示具体配置原因。分别用本地和共享数据根打开 Textual，修正了不在模型目录中的 `default_model`，重启后选中了修正的模型。两种原生应用也分别确认了含错误条目时仍可显式选择另一供应商。 [本地配置](../.cache/xbot-dev-prod/provider-definition-recovery-a3ding94/textual-native/config/plugins.yaml) · [共享配置](../.cache/xbot-dev-prod/provider-definition-recovery-a3ding94/textual-shared/config/plugins.yaml)
 

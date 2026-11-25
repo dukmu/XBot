@@ -396,14 +396,18 @@ class ScriptedBackend:
             raise self.agents_error
         return self.agents if self.agents is not None else agent_list()
 
-    async def list_configuration(self, session_id: str, thread_id: str):
+    async def list_configuration(self, session_id: str, thread_id: str, *, overlay_only=False):
         from XBotv2.config.api.resources import ConfigurationCatalog
         return ConfigurationCatalog(resources=())
 
-    async def get_configuration(self, session_id: str, thread_id: str, resource_id: str, *, scope: str):
+    async def get_configuration(
+        self, session_id: str, thread_id: str, resource_id: str, *, scope: str, overlay_only=False
+    ):
         raise ValueError("Unknown configuration resource")
 
-    async def save_configuration(self, session_id: str, thread_id: str, document):
+    async def save_configuration(
+        self, session_id: str, thread_id: str, document, *, overlay_only=False
+    ):
         raise ValueError("Unknown configuration resource")
 
     async def get_session_policy(self, session_id: str) -> Any:

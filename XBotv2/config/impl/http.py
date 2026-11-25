@@ -26,8 +26,15 @@ from XBotv2.config.impl.plugin_catalog import (
 from XBotv2.core.api.paths import RuntimePaths
 from XBotv2.protocol.api.models import OperationThreadScope
 from XBotv2.server.api.contracts import contribute_operations, operation
-from XBotv2.session.api.contracts import SessionNotFound, SessionsPort, ThreadNotActive
-from XBotv2.session.api.storage import THREAD_REPOSITORY
+from XBotv2.session.api.contracts import (
+    PINNED_SESSION,
+    THREAD_INFO,
+    SessionKey,
+    SessionNotFound,
+    SessionsPort,
+    ThreadNotActive,
+)
+
 
 def problem(code: str, message: str) -> DocumentReply:
     return DocumentReply(error=ConfigurationProblem(code=code, message=message))
@@ -46,14 +53,24 @@ def reply(document: PluginOverlayDocument) -> DocumentReply:
 
 
 class OverlayOperations:
-    def __init__(self, paths: RuntimePaths, sessions: SessionsPort) -> None:
+    def __init__(
+        self,
+        paths: RuntimePaths,
+        sessions: SessionsPort,
+        workspace: Path,
+        pinned: SessionKey | None = None,
+    ) -> None:
         self.paths = paths
         self.sessions = sessions
+        self.workspace = workspace
+        self.pinned = pinned
 
     async def catalog(self, thread: OperationThreadScope) -> ConfigurationCatalog:
         scopes: tuple[PluginConfigScope, ...] = ("global",)
-        if thread.session_id and thread.thread_id:
-            scopes += ("workspace", "session")
+        if await self._workspace(thread) is not None:
+            scopes += ("workspace",)
+            if thread.session_id:
+                scopes += ("session",)
         return ConfigurationCatalog(
             resources=(
                 ConfigurationResource(
@@ -73,20 +90,29 @@ class OverlayOperations:
             return self.paths.data_dir, key.scope, ""
         if key.scope not in ("workspace", "session"):
             raise ValueError(f"Unknown configuration scope: {key.scope}")
-        thread = key.thread
+        workspace = await self._workspace(key.thread)
+        if workspace is None:
+            raise ValueError(f"No workspace for {key.thread.session_id}/{key.thread.thread_id}")
+        if key.scope == "session" and not key.thread.session_id:
+            raise ValueError("Select a session before editing its overlay")
+        return workspace, key.scope, key.thread.session_id
+
+    async def _workspace(self, thread: OperationThreadScope) -> Path | None:
+        if not thread.session_id and not thread.thread_id:
+            return self.workspace
+        if not thread.session_id or not thread.thread_id:
+            return None
+        if self.pinned == SessionKey(thread.session_id, thread.thread_id):
+            return self.workspace
         try:
             runtime = await self.sessions.locate(thread.session_id, thread.thread_id)
-            repository = runtime.require(THREAD_REPOSITORY)
         except ThreadNotActive:
             repository = self.sessions.thread_repository(thread.session_id, thread.thread_id)
-        except SessionNotFound as exc:
-            raise ValueError(f"Unknown thread: {thread.thread_id}") from exc
-        metadata = await repository.load()
-        if metadata is None:
-            raise ValueError(f"Unknown thread: {thread.thread_id}")
-        if key.scope == "workspace" and not metadata.workspace_root:
-            raise ValueError("This thread has no workspace")
-        return metadata.workspace_root, key.scope, thread.session_id
+            metadata = await repository.load()
+            return Path(metadata.workspace_root) if metadata and metadata.workspace_root else None
+        except SessionNotFound:
+            return None
+        return runtime.require(THREAD_INFO).workspace_root
 
     async def read(self, key: DocumentKey) -> DocumentReply:
         try:
@@ -128,7 +154,12 @@ class OverlayOperations:
 
 
 async def mount_operations(ctx: Context) -> None:
-    owner = OverlayOperations(ctx.runtime_paths, ctx.sessions)
+    owner = OverlayOperations(
+        ctx.runtime_paths,
+        ctx.sessions,
+        ctx.workspace_root,
+        ctx.get(PINNED_SESSION, strict=False),
+    )
     await contribute_operations(
         ctx,
         operation(

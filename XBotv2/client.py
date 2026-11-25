@@ -21,7 +21,7 @@ from XBotv2.permissions.api.models import PermissionPolicy
 from XBotv2.sandbox.api.models import SandboxConfig
 from XBotv2.permissions.api.protocol import PermissionResponseRequest
 from XBotv2.protocol.api.models import ErrorResponse, HealthResponse, HelloRequest, HelloResponse, ServerEvent, WireModel
-from XBotv2.protocol.api.models import OperationRequest
+from XBotv2.protocol.api.models import OperationRequest, OperationThreadScope
 from XBotv2.agentloop.api.models import AttachmentInput, HistoryMutation, MediaInput
 from XBotv2.session.api.contracts import SessionMode, SessionSummary, ThreadSummary
 from XBotv2.session.api.protocol import CloseResponse, DeleteSessionResponse, ForkResponse, InterruptResponse, MessageRequest, OpenSessionRequest, OpenSessionResponse, OpenThreadRequest, PendingInputListResponse, PendingInputUpdateRequest, RegenerateRequest, SessionListResponse, ThreadListResponse, UndoRequest
@@ -198,25 +198,39 @@ class XBotClient:
             "GET", f"/sessions/{_segment(session_id)}", SessionSummary
         )
 
-    async def list_configuration(self, session_id: str, thread_id: str) -> ConfigurationCatalog:
-        if not session_id:
+    async def list_configuration(
+        self,
+        session_id: str,
+        thread_id: str,
+        *,
+        overlay_only: bool = False,
+    ) -> ConfigurationCatalog:
+        if overlay_only or not session_id:
+            thread = _overlay_thread(session_id, thread_id)
             return await self._request(
                 "POST",
                 "/operations",
                 ConfigurationCatalog,
-                OperationRequest(operation="configuration.list", request={}),
+                OperationRequest(operation="configuration.list", request=thread.model_dump()),
             )
         return await self._request(
             "GET", f"{thread_path(session_id, thread_id)}/configuration", ConfigurationCatalog,
         )
 
     async def get_configuration(
-        self, session_id: str, thread_id: str, resource_id: str, *, scope: PluginConfigScope,
+        self,
+        session_id: str,
+        thread_id: str,
+        resource_id: str,
+        *,
+        scope: PluginConfigScope,
+        overlay_only: bool = False,
     ) -> ConfigurationDocument:
-        if not session_id:
+        if overlay_only or not session_id:
+            thread = _overlay_thread(session_id, thread_id)
             return await self._configuration_operation(
                 "configuration.read",
-                DocumentKey(id=resource_id, scope=scope),
+                DocumentKey(id=resource_id, scope=scope, thread=thread),
             )
         return await self._request(
             "GET", f"{thread_path(session_id, thread_id)}/configuration/{_segment(resource_id)}",
@@ -224,15 +238,21 @@ class XBotClient:
         )
 
     async def save_configuration(
-        self, session_id: str, thread_id: str, document: ConfigurationDocument,
+        self,
+        session_id: str,
+        thread_id: str,
+        document: ConfigurationDocument,
+        *,
+        overlay_only: bool = False,
     ) -> ConfigurationDocument:
-        if not session_id:
+        if overlay_only or not session_id:
             if not isinstance(document.content, str):
-                raise ValueError("The global plugin overlay expects YAML text")
+                raise ValueError("The plugin overlay expects YAML text")
+            thread = _overlay_thread(session_id, thread_id)
             return await self._configuration_operation(
                 "configuration.apply",
                 DocumentChange(
-                    key=DocumentKey(id=document.id, scope=document.scope),
+                    key=DocumentKey(id=document.id, scope=document.scope, thread=thread),
                     revision=document.revision,
                     content=document.content,
                 ),
@@ -760,6 +780,12 @@ class XBotClient:
 
 def thread_path(session_id: str, thread_id: str) -> str:
     return f"/sessions/{_segment(session_id)}/threads/{_segment(thread_id)}"
+
+
+def _overlay_thread(session_id: str, thread_id: str) -> OperationThreadScope:
+    if not session_id:
+        return OperationThreadScope()
+    return OperationThreadScope(session_id=session_id, thread_id=thread_id)
 
 
 def _segment(value: str) -> str:

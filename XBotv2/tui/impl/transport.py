@@ -111,9 +111,26 @@ class SessionBackend(Protocol):
         include_history: bool,
     ) -> OpenSessionResponse: ...
 
-    async def list_configuration(self, session_id: str, thread_id: str) -> ConfigurationCatalog: ...
-    async def get_configuration(self, session_id: str, thread_id: str, resource_id: str, *, scope: PluginConfigScope) -> ConfigurationDocument: ...
-    async def save_configuration(self, session_id: str, thread_id: str, document: ConfigurationDocument) -> ConfigurationDocument: ...
+    async def list_configuration(
+        self, session_id: str, thread_id: str, *, overlay_only: bool = False
+    ) -> ConfigurationCatalog: ...
+    async def get_configuration(
+        self,
+        session_id: str,
+        thread_id: str,
+        resource_id: str,
+        *,
+        scope: PluginConfigScope,
+        overlay_only: bool = False,
+    ) -> ConfigurationDocument: ...
+    async def save_configuration(
+        self,
+        session_id: str,
+        thread_id: str,
+        document: ConfigurationDocument,
+        *,
+        overlay_only: bool = False,
+    ) -> ConfigurationDocument: ...
 
     async def get_session_policy(self, session_id: str) -> SessionPolicyResponse: ...
 

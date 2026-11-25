@@ -753,9 +753,11 @@ class TuiApp(App[None]):
                 read = self.controller.configuration_document
                 save = self.controller.save_configuration
             else:
-                catalog = await self._backend.list_configuration("", "")
-                read = partial(self._backend.get_configuration, "", "")
-                save = partial(self._backend.save_configuration, "", "")
+                transport = self.controller.transport
+                target = (transport.session_id, transport.thread_id)
+                catalog = await self._backend.list_configuration(*target, overlay_only=True)
+                read = partial(self._backend.get_configuration, *target, overlay_only=True)
+                save = partial(self._backend.save_configuration, *target, overlay_only=True)
         except Exception as exc:
             self._notify("settings", f"Could not load configuration resources: {exc}")
             return

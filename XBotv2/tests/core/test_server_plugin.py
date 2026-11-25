@@ -265,3 +265,57 @@ async def test_shared_scope_conflicts_on_duplicate_creation_and_can_resume(boote
         assert (await call("session.scope.activate", key)).json()["scope"]["activated"]
         resumed = await call("session.scope.open", {**key, "mode": "resume"})
         assert resumed.json()["scope"]["activated"]
+
+
+@pytest.mark.asyncio
+async def test_overlay_settings_before_attach_use_launch_or_stored_workspace(
+    booted_server, tmp_path
+):
+    from XBotv2.client import XBotClient, XBotClientError
+    from XBotv2.session.api.contracts import OpenSession, ThreadNotActive
+    from XBotv2.session.api.storage import THREAD_REPOSITORY
+
+    saved_workspace = tmp_path / "saved-workspace"
+    saved_workspace.mkdir()
+    thread = await booted_server.sessions.open(
+        OpenSession("stored", "main", str(saved_workspace), "default", "new", True)
+    )
+    await thread.require(THREAD_REPOSITORY).ensure()
+    await booted_server.sessions.close_session("stored")
+    client = XBotClient(
+        base_url="http://test",
+        transport=httpx.ASGITransport(app=booted_server.server),
+    )
+    try:
+        launch = await client.list_configuration("", "main", overlay_only=True)
+        assert launch.resources[0].scopes == ("global", "workspace")
+        saved = await client.list_configuration("stored", "main", overlay_only=True)
+        assert saved.resources[0].scopes == ("global", "workspace", "session")
+        missing = await client.list_configuration("absent", "main", overlay_only=True)
+        assert missing.resources[0].scopes == ("global",)
+        with pytest.raises(XBotClientError, match="No workspace for absent/main"):
+            await client.get_configuration(
+                "absent", "main", "config:overlay", scope="workspace", overlay_only=True
+            )
+
+        for identity, scope, path in (
+            ("", "workspace", tmp_path / ".xbot/plugins.yaml"),
+            ("stored", "workspace", saved_workspace / ".xbot/plugins.yaml"),
+            ("stored", "session", tmp_path / "data/sessions/stored/config.yaml"),
+        ):
+            document = await client.get_configuration(
+                identity, "main", "config:overlay", scope=scope, overlay_only=True
+            )
+            content = f"# {identity or 'launch'} / {scope}\nplugins: []\n"
+            result = await client.save_configuration(
+                identity,
+                "main",
+                document.model_copy(update={"content": content}),
+                overlay_only=True,
+            )
+            assert result.source == str(path)
+            assert path.read_text() == content
+        with pytest.raises(ThreadNotActive):
+            await booted_server.sessions.locate("stored", "main")
+    finally:
+        await client.close()

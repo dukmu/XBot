@@ -69,7 +69,10 @@ def mount_process(ctx, config):
     ctx.set(CONFIG_RESOURCES, ConfigurationResources())
     ctx.inject(["runtime_paths", LOADER, CONFIG_RESOURCES], mount_resources)
     ensure_initial_config(ctx.runtime_paths)
-    ctx.inject(["server", "sessions", "runtime_paths", LOADER, CONFIG_RESOURCES], mount_http)
+    ctx.inject(
+        ["server", "sessions", "runtime_paths", "workspace_root", LOADER, CONFIG_RESOURCES],
+        mount_http,
+    )
 
 
 from XBotv2.persistence.api.contracts import PERSISTENCE
