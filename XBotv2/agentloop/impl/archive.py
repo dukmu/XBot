@@ -7,8 +7,8 @@ from XBotv2.agentloop.impl.storage import ConversationStore
 from XBotv2.agentloop.impl.workset_exchange import (
     workset_artifact,
     workset_page,
-    workset_position,
     workset_tool_args,
+    workset_window,
 )
 from XBotv2.core.api.artifacts import ArtifactRef
 from XBotv2.core.api.errors import OperationError
@@ -170,7 +170,7 @@ class ArchiveService:
 
     async def message(self, session_id, thread_id, message_id):
         if (workset := self._workset(session_id, thread_id)) is not None:
-            position = workset_position(workset, message_id)
+            position = workset.messages.position(message_id)
             if position is None:
                 raise OperationError("message_not_found", "Message not found in this conversation")
             return decode_workset_message(workset.messages[position])
@@ -222,7 +222,7 @@ class ArchiveService:
         if (workset := self._workset(session_id, thread_id)) is not None:
             page = self._workset_page(workset, limit, cursor, before_id, after_id)
             messages = tuple(
-                decode_workset_message(workset.messages[index]) for index in page.items
+                decode_workset_message(raw) for raw in workset_window(workset, page.items)
             )
             return HistoryPage(messages, page.older_cursor, page.newer_cursor)
         async with self.backend.use(session_id):
@@ -271,8 +271,8 @@ class ArchiveService:
         if (workset := self._workset(session_id, thread_id)) is not None:
             page = self._workset_page(workset, limit, cursor, before_id, after_id)
             records = []
-            for index in page.items:
-                message = decode_workset_message(workset.messages[index])
+            for index, raw in zip(page.items, workset_window(workset, page.items)):
+                message = decode_workset_message(raw)
                 args = (
                     workset_tool_args(workset, index, message.call.id)
                     if isinstance(message, ToolMessage)
@@ -305,7 +305,7 @@ class ArchiveService:
         from XBotv2.core.api.messages import ToolMessage
 
         if (workset := self._workset(session_id, thread_id)) is not None:
-            position = workset_position(workset, message_id)
+            position = workset.messages.position(message_id)
             if position is None:
                 raise OperationError("message_not_found", "Message not found in this conversation")
             message = decode_workset_message(workset.messages[position])

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from pydantic import BaseModel, ConfigDict, Field, field_serializer
+from XBotv2.core.api.domain import ModelTiming
 from XBotv2.core.api.messages import (
     AssistantMessage,
     ConversationMessage,
@@ -44,19 +45,22 @@ def message_stats(message: ConversationMessage) -> SessionStats | None:
     if isinstance(message, HumanInputMessage):
         return SessionStats(turns=1)
     if isinstance(message, AssistantMessage):
-        timing = message.exchange.timing
-        counters = message.exchange.usage.counters
-        return SessionStats(
-            steps=1,
-            llm_ms=timing.total_ms,
-            ttft_ms=timing.first_delta_ms or 0.0,
-            ttft_steps=1 if timing.first_delta_ms is not None else 0,
-            decode_ms=timing.decode_ms or 0.0,
-            decode_tokens=counters.output if timing.decode_ms is not None else 0,
-        )
+        return model_step_stats(message.exchange.timing, message.exchange.usage.counters.output)
     if isinstance(message, ToolMessage):
         return SessionStats(tool_ms=message.timing.duration_ms)
     return None
+
+
+def model_step_stats(timing: ModelTiming, output_tokens: int) -> SessionStats:
+    decode_ms = timing.decode_ms
+    return SessionStats(
+        steps=1,
+        llm_ms=timing.total_ms,
+        ttft_ms=timing.first_delta_ms or 0.0,
+        ttft_steps=1 if timing.first_delta_ms is not None else 0,
+        decode_ms=decode_ms or 0.0,
+        decode_tokens=output_tokens if decode_ms is not None else 0,
+    )
 
 
 def conversation_stats(messages: Iterable[ConversationMessage]) -> SessionStats:

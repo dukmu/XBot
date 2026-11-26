@@ -5,10 +5,11 @@ from __future__ import annotations
 import json
 import os
 import re
+import sqlite3
 import stat
 from math import isfinite
 from collections import deque
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field, replace
 from hashlib import file_digest, sha256
 from pathlib import Path
@@ -23,6 +24,7 @@ from XBotv2.core.api.goal_checkpoint import GoalCheckpoint
 from XBotv2.core.api.task_board import TaskBoardChange
 from XBotv2.core.api.messages import message_artifacts
 from XBotv2.persistence.api.files import run_file_io, write_bytes_atomic, write_text_atomic
+from XBotv2.persistence.api.shared_index import SharedJournalIndex
 from XBotv2.persistence.api.models import ArtifactPayload
 from XBotv2.persistence.api.shared_workset import WorksetDocument, decode_workset_message
 from XBotv2.persistence.api.shared_task_board import SharedTaskBoard
@@ -546,7 +548,8 @@ def open_session(root: Path, session_id: str | None, *, create: bool = False):
         elif not path.is_file():
             raise ValueError(f"Unknown shared session: {identity}")
         objects = root / "blobs" / "sha256" if BLOB_FEATURE in features else None
-        yield SharedSession(root, identity, path, objects, features)
+        with closing(SharedJournalIndex(path)) as index:
+            yield SharedSession(root, identity, path, objects, features, index=index)
 
 
 class SharedSession:
@@ -560,6 +563,7 @@ class SharedSession:
         objects: Path | None,
         features: tuple[str, ...],
         *,
+        index: SharedJournalIndex,
         verify_record=None,
     ):
         self.root = root
@@ -596,10 +600,11 @@ class SharedSession:
         )
         self.child_threads_enabled = CHILD_THREADS_FEATURE in features
         self.children: dict[str, tuple[str, str, dict]] = {}
+        self._index = index
+        self._index_failed = False
         self.child_input_enabled = CHILD_INPUT_FEATURE in features
         self.child_tool_enabled = CHILD_TOOL_FEATURE in features
         self._child_pending: dict[tuple[str, str], ChildInputCheckpoint] = {}
-        self._child_terminal: set[tuple[str, str]] = set()
         self._child_started: dict[str, str] = {}
         self._child_tools: dict[tuple[str, str], dict[str, ToolCheckpoint]] = {}
         self._child_interrupted: deque[ChildInputCheckpoint] = deque(maxlen=50)
@@ -615,7 +620,6 @@ class SharedSession:
         self._tool_recovery: deque[ToolCheckpoint] = deque(maxlen=50)
         self._tool_history: deque[ToolCheckpoint] = deque(maxlen=50)
         self._file_changes: deque[ToolCheckpoint] = deque(maxlen=50)
-        self._input_locations: dict[str, tuple[int, int | None, int]] = {}
         self._recovery_drafts: dict[str, tuple[int, str]] = {}
         self._turns = 0
         if verify_record is None:
@@ -708,8 +712,7 @@ class SharedSession:
         )
 
     def _record_terminal(self, input_id: str, offset: int) -> None:
-        accepted, _, _ = self._input_locations[input_id]
-        self._input_locations[input_id] = accepted, offset, self._turns
+        self._index.finish_main(input_id, offset, self._turns)
         del self._pending[input_id]
         if self._started_input == input_id:
             self._started_input = next(
@@ -718,7 +721,7 @@ class SharedSession:
             )
 
     def input_receipt(self, input_id: str) -> SharedInputReceipt | None:
-        location = self._input_locations.get(input_id)
+        location = self._index.main_input(input_id)
         if location is None or location[1] is None:
             return None
         accepted, terminal, turn = location
@@ -797,9 +800,11 @@ class SharedSession:
             return
         if kind == "child.saved":
             identity, parent, agent, workset, prefix, inputs = self._read_child(payload)
-            messages = self.children[identity][2]["messages"] if prefix else []
-            del messages[prefix:]
-            messages.extend(workset["messages"])
+            previous = self.children.get(identity)
+            previous_count = len(previous[2]["messages"]) if previous else 0
+            messages = self._index.replace(
+                identity, prefix, previous_count, workset["messages"], offset,
+            )
             self.children[identity] = (parent, agent, {**workset, "messages": messages})
             for input_id in inputs:
                 self._finish_child_input((identity, input_id), recover_tools=False)
@@ -849,7 +854,7 @@ class SharedSession:
         input_id = payload["input_id"]
         if kind == "input.accepted":
             self._check_accept(input_id, payload.get("target"))
-            if input_id in self._input_locations:
+            if self._index.main_input(input_id) is not None:
                 raise ValueError("Input identity was already accepted in this session")
             checkpointed = payload.get("checkpointed", False)
             if (
@@ -865,7 +870,7 @@ class SharedSession:
                 payload.get("plain_text") is True,
                 offset,
             )
-            self._input_locations[input_id] = offset, None, 0
+            self._index.accept_main(input_id, offset)
         elif kind in {"input.started", "input.updated"}:
             self._check_checkpoint(input_id)
             item = self._pending[input_id]
@@ -963,6 +968,8 @@ class SharedSession:
         self.committed_sequence = sequence
 
     def _append(self, kind: str, input_id: str | None, payload: dict) -> None:
+        if self._index_failed:
+            raise OperationError("shared_index_failed", "Reopen the shared session to rebuild its index.")
         if kind == "job.updated":
             self._job_update(payload)
         if kind == "interaction.updated":
@@ -996,7 +1003,13 @@ class SharedSession:
             stream.write(_encode(record).encode("utf-8"))
             stream.flush()
             os.fsync(stream.fileno())
-        self._apply(record, offset)
+        try:
+            self._apply(record, offset)
+        except sqlite3.Error as exc:
+            self._index_failed = True
+            raise OperationError(
+                "shared_index_failed", "The record was saved. Reopen the shared session to rebuild its index.",
+            ) from exc
         if kind in {"selection.updated", "turn.committed", "history.replaced"}:
             self._publish_catalog()
 
@@ -1026,7 +1039,7 @@ class SharedSession:
     ) -> str:
         input_id = f"input-{uuid4().hex}" if input_id is None else input_id
         self._check_accept(input_id, target)
-        if input_id in self._input_locations:
+        if self._index.main_input(input_id) is not None:
             raise OperationError(
                 "input_id_conflict", "Input identity was already accepted in this session"
             )
@@ -1307,9 +1320,9 @@ class SharedSession:
 
     def _accepted_team_input(self, thread_id: str, input_id: str) -> bool:
         if thread_id == "main":
-            return input_id in self._input_locations
+            return self._index.main_input(input_id) is not None
         identity = thread_id, input_id
-        return identity in self._child_pending or identity in self._child_terminal
+        return identity in self._child_pending or self._index.completed(identity)
 
     def _read_child(self, payload: dict):
         required = {"parent_thread_id", "agent", "workset", "prefix"}
@@ -1356,20 +1369,26 @@ class SharedSession:
         self, parent: str, agent: str, workset: dict, inputs: tuple[str, ...] = ()
     ) -> None:
         known = self.children.get(workset["source_thread"])
-        if not inputs and known == (parent, agent, workset):
-            return
+        previous = known[2]["messages"] if known else ()
+        incoming = workset["messages"]
         prefix = 0
-        for old, new in zip(known[2]["messages"] if known else (), workset["messages"]):
+        for old, new in zip(previous, incoming):
             if old != new:
                 break
             prefix += 1
+        if (
+            not inputs and known and known[:2] == (parent, agent)
+            and prefix == len(previous) == len(incoming)
+            and {**known[2], "messages": incoming} == workset
+        ):
+            return
         self._append(
             "child.saved",
             None,
             {
                 "parent_thread_id": parent,
                 "agent": agent,
-                "workset": {**workset, "messages": workset["messages"][prefix:]},
+                "workset": {**workset, "messages": incoming[prefix:]},
                 "prefix": prefix,
                 **({"inputs": list(inputs)} if inputs else {}),
             },
@@ -1390,7 +1409,7 @@ class SharedSession:
             raise ValueError("Invalid shared child input identity")
         previous = self._child_pending.get(key)
         if state == "queued" and (previous is None or previous.phase == "queued"):
-            if key in self._child_terminal:
+            if self._index.completed(key):
                 raise ValueError("This child input has ended. Submit a new input to continue.")
             if text is None or isinstance(text, str):
                 return key, state, text
@@ -1424,7 +1443,7 @@ class SharedSession:
 
     def _finish_child_input(self, key: tuple[str, str], *, recover_tools: bool) -> None:
         del self._child_pending[key]
-        self._child_terminal.add(key)
+        self._index.complete(key)
         tools = self._child_tools.pop(key, {})
         if recover_tools:
             self._tool_recovery.extend(tools.values())
@@ -1630,9 +1649,11 @@ def _verify_session(
         if directory.is_symlink() or journal.is_symlink() or not journal.is_file():
             raise ValueError("Missing or invalid shared session journal")
         before = journal.stat()
-        state = SharedSession(
-            root, identity, journal, objects, features, verify_record=verify_record
-        )
+        with closing(SharedJournalIndex(journal)) as index:
+            state = SharedSession(
+                root, identity, journal, objects, features, index=index,
+                verify_record=verify_record,
+            )
         after = journal.stat()
         if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (
             after.st_dev,

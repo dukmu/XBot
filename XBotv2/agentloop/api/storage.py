@@ -1,6 +1,6 @@
 """Canonical conversation archive, independently of an active loop."""
 
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Protocol
@@ -16,6 +16,7 @@ from XBotv2.core.api.timing import SessionStats
 from XBotv2.core.api.tools import ToolOutcome
 from XBotv2.core.api.artifacts import ArtifactRef, ArtifactStorePort
 from XBotv2.persistence.api.models import ArtifactPayload
+from XBotv2.persistence.api.shared_index import ChildMessages
 from XBotv2.persistence.api.shared_store import SharedInputReceipt
 
 
@@ -64,7 +65,7 @@ class InputRecord(BaseModel):
 @dataclass(frozen=True, slots=True)
 class ArchivedWorkset:
     revision: HistoryRevision
-    messages: Sequence[dict]
+    messages: ChildMessages
     objects: Path
 
 

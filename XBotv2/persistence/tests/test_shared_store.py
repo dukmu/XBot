@@ -147,16 +147,22 @@ def test_shared_child_records_hold_a_fixed_parent_on_reopen(tmp_path):
         session.save_child("main", "reviewer", {**workset, "messages": [first, replacement]})
         workset = {**workset, "messages": [first, replacement]}
     with open_session(tmp_path, "child-test") as session:
-        assert session.children == {"reviewer": ("main", "reviewer", workset)}
+        parent, agent, archived = session.children["reviewer"]
+        assert (parent, agent) == ("main", "reviewer")
+        assert {**archived, "messages": list(archived["messages"])} == workset
+        assert archived["messages"].position("before") == 0
+        assert archived["messages"].position("replacement") == 1
+        assert archived["messages"].position("old") is None
     assert verify_store(tmp_path, "child-test").records == 3
 
 
-async def test_shared_child_history_is_prepared_only_for_selected_threads(tmp_path):
+async def test_shared_child_history_is_prepared_only_for_selected_threads(tmp_path, monkeypatch):
     from XBotv2.agentloop.api.state import LOOP_STATE
     from XBotv2.agentloop.api.storage import ARCHIVE
     from XBotv2.core.api.artifacts import ArtifactKind, ArtifactRef
     from XBotv2.core.api.parts import TextPart
     from XBotv2.core.tests.test_timing import _assistant
+    from XBotv2.persistence.api.shared_index import SharedJournalIndex
     from XBotv2.persistence.api.shared_workset import encode_workset_message
     from XBotv2.main import _open_shared_interactive, _parse_args
     from XBotv2.session.api.contracts import OpenThread, SESSIONS
@@ -228,13 +234,22 @@ async def test_shared_child_history_is_prepared_only_for_selected_threads(tmp_pa
         sessions = host.require(SESSIONS)
         archive = host.require(ARCHIVE)
         session = paths.session(key.session_id)
-        children = (await sessions.list_threads(key.session_id, kind="subagent")).items
+        with monkeypatch.context() as scoped:
+            def unexpected_message_read(*_):
+                pytest.fail("Listing archived threads must read only their indexed metadata")
+
+            scoped.setattr(SharedJournalIndex, "messages_at", unexpected_message_read)
+            children = (await sessions.list_threads(key.session_id, kind="subagent")).items
         assert [(child.thread_id, child.status, child.message_count) for child in children] == [
             ("review", "inactive", 3),
             ("waiting", "inactive", 1),
             ("write", "inactive", 1),
         ]
         assert all(not session.thread(child.thread_id).rollout_file.exists() for child in children)
+        assert children[0].session_stats.turns == 1
+        assert children[0].session_stats.steps == 1
+        assert children[0].session_stats.llm_ms == 1200
+        assert children[0].session_stats.tool_ms == 1
 
         page = await archive.display_page(key.session_id, "review", limit=1)
         assert [message.id for message in page.items] == ["review-result"]

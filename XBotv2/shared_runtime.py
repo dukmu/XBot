@@ -51,7 +51,7 @@ from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.goal_checkpoint import GoalCheckpoint
 from XBotv2.core.api.metadata import THREAD_METADATA_CHANGED, ThreadMetadata, ThreadMetadataChanged
 from XBotv2.core.api.parts import TextPart
-from XBotv2.core.api.timing import SessionStats, message_stats
+from XBotv2.core.api.timing import SessionStats
 from XBotv2.core.api.tools import (
     FileChangeOutput,
     ShellExitOutput,
@@ -70,7 +70,6 @@ from XBotv2.jobs.api.contracts import JOB_HISTORY, Job, JobHistoryJournal, JobHi
 from XBotv2.permissions.api.models import Allowed, Denied, NamedPermission, PermissionRequest
 from XBotv2.persistence.api.files import run_file_io
 from XBotv2.persistence.api.shared_task_board import SHARED_TASK_BOARD, TaskBoardJournal
-from XBotv2.persistence.api.shared_workset import decode_workset_message
 from XBotv2.team.api.journal import SHARED_TEAMS
 from XBotv2.persistence.api.shared_store import (
     SharedFileChange,
@@ -543,17 +542,8 @@ class SharedChildren:
             return None
         if thread_id in self._summaries:
             return self._summaries[thread_id]
-        stats = SessionStats()
-        for index, raw in enumerate(workset.messages, start=1):
-            if raw["kind"] != "human_input" or not raw.get("steering"):
-                value = message_stats(decode_workset_message(raw))
-                if value is not None:
-                    stats = stats.add(value)
-            if index % 256 == 0:
-                await asyncio.sleep(0)
-        summary = len(workset.messages), stats
-        if thread_id in self._deferred:
-            self._summaries[thread_id] = summary
+        summary = len(workset.messages), workset.messages.statistics()
+        self._summaries[thread_id] = summary
         return summary
 
     async def prepare(self, session_id: str, thread_id: str) -> None:

@@ -37,13 +37,6 @@ from XBotv2.session.api.contracts import new_session_id
 from XBotv2.session.api.storage import ThreadFacts
 
 
-def workset_position(workset, message_id):
-    for index in range(len(workset.messages) - 1, -1, -1):
-        if workset.messages[index].get("id") == message_id:
-            return index
-    return None
-
-
 def workset_page(workset, limit, cursor, before_id, after_id):
     if limit < 1 or limit > 500:
         raise ValueError("History page limit must be between 1 and 500")
@@ -55,7 +48,7 @@ def workset_page(workset, limit, cursor, before_id, after_id):
     if cursor is not None:
         boundary = decode_history_cursor(cursor, workset.revision)
     elif before_id is not None or after_id is not None:
-        position = workset_position(workset, before_id if before_id is not None else after_id)
+        position = workset.messages.position(before_id if before_id is not None else after_id)
         if position is None:
             raise HistoryCursorInvalid("History anchor is not in the transcript")
         boundary = -(position + 1) if after_id is not None else position + 1
@@ -75,14 +68,17 @@ def workset_page(workset, limit, cursor, before_id, after_id):
 
 
 def workset_tool_args(workset, position, call_id):
-    for index in range(position - 1, -1, -1):
-        raw = workset.messages[index]
-        if raw.get("kind") == "assistant":
-            for part in raw["parts"]:
-                if isinstance(part, dict) and part.get("id") == call_id:
-                    if part.get("kind", part.get("type")) == "tool_call":
-                        return part.get("args", {})
+    raw = workset.messages.tool_owner(call_id, position)
+    if raw is not None:
+        for part in decode_workset_message(raw).parts:
+            if isinstance(part, ToolCall) and part.id == call_id:
+                return part.args
     raise OperationError("tool_call_not_found", f"No assistant call for {call_id}")
+
+
+def workset_window(workset, positions):
+    if positions:
+        yield from workset.messages.window(positions[0], positions[-1] + 1)
 
 
 async def workset_artifact(workset, artifact_id):

@@ -404,3 +404,7 @@ Textual 在主线程可读后先显示最近一页，由后台任务恢复归档
 同一份 100,000 条共享记录和 66,664 条子线程消息的冷副本在 7.036 秒可用。`/thread review-log` 在 2.150 秒显示归档尾页，过程中没有生成该子线程的原生日志，主线程的共享日志 SHA-256 保持一致。主线程就绪及打开归档时的进程 RSS 分别约为 351 和 355 MiB。单独打开共享读取器的进程从约 36 MiB 升至 238 MiB。共享日志扫描仍保留全部子线程消息和 33,332 个已完成子输入 ID，进程的基线内存仍随历史而增长。回收空闲运行实例可以释放执行器工作集，无法释放共享日志持有的数据。下一步用持久位置索引查找归档页和精确核对完成 ID，进程只保留线程目录、当前页及有上限的缓存。超大子线程显式唤醒的时延也需单独验收。 [终端使用的持久日志](../.cache/xbot-dev-prod/cold-tui-python-5wggkbq1/sessions/long-history/threads/main/rollout.jsonl)
 
 Maya 已对齐按需子线程恢复。三子线程交接中，它只唤醒提交所选的 `write` 线程，Textual 随后打开同一共享会话读到了该线程新保存的回合。 [C++ 产品报告](../xbot_cpp/PRODUCT_RUNTIME_REFACTOR.md) · [交接会话](../.cache/xbot-dev-prod/maya-deferred-resume-d4_pisws/sessions/long-history/threads/main/rollout.jsonl)
+
+Python 共享读取器现用 SQLite 可重建索引保存子线程消息的位置、工具调用归属、计时统计、已结束的子输入 ID 和主线程输入回执的位置。归档列表从索引取计数与耗时，打开历史页后才读取该页对应的 JSONL 正文。已完成输入按完整 ID 精确查重，历史截断同时移除被替换的位置与调用索引。索引使用有界页缓存，在打开写租约时从共同日志重建。活跃主线程仍保留模型所需的工作集。
+
+独立共享读取器在 10,000 和 100,000 条记录时，原 RSS 约为 56.1 和 239.0 MiB，索引版约为 38.6 和 39.7 MiB。对应扫描耗时从 0.23 和 2.72 秒变为 0.35 和 3.69 秒。同一大夹具在实际 Textual 终端中 7.47 秒可用，归档尾页在 0.243 秒显示，打开前后的进程 RSS 约为 151 和 154 MiB。只读浏览未生成子线程原生日志，共享日志 SHA-256 一致。36 项共享存储、子线程、计时和附件回归通过，涵盖线程列表零正文读取。C++ 尚需接入同类索引。 [规模测量](../.cache/xbot-dev-prod/shared-index-rss.log) · [正常终端使用的日志](../.cache/xbot-dev-prod/cold-tui-python-uc604rqm/sessions/long-history/threads/main/rollout.jsonl) · [Python 回归](../.cache/xbot-dev-prod/shared-index-python-tests.log)
