@@ -6,6 +6,7 @@ from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.goal_checkpoint import GoalCheckpoint, GoalCounters
 from XBotv2.core.api.task_board import DependencyEdge, Task, TaskBoardChange
 from XBotv2.persistence.api.shared_store import (
+    SharedFileChange,
     SharedJob,
     SharedModelSelection,
     blob_path,
@@ -139,6 +140,54 @@ def test_interrupted_child_inputs_preserve_phase_and_latest_draft(tmp_path):
     with open_session(tmp_path, "child-test") as session:
         assert session.recovered_child_inputs == 0
         assert len(session.child_input_review()) == 2
+
+
+def test_child_tools_keep_thread_scope_and_recover_verified_effects(tmp_path):
+    init_store(tmp_path)
+    with open_session(tmp_path, "child-tool-test", create=True) as session:
+        document = {
+            "format": "xbot.session-workset",
+            "version": 1,
+            "source_session": session.identity,
+            "title": "",
+            "provider": "mock",
+            "model": "mock",
+            "messages": [],
+        }
+        for thread in ("reviewer", "checker"):
+            session.save_child("main", thread, {**document, "source_thread": thread})
+            session.record_child_input(thread, "same-input", "queued", "Inspect the fixture")
+            assert session.begin_tool("edit", "not-started", thread_id=thread) is None
+            session.record_child_input(thread, "same-input", "started")
+        edit = session.begin_tool("edit", "write", thread_id="reviewer")
+        output = publish_tool_text(session.objects, "updated fixture")
+        diff = publish_tool_text(session.objects, "+updated fixture\n")
+        session.finish_tool(
+            edit,
+            "succeeded",
+            None,
+            output,
+            SharedFileChange("review.txt", None, output.sha256, diff),
+        )
+        shell = session.begin_tool("shell", "known", thread_id="reviewer")
+        session.finish_tool(shell, "failed", 7, output)
+        session.begin_tool("shell", "unknown", thread_id="checker")
+    with open_session(tmp_path, "child-tool-test") as session:
+        assert {(item.call_id, item.thread_id) for item in session.tool_recovery()} == {
+            ("write", "reviewer"),
+            ("known", "reviewer"),
+            ("unknown", "checker"),
+        }
+        [unknown] = session.tool_recovery("checker")
+        assert unknown.outcome is None
+        assert [(item.call_id, item.exit_code) for item in session.tool_history()] == [
+            ("known", 7),
+            ("write", None),
+        ]
+        [change] = session.file_changes()
+        assert (change.thread_id, change.change.diff) == ("reviewer", diff)
+    proof = verify_store(tmp_path, "child-tool-test")
+    assert proof.objects == 2 and proof.pending == 0
 
 
 def test_verify_store_reports_pending_and_rejects_damage_without_recovery(tmp_path):
@@ -326,6 +375,7 @@ def test_upgrade_keeps_store_identity_and_recovers_uncommitted_queue(tmp_path):
             "task-board",
             "child-threads",
             "child-input-checkpoints",
+            "child-tool-checkpoints",
         ],
     }
     with open_session(root, identity) as session:
@@ -383,6 +433,7 @@ def test_interruption_distinguishes_execution_and_the_latest_queued_edit(tmp_pat
     manifest["features"].remove("task-board")
     manifest["features"].remove("child-threads")
     manifest["features"].remove("child-input-checkpoints")
+    manifest["features"].remove("child-tool-checkpoints")
     manifest_path.write_text(json.dumps(manifest) + "\n")
     with open_session(root, None) as session:
         identity = session.identity

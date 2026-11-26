@@ -195,13 +195,19 @@ def _tool_summary(tool: ToolCheckpoint) -> str:
     name = "".join(char for char in tool.name if char.isprintable())
     outcome = tool.outcome or "outcome unavailable; check effects before retrying"
     exit_code = f" (exit {tool.exit_code})" if tool.exit_code is not None else ""
-    return f"{name} · {outcome}{exit_code}"
+    scope = f" · thread {tool.thread_id}" if tool.thread_id != "main" else ""
+    return f"{name} · {outcome}{exit_code}{scope}"
 
 
 async def _review_stopped_tools(
-    session: SharedSession, execution_id: str, offset: int, *, command: str = ""
+    session: SharedSession,
+    execution_id: str,
+    offset: int,
+    *,
+    command: str = "",
+    thread_id: str | None = None,
 ) -> ToolRecoveryReply:
-    checkpoints = session.tool_recovery()
+    checkpoints = session.tool_recovery(thread_id)
     if execution_id:
         tool = next((item for item in checkpoints if item.execution_id == execution_id), None)
         if tool is None:
@@ -225,10 +231,11 @@ async def _review_stopped_tools(
     lines = ["Recent tool checkpoints from stopped turns"]
     last_input = None
     for tool in checkpoints:
-        if tool.input_id != last_input:
+        key = tool.thread_id, tool.input_id
+        if key != last_input:
             identity = "".join(char for char in tool.input_id if char.isprintable())
             lines.append(f"Input {identity}")
-            last_input = tool.input_id
+            last_input = key
         lines.append(f"  {_tool_summary(tool)} · ID {tool.execution_id}")
         if tool.output is not None:
             output = f"    Output ({tool.output.size} bytes)"
@@ -240,10 +247,21 @@ def bind_tool_recovery(host: Context, session: SharedSession) -> None:
     if not session.tool_checkpoints:
         return
 
-    async def review(execution_id: str, offset: int) -> ToolRecoveryReply:
-        return await _review_stopped_tools(session, execution_id, offset)
+    async def review(thread_id: str, execution_id: str, offset: int) -> ToolRecoveryReply:
+        return await _review_stopped_tools(
+            session, execution_id, offset, thread_id=None if thread_id == "main" else thread_id
+        )
 
-    host.provide(TOOL_RECOVERY, ToolRecoverySource((session.identity, "main"), review))
+    host.provide(
+        TOOL_RECOVERY,
+        ToolRecoverySource(
+            lambda session_id, thread_id: (
+                session_id == session.identity
+                and (thread_id == "main" or session.child_tool_enabled)
+            ),
+            review,
+        ),
+    )
 
 
 def bind_goal_state(host: Context, session: SharedSession) -> None:
@@ -385,12 +403,17 @@ def bind_tool_checkpoints(host: Context, session: SharedSession) -> None:
     if not session.tool_checkpoints:
         return
 
+    def accepts(session_id: str, thread_id: str) -> bool:
+        return session_id == session.identity and (
+            thread_id == "main" or session.child_tool_enabled
+        )
+
     def begin(
         session_id: str, thread_id: str, artifacts: ArtifactStorePort, name: str, call_id: str
     ) -> ToolOutcomeRecorder | None:
-        if session_id != session.identity or thread_id != "main":
+        if not accepts(session_id, thread_id):
             return None
-        ticket = session.begin_tool(name, call_id)
+        ticket = session.begin_tool(name, call_id, thread_id=thread_id)
         if ticket is None:
             return None
 
@@ -453,7 +476,7 @@ def bind_tool_checkpoints(host: Context, session: SharedSession) -> None:
 
     host.provide(TOOL_DISPATCH_JOURNAL, begin)
     if session.file_change_references:
-        host.provide(FILE_CHANGE_SCOPE, (session.identity, "main"))
+        host.provide(FILE_CHANGE_SCOPE, accepts)
 
 
 class SharedChildren:
@@ -667,9 +690,12 @@ class SharedConversation:
             )
         if not lines:
             return CommandResult("No active or interrupted child inputs.")
-        return CommandResult(
-            "\n".join([*lines, "Check prior effects before resuming a child that entered a turn."])
+        lines.append(
+            "Use /recover-tools and /changes to check recorded effects before resuming."
+            if self.session.child_tool_enabled
+            else "Check prior effects before resuming a child that entered a turn."
         )
+        return CommandResult("\n".join(lines))
 
     async def _show_interaction_history(self, args: str) -> CommandResult:
         if args.strip():
@@ -745,6 +771,7 @@ class SharedConversation:
                 f"/changes {execution_id}",
                 (
                     json.dumps(change.path, ensure_ascii=False),
+                    f"Thread {tool.thread_id}",
                     f"Before SHA-256 {change.before_sha256 or '(absent)'}",
                     f"After SHA-256 {change.after_sha256 or '(absent)'}",
                 ),
@@ -763,7 +790,9 @@ class SharedConversation:
                 else "modified"
             )
             path = json.dumps(change.path, ensure_ascii=False)
-            lines.append(f"  {kind} {path} · /changes {tool.execution_id}")
+            lines.append(
+                f"  {kind} {path} · thread {tool.thread_id} · /changes {tool.execution_id}"
+            )
         return CommandResult("\n".join(lines))
 
     def _list_drafts(self, scope: OperationThreadScope) -> RecoveryDraftList:

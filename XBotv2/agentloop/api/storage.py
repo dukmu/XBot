@@ -23,7 +23,7 @@ ToolDispatchObserver = Callable[[str, str], ToolOutcomeRecorder | None]
 TOOL_DISPATCH_JOURNAL: ServiceKey[
     Callable[[str, str, ArtifactStorePort, str, str], ToolOutcomeRecorder | None]
 ] = ServiceKey("tool.dispatch.journal")
-FILE_CHANGE_SCOPE: ServiceKey[tuple[str, str]] = ServiceKey("tool.file_change.scope")
+FILE_CHANGE_SCOPE: ServiceKey[Callable[[str, str], bool]] = ServiceKey("tool.file_change.scope")
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,8 +34,8 @@ class ToolRecoveryReply:
 
 @dataclass(frozen=True, slots=True)
 class ToolRecoverySource:
-    scope: tuple[str, str]
-    review: Callable[[str, int], Awaitable[ToolRecoveryReply]]
+    accepts: Callable[[str, str], bool]
+    review: Callable[[str, str, int], Awaitable[ToolRecoveryReply]]
 
 
 TOOL_RECOVERY: ServiceKey[ToolRecoverySource] = ServiceKey("tool.recovery")

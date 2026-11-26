@@ -58,7 +58,8 @@ class CoreToolsComponent:
 
         def review_workspace() -> Path | None:
             info = ctx.thread_info
-            if ctx.get(FILE_CHANGE_SCOPE, strict=False) == (info.session_id, info.thread_id):
+            accepts = ctx.get(FILE_CHANGE_SCOPE, strict=False)
+            if accepts is not None and accepts(info.session_id, info.thread_id):
                 return Path(info.workspace_root)
             return None
 
@@ -94,7 +95,7 @@ class CoreToolsComponent:
 
         recovery = ctx.get(TOOL_RECOVERY, strict=False)
         info = ctx.thread_info
-        if recovery is not None and recovery.scope == (info.session_id, info.thread_id):
+        if recovery is not None and recovery.accepts(info.session_id, info.thread_id):
 
             async def recover_tools(id: str = "", offset: int = 0) -> ToolOutcome:
                 """Review saved tool results from stopped turns in this shared thread.
@@ -107,7 +108,7 @@ class CoreToolsComponent:
                     return failed_text(
                         "invalid_arguments", "Use a non-negative byte offset and an execution ID"
                     )
-                result = await recovery.review(id, offset)
+                result = await recovery.review(info.thread_id, id, offset)
                 if not result.ok:
                     return failed_text("tool_recovery_unavailable", result.message)
                 return succeeded_text(result.message)

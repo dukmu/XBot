@@ -48,6 +48,7 @@ SELECTION_FEATURE = "thread-selection"
 TASK_BOARD_FEATURE = "task-board"
 CHILD_THREADS_FEATURE = "child-threads"
 CHILD_INPUT_FEATURE = "child-input-checkpoints"
+CHILD_TOOL_FEATURE = "child-tool-checkpoints"
 _INTERACTIVE_FEATURES = [TEXT_FEATURE, BLOB_FEATURE, INTERACTIVE_FEATURE]
 _HISTORY_FEATURES = [*_INTERACTIVE_FEATURES, HISTORY_FEATURE]
 _INPUT_FEATURES = [*_HISTORY_FEATURES, INPUT_CHECKPOINTS_FEATURE]
@@ -60,7 +61,8 @@ _GOAL_FEATURES = [*_INTERACTION_FEATURES, GOAL_CHECKPOINT_FEATURE]
 _SELECTION_FEATURES = [*_GOAL_FEATURES, SELECTION_FEATURE]
 _TASK_BOARD_FEATURES = [*_SELECTION_FEATURES, TASK_BOARD_FEATURE]
 _CHILD_THREADS_FEATURES = [*_TASK_BOARD_FEATURES, CHILD_THREADS_FEATURE]
-_CURRENT_FEATURES = [*_CHILD_THREADS_FEATURES, CHILD_INPUT_FEATURE]
+_CHILD_INPUT_FEATURES = [*_CHILD_THREADS_FEATURES, CHILD_INPUT_FEATURE]
+_CURRENT_FEATURES = [*_CHILD_INPUT_FEATURES, CHILD_TOOL_FEATURE]
 _SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _DELIVERY_TARGETS = ("next-turn", "next-step")
 _HISTORY_OPERATIONS = ("undo", "clear", "import")
@@ -195,6 +197,14 @@ class ToolCheckpoint:
     exit_code: int | None = None
     output: SharedOutput | None = None
     change: SharedFileChange | None = None
+    thread_id: str = "main"
+
+
+@dataclass(frozen=True, slots=True)
+class ToolTicket:
+    thread_id: str
+    input_id: str
+    execution_id: str
 
 
 @dataclass(slots=True)
@@ -277,6 +287,7 @@ def _read_manifest(root: Path) -> dict:
             _SELECTION_FEATURES,
             _TASK_BOARD_FEATURES,
             _CHILD_THREADS_FEATURES,
+            _CHILD_INPUT_FEATURES,
             _CURRENT_FEATURES,
         )
     ):
@@ -529,8 +540,11 @@ class SharedSession:
         self.child_threads_enabled = CHILD_THREADS_FEATURE in features
         self.children: dict[str, tuple[str, str, dict]] = {}
         self.child_input_enabled = CHILD_INPUT_FEATURE in features
+        self.child_tool_enabled = CHILD_TOOL_FEATURE in features
         self._child_pending: dict[tuple[str, str], ChildInputCheckpoint] = {}
         self._child_terminal: set[tuple[str, str]] = set()
+        self._child_started: dict[str, str] = {}
+        self._child_tools: dict[tuple[str, str], dict[str, ToolCheckpoint]] = {}
         self._child_interrupted: deque[ChildInputCheckpoint] = deque(maxlen=50)
         self.recovered_child_inputs = 0
         self.goal_checkpoint: GoalCheckpoint | None = None
@@ -727,8 +741,7 @@ class SharedSession:
             messages.extend(workset["messages"])
             self.children[identity] = (parent, agent, {**workset, "messages": messages})
             for input_id in inputs:
-                del self._child_pending[identity, input_id]
-                self._child_terminal.add((identity, input_id))
+                self._finish_child_input((identity, input_id), recover_tools=False)
             self.sequence += 1
             self.child_sequence = self.sequence
             return
@@ -739,11 +752,12 @@ class SharedSession:
                 self._child_pending[key] = ChildInputCheckpoint(
                     *key, state, previous.text if state == "started" else text
                 )
+                if state == "started":
+                    self._child_started.setdefault(key[0], key[1])
             else:
                 if state == "interrupted":
                     self._child_interrupted.append(replace(previous, interrupted=True))
-                del self._child_pending[key]
-                self._child_terminal.add(key)
+                self._finish_child_input(key, recover_tools=state != "discarded")
             self.sequence += 1
             return
         if kind == "interaction.updated":
@@ -810,7 +824,11 @@ class SharedSession:
                     item.plain_text = payload["plain_text"]
         elif kind in {"tool.dispatched", "tool.finished"}:
             checkpoint = self._tool_checkpoint(kind, input_id, payload)
-            self._pending[input_id].tools[checkpoint.execution_id] = checkpoint
+            if checkpoint.thread_id == "main":
+                tools = self._pending[input_id].tools
+            else:
+                tools = self._child_tools.setdefault((checkpoint.thread_id, input_id), {})
+            tools[checkpoint.execution_id] = checkpoint
             if kind == "tool.finished":
                 self._tool_history.append(checkpoint)
             if checkpoint.change is not None:
@@ -968,7 +986,18 @@ class SharedSession:
             self._append("input.started", input_id, {"started": True})
 
     def _tool_checkpoint(self, event: str, input_id: str, payload: dict) -> ToolCheckpoint:
-        item = self._pending.get(input_id)
+        thread_id = payload.get("thread_id", "main")
+        if "thread_id" in payload and (
+            not self.child_tool_enabled or not isinstance(thread_id, str) or thread_id == "main"
+        ):
+            raise ValueError("Invalid shared tool thread")
+        if thread_id == "main":
+            item = self._pending.get(input_id)
+            tools = item.tools if item is not None else {}
+        else:
+            key = thread_id, input_id
+            item = self._child_pending.get(key)
+            tools = self._child_tools.get(key, {})
         execution_id = payload.get("execution_id")
         if not self.tool_checkpoints or item is None or item.phase != "started":
             raise ValueError("A tool checkpoint requires a started shared input")
@@ -977,15 +1006,15 @@ class SharedSession:
         if event == "tool.dispatched":
             name, call_id = payload.get("name"), payload.get("call_id")
             if (
-                execution_id in item.tools
+                execution_id in tools
                 or not isinstance(name, str)
                 or not name
                 or not isinstance(call_id, str)
                 or not call_id
             ):
                 raise ValueError("Invalid shared tool dispatch")
-            return ToolCheckpoint(input_id, execution_id, name, call_id)
-        prior = item.tools.get(execution_id)
+            return ToolCheckpoint(input_id, execution_id, name, call_id, thread_id=thread_id)
+        prior = tools.get(execution_id)
         outcome, exit_code = payload.get("outcome"), payload.get("exit_code")
         if (
             prior is None
@@ -1009,29 +1038,40 @@ class SharedSession:
             change = _read_file_change(payload["change"])
         return replace(prior, outcome=outcome, exit_code=exit_code, output=output, change=change)
 
-    def begin_tool(self, name: str, call_id: str) -> tuple[str, str] | None:
-        if not self.tool_checkpoints or self._started_input is None:
+    def begin_tool(self, name: str, call_id: str, *, thread_id: str = "main") -> ToolTicket | None:
+        if not self.tool_checkpoints or (thread_id != "main" and not self.child_tool_enabled):
+            return None
+        input_id = (
+            self._started_input if thread_id == "main" else self._child_started.get(thread_id)
+        )
+        if input_id is None:
             return None
         execution_id = uuid4().hex
+        payload = {"execution_id": execution_id, "name": name, "call_id": call_id}
+        if thread_id != "main":
+            payload["thread_id"] = thread_id
         self._append(
             "tool.dispatched",
-            self._started_input,
-            {"execution_id": execution_id, "name": name, "call_id": call_id},
+            input_id,
+            payload,
         )
-        return self._started_input, execution_id
+        return ToolTicket(thread_id, input_id, execution_id)
 
     def finish_tool(
         self,
-        ticket: tuple[str, str],
+        ticket: ToolTicket,
         outcome: str,
         exit_code: int | None,
         output: SharedOutput | None = None,
         change: SharedFileChange | None = None,
     ) -> None:
-        input_id, execution_id = ticket
-        if input_id not in self._pending:
+        if ticket.thread_id == "main" and ticket.input_id not in self._pending:
             return
-        payload = {"execution_id": execution_id, "outcome": outcome}
+        if ticket.thread_id != "main" and not self.child_pending(ticket.thread_id, ticket.input_id):
+            return
+        payload = {"execution_id": ticket.execution_id, "outcome": outcome}
+        if ticket.thread_id != "main":
+            payload["thread_id"] = ticket.thread_id
         if exit_code is not None:
             payload["exit_code"] = exit_code
         if output is not None:
@@ -1043,10 +1083,14 @@ class SharedSession:
                 "after_sha256": change.after_sha256,
                 "diff": {"sha256": change.diff.sha256, "size": change.diff.size},
             }
-        self._append("tool.finished", input_id, payload)
+        self._append("tool.finished", ticket.input_id, payload)
 
-    def tool_recovery(self) -> tuple[ToolCheckpoint, ...]:
-        return tuple(reversed(self._tool_recovery))
+    def tool_recovery(self, thread_id: str | None = None) -> tuple[ToolCheckpoint, ...]:
+        return tuple(
+            tool
+            for tool in reversed(self._tool_recovery)
+            if thread_id is None or tool.thread_id == thread_id
+        )
 
     def tool_history(self) -> tuple[ToolCheckpoint, ...]:
         return tuple(reversed(self._tool_history))
@@ -1292,6 +1336,16 @@ class SharedSession:
 
     def child_pending(self, thread_id: str, input_id: str) -> bool:
         return (thread_id, input_id) in self._child_pending
+
+    def _finish_child_input(self, key: tuple[str, str], *, recover_tools: bool) -> None:
+        del self._child_pending[key]
+        self._child_terminal.add(key)
+        tools = self._child_tools.pop(key, {})
+        if recover_tools:
+            self._tool_recovery.extend(tools.values())
+        thread_id, input_id = key
+        if self._child_started.get(thread_id) == input_id:
+            del self._child_started[thread_id]
 
     def child_input_review(self) -> tuple[ChildInputCheckpoint, ...]:
         return (*self._child_pending.values(), *reversed(self._child_interrupted))
