@@ -6,6 +6,7 @@ from XBotv2.llm.api.contracts import MODEL
 
 from XBotv2.agentloop.api.contracts import TOOLS
 from XBotv2.agentloop.api.state import LOOP_STATE
+from dataclasses import replace
 import json
 from XBotv2.agentloop.api.events import THREAD_INITIALIZED
 from XBotv2.agentloop.api.events import ThreadInitialized
@@ -208,6 +209,7 @@ class MCPPlugin:
 
     def _register_tool(self, tool: Tool, server_name: str) -> str:
         """Register one MCP Tool through the public service."""
+        tool = replace(tool, disclosure_group="mcp")
         name = self._tools.register(
             tool,
             namespace=f"mcp:{server_name}",

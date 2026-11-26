@@ -13,6 +13,7 @@ from XBotv2.agentloop.api.events import ThreadInitialized
 from XBotv2.core.api.paths import RuntimePaths
 from XBotv2.core.api.prompts import prompt_container, prompt_element
 from XBotv2.core.api.tools import Tool, ToolOutcome, succeeded_text, GuardDecision, ToolCall
+from XBotv2.core.api.variables import RuntimeVariables
 from XBotv2.agentloop.api.events import (
     Events,
     AcceptInput,
@@ -179,6 +180,7 @@ class SkillsPlugin:
             description=f"Load Skill instructions for this turn. {skill.description}",
             function=handler.invoke,
             parameters={"type": "object", "properties": {}},
+            disclosure_group="skills",
         )
 
     def _activate_skill(self, skill: Skill) -> None:

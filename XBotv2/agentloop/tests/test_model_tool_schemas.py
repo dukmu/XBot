@@ -86,6 +86,7 @@ def test_discovery_keeps_core_schemas_stable_and_respects_tool_selection():
     tools.register(Tool.from_function(read))
     initial = tools.schemas()
     assert [schema.name for schema in initial] == ["discover_tools", "read"]
+    assert initial[0].description.endswith("Available families: browser.")
     assert tools.resolve("browser_open") is not None
     assert "browser (2)" in tools.presentation.discover_tools()
     assert tools.presentation.discover_tools(query="browser_open") == (

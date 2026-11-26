@@ -1,6 +1,8 @@
 """Present a compact model tool set while keeping all authorization in the registry."""
 
 import re
+from collections.abc import Collection
+from heapq import nlargest
 
 from XBotv2.agentloop.api.contracts import ToolRegistration
 from XBotv2.agentloop.impl.tool_registry import ToolRegistry
@@ -10,13 +12,6 @@ DISCOVERY_TOOL = "discover_tools"
 _MAX_LOADED = 3
 _QUERY_WORD = re.compile(r"[^\W_]+")
 _COMMON_WORDS = frozenset({"a", "an", "and", "for", "how", "i", "the", "to", "use", "with"})
-
-
-def _group(entry: ToolRegistration) -> str | None:
-    if entry.tool.disclosure_group:
-        return entry.tool.disclosure_group
-    namespace = entry.namespace.partition(":")[0]
-    return namespace if namespace in {"mcp", "skills"} else None
 
 
 def _words(text: str) -> tuple[str, ...]:
@@ -35,10 +30,10 @@ class ToolPresentation:
         self._registry = registry
         self._revealed: dict[str, ToolRegistration] = {}
 
-    def _groups(self) -> dict[str, list[ToolRegistration]]:
+    def _groups(self, enabled: Collection[str]) -> dict[str, list[ToolRegistration]]:
         groups: dict[str, list[ToolRegistration]] = {}
         for entry in self._registry.registered_entries():
-            if (group := _group(entry)) is not None and self._registry.get(entry.registered_name):
+            if (group := entry.tool.disclosure_group) and entry.tool.name in enabled:
                 groups.setdefault(group, []).append(entry)
         return groups
 
@@ -47,7 +42,8 @@ class ToolPresentation:
         if self._registry.get(DISCOVERY_TOOL) is None:
             self._revealed.clear()
             return schemas
-        groups = self._groups()
+        available = {schema.name: schema for schema in schemas}
+        groups = self._groups(available.keys())
         optional = {
             entry.registered_name: entry for entries in groups.values() for entry in entries
         }
@@ -57,28 +53,30 @@ class ToolPresentation:
         if not groups:
             return tuple(schema for schema in schemas if schema.name != DISCOVERY_TOOL)
         names = {entry.tool.name for entry in optional.values()}
-        available = {schema.name: schema for schema in schemas}
+        discovery = available[DISCOVERY_TOOL]
+        families = ", ".join(sorted(groups))
+        discovery_with_families = discovery.model_copy(update={
+            "description": f"{discovery.description}\n\nAvailable families: {families}.",
+        })
         return (
-            *(schema for schema in schemas if schema.name not in names),
+            *(
+                discovery_with_families if schema is discovery else schema
+                for schema in schemas if schema.name not in names
+            ),
             *(available[entry.tool.name] for entry in self._revealed.values()),
         )
 
     def discover_tools(self, group: str = "", query: str = "") -> str:
         """Find optional tools by a name or brief task, then load matching schemas.
 
-        Use planning for task tracking, access for permission or sandbox
-        requests, and session for older history, titles or compaction. Use web
-        for search or page text, browser for interactive pages, subagents for
-        delegated work, skills for procedures, or mcp for external tool servers.
         Leave both blank to list families. A query searches all families unless
         a group is given.
         Give up to three exact tool names in query, separated by spaces or
         commas, to load them together. Loaded schemas are visible on the next
         step.
         """
-        groups = self._groups()
+        groups = self._groups({schema.name for schema in self._registry.schemas()})
         group = group.strip().casefold()
-        group = {"subagent": "subagents", "skill": "skills"}.get(group, group)
         query = query.strip().casefold()
         phrase = _words(query)
         if not group and not phrase:
@@ -111,10 +109,10 @@ class ToolPresentation:
                 return "Choose at most three exact tool names per query."
         elif phrase:
             terms = set(phrase) - _COMMON_WORDS or set(phrase)
-            ranked = sorted(
+            ranked = nlargest(
+                _MAX_LOADED,
                 ((_match(entry, query, terms), entry) for entry in candidates),
                 key=lambda item: item[0],
-                reverse=True,
             )
             if not ranked or not ranked[0][0][1]:
                 matches = []
@@ -122,9 +120,7 @@ class ToolPresentation:
                 matches = [ranked[0][1]]
             else:
                 best_hits = ranked[0][0][1]
-                matches = [entry for (_, hits, _), entry in ranked if hits == best_hits][
-                    :_MAX_LOADED
-                ]
+                matches = [entry for (_, hits, _), entry in ranked if hits == best_hits]
         else:
             matches = candidates
         if not matches:
