@@ -663,7 +663,7 @@ def filesystem_tools(
             "operation", "source", "destination",
             "overwrite", "recursive", "parents", "mode",
         ),
-        "search": ("query", "path", "mode"),
+        "search": ("pattern", "path", "mode"),
     }
     tools = (
         ("read", read, {"artifacts": artifacts}),
