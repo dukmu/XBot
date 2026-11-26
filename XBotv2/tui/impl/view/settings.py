@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import math
+import re
 from collections.abc import Awaitable, Callable
 from difflib import unified_diff
 from typing import TYPE_CHECKING, Any
@@ -39,6 +40,7 @@ SettingsPanel { width: 100%; height: 1fr; }
 #settings-scope { height: 3; }
 #settings-editor { height: 1fr; }
 #settings-editor TextArea { height: 1fr; min-height: 6; }
+#settings-find { height: 3; }
 #settings-outline { height: 1fr; min-height: 4; }
 #settings-scalar { height: auto; }
 #settings-fields { height: 1fr; }
@@ -61,6 +63,9 @@ class SettingsPanel(Widget):
         ("ctrl+s", "save", "Save"),
         Binding("ctrl+d", "discard", "Discard", priority=True),
         ("ctrl+o", "outline", "Nodes"),
+        Binding("ctrl+f", "find", "Find in source", priority=True),
+        Binding("up", "find_previous", "Previous match", show=False, priority=True),
+        Binding("shift+enter", "find_previous", "Previous match", show=False, priority=True),
         ("f4", "preview", "Review changes"),
         ("e", "edit_outline", "Edit value"),
         ("a", "edit_list('add')", "Add list item"),
@@ -108,6 +113,7 @@ class SettingsPanel(Widget):
         self._busy = False
         self._conflict = False
         self._preview_focus: Widget | None = None
+        self._find_index: int | None = None
 
     def compose(self) -> ComposeResult:
         with Vertical(id="settings"):
@@ -127,7 +133,8 @@ class SettingsPanel(Widget):
                         yield Button("Review", id="settings-review", disabled=True)
                         yield Button("Discard", id="settings-reload", disabled=True)
                         yield Button("Save", id="settings-save", disabled=True)
-            yield Static("Enter select · F4 review · Ctrl+S save · Esc back", id="settings-help")
+            yield Static("Enter select · Ctrl+F find · F4 review · Ctrl+S save · Esc back",
+                         id="settings-help")
 
     async def on_mount(self) -> None:
         self.query_one("#settings-editor", VerticalScroll).can_focus = False
@@ -242,6 +249,7 @@ class SettingsPanel(Widget):
         editor = self.query_one("#settings-editor", VerticalScroll)
         await editor.remove_children()
         self._preview_focus = None
+        self._find_index = None
         if self.document is None:
             return
         self.query_one("#settings-heading", Static).update(
@@ -286,7 +294,7 @@ class SettingsPanel(Widget):
     async def button_pressed(self, event: Button.Pressed) -> None:
         name = event.button.id or ""
         if name == "settings-save":
-            await self._save()
+            await self.action_save()
         elif name == "settings-review":
             await self.action_preview()
         elif name == "settings-reload":
@@ -380,7 +388,10 @@ class SettingsPanel(Widget):
         if self._preview_focus is not None:
             await self._close_preview()
             return
-        if self._busy or self.document is None or self._outline or self._scalar_index is not None:
+        if (
+            self._busy or self.document is None or self._outline
+            or self._scalar_index is not None or self._finding()
+        ):
             return
         saved = (
             json.dumps(self.document.content, ensure_ascii=False, indent=2)
@@ -468,15 +479,16 @@ class SettingsPanel(Widget):
             or bool(self._outline)
         )
         self.query_one("#settings-reload", Button).disabled = (
-            self._busy or self.document is None or self._preview_focus is not None
+            self._busy or self.document is None or self._preview_focus is not None or self._finding()
         )
         review = self.query_one("#settings-review", Button)
         review.disabled = (
-            self._busy or not self.has_draft or bool(self._outline) or self._scalar_index is not None
+            self._busy or not self.has_draft or bool(self._outline)
+            or self._scalar_index is not None or self._finding()
         )
         review.label = "Edit" if self._preview_focus is not None else "Review"
         mode = self.query_one("#settings-mode", Button)
-        if self._preview_focus is not None:
+        if self._preview_focus is not None or self._finding():
             mode.disabled = True
             return
         if self.resource is not None and self.resource.format == "yaml":
@@ -490,6 +502,7 @@ class SettingsPanel(Widget):
         if (
             self._busy
             or self._preview_focus is not None
+            or self._finding()
             or self._scalar_index is not None
             or self.resource is None
             or self.resource.format != "yaml"
@@ -527,6 +540,8 @@ class SettingsPanel(Widget):
             )
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        if action == "find_previous":
+            return self._finding()
         if action in {"edit_outline", "edit_list", "add_mapping", "remove_node"}:
             return bool(
                 self._outline
@@ -534,6 +549,77 @@ class SettingsPanel(Widget):
                 and self.query_one("#settings-outline", OptionList).has_focus
             )
         return super().check_action(action, parameters)
+
+    def _finding(self) -> bool:
+        return bool(self.query("#settings-find"))
+
+    async def action_find(self) -> None:
+        if self._finding():
+            self.query_one("#settings-find", Input).focus()
+            return
+        if (
+            self._busy or self._preview_focus is not None
+            or self._outline or self._scalar_index is not None
+        ):
+            return
+        editor = next(self.query("#settings-text").results(TextArea), None)
+        if editor is None:
+            self._message("Open the source editor to find text.")
+            return
+        field = Input(placeholder="Find literal text", id="settings-find")
+        await self.query_one("#settings-editor", VerticalScroll).mount(field, before=editor)
+        field.focus()
+        self._message("Enter next · ↑ previous · Esc back")
+        self._refresh_actions()
+
+    @on(Input.Changed, "#settings-find")
+    def find_query_changed(self) -> None:
+        self._find_index = None
+        self._message("Enter next · ↑ previous · Esc back")
+
+    @on(Input.Submitted, "#settings-find")
+    def find_next(self) -> None:
+        self._find_match(1)
+
+    def action_find_previous(self) -> None:
+        self._find_match(-1)
+
+    def _find_match(self, direction: int) -> None:
+        field = self.query_one("#settings-find", Input)
+        if not field.value:
+            self._message("Enter text to find.")
+            return
+        editor = self.query_one("#settings-text", TextArea)
+        target = (
+            self._find_index + direction if self._find_index is not None
+            else 0 if direction > 0 else -1
+        )
+        count = 0
+        first = last = selected = None
+        for match in re.finditer(re.escape(field.value), editor.text):
+            if count == 0:
+                first = match.start()
+            if count == target:
+                selected = match.start()
+            last = match.start()
+            count += 1
+        if first is None:
+            self._message("No matches.")
+            return
+        if selected is None:
+            target, selected = (0, first) if direction > 0 else (count - 1, last)
+        self._find_index = target
+        assert selected is not None
+        row, column = editor.document.get_location_from_index(selected)
+        editor.move_cursor((row, column), center=True)
+        self._message(f"Match {self._find_index + 1} of {count} · {row + 1}:{column + 1}")
+
+    async def _close_find(self) -> None:
+        await self.query_one("#settings-find", Input).remove()
+        self._find_index = None
+        self.query_one("#settings-text", TextArea).focus()
+        self._message("")
+        self._refresh_actions()
 
     def _selected_outline_index(self) -> int | None:
         if self._busy or self.read_only or self._scalar_index is not None:
@@ -698,6 +784,9 @@ class SettingsPanel(Widget):
         if self._preview_focus is not None:
             await self._close_preview()
             return
+        if self._finding():
+            await self._close_find()
+            return
         if self._scalar_index is not None:
             await self._close_scalar()
             return
@@ -711,10 +800,12 @@ class SettingsPanel(Widget):
             self.on_result(None)
 
     async def action_save(self) -> None:
+        if self._finding():
+            await self._close_find()
         await self._save()
 
     async def action_discard(self) -> None:
-        if not self._busy and self.document is not None and self._preview_focus is None:
+        if not self._busy and self.document is not None and self._preview_focus is None and not self._finding():
             await self._load(self.resource, self.document.scope)
             if self.resource.format != "json":
                 self.query_one("#settings-text", TextArea).focus()

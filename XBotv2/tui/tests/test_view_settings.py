@@ -57,6 +57,40 @@ class Harness(App):
         yield self.panel
 
 
+async def test_find_literals_in_the_unsaved_yaml_and_keep_the_exact_edit_position():
+    backend = Backend()
+    resource = ConfigurationResource(
+        id="config:overlay", title="Plugin overlay", scopes=("global",), format="yaml"
+    )
+    backend.catalog = ConfigurationCatalog(resources=(resource,))
+    backend.documents[(resource.id, "global")] = ConfigurationDocument(
+        id=resource.id, scope="global", revision="r1", content="plugins: []\n"
+    )
+    app = Harness(backend)
+    async with app.run_test(size=(75, 25)) as pilot:
+        await pilot.pause()
+        editor = app.query_one("#settings-text", TextArea)
+        draft = "# 中文 待查[1]\nplugins: [ {id: '待查[1]'}\n"
+        editor.load_text(draft)
+        editor.focus()
+        await pilot.press("ctrl+f")
+        app.query_one("#settings-find", Input).value = "待查[1]"
+        await pilot.pause()
+        await pilot.press("enter")
+        assert editor.cursor_location == (0, 5)
+        await pilot.press("enter")
+        assert editor.cursor_location == (1, 17)
+        await pilot.press("enter")
+        assert editor.cursor_location == (0, 5)
+        await pilot.press("up")
+        assert editor.cursor_location == (1, 17)
+        await pilot.press("escape")
+        assert not app.query("#settings-find")
+        assert app.focused is editor
+        assert editor.text == draft
+        assert backend.calls == [("read", resource.id, "global")]
+
+
 async def test_yaml_nodes_follow_the_unsaved_source_and_jump_to_the_key():
     backend = Backend()
     backend.catalog = ConfigurationCatalog(

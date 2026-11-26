@@ -38,6 +38,8 @@ Use `/setup <provider> [API_KEY_ENV]` to prepare the global provider selection i
 
 In Settings, F4 reviews the saved version and your draft. Esc returns to editing and Ctrl+S saves. F2 hides the settings draft while you return to the conversation. A save conflict preserves the draft. To start again from the latest version, leave the review and press Ctrl+D or choose Discard.
 
+In a source editor or the YAML repair screen, press Ctrl+F to find literal text in the current draft. Enter moves to the next match and Up or Shift+Enter moves to the previous one. Matches wrap around the document and show their line and column. Esc returns to the source at the match.
+
 In a workspace session, use `/agent-new <name>` to open a Markdown draft. Ctrl+S saves it under `.agents/<name>.md` in the workspace. Use `/agent list` to see available roles and `/agent use <name>` to select one for the current thread.
 
 Use `/debug` to inspect the current session and thread, activity, event cursor, queue, and pending interactions. The `debug(client)` entry is available while a turn runs or when the client cannot attach. The command reads client state and leaves the conversation history unchanged.
