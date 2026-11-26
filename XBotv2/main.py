@@ -398,10 +398,15 @@ async def _serve_shared(args, root: Path) -> None:
         jobs,
         interactions,
         _,
-        _,
+        shared,
     ):
         print(f"Session {key.session_id}", file=sys.stderr)
-        if notice := _recovery_notice(interrupted, jobs=jobs, interactions=interactions):
+        if notice := _recovery_notice(
+            interrupted,
+            jobs=jobs,
+            interactions=interactions,
+            children=shared.recovered_child_inputs,
+        ):
             print(notice, file=sys.stderr)
         await _listen(args, host)
 
@@ -801,6 +806,7 @@ async def _run_shared_once(args, root: Path) -> int:
             shared.interrupted,
             jobs=shared.interrupted_jobs,
             interactions=shared.interrupted_interactions,
+            children=shared.recovered_child_inputs,
         ):
             print(notice, file=sys.stderr)
         workspace = Path(args.workspace or shared.workspace or Path.cwd()).expanduser().resolve()
@@ -1099,7 +1105,11 @@ async def _open_shared_terminal(args, root: Path, drafts, notice: str):
                 url,
                 str(socket),
                 startup_notice=_recovery_notice(
-                    interrupted, previews=True, jobs=jobs, interactions=interactions
+                    interrupted,
+                    previews=True,
+                    jobs=jobs,
+                    interactions=interactions,
+                    children=shared.recovered_child_inputs,
                 ),
                 model_warning=model_warning,
             )
@@ -1161,6 +1171,7 @@ def _recovery_notice(
     previews=False,
     jobs: int = 0,
     interactions: int = 0,
+    children: int = 0,
 ) -> str:
     job_notice = (
         f"Recovered {jobs} interrupted background {'job' if jobs == 1 else 'jobs'}. Use /jobs history to review."
@@ -1173,7 +1184,13 @@ def _recovery_notice(
         if interactions
         else ""
     )
-    extra = [notice for notice in (job_notice, interaction_notice) if notice]
+    child_notice = (
+        f"Recovered {children} interrupted child {'input' if children == 1 else 'inputs'}. "
+        "Use /recover-children to review."
+        if children
+        else ""
+    )
+    extra = [notice for notice in (job_notice, interaction_notice, child_notice) if notice]
     if not interrupted_inputs:
         return " ".join(extra)
     count = len(interrupted_inputs)

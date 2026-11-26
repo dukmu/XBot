@@ -47,6 +47,7 @@ GOAL_CHECKPOINT_FEATURE = "goal-checkpoint"
 SELECTION_FEATURE = "thread-selection"
 TASK_BOARD_FEATURE = "task-board"
 CHILD_THREADS_FEATURE = "child-threads"
+CHILD_INPUT_FEATURE = "child-input-checkpoints"
 _INTERACTIVE_FEATURES = [TEXT_FEATURE, BLOB_FEATURE, INTERACTIVE_FEATURE]
 _HISTORY_FEATURES = [*_INTERACTIVE_FEATURES, HISTORY_FEATURE]
 _INPUT_FEATURES = [*_HISTORY_FEATURES, INPUT_CHECKPOINTS_FEATURE]
@@ -58,7 +59,8 @@ _INTERACTION_FEATURES = [*_JOB_FEATURES, INTERACTION_HISTORY_FEATURE]
 _GOAL_FEATURES = [*_INTERACTION_FEATURES, GOAL_CHECKPOINT_FEATURE]
 _SELECTION_FEATURES = [*_GOAL_FEATURES, SELECTION_FEATURE]
 _TASK_BOARD_FEATURES = [*_SELECTION_FEATURES, TASK_BOARD_FEATURE]
-_CURRENT_FEATURES = [*_TASK_BOARD_FEATURES, CHILD_THREADS_FEATURE]
+_CHILD_THREADS_FEATURES = [*_TASK_BOARD_FEATURES, CHILD_THREADS_FEATURE]
+_CURRENT_FEATURES = [*_CHILD_THREADS_FEATURES, CHILD_INPUT_FEATURE]
 _SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _DELIVERY_TARGETS = ("next-turn", "next-step")
 _HISTORY_OPERATIONS = ("undo", "clear", "import")
@@ -105,6 +107,15 @@ class InterruptedInput:
     plain_text: bool
     tool_count: int = 0
     unresolved_tools: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class ChildInputCheckpoint:
+    thread_id: str
+    input_id: str
+    phase: str
+    text: str | None
+    interrupted: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -265,6 +276,7 @@ def _read_manifest(root: Path) -> dict:
             _GOAL_FEATURES,
             _SELECTION_FEATURES,
             _TASK_BOARD_FEATURES,
+            _CHILD_THREADS_FEATURES,
             _CURRENT_FEATURES,
         )
     ):
@@ -516,6 +528,11 @@ class SharedSession:
         self.task_board = SharedTaskBoard() if TASK_BOARD_FEATURE in features else None
         self.child_threads_enabled = CHILD_THREADS_FEATURE in features
         self.children: dict[str, tuple[str, str, dict]] = {}
+        self.child_input_enabled = CHILD_INPUT_FEATURE in features
+        self._child_pending: dict[tuple[str, str], ChildInputCheckpoint] = {}
+        self._child_terminal: set[tuple[str, str]] = set()
+        self._child_interrupted: deque[ChildInputCheckpoint] = deque(maxlen=50)
+        self.recovered_child_inputs = 0
         self.goal_checkpoint: GoalCheckpoint | None = None
         self.has_goal_checkpoint = False
         self._pending_interactions: dict[str, SharedInteraction] = {}
@@ -585,6 +602,9 @@ class SharedSession:
         self.interrupted_inputs = tuple(item.id for item in self.interrupted)
         for item in self.interrupted:
             self.finish(item.id, "interrupted")
+        self.recovered_child_inputs = len(self._child_pending)
+        for thread_id, input_id in tuple(self._child_pending):
+            self.record_child_input(thread_id, input_id, "interrupted")
         self.interrupted_jobs = len(self._active_jobs)
         for job in sorted(self._active_jobs.values(), key=lambda item: item.id):
             self.record_job(SharedJob(job.id, job.kind, f"interrupted_{job.state}"))
@@ -614,7 +634,9 @@ class SharedSession:
         return tuple(self._pending)
 
     def has_live_work(self) -> bool:
-        return bool(self._pending or self._active_jobs or self._pending_interactions)
+        return bool(
+            self._pending or self._child_pending or self._active_jobs or self._pending_interactions
+        )
 
     def _record_terminal(self, input_id: str, offset: int) -> None:
         accepted, _, _ = self._input_locations[input_id]
@@ -700,12 +722,29 @@ class SharedSession:
             self.sequence += 1
             return
         if kind == "child.saved":
-            identity, parent, agent, workset, prefix = self._read_child(payload)
+            identity, parent, agent, workset, prefix, inputs = self._read_child(payload)
             messages = self.children[identity][2]["messages"][:prefix] if prefix else []
             messages.extend(workset["messages"])
             self.children[identity] = (parent, agent, {**workset, "messages": messages})
+            for input_id in inputs:
+                del self._child_pending[identity, input_id]
+                self._child_terminal.add((identity, input_id))
             self.sequence += 1
             self.child_sequence = self.sequence
+            return
+        if kind == "child.input":
+            key, state, text = self._read_child_input(payload)
+            previous = self._child_pending.get(key)
+            if state in {"queued", "started"}:
+                self._child_pending[key] = ChildInputCheckpoint(
+                    *key, state, previous.text if state == "started" else text
+                )
+            else:
+                if state == "interrupted":
+                    self._child_interrupted.append(replace(previous, interrupted=True))
+                del self._child_pending[key]
+                self._child_terminal.add(key)
+            self.sequence += 1
             return
         if kind == "interaction.updated":
             item = self._interaction_update(payload)
@@ -855,6 +894,8 @@ class SharedSession:
             )
         if kind == "child.saved":
             self._read_child(payload)
+        if kind == "child.input":
+            self._read_child_input(payload)
         if input_id is not None:
             payload = {"input_id": input_id, **payload}
             if kind in {"tool.dispatched", "tool.finished"}:
@@ -1142,12 +1183,9 @@ class SharedSession:
         )
 
     def _read_child(self, payload: dict):
-        if not self.child_threads_enabled or set(payload) != {
-            "parent_thread_id",
-            "agent",
-            "workset",
-            "prefix",
-        }:
+        required = {"parent_thread_id", "agent", "workset", "prefix"}
+        optional = {"inputs"} if self.child_input_enabled else set()
+        if not self.child_threads_enabled or not required <= set(payload) <= required | optional:
             raise ValueError("Invalid shared child record")
         document = WorksetDocument.model_validate(payload["workset"])
         identity = document.source_thread
@@ -1171,11 +1209,25 @@ class SharedSession:
             len(known[2]["messages"]) if known else 0
         ):
             raise ValueError("Invalid shared child history prefix or parent change")
-        return identity, parent, agent, payload["workset"], prefix
+        inputs = payload.get("inputs", [])
+        if (
+            not isinstance(inputs, list)
+            or any(
+                not isinstance(item, str)
+                or (pending := self._child_pending.get((identity, item))) is None
+                or pending.phase != "started"
+                for item in inputs
+            )
+            or len(inputs) != len(set(inputs))
+        ):
+            raise ValueError("Invalid shared child input completion")
+        return identity, parent, agent, payload["workset"], prefix, inputs
 
-    def save_child(self, parent: str, agent: str, workset: dict) -> None:
+    def save_child(
+        self, parent: str, agent: str, workset: dict, inputs: tuple[str, ...] = ()
+    ) -> None:
         known = self.children.get(workset["source_thread"])
-        if known == (parent, agent, workset):
+        if not inputs and known == (parent, agent, workset):
             return
         prefix = 0
         for old, new in zip(known[2]["messages"] if known else (), workset["messages"]):
@@ -1190,8 +1242,59 @@ class SharedSession:
                 "agent": agent,
                 "workset": {**workset, "messages": workset["messages"][prefix:]},
                 "prefix": prefix,
+                **({"inputs": list(inputs)} if inputs else {}),
             },
         )
+
+    def _read_child_input(self, payload: dict):
+        required = {"thread_id", "child_input_id", "state"}
+        if not self.child_input_enabled or not required <= set(payload) <= required | {
+            "draft_text"
+        }:
+            raise ValueError("Invalid shared child input record")
+        key = payload["thread_id"], payload["child_input_id"]
+        state, text = payload["state"], payload.get("draft_text")
+        if (
+            any(not isinstance(value, str) or not value.strip() for value in (*key, state))
+            or key[0] not in self.children
+        ):
+            raise ValueError("Invalid shared child input identity")
+        previous = self._child_pending.get(key)
+        if state == "queued" and (previous is None or previous.phase == "queued"):
+            if key in self._child_terminal:
+                raise ValueError("This child input has ended. Submit a new input to continue.")
+            if text is None or isinstance(text, str):
+                return key, state, text
+        elif (
+            text is None
+            and previous is not None
+            and (
+                (state == "started" and previous.phase == "queued")
+                or state in {"failed", "cancelled", "discarded", "interrupted"}
+            )
+        ):
+            return key, state, text
+        raise ValueError("Invalid shared child input transition")
+
+    def record_child_input(
+        self, thread_id: str, input_id: str, state: str, text: str | None = None
+    ) -> None:
+        self._append(
+            "child.input",
+            None,
+            {
+                "thread_id": thread_id,
+                "child_input_id": input_id,
+                "state": state,
+                **({"draft_text": text} if text is not None else {}),
+            },
+        )
+
+    def child_pending(self, thread_id: str, input_id: str) -> bool:
+        return (thread_id, input_id) in self._child_pending
+
+    def child_input_review(self) -> tuple[ChildInputCheckpoint, ...]:
+        return (*self._child_pending.values(), *reversed(self._child_interrupted))
 
     def update_input(
         self,
@@ -1441,7 +1544,12 @@ def verify_store(root: Path, identity: str | None = None) -> SharedStoreVerifica
         except (ValueError, OSError) as exc:
             raise ValueError(f"Session {session_id}: {exc}") from exc
         records += state.sequence
-        pending += len(state._pending) + len(state._active_jobs) + len(state._pending_interactions)
+        pending += (
+            len(state._pending)
+            + len(state._child_pending)
+            + len(state._active_jobs)
+            + len(state._pending_interactions)
+        )
     if _read_manifest(root) != manifest:
         raise OperationError(
             "store_changed", "The store manifest changed during verification. Retry."

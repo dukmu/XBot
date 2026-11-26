@@ -4,7 +4,7 @@ The `subagents` tool group exposes `subagent` and `interact`. Use `subagent` to 
 
 Clients can call `subagent.spawn`, `subagent.list`, and `subagent.interact` through `/operations`. The list request accepts `session_id` and `parent_thread_id`. Spawn and interaction return the scoped thread record with `thread_id`, `agent`, `state`, `session_id`, and `parent_thread_id`. A wait returns `reason` and the selected `threads`. The operations belong to the `subagents` capability, version 8.
 
-A new shared data root stores child identities, parent links, Agent and model selection, completed conversation history, and referenced artifacts. Reopen the session in either runtime and use `/thread` to inspect history. To continue work, use `interact` with `resume` and then `send`, keeping the original thread ID. Handoff starts from the last completed child turn. In-progress execution and queued input belong to the running process.
+A new shared data root stores child identities, parent links, Agent and model selection, completed conversation history, and referenced artifacts. Reopen the session in either runtime and use `/thread` to inspect history. In the main thread, `/recover-children [thread-id]` shows active or interrupted inputs and distinguishes queued inputs from ones that entered a turn. Handoff starts from the last completed turn. Check prior effects, then use `interact` with `resume` and `send` to submit a new input to the original thread ID.
 
 Subagents provides continuous child threads through the standard tool registry. The session owns each child runtime, its inbox and conversation archive. Inputs use the ordinary AgentLoop submission path; child tasks are not jobs.
 

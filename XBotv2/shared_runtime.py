@@ -483,7 +483,7 @@ class SharedChildren:
         if info.session_id != self.session.identity or not info.parent_thread_id:
             return
 
-        async def save() -> None:
+        async def save(inputs: tuple[str, ...] = ()) -> None:
             try:
                 workset = await self.archive.read_workset(
                     info.session_id,
@@ -492,7 +492,7 @@ class SharedChildren:
                     allow_empty=True,
                 )
                 agent = thread.require(LOOP_STATE).metadata.value.runtime_selection.agent_name
-                self.session.save_child(info.parent_thread_id, agent, workset)
+                self.session.save_child(info.parent_thread_id, agent, workset, inputs)
             except Exception:
                 self.valid_projection = False
                 raise
@@ -501,28 +501,66 @@ class SharedChildren:
             await thread.require(THREAD_REPOSITORY).ensure()
             await save()
 
-        def accepted(event: ObserveInbox) -> None:
-            if isinstance(event.change, Inserted):
-                self.pending_inputs.add((info.thread_id, event.change.item.id))
-            elif isinstance(event.change, Removed):
-                self.pending_inputs.discard((info.thread_id, event.change.id))
-            elif isinstance(event.change, Discarded):
-                self.pending_inputs.difference_update(
-                    (info.thread_id, id_) for id_ in event.change.ids
-                )
+        def finish(ids, state):
+            for identity in ids:
+                if self.session.child_pending(info.thread_id, identity):
+                    self.session.record_child_input(info.thread_id, identity, state)
+                self.pending_inputs.discard((info.thread_id, identity))
+
+        def observe(event: ObserveInbox) -> None:
+            change = event.change
+            enabled = self.session.child_input_enabled
+            if isinstance(change, Inserted):
+                item = change.item
+                if enabled:
+                    text = (
+                        item.input.content
+                        if not (item.input.media or item.input.artifacts)
+                        else None
+                    )
+                    self.session.record_child_input(info.thread_id, item.id, "queued", text)
+                self.pending_inputs.add((info.thread_id, item.id))
+            elif isinstance(change, Edited) and enabled:
+                text = change.content if not (change.artifacts or change.media) else None
+                self.session.record_child_input(info.thread_id, change.id, "queued", text)
+            elif isinstance(change, Claimed) and enabled:
+                for identity in change.ids:
+                    self.session.record_child_input(info.thread_id, identity, "started")
+            elif isinstance(change, Removed):
+                finish((change.id,), "cancelled")
+            elif isinstance(change, Discarded):
+                finish(change.ids, "discarded")
 
         async def finished(event: ExecutionRecord) -> None:
-            self.pending_inputs.difference_update((info.thread_id, id_) for id_ in event.input_ids)
             if event.status == "completed":
-                await save()
+                inputs = tuple(
+                    id_
+                    for id_ in event.input_ids
+                    if self.session.child_pending(info.thread_id, id_)
+                )
+                await save(inputs)
+                self.pending_inputs.difference_update(
+                    (info.thread_id, id_) for id_ in event.input_ids
+                )
             else:
                 self.valid_projection = False
+                finish(event.input_ids, event.status)
 
         async def edited(event: HistoryChanged) -> None:
             if event.operation in {"undo", "clear"}:
                 await save()
 
-        thread.on(Events.INBOX_CHANGED, accepted)
+        def require_acceptance(event: InputAccepted) -> None:
+            if self.session.child_input_enabled and not self.session.child_pending(
+                info.thread_id, event.source.id
+            ):
+                raise OperationError(
+                    "shared_input_not_recorded",
+                    "The shared journal did not accept this child input.",
+                )
+
+        thread.on(Events.INBOX_CHANGED, observe, prepend=True)
+        thread.on(Events.INPUT_ACCEPTED, require_acceptance, prepend=True)
         thread.on(Events.EXECUTION_STORED, finished)
         thread.on(HISTORY_CHANGED, edited)
 
@@ -548,6 +586,17 @@ class SharedConversation:
 
     def bind(self, host: Context, thread: Context) -> None:
         bind_tool_checkpoints(host, self.session)
+        if self.session.child_input_enabled:
+            thread.require(COMMANDS).register(
+                Command(
+                    "recover-children",
+                    "Review active and interrupted child inputs",
+                    handler=self._show_child_recovery,
+                    usage="/recover-children [thread-id]",
+                    exclusive=False,
+                ),
+                owner=thread,
+            )
         if self.session.interaction_history_enabled:
             thread.require(COMMANDS).register(
                 Command(
@@ -600,6 +649,27 @@ class SharedConversation:
         thread.on(Events.BEFORE_HISTORY_EDIT, self._before_history_edit, descendants=True)
         thread.on(HISTORY_CHANGED, self._history_changed, prepend=True, descendants=True)
         self.session.invalidate_projection(self.projection)
+
+    async def _show_child_recovery(self, args: str) -> CommandResult:
+        target = args.strip()
+        items = (
+            item
+            for item in self.session.child_input_review()
+            if not target or target == item.thread_id
+        )
+        lines = []
+        for item in items:
+            phase = f"interrupted ({item.phase})" if item.interrupted else item.phase
+            preview = " ".join((item.text or "").split())[:160]
+            lines.append(
+                f"{item.thread_id} · {item.input_id} · {phase}"
+                + (f" · {json.dumps(preview, ensure_ascii=False)}" if preview else "")
+            )
+        if not lines:
+            return CommandResult("No active or interrupted child inputs.")
+        return CommandResult(
+            "\n".join([*lines, "Check prior effects before resuming a child that entered a turn."])
+        )
 
     async def _show_interaction_history(self, args: str) -> CommandResult:
         if args.strip():

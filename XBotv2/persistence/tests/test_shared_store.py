@@ -98,6 +98,49 @@ def test_shared_child_records_hold_a_fixed_parent_on_reopen(tmp_path):
     assert verify_store(tmp_path, "child-test").records == 1
 
 
+def test_interrupted_child_inputs_preserve_phase_and_latest_draft(tmp_path):
+    init_store(tmp_path)
+    with open_session(tmp_path, "child-test", create=True) as session:
+        workset = {
+            "format": "xbot.session-workset",
+            "version": 1,
+            "source_session": session.identity,
+            "source_thread": "reviewer",
+            "title": "Review",
+            "provider": "mock",
+            "model": "mock",
+            "messages": [],
+        }
+        session.save_child("main", "reviewer", workset)
+        for identity in ("done", "started", "queued"):
+            session.record_child_input("reviewer", identity, "queued", identity)
+        with pytest.raises(ValueError, match="child input completion"):
+            session.save_child("main", "reviewer", workset, ("queued",))
+        session.record_child_input("reviewer", "done", "started")
+        session.save_child("main", "reviewer", workset, ("done",))
+        session.record_child_input("reviewer", "started", "started")
+        session.record_child_input("reviewer", "queued", "queued", "latest queued text")
+        assert session.has_live_work()
+
+    assert verify_store(tmp_path, "child-test").pending == 2
+    with open_session(tmp_path, "child-test") as session:
+        assert session.recovered_child_inputs == 2
+        assert not session.has_live_work()
+        assert {
+            item.input_id: (item.phase, item.text, item.interrupted)
+            for item in session.child_input_review()
+        } == {
+            "started": ("started", "started", True),
+            "queued": ("queued", "latest queued text", True),
+        }
+        with pytest.raises(ValueError, match="child input has ended"):
+            session.record_child_input("reviewer", "started", "queued", "duplicate")
+    assert verify_store(tmp_path, "child-test").pending == 0
+    with open_session(tmp_path, "child-test") as session:
+        assert session.recovered_child_inputs == 0
+        assert len(session.child_input_review()) == 2
+
+
 def test_verify_store_reports_pending_and_rejects_damage_without_recovery(tmp_path):
     init_store(tmp_path)
     with open_session(tmp_path, None) as session:
@@ -282,6 +325,7 @@ def test_upgrade_keeps_store_identity_and_recovers_uncommitted_queue(tmp_path):
             "thread-selection",
             "task-board",
             "child-threads",
+            "child-input-checkpoints",
         ],
     }
     with open_session(root, identity) as session:
@@ -338,6 +382,7 @@ def test_interruption_distinguishes_execution_and_the_latest_queued_edit(tmp_pat
     manifest["features"].remove("thread-selection")
     manifest["features"].remove("task-board")
     manifest["features"].remove("child-threads")
+    manifest["features"].remove("child-input-checkpoints")
     manifest_path.write_text(json.dumps(manifest) + "\n")
     with open_session(root, None) as session:
         identity = session.identity
