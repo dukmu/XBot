@@ -36,6 +36,8 @@ Python wheel 提供 `xbot-web-tools`，通过 MCP stdio 复用 `web_search` 和 
 
 从 Python `ca0661ba` 和 C++ `5f918a3` 重新生成 Linux 安装候选。在源码目录外由 Textual 写入草稿，Maya 重开、选择带图像标记的模型、打补丁并经批准执行检查。Textual 重新打开同一会话，读到具体文件差异和命令退出码 0。两端的数据校验通过。Python wheel 用现有锁和缓存离线装配，80 个安装包通过兼容检查。C++ 沿用唯一 build 安装。跨端共用模型声明范围仍取两端已实现模态的交集，Python 当前只为 OpenAI Chat 与 Anthropic 实现图像输入。 [共享会话](../.cache/xbot-dev-prod/release-aligned-bYM2ae/installed-release/store/sessions/2254d16649ea44a89b06343df2f5782d/threads/main/rollout.jsonl) · [Python 安装](../.cache/xbot-dev-prod/release-aligned-bYM2ae/python-install.log) · [C++ 安装](../.cache/xbot-dev-prod/release-aligned-bYM2ae/cpp-install.log)
 
+Maya 在同一会话依次使用 Chat Completions、Anthropic Messages 和 Responses，并在重启后继续提交原有的图片、PDF、工具媒体和 Word 附件。本机协议夹具核对请求字节。Textual 所属的 Python Runtime 通过离线完整性校验，读取到同一会话的 20 条日志记录和 4 个对象。 [Maya 多模态配置](../xbot_cpp/docs/model-providers.md) · [共享会话](../.cache/xbot-dev-prod/cpp-multimodal-shared-8wrnju3h/oai/sessions/01a2170b-b947-741f-a75d-9629e2023aa9/threads/main/rollout.jsonl)
+
 首批闭合本地首启和 `once` 续聊。内置 mock 无需在线凭据，可以用同一数据根重开会话并继续发送。CLI 为每次提交生成独立输入身份，成功退出等待该输入的持久完成事件。失败和取消有各自的退出状态。MiniMax、DeepSeek 通过 `api_key_env` 在使用时读取凭据。回归覆盖无凭据首启、保留已选模型的续聊，以及在模型工具流程中失败后的退出状态。以下现场记录和缺口描述沿用审计基线。
 
 Python 应用 wheel 已内置自研 XCore，保留现有 `xcore` 导入名，发行依赖中已移除单独的 `xcore`。用锁定依赖装配的独立环境通过安装检查，在仓库外的工作目录以安装后的 `xbot` 创建并保存 mock 会话。 [开发与发布](XBotv2/docs/development.md)
@@ -93,6 +95,8 @@ Textual 输入区接受多行粘贴，保留换行和中文，按 Enter 确认�
 首次配置可在两个终端执行 `/setup <provider> [API_KEY_ENV]`。命令打开全局 YAML 草稿，保留已有注释和配置，凭据只引用环境变量名。Ctrl+S 保存，F5 应用。Textual 修复了空白会话重载时尝试从磁盘恢复而失联的问题。两端从全新数据根开场，只配置 `opencode-go`，在本机协议夹具上核对工作区文件读取、凭据环境引用和实际会话请求头。 [Textual 会话](../.cache/xbot-dev-prod/provider-setup-terminal-ds9kdliv/python/sessions/20261126-161057-0825/threads/main/rollout.jsonl) · [Maya 会话](../.cache/xbot-dev-prod/provider-setup-terminal-ds9kdliv/cpp/sessions/01a216e8-7643-7ca6-a28a-b5cdff9fe9b5/threads/agent/rollout.jsonl)
 
 两端设置编辑器可用 F4 查看本次草稿与保存版本的差异，Ctrl+S 明确提交。F2 返回聊天并保留设置草稿，重载前可回到原编辑器保存或丢弃。实际由 Textual 和 Maya 先后编辑同一份全局 YAML。另一个写入者更新文件后，两端均拒绝用旧版本保存并继续保留草稿，Ctrl+D 重读最新文件后可编辑再保存。已逐字节核对原始注释、外部修改和两端确认保存的内容。 [共同配置](../.cache/xbot-dev-prod/settings-review-terminal-w08336cd/store/config/plugins.yaml)
+
+两端可用 `/agent-new <name>` 从设置编辑器创建工作区 Agent。预览沿用现有差异视图，保存时由 Agent 解析器校验，原子创建可保留同时写入的同名文件。Textual 切换角色时将模型及回合、工具调用上限一并交给现有执行器。两个终端分别保存了一个只启用 `read` 的角色，随后在同一共享会话里用对方编写的角色和 OpenCode Go 读取任务文件。 [共享会话](../.cache/xbot-dev-prod/agent-new-terminal-n37somj5/shared/sessions/workspace-agents/threads/main/rollout.jsonl)
 
 F2 的 YAML 编辑器新增节点视图。Ctrl+O 从当前草稿列出映射和列表节点，Enter 跳到原文的行列。保存继续使用原文和 revision，保留未改动的注释、缩进和引号。真实终端中，Maya 定位并保存嵌套供应商端口，Textual 读取同一文件，再从节点视图跳回原文修改。最终文件除目标端口外与初始字节一致。 [共享配置文件](../.cache/xbot-dev-prod/config-node-terminal-xb3ybgmc/store/config/plugins.yaml)
 

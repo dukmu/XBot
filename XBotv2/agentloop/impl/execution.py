@@ -208,8 +208,13 @@ class AgentLoop:
         *,
         model_client: ModelPort,
         max_iterations: int | None | _Unchanged = _UNCHANGED,
+        max_tool_calls: int | None | _Unchanged = _UNCHANGED,
     ) -> None:
-        self._engine.configure(model_client=model_client, max_iterations=max_iterations)
+        self._engine.configure(
+            model_client=model_client,
+            max_iterations=max_iterations,
+            max_tool_calls=max_tool_calls,
+        )
 
     async def submit_input(self, item, *, wake):
         if (

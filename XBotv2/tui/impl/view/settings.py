@@ -23,7 +23,7 @@ from XBotv2.config.api.provider_setup import provider_setup
 from XBotv2.tui.impl.view.plugin_config import SchemaField, schema_fields
 
 if TYPE_CHECKING:
-    from XBotv2.config.api.resources import ConfigurationCatalog, ConfigurationDocument
+    from XBotv2.config.api.resources import ConfigurationCatalog, ConfigurationDocument, ConfigurationResource
 
 
 SETTINGS_CSS = """
@@ -80,10 +80,14 @@ class SettingsPanel(Widget):
         read_only: bool = False,
         reload_runtime: bool = False,
         setup: tuple[str, str | None] | None = None,
+        new_document: tuple[ConfigurationResource, str] | None = None,
     ) -> None:
         super().__init__()
         self.on_result: Callable[[None], None] | None = None
         self._resources = sorted(catalog.resources, key=lambda item: item.id != "config:overlay")
+        if new_document is not None:
+            self._resources.insert(0, new_document[0])
+        self.new_document = new_document
         self.read = read
         self.save = save
         self.read_only = read_only
@@ -131,7 +135,8 @@ class SettingsPanel(Widget):
         self.query_one("#settings-list", OptionList).focus()
         if self._filtered:
             if self._filtered[0].scopes:
-                await self._load(self._filtered[0], self._filtered[0].scopes[0], setup=self.setup)
+                await self._load(self._filtered[0], self._filtered[0].scopes[0], setup=self.setup,
+                                 initial_text=self.new_document[1] if self.new_document else None)
             else:
                 self._message("This resource has no available scope.")
 
@@ -177,7 +182,8 @@ class SettingsPanel(Widget):
             return
         await self._load(self.resource, event.value)
 
-    async def _load(self, resource, scope: str, *, setup: tuple[str, str | None] | None = None) -> None:
+    async def _load(self, resource, scope: str, *, setup: tuple[str, str | None] | None = None,
+                    initial_text: str | None = None) -> None:
         self._busy = True
         try:
             document = await self.read(resource.id, scope=scope)
@@ -198,6 +204,12 @@ class SettingsPanel(Widget):
         self._conflict = False
         self._preview_focus = None
         notice = ""
+        if initial_text is not None:
+            if document.revision == "missing":
+                self.content = initial_text
+                notice = "New Agent draft. Edit the Markdown, then press Ctrl+S to create it."
+            else:
+                notice = "This workspace Agent already exists. Its current definition is open."
         if setup and document.id == "config:overlay" and scope == "global" and not self.read_only:
             provider, env = setup
             prepared = provider_setup(ProviderSetupRequest(
@@ -217,7 +229,7 @@ class SettingsPanel(Widget):
         selector.disabled = len(resource.scopes) < 2
         selector.value = document.scope
         await self._render_editor()
-        if setup and not self.read_only and resource.format == "yaml":
+        if (setup or initial_text is not None) and not self.read_only and resource.format != "json":
             self.query_one("#settings-text", TextArea).focus()
         self._message(notice)
         self._busy = False

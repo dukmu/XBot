@@ -52,6 +52,9 @@ def register_client_commands(commands: CommandsPort, app) -> None:
         ),
         _client_command("settings", "Open this TUI's settings", "/settings", app._cmd_settings),
         _client_command(
+            "agent-new", "Draft a new workspace Agent", "/agent-new <name>", app._cmd_agent_new,
+        ),
+        _client_command(
             "setup", "Prepare a provider configuration in Settings",
             "/setup <provider> [API_KEY_ENV]", app._cmd_setup,
         ),

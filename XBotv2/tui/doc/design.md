@@ -36,6 +36,8 @@ Use `/setup <provider> [API_KEY_ENV]` to prepare the global provider selection i
 
 In Settings, F4 reviews the saved version and your draft. Esc returns to editing and Ctrl+S saves. F2 hides the settings draft while you return to the conversation. A save conflict preserves the draft. To start again from the latest version, leave the review and press Ctrl+D or choose Discard.
 
+In a workspace session, use `/agent-new <name>` to open a Markdown draft. Ctrl+S saves it under `.agents/<name>.md` in the workspace. Use `/agent list` to see available roles and `/agent use <name>` to select one for the current thread.
+
 Use `/debug` to inspect the current session and thread, activity, event cursor, queue, and pending interactions. The `debug(client)` entry is available while a turn runs or when the client cannot attach. The command reads client state and leaves the conversation history unchanged.
 
 `/context` shows the latest Agent model request for the active thread in this runtime. It reports the model, message counts by role, estimated input tokens, prompt sources, compaction summaries, and tool count. Use `/context tools` to see tool names.

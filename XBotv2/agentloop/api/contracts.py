@@ -216,7 +216,8 @@ class AgentLoopPort(Protocol):
     def configure(self, *, model_client: ModelPort) -> None: ...
     @overload
     def configure(
-        self, *, model_client: ModelPort, max_iterations: int | None
+        self, *, model_client: ModelPort, max_iterations: int | None,
+        max_tool_calls: int | None = None,
     ) -> None: ...
     async def invoke(
         self, operation: Operation[RequestT, ResponseT], request: RequestT

@@ -7,7 +7,7 @@ from typing import Any, AsyncIterator, Literal, TypeVar
 from urllib.parse import quote
 import httpx
 from pydantic import JsonValue, TypeAdapter
-from XBotv2.agents.api.protocol import AgentListResponse, AgentSelectionRequest, AgentSelectionResponse
+from XBotv2.agents.api.protocol import AgentListResponse, AgentSelectionRequest, AgentSelectionResponse, WORKSPACE_AGENT_RESOURCE
 from XBotv2.agentloop.api.protocol import (
     ReadRecoveryDraft,
     RecoveryDraft,
@@ -261,7 +261,7 @@ class XBotClient:
         scope: PluginConfigScope,
         overlay_only: bool = False,
     ) -> ConfigurationDocument:
-        if overlay_only or not session_id:
+        if overlay_only or not session_id or resource_id.startswith(WORKSPACE_AGENT_RESOURCE):
             thread = _overlay_thread(session_id, thread_id)
             return await self._configuration_operation(
                 "configuration.read",
@@ -280,9 +280,9 @@ class XBotClient:
         *,
         overlay_only: bool = False,
     ) -> ConfigurationDocument:
-        if overlay_only or not session_id:
+        if overlay_only or not session_id or document.id.startswith(WORKSPACE_AGENT_RESOURCE):
             if not isinstance(document.content, str):
-                raise ValueError("The plugin overlay expects YAML text")
+                raise ValueError("This configuration resource expects text")
             thread = _overlay_thread(session_id, thread_id)
             return await self._configuration_operation(
                 "configuration.apply",

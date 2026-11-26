@@ -4,7 +4,8 @@ import os
 
 import pytest
 from XBotv2.agents.impl.builtins import BUILTIN_AGENT_DEFINITIONS
-from XBotv2.agents.api.contracts import AGENT_CATALOG, AgentDefinition
+from XBotv2.agents.api.contracts import AGENT_CATALOG, AGENT_RUNTIME, AgentDefinition
+from XBotv2.agents.api.protocol import WORKSPACE_AGENT_RESOURCE, WORKSPACE_AGENT_TEMPLATE
 from XBotv2.agentloop.api.contracts import AllTools
 from XBotv2.core.api.variables import RuntimeVariables
 from XBotv2.agents.impl.catalog import AgentCatalog
@@ -47,6 +48,41 @@ async def test_agent_editor_uses_shared_settings_and_rejects_same_stat_edit(tmp_
         assert source.read_bytes() == replacement.content.encode()
         assert saved.content == replacement.content
         assert scope.require(AGENT_CATALOG).get("reviewer").description == "Third reviewer"
+    finally:
+        await scope.root.close()
+
+
+@pytest.mark.asyncio
+async def test_workspace_agent_draft_validates_and_never_overwrites_a_new_file(tmp_path):
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    scope = await thread_scope(paths=RuntimePaths(tmp_path / "data"), workspace_root=workspace,
+                               llm_override=MockLLM())
+    try:
+        resources = scope.root.require(CONFIG_RESOURCES)
+        key = WORKSPACE_AGENT_RESOURCE + "release-review"
+        file = workspace / ".agents/release-review.md"
+        original = await resources.read(scope, key, "workspace")
+        assert original.revision == "missing" and original.source == str(file)
+        assert not file.parent.exists()
+        draft = original.model_copy(update={"content": WORKSPACE_AGENT_TEMPLATE})
+        assert await resources.validate(scope, draft) == original
+        invalid = draft.model_copy(update={"content": WORKSPACE_AGENT_TEMPLATE.replace("mode: all", "mode: wrong")})
+        with pytest.raises(ValueError):
+            await resources.save(scope, invalid)
+        assert not file.exists()
+        file.parent.mkdir(exist_ok=True)
+        competing = WORKSPACE_AGENT_TEMPLATE.replace("Review workspace material", "Another editor")
+        file.write_text(competing)
+        with pytest.raises(FileExistsError, match="changed on disk"):
+            await resources.save(scope, draft)
+        assert file.read_text() == competing
+        second = await resources.read(scope, WORKSPACE_AGENT_RESOURCE + "handoff", "workspace")
+        saved = await resources.save(scope, second.model_copy(update={"content": WORKSPACE_AGENT_TEMPLATE}))
+        assert saved.revision != "missing"
+        assert scope.require(AGENT_CATALOG).get("handoff").tool_policy.enabled == ("read",)
+        selected = await scope.require(AGENT_RUNTIME).select("handoff")
+        assert selected.active == "handoff"
     finally:
         await scope.root.close()
 

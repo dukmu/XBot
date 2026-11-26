@@ -49,6 +49,8 @@ class ConfigurationResources:
         if provider is None:
             raise ConfigurationResourceNotFound(f"Unknown configuration resource: {resource_id}")
         resource = next((r for r in await provider.catalog(ctx) if r.id == resource_id), None)
+        if resource is None and (resolve := getattr(provider, "resolve_resource", None)):
+            resource = await resolve(ctx, resource_id)
         if resource is None:
             raise ConfigurationResourceNotFound(f"Unknown configuration resource: {resource_id}")
         if scope not in resource.scopes:
@@ -60,6 +62,13 @@ class ConfigurationResources:
 
     async def save(self, ctx, document):
         return await (await self._provider(ctx, document.id, document.scope)).save(ctx, document)
+
+    async def validate(self, ctx, document):
+        owner = await self._provider(ctx, document.id, document.scope)
+        validate = getattr(owner, "validate", None)
+        if validate is None:
+            raise ConfigurationResourceNotFound(f"Validation is unavailable for {document.id}")
+        return await validate(ctx, document)
 
 
 class ConfigResources:

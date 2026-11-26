@@ -42,8 +42,8 @@ def read_text_document(path: Path) -> bytes | None:
         return None
 
 
-def write_text_atomic(path: Path, content: str) -> None:
-    """Atomically replace one UTF-8 text file."""
+def write_text_atomic(path: Path, content: str, *, create_only: bool = False) -> None:
+    """Atomically publish one UTF-8 text file."""
     directories = []
     parent = path.parent
     while not parent.exists():
@@ -60,7 +60,11 @@ def write_text_atomic(path: Path, content: str) -> None:
             stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary, path)
+        if create_only:
+            os.link(temporary, path)
+            os.unlink(temporary)
+        else:
+            os.replace(temporary, path)
         for directory in directories if len(directories) > 1 else [path.parent]:
             descriptor = os.open(directory, os.O_RDONLY)
             try:

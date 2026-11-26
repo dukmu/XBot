@@ -20,6 +20,8 @@ from typing import Awaitable, Callable, Literal, Sequence
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.widget import Widget
+from XBotv2.agents.api.protocol import WORKSPACE_AGENT_RESOURCE, WORKSPACE_AGENT_TEMPLATE
+from XBotv2.config.api.resources import ConfigurationResource
 from textual.containers import Horizontal, Vertical
 from textual import on
 from textual.widgets import Collapsible, TextArea
@@ -950,6 +952,17 @@ class TuiApp(App[None]):
             return
         await self._open_settings((parts[0], parts[1] if len(parts) == 2 else None))
 
+    async def _cmd_agent_new(self, args: str) -> None:
+        names = args.split()
+        if len(names) != 1:
+            self._notify("settings", "Usage: /agent-new <name>")
+            return
+        name = names[0]
+        resource = ConfigurationResource(id=WORKSPACE_AGENT_RESOURCE + name,
+                                         title=f"Workspace Agent: {name}", scopes=("workspace",),
+                                         format="markdown", description="Reopen the runtime after saving.")
+        await self._open_settings(new_document=(resource, WORKSPACE_AGENT_TEMPLATE))
+
     async def _cmd_debug(self, args: str) -> None:
         if args.strip():
             self._notify("debug", "Usage: /debug")
@@ -970,14 +983,20 @@ class TuiApp(App[None]):
         )
         await self.action_live()
 
-    async def _open_settings(self, setup: tuple[str, str | None] | None = None) -> None:
+    async def _open_settings(self, setup: tuple[str, str | None] | None = None, *,
+                             new_document: tuple[ConfigurationResource, str] | None = None) -> None:
         if self.controller is None:
             return
         active = self._active_panel
         if active is not None and active is self._active_interaction_screen:
             self._notify("interaction", "Respond to the current request first.")
             return
-        if isinstance(active, SettingsPanel) and setup is None:
+        open_resource = setup is not None or new_document is not None
+        if new_document is not None and (self.controller.state.read_only or
+                                        self.controller.state.facts.connection is not Connection.CONNECTED):
+            self._notify("settings", "Open a writable workspace session before creating an Agent.")
+            return
+        if isinstance(active, SettingsPanel) and not open_resource:
             if active.has_draft:
                 self._suspend_settings(active)
             else:
@@ -985,8 +1004,8 @@ class TuiApp(App[None]):
             return
         settings = active if isinstance(active, SettingsPanel) else await self._resume_settings()
         if settings is not None:
-            if setup is None or settings.has_draft:
-                if setup is not None:
+            if not open_resource or settings.has_draft:
+                if open_resource:
                     settings.warn_unsaved()
                 return
             await self._close_panel(settings)
@@ -1011,6 +1030,7 @@ class TuiApp(App[None]):
                 read_only=self.controller.state.read_only,
                 reload_runtime=self._can_reload_runtime(),
                 setup=setup,
+                new_document=new_document,
             ),
             callback=lambda _: self._restore_composer_focus(),
         )
