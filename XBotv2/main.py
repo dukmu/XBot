@@ -740,17 +740,25 @@ async def _list_sessions(root: Path, *, shared: bool) -> int:
         await host.stop()
 
 
-async def _open_conversation_runtime(args, paths, workspace, *, pinned=None):
+async def _open_conversation_runtime(args, paths, workspace, *, pinned=None, child_threads=False):
     from XBotv2.loader.api.contracts import PluginOverlay
 
     return await open_runtime(
         paths=paths,
         pinned=pinned,
-        overrides=PluginOverlay.parse([{"id": "session", "config": {
-            "provider_name": args.provider,
-            "workspace_root": str(workspace),
-            "no_plugins": args.no_plugins,
-        }}]),
+        child_threads=child_threads,
+        overrides=PluginOverlay.parse(
+            [
+                {
+                    "id": "session",
+                    "config": {
+                        "provider_name": args.provider,
+                        "workspace_root": str(workspace),
+                        "no_plugins": args.no_plugins,
+                    },
+                }
+            ]
+        ),
     )
 
 
@@ -771,7 +779,9 @@ async def _run_once(args) -> int:
 async def _run_shared_once(args, root: Path) -> int:
     from XBotv2.agentloop.api.storage import ARCHIVE
     from XBotv2.persistence.api.shared_store import open_session
+    from XBotv2.session.api.contracts import SessionKey
     from XBotv2.shared_runtime import (
+        SharedChildren,
         bind_goal_state,
         bind_interaction_history,
         bind_job_history,
@@ -809,7 +819,11 @@ async def _run_shared_once(args, root: Path) -> int:
             ),
         )
         host = await _open_conversation_runtime(
-            args, RuntimePaths(projection, settings_root=root), workspace
+            args,
+            RuntimePaths(projection, settings_root=root),
+            workspace,
+            pinned=SessionKey(shared.identity, "main"),
+            child_threads=shared.child_threads_enabled,
         )
         try:
             bind_goal_state(host, shared)
@@ -818,6 +832,8 @@ async def _run_shared_once(args, root: Path) -> int:
             bind_job_history(host, shared)
             bind_tool_recovery(host, shared)
             archive = host.require(ARCHIVE)
+            children = SharedChildren(shared, archive, workspace)
+            children.bind(host)
             if not current and workset is not None:
                 await archive.install_workset(
                     workset,
@@ -840,6 +856,11 @@ async def _run_shared_once(args, root: Path) -> int:
             if not args.session:
                 print(f"Session {shared.identity}", file=sys.stderr)
             answers = []
+
+            async def prepare(thread):
+                await children.restore(thread, current=current)
+                bind_thread_selection(thread, shared, seed=seed_selection)
+
             try:
                 result = await _run_once_input(
                     host,
@@ -849,9 +870,7 @@ async def _run_shared_once(args, root: Path) -> int:
                     current or workset is not None,
                     input_id,
                     answers.append,
-                    on_open=lambda thread: bind_thread_selection(
-                        thread, shared, seed=seed_selection
-                    ),
+                    on_open=prepare,
                 )
                 if result == 0:
                     workset = await archive.read_workset(shared.identity, "main", shared.objects)
@@ -863,7 +882,8 @@ async def _run_shared_once(args, root: Path) -> int:
                 raise
             if result == 0:
                 shared.commit(input_id, workset, workspace)
-                shared.remember_projection(projection)
+                if children.can_reuse_projection():
+                    shared.remember_projection(projection)
                 for answer in answers:
                     print(answer)
             else:
@@ -880,6 +900,7 @@ async def _open_shared_interactive(args, root: Path, *, repair_model: bool = Fal
     from XBotv2.persistence.api.shared_store import INTERACTIVE_FEATURE, open_session, read_manifest
     from XBotv2.session.api.contracts import OpenSession, SESSIONS, SessionKey
     from XBotv2.shared_runtime import (
+        SharedChildren,
         SharedConversation,
         bind_goal_state,
         bind_interaction_history,
@@ -912,7 +933,9 @@ async def _open_shared_interactive(args, root: Path, *, repair_model: bool = Fal
         )
         paths = RuntimePaths(projection, settings_root=root)
         key = SessionKey(shared.identity, "main")
-        host = await _open_conversation_runtime(args, paths, workspace, pinned=key)
+        host = await _open_conversation_runtime(
+            args, paths, workspace, pinned=key, child_threads=shared.child_threads_enabled
+        )
         adapter = None
         try:
             bind_goal_state(host, shared)
@@ -921,6 +944,8 @@ async def _open_shared_interactive(args, root: Path, *, repair_model: bool = Fal
             bind_job_history(host, shared)
             bind_tool_recovery(host, shared)
             archive = host.require(ARCHIVE)
+            children = SharedChildren(shared, archive, workspace)
+            children.bind(host)
             model_warning = ""
             try:
                 if not current and workset is not None:
@@ -951,10 +976,11 @@ async def _open_shared_interactive(args, root: Path, *, repair_model: bool = Fal
                 model_warning = str(failure)
                 logging.getLogger("xbotv2.llm").warning("Session model unavailable: %s", failure)
             else:
+                await children.restore(thread, current=current)
                 bind_thread_selection(
                     thread, shared, seed=bool(args.agent or args.provider or args.workspace)
                 )
-                adapter = SharedConversation(shared, archive, workspace, projection)
+                adapter = SharedConversation(shared, archive, workspace, projection, children)
                 adapter.bind(host, thread)
             yield (
                 host,
@@ -1223,7 +1249,7 @@ async def _run_once_input(
     ))
     runtime = scope.require(AGENT_LOOP)
     if on_open is not None:
-        on_open(scope)
+        await on_open(scope)
     if session_id is None:
         print(f"Session {scope.require(THREAD_INFO).session_id}", file=sys.stderr)
     if args.prompt.startswith("/"):
@@ -1321,6 +1347,7 @@ async def open_runtime(
     overrides=None,
     plugin_dirs=(),
     pinned=None,
+    child_threads=False,
     local_navigation=None,
 ):
     """CLI composition: one XCore root, shared resources and loader."""
@@ -1329,7 +1356,7 @@ async def open_runtime(
     from XBotv2.loader.api.service import LOADER
     from XBotv2.loader.api.service import create_loader
     from XBotv2.core.api.runtime_logging import DEFAULT_RUNTIME_LOG
-    from XBotv2.session.api.contracts import PINNED_SESSION
+    from XBotv2.session.api.contracts import PINNED_CHILD_THREADS, PINNED_SESSION
 
     tree = load_process_tree(
         paths=paths, profile=profile, overrides=overrides, plugin_dirs=plugin_dirs
@@ -1340,6 +1367,8 @@ async def open_runtime(
     ctx.set("client_profile", profile == "client")
     if pinned is not None:
         ctx.provide(PINNED_SESSION, pinned)
+    if child_threads:
+        ctx.provide(PINNED_CHILD_THREADS, True)
     if local_navigation is not None:
         from XBotv2.tui.api.service import LOCAL_SESSION_NAVIGATION
 

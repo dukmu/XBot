@@ -79,7 +79,8 @@ from XBotv2.persistence.api.shared_store import (
     read_tool_output,
 )
 from XBotv2.protocol.api.models import OperationThreadScope
-from XBotv2.session.api.contracts import HISTORY_CHANGED, HistoryChanged
+from XBotv2.session.api.contracts import HISTORY_CHANGED, THREAD_INFO, THREAD_OPENED, HistoryChanged
+from XBotv2.session.api.storage import THREAD_REPOSITORY
 
 _TOOL_RECOVERY_USAGE = "/recover-tools [execution-id [offset]]"
 _TOOL_HISTORY_USAGE = "/tool-history [execution-id [offset]]"
@@ -455,13 +456,94 @@ def bind_tool_checkpoints(host: Context, session: SharedSession) -> None:
         host.provide(FILE_CHANGE_SCOPE, (session.identity, "main"))
 
 
+class SharedChildren:
+    def __init__(self, session: SharedSession, archive: ConversationArchive, workspace: Path):
+        self.session = session
+        self.archive = archive
+        self.workspace = workspace
+        self.valid_projection = True
+        self.pending_inputs: set[tuple[str, str]] = set()
+
+    def bind(self, host: Context) -> None:
+        if self.session.child_threads_enabled:
+            host.on(THREAD_OPENED, self._opened, descendants=True)
+
+    async def restore(self, main: Context, *, current: bool) -> None:
+        if not current and self.session.children:
+            await main.require(THREAD_REPOSITORY).ensure()
+            await self.archive.install_child_worksets(
+                self.session.identity,
+                self.workspace,
+                tuple(self.session.children.values()),
+                self.session.objects,
+            )
+
+    async def _opened(self, thread: Context) -> None:
+        info = thread.require(THREAD_INFO)
+        if info.session_id != self.session.identity or not info.parent_thread_id:
+            return
+
+        async def save() -> None:
+            try:
+                workset = await self.archive.read_workset(
+                    info.session_id,
+                    info.thread_id,
+                    self.session.objects,
+                    allow_empty=True,
+                )
+                agent = thread.require(LOOP_STATE).metadata.value.runtime_selection.agent_name
+                self.session.save_child(info.parent_thread_id, agent, workset)
+            except Exception:
+                self.valid_projection = False
+                raise
+
+        if info.thread_id not in self.session.children:
+            await thread.require(THREAD_REPOSITORY).ensure()
+            await save()
+
+        def accepted(event: ObserveInbox) -> None:
+            if isinstance(event.change, Inserted):
+                self.pending_inputs.add((info.thread_id, event.change.item.id))
+            elif isinstance(event.change, Removed):
+                self.pending_inputs.discard((info.thread_id, event.change.id))
+            elif isinstance(event.change, Discarded):
+                self.pending_inputs.difference_update(
+                    (info.thread_id, id_) for id_ in event.change.ids
+                )
+
+        async def finished(event: ExecutionRecord) -> None:
+            self.pending_inputs.difference_update((info.thread_id, id_) for id_ in event.input_ids)
+            if event.status == "completed":
+                await save()
+            else:
+                self.valid_projection = False
+
+        async def edited(event: HistoryChanged) -> None:
+            if event.operation in {"undo", "clear"}:
+                await save()
+
+        thread.on(Events.INBOX_CHANGED, accepted)
+        thread.on(Events.EXECUTION_STORED, finished)
+        thread.on(HISTORY_CHANGED, edited)
+
+    def can_reuse_projection(self) -> bool:
+        return self.valid_projection and not self.pending_inputs
+
+
 class SharedConversation:
-    def __init__(self, session: SharedSession, archive: ConversationArchive,
-                 workspace: Path, projection: Path) -> None:
+    def __init__(
+        self,
+        session: SharedSession,
+        archive: ConversationArchive,
+        workspace: Path,
+        projection: Path,
+        children: SharedChildren,
+    ) -> None:
         self.session = session
         self.archive = archive
         self.workspace = workspace
         self.projection = projection
+        self.children = children
         self._projection_valid = True
 
     def bind(self, host: Context, thread: Context) -> None:
@@ -512,11 +594,11 @@ class SharedConversation:
             )
         host.provide(SHARED_INPUT_RECEIPTS, self._receipt)
         host.provide(RECOVERY_DRAFTS, RecoveryDraftSource(self._list_drafts, self._read_draft))
-        host.on(Events.INBOX_CHANGED, self._inbox_changed, prepend=True, descendants=True)
-        host.on(Events.INPUT_ACCEPTED, self._require_acceptance, prepend=True, descendants=True)
-        host.on(Events.EXECUTION_STORED, self._execution_stored, descendants=True)
-        host.on(Events.BEFORE_HISTORY_EDIT, self._before_history_edit, descendants=True)
-        host.on(HISTORY_CHANGED, self._history_changed, prepend=True, descendants=True)
+        thread.on(Events.INBOX_CHANGED, self._inbox_changed, prepend=True, descendants=True)
+        thread.on(Events.INPUT_ACCEPTED, self._require_acceptance, prepend=True, descendants=True)
+        thread.on(Events.EXECUTION_STORED, self._execution_stored, descendants=True)
+        thread.on(Events.BEFORE_HISTORY_EDIT, self._before_history_edit, descendants=True)
+        thread.on(HISTORY_CHANGED, self._history_changed, prepend=True, descendants=True)
         self.session.invalidate_projection(self.projection)
 
     async def _show_interaction_history(self, args: str) -> CommandResult:
@@ -720,5 +802,10 @@ class SharedConversation:
         pending = self.session.pending_inputs()
         for identity in pending:
             self.session.finish(identity, "interrupted")
-        if self._projection_valid and not pending and self.session.workset is not None:
+        if (
+            self._projection_valid
+            and not pending
+            and self.session.workset is not None
+            and self.children.can_reuse_projection()
+        ):
             self.session.remember_projection(self.projection)

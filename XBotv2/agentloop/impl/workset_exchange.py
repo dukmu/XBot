@@ -199,8 +199,12 @@ async def install_workset(
     target_id = target_id or new_session_id()
     thread_id = "main"
     async with archive.backend.prepare_session(target_id) as prepared:
-        store = archive._store(target_id, thread_id)
-        await store.thread_repository.remember(
+        await _install_thread(
+            archive,
+            target_id,
+            thread_id,
+            messages,
+            objects,
             ThreadFacts(
                 workspace_root=str(workspace),
                 title=document.title,
@@ -209,17 +213,44 @@ async def install_workset(
                 if not provider or provider == document.provider
                 else None,
                 effort_override=effort,
-            )
+            ),
         )
-        await store.thread_repository.ensure()
-        if objects is not None:
-            artifacts = archive.backend.artifacts(target_id, thread_id)
-            references = {ref for message in messages for ref in message_artifacts(message)}
-            for ref in references:
-                await artifacts.import_file(blob_path(objects, ref.sha256), ref)
-        for message in messages:
-            await store.history.append((message,))
-            if isinstance(message, HumanInputMessage) and not message.steering:
-                await store.history.begin_turn(message.id)
         await prepared.publish()
     return target_id
+
+
+async def install_child_worksets(archive, session_id, workspace, children, objects):
+    async with archive.backend.use(session_id):
+        for parent, agent, raw in children:
+            document = WorksetDocument.model_validate(raw)
+            messages = _messages(document, allow_artifacts=objects is not None)
+            await _install_thread(
+                archive,
+                session_id,
+                document.source_thread,
+                messages,
+                objects,
+                ThreadFacts(
+                    parent_thread_id=parent,
+                    agent_ref=agent,
+                    workspace_root=str(workspace),
+                    provider_override=document.provider or None,
+                    model_override=document.model or None,
+                    title=document.title,
+                ),
+            )
+
+
+async def _install_thread(archive, session_id, thread_id, messages, objects, facts):
+    store = archive._store(session_id, thread_id)
+    await store.thread_repository.remember(facts)
+    await store.thread_repository.ensure()
+    if objects is not None:
+        artifacts = archive.backend.artifacts(session_id, thread_id)
+        references = {ref for message in messages for ref in message_artifacts(message)}
+        for ref in references:
+            await artifacts.import_file(blob_path(objects, ref.sha256), ref)
+    for message in messages:
+        await store.history.append((message,))
+        if isinstance(message, HumanInputMessage) and not message.steering:
+            await store.history.begin_turn(message.id)

@@ -46,6 +46,7 @@ INTERACTION_HISTORY_FEATURE = "interaction-history"
 GOAL_CHECKPOINT_FEATURE = "goal-checkpoint"
 SELECTION_FEATURE = "thread-selection"
 TASK_BOARD_FEATURE = "task-board"
+CHILD_THREADS_FEATURE = "child-threads"
 _INTERACTIVE_FEATURES = [TEXT_FEATURE, BLOB_FEATURE, INTERACTIVE_FEATURE]
 _HISTORY_FEATURES = [*_INTERACTIVE_FEATURES, HISTORY_FEATURE]
 _INPUT_FEATURES = [*_HISTORY_FEATURES, INPUT_CHECKPOINTS_FEATURE]
@@ -56,7 +57,8 @@ _JOB_FEATURES = [*_FILE_CHANGE_FEATURES, JOB_HISTORY_FEATURE]
 _INTERACTION_FEATURES = [*_JOB_FEATURES, INTERACTION_HISTORY_FEATURE]
 _GOAL_FEATURES = [*_INTERACTION_FEATURES, GOAL_CHECKPOINT_FEATURE]
 _SELECTION_FEATURES = [*_GOAL_FEATURES, SELECTION_FEATURE]
-_CURRENT_FEATURES = [*_SELECTION_FEATURES, TASK_BOARD_FEATURE]
+_TASK_BOARD_FEATURES = [*_SELECTION_FEATURES, TASK_BOARD_FEATURE]
+_CURRENT_FEATURES = [*_TASK_BOARD_FEATURES, CHILD_THREADS_FEATURE]
 _SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _DELIVERY_TARGETS = ("next-turn", "next-step")
 _HISTORY_OPERATIONS = ("undo", "clear", "import")
@@ -262,6 +264,7 @@ def _read_manifest(root: Path) -> dict:
             _INTERACTION_FEATURES,
             _GOAL_FEATURES,
             _SELECTION_FEATURES,
+            _TASK_BOARD_FEATURES,
             _CURRENT_FEATURES,
         )
     ):
@@ -494,6 +497,7 @@ class SharedSession:
         self.sequence = 0
         self.committed_sequence = 0
         self.selection_sequence = 0
+        self.child_sequence = 0
         self.selection = SharedThreadSelection()
         self._selection_write_failed = False
         self._catalog_metadata: tuple[str, str] | None = None
@@ -510,6 +514,8 @@ class SharedSession:
         self.goal_checkpoint_enabled = GOAL_CHECKPOINT_FEATURE in features
         self.selection_enabled = SELECTION_FEATURE in features
         self.task_board = SharedTaskBoard() if TASK_BOARD_FEATURE in features else None
+        self.child_threads_enabled = CHILD_THREADS_FEATURE in features
+        self.children: dict[str, tuple[str, str, dict]] = {}
         self.goal_checkpoint: GoalCheckpoint | None = None
         self.has_goal_checkpoint = False
         self._pending_interactions: dict[str, SharedInteraction] = {}
@@ -693,6 +699,14 @@ class SharedSession:
             )
             self.sequence += 1
             return
+        if kind == "child.saved":
+            identity, parent, agent, workset, prefix = self._read_child(payload)
+            messages = self.children[identity][2]["messages"][:prefix] if prefix else []
+            messages.extend(workset["messages"])
+            self.children[identity] = (parent, agent, {**workset, "messages": messages})
+            self.sequence += 1
+            self.child_sequence = self.sequence
+            return
         if kind == "interaction.updated":
             item = self._interaction_update(payload)
             if item.state == "pending":
@@ -839,6 +853,8 @@ class SharedSession:
             self._read_task_change(payload).validate(
                 TaskBoardChange.model_validate(payload["task_change"])
             )
+        if kind == "child.saved":
+            self._read_child(payload)
         if input_id is not None:
             payload = {"input_id": input_id, **payload}
             if kind in {"tool.dispatched", "tool.finished"}:
@@ -1125,6 +1141,58 @@ class SharedSession:
             {"task_change": change.model_dump(mode="json", by_alias=True, exclude_none=True)},
         )
 
+    def _read_child(self, payload: dict):
+        if not self.child_threads_enabled or set(payload) != {
+            "parent_thread_id",
+            "agent",
+            "workset",
+            "prefix",
+        }:
+            raise ValueError("Invalid shared child record")
+        document = WorksetDocument.model_validate(payload["workset"])
+        identity = document.source_thread
+        parent, agent, prefix = payload["parent_thread_id"], payload["agent"], payload["prefix"]
+        if (
+            document.source_session != self.identity
+            or identity == "main"
+            or len(identity) > 120
+            or not _SESSION_ID.fullmatch(identity)
+            or not isinstance(parent, str)
+            or identity == parent
+            or (parent != "main" and parent not in self.children)
+            or not isinstance(agent, str)
+            or not agent
+            or type(prefix) is not int
+            or prefix < 0
+        ):
+            raise ValueError("Invalid shared child thread identity or parent")
+        known = self.children.get(identity)
+        if (known is not None and known[0] != parent) or prefix > (
+            len(known[2]["messages"]) if known else 0
+        ):
+            raise ValueError("Invalid shared child history prefix or parent change")
+        return identity, parent, agent, payload["workset"], prefix
+
+    def save_child(self, parent: str, agent: str, workset: dict) -> None:
+        known = self.children.get(workset["source_thread"])
+        if known == (parent, agent, workset):
+            return
+        prefix = 0
+        for old, new in zip(known[2]["messages"] if known else (), workset["messages"]):
+            if old != new:
+                break
+            prefix += 1
+        self._append(
+            "child.saved",
+            None,
+            {
+                "parent_thread_id": parent,
+                "agent": agent,
+                "workset": {**workset, "messages": workset["messages"][prefix:]},
+                "prefix": prefix,
+            },
+        )
+
     def update_input(
         self,
         input_id: str,
@@ -1213,7 +1281,7 @@ class SharedSession:
         except (FileNotFoundError, ValueError):
             head = None
         if isinstance(head, dict) and head.get("seq") == max(
-            self.committed_sequence, self.selection_sequence
+            self.committed_sequence, self.selection_sequence, self.child_sequence
         ):
             generation = head.get("generation")
             if isinstance(generation, str) and re.fullmatch(r"[a-f0-9-]{32,36}", generation):
@@ -1234,7 +1302,9 @@ class SharedSession:
             path.parent / "head.json",
             _encode(
                 {
-                    "seq": max(self.committed_sequence, self.selection_sequence),
+                    "seq": max(
+                        self.committed_sequence, self.selection_sequence, self.child_sequence
+                    ),
                     "generation": path.name,
                 }
             ),
@@ -1269,7 +1339,7 @@ def _record_objects(record: dict):
         yield _read_output_reference(payload["output"])
     if kind == "tool.finished" and "change" in payload:
         yield _read_file_change(payload["change"]).diff
-    if kind in {"turn.committed", "history.replaced"}:
+    if kind in {"turn.committed", "history.replaced", "child.saved"}:
         workset = WorksetDocument.model_validate(payload["workset"])
         for raw in workset.messages:
             message = decode_workset_message(raw)

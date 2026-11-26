@@ -275,12 +275,16 @@ class SessionsPort(Protocol):
 
 
 from xcore.api.context import Context
+from xcore.api.events import EventKey
 from xcore.api.services import ServiceKey
 
 SESSION_INFO: ServiceKey[SessionInfo] = ServiceKey("session_info")
 THREAD_INFO: ServiceKey[ThreadInfo] = ServiceKey("thread_info")
 SESSIONS: ServiceKey[SessionsPort] = ServiceKey("sessions")
 PINNED_SESSION: ServiceKey[SessionKey] = ServiceKey("pinned_session")
+PINNED_CHILD_THREADS: ServiceKey[bool] = ServiceKey("pinned_child_threads")
+
+THREAD_OPENED: EventKey[Context] = EventKey("session/thread-opened")
 
 
 class ThreadEvents(Protocol):

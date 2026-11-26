@@ -59,11 +59,13 @@ def require_idle(runtime, action):
 
 
 from XBotv2.session.api.contracts import (
-    PREPARE_FORK,
+    PINNED_CHILD_THREADS,
     PINNED_SESSION,
+    PREPARE_FORK,
     PrepareFork,
     SESSION_RESOURCE_CHANGED,
     SESSION_RESOURCE_REMOVED,
+    THREAD_OPENED,
     SessionResourceChanged,
     SessionResourceRemoved,
     SessionsPort,
@@ -393,7 +395,11 @@ class SessionManager(SessionsPort):
         if mode == "resume" and not session_id:
             raise ValueError("resume mode requires session_id")
         if self._pinned is not None and (
-            session_id != self._pinned.session_id or thread_id != self._pinned.thread_id
+            session_id != self._pinned.session_id
+            or (
+                thread_id != self._pinned.thread_id
+                and not (parent_thread_id and self._root.get(PINNED_CHILD_THREADS, strict=False))
+            )
         ):
             raise OperationError(
                 "session_pinned", "This terminal is attached to one shared session and thread."
@@ -407,6 +413,13 @@ class SessionManager(SessionsPort):
             if workspace_root is not None
             else None
         )
+        if (
+            self._pinned is not None
+            and parent_thread_id
+            and requested_workspace is not None
+            and requested_workspace != Path(self._root.require("workspace_root")).resolve()
+        ):
+            raise OperationError("workspace_conflict", "Child threads share the session workspace")
         if session_id in self._session_operations:
             raise OperationError(
                 "session_busy",
@@ -615,6 +628,7 @@ class SessionManager(SessionsPort):
             try:
                 await loader.mount(scope, tree, kind="thread", required=(AGENT_LOOP,))
                 ctx = scope
+                await scope.emit(THREAD_OPENED, scope)
             except BaseException:
                 try:
                     await scope.close()

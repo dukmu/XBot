@@ -361,6 +361,11 @@ class ArchiveService:
         async with self.backend.use():
             return await import_workset(self, source, workspace, provider)
 
+    async def install_child_worksets(self, session_id, workspace, children, objects):
+        from XBotv2.agentloop.impl.workset_exchange import install_child_worksets
+
+        await install_child_worksets(self, session_id, workspace, children, objects)
+
     async def export_rollout(self, session_id, thread_id, destination):
         from XBotv2.agentloop.impl.exchange import export_rollout
 

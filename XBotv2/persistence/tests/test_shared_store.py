@@ -74,6 +74,30 @@ def test_shared_task_board_rejects_invalid_edits_before_append_and_recovers(tmp_
     assert verify_store(tmp_path, identity).records == 4
 
 
+def test_shared_child_records_hold_a_fixed_parent_on_reopen(tmp_path):
+    init_store(tmp_path)
+    with open_session(tmp_path, "child-test", create=True) as session:
+        workset = {
+            "format": "xbot.session-workset",
+            "version": 1,
+            "source_session": session.identity,
+            "source_thread": "reviewer",
+            "title": "Review",
+            "provider": "mock",
+            "model": "mock",
+            "messages": [],
+        }
+        session.save_child("main", "reviewer", workset)
+        session.save_child("main", "reviewer", workset)
+        with pytest.raises(ValueError, match="child thread identity or parent"):
+            session.save_child("missing", "reviewer", workset)
+        with pytest.raises(ValueError, match="child thread identity or parent"):
+            session.save_child("reviewer", "reviewer", workset)
+    with open_session(tmp_path, "child-test") as session:
+        assert session.children == {"reviewer": ("main", "reviewer", workset)}
+    assert verify_store(tmp_path, "child-test").records == 1
+
+
 def test_verify_store_reports_pending_and_rejects_damage_without_recovery(tmp_path):
     init_store(tmp_path)
     with open_session(tmp_path, None) as session:
@@ -257,6 +281,7 @@ def test_upgrade_keeps_store_identity_and_recovers_uncommitted_queue(tmp_path):
             "goal-checkpoint",
             "thread-selection",
             "task-board",
+            "child-threads",
         ],
     }
     with open_session(root, identity) as session:
@@ -312,6 +337,7 @@ def test_interruption_distinguishes_execution_and_the_latest_queued_edit(tmp_pat
     manifest["features"].remove("goal-checkpoint")
     manifest["features"].remove("thread-selection")
     manifest["features"].remove("task-board")
+    manifest["features"].remove("child-threads")
     manifest_path.write_text(json.dumps(manifest) + "\n")
     with open_session(root, None) as session:
         identity = session.identity

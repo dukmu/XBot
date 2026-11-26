@@ -61,6 +61,7 @@ class InputRecord(BaseModel):
 
 
 class ConversationArchive(Protocol):
+    async def install_child_worksets(self, session_id, workspace, children, objects): ...
     async def read_workset(
         self,
         session_id: str,
