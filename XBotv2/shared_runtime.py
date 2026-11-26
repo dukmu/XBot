@@ -66,6 +66,7 @@ from XBotv2.jobs.api.contracts import JOB_HISTORY, Job, JobHistoryJournal, JobHi
 from XBotv2.permissions.api.models import Allowed, Denied, NamedPermission, PermissionRequest
 from XBotv2.persistence.api.files import run_file_io
 from XBotv2.persistence.api.shared_task_board import SHARED_TASK_BOARD, TaskBoardJournal
+from XBotv2.team.api.journal import SHARED_TEAMS
 from XBotv2.persistence.api.shared_store import (
     SharedFileChange,
     SharedInputReceipt,
@@ -311,6 +312,11 @@ def bind_task_board(host: Context, session: SharedSession) -> None:
                 (session.identity, "main"), session.task_board, session.record_task_change
             ),
         )
+
+
+def bind_teams(host: Context, session: SharedSession) -> None:
+    if session.teams is not None:
+        host.provide(SHARED_TEAMS, session.teams)
 
 
 def bind_interaction_history(host: Context, session: SharedSession) -> None:

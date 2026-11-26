@@ -18,6 +18,8 @@ from XBotv2.persistence.api.shared_store import (
     verify_store,
 )
 from XBotv2.persistence.api.shared_workset import decode_workset_message
+from XBotv2.team.api.journal import TeamChange, TeamReceipt
+from XBotv2.team.api.models import ByIds, Message, Team
 
 
 def test_workset_reads_cpp_tool_failure_without_optional_details():
@@ -73,6 +75,38 @@ def test_shared_task_board_rejects_invalid_edits_before_append_and_recovers(tmp_
         assert session.task_board.active() == ((second,), ())
         assert session.task_board.completed_page(0, 1) == ((done,), 1)
     assert verify_store(tmp_path, identity).records == 4
+
+
+def test_shared_team_record_keeps_message_and_receipt_atomic(tmp_path):
+    init_store(tmp_path)
+    team = Team(team_id="release", session_id="coordination", name="Release review",
+                manager="main", members=("main",), revision=1)
+    message = Message(message_id="post", team_id=team.team_id, author="main",
+                      text="核对发布记录", published_at_ms=1)
+    receipt = TeamReceipt(operation_id="publish-once", action="publish", fingerprint="b" * 64)
+    publish = TeamChange(team_id=team.team_id, expected_revision=1, message=message, receipt=receipt)
+    with open_session(tmp_path, "coordination", create=True) as session:
+        session.record_team_change(TeamChange(team_id=team.team_id, expected_revision=0, team=team))
+        session.record_team_change(publish)
+        original = session.path.read_bytes()
+        with pytest.raises(ValueError, match="revision"):
+            session.record_team_change(publish.model_copy(update={"expected_revision": 2}))
+        with pytest.raises(ValueError, match="receipt"):
+            second = message.model_copy(update={"message_id": "duplicate"})
+            session.record_team_change(publish.model_copy(update={"message": second}))
+        assert session.path.read_bytes() == original
+
+    with open_session(tmp_path, "coordination") as session:
+        journal = session.teams
+        assert journal.list("main").teams == (team,)
+        assert journal.read(team.team_id, ByIds(ids=(message.message_id,))).messages == (message,)
+        assert journal.receipt(receipt.operation_id).message_id == message.message_id
+        session.record_team_change(TeamChange(team_id=team.team_id, expected_revision=1, dissolved=True))
+
+    with open_session(tmp_path, "coordination") as session:
+        assert not session.teams.list("main").teams
+        assert session.teams.receipt(receipt.operation_id).message_id == message.message_id
+    assert verify_store(tmp_path, "coordination").records == 3
 
 
 def test_shared_child_records_hold_a_fixed_parent_on_reopen(tmp_path):
@@ -376,6 +410,7 @@ def test_upgrade_keeps_store_identity_and_recovers_uncommitted_queue(tmp_path):
             "child-threads",
             "child-input-checkpoints",
             "child-tool-checkpoints",
+            "team-boards",
         ],
     }
     with open_session(root, identity) as session:
@@ -434,6 +469,7 @@ def test_interruption_distinguishes_execution_and_the_latest_queued_edit(tmp_pat
     manifest["features"].remove("child-threads")
     manifest["features"].remove("child-input-checkpoints")
     manifest["features"].remove("child-tool-checkpoints")
+    manifest["features"].remove("team-boards")
     manifest_path.write_text(json.dumps(manifest) + "\n")
     with open_session(root, None) as session:
         identity = session.identity

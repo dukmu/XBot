@@ -30,7 +30,9 @@ mount_process.provide = ()
 
 def mount_session(ctx, config):
     info = ctx.require(SESSION_INFO)
-    ctx.provide(TEAM, TeamService(ctx.require(PERSISTENCE), ctx.require(SESSIONS), info.session_id))
+    ctx.provide(
+        TEAM, TeamService(ctx, ctx.require(PERSISTENCE), ctx.require(SESSIONS), info.session_id)
+    )
 
 
 mount_session.inject = (PERSISTENCE, SESSIONS, SESSION_INFO)

@@ -30,7 +30,7 @@ async def mount_operations(ctx):
             except ThreadNotActive:
                 if action not in {"list", "read"}:
                     raise
-                owner = TeamService(ctx.require(PERSISTENCE), sessions, actor.session_id)
+                owner = TeamService(ctx, ctx.require(PERSISTENCE), sessions, actor.session_id)
             else:
                 owner = scope.get(TEAM, strict=False)
                 if owner is None:

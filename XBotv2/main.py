@@ -791,6 +791,7 @@ async def _run_shared_once(args, root: Path) -> int:
         bind_interaction_history,
         bind_job_history,
         bind_task_board,
+        bind_teams,
         bind_thread_selection,
         bind_tool_checkpoints,
         bind_tool_recovery,
@@ -834,6 +835,7 @@ async def _run_shared_once(args, root: Path) -> int:
         try:
             bind_goal_state(host, shared)
             bind_task_board(host, shared)
+            bind_teams(host, shared)
             bind_interaction_history(host, shared)
             bind_job_history(host, shared)
             bind_tool_recovery(host, shared)
@@ -912,6 +914,7 @@ async def _open_shared_interactive(args, root: Path, *, repair_model: bool = Fal
         bind_interaction_history,
         bind_job_history,
         bind_task_board,
+        bind_teams,
         bind_thread_selection,
         bind_tool_recovery,
         shared_open_selection,
@@ -946,6 +949,7 @@ async def _open_shared_interactive(args, root: Path, *, repair_model: bool = Fal
         try:
             bind_goal_state(host, shared)
             bind_task_board(host, shared)
+            bind_teams(host, shared)
             bind_interaction_history(host, shared)
             bind_job_history(host, shared)
             bind_tool_recovery(host, shared)

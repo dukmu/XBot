@@ -25,6 +25,8 @@ from XBotv2.core.api.messages import message_artifacts
 from XBotv2.persistence.api.files import write_bytes_atomic, write_text_atomic
 from XBotv2.persistence.api.shared_workset import WorksetDocument, decode_workset_message
 from XBotv2.persistence.api.shared_task_board import SharedTaskBoard
+from XBotv2.persistence.api.shared_teams import TeamBoards
+from XBotv2.team.api.journal import SharedTeams, TeamChange
 
 try:
     import fcntl
@@ -49,6 +51,7 @@ TASK_BOARD_FEATURE = "task-board"
 CHILD_THREADS_FEATURE = "child-threads"
 CHILD_INPUT_FEATURE = "child-input-checkpoints"
 CHILD_TOOL_FEATURE = "child-tool-checkpoints"
+TEAM_BOARD_FEATURE = "team-boards"
 _INTERACTIVE_FEATURES = [TEXT_FEATURE, BLOB_FEATURE, INTERACTIVE_FEATURE]
 _HISTORY_FEATURES = [*_INTERACTIVE_FEATURES, HISTORY_FEATURE]
 _INPUT_FEATURES = [*_HISTORY_FEATURES, INPUT_CHECKPOINTS_FEATURE]
@@ -62,7 +65,8 @@ _SELECTION_FEATURES = [*_GOAL_FEATURES, SELECTION_FEATURE]
 _TASK_BOARD_FEATURES = [*_SELECTION_FEATURES, TASK_BOARD_FEATURE]
 _CHILD_THREADS_FEATURES = [*_TASK_BOARD_FEATURES, CHILD_THREADS_FEATURE]
 _CHILD_INPUT_FEATURES = [*_CHILD_THREADS_FEATURES, CHILD_INPUT_FEATURE]
-_CURRENT_FEATURES = [*_CHILD_INPUT_FEATURES, CHILD_TOOL_FEATURE]
+_CHILD_TOOL_FEATURES = [*_CHILD_INPUT_FEATURES, CHILD_TOOL_FEATURE]
+_CURRENT_FEATURES = [*_CHILD_TOOL_FEATURES, TEAM_BOARD_FEATURE]
 _SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _DELIVERY_TARGETS = ("next-turn", "next-step")
 _HISTORY_OPERATIONS = ("undo", "clear", "import")
@@ -288,6 +292,7 @@ def _read_manifest(root: Path) -> dict:
             _TASK_BOARD_FEATURES,
             _CHILD_THREADS_FEATURES,
             _CHILD_INPUT_FEATURES,
+            _CHILD_TOOL_FEATURES,
             _CURRENT_FEATURES,
         )
     ):
@@ -537,6 +542,14 @@ class SharedSession:
         self.goal_checkpoint_enabled = GOAL_CHECKPOINT_FEATURE in features
         self.selection_enabled = SELECTION_FEATURE in features
         self.task_board = SharedTaskBoard() if TASK_BOARD_FEATURE in features else None
+        team_boards = TeamBoards(identity) if TEAM_BOARD_FEATURE in features else None
+        self._team_boards = team_boards
+        self.teams = (
+            SharedTeams(identity, team_boards.teams.get, team_boards.named, team_boards.visible,
+                        team_boards.read, team_boards.receipts.get, self.record_team_change,
+                        self._accepted_team_input)
+            if team_boards is not None else None
+        )
         self.child_threads_enabled = CHILD_THREADS_FEATURE in features
         self.children: dict[str, tuple[str, str, dict]] = {}
         self.child_input_enabled = CHILD_INPUT_FEATURE in features
@@ -735,6 +748,11 @@ class SharedSession:
             )
             self.sequence += 1
             return
+        if kind == "teams.changed":
+            change = self._read_team_change(payload)
+            self._team_boards.apply(change)
+            self.sequence += 1
+            return
         if kind == "child.saved":
             identity, parent, agent, workset, prefix, inputs = self._read_child(payload)
             messages = self.children[identity][2]["messages"][:prefix] if prefix else []
@@ -910,6 +928,8 @@ class SharedSession:
             self._read_task_change(payload).validate(
                 TaskBoardChange.model_validate(payload["task_change"])
             )
+        if kind == "teams.changed":
+            self._read_team_change(payload)
         if kind == "child.saved":
             self._read_child(payload)
         if kind == "child.input":
@@ -1225,6 +1245,26 @@ class SharedSession:
             None,
             {"task_change": change.model_dump(mode="json", by_alias=True, exclude_none=True)},
         )
+
+    def _read_team_change(self, payload: dict) -> TeamChange:
+        if self._team_boards is None or set(payload) != {"team_change"}:
+            raise ValueError("Invalid shared team board record")
+        change = TeamChange.model_validate(payload["team_change"])
+        if change.team is not None and any(
+            member != "main" and member not in self.children for member in change.team.members
+        ):
+            raise ValueError("Shared team member is not a saved thread")
+        self._team_boards.validate(change)
+        return change
+
+    def record_team_change(self, change: TeamChange) -> None:
+        self._append("teams.changed", None, {"team_change": change.model_dump(mode="json", exclude_none=True)})
+
+    def _accepted_team_input(self, thread_id: str, input_id: str) -> bool:
+        if thread_id == "main":
+            return input_id in self._input_locations
+        identity = thread_id, input_id
+        return identity in self._child_pending or identity in self._child_terminal
 
     def _read_child(self, payload: dict):
         required = {"parent_thread_id", "agent", "workset", "prefix"}
