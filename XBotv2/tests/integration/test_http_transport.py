@@ -5119,7 +5119,6 @@ async def test_todo_and_usage_survive_http_close_resume(
     # Exercise the production OpenAI adapter with actual typed SDK chunks, then
     # carry its normalized usage through the HTTP/runtime/persistence lifecycle.
     sdk_responses = [
-        {"content": "session title"},
         {
             "content": "Planning.",
             "tool_calls": [{

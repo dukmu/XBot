@@ -55,6 +55,11 @@ class DependencyEdge(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
+class TaskBoard(BaseModel):
+    tasks: tuple[Task, ...]
+    edges: tuple[DependencyEdge, ...]
+
+
 class TaskList(BaseModel):
     version: int = Field(default=0, ge=0)
     next_id: int = Field(default=1, ge=1)
@@ -94,6 +99,14 @@ class TaskList(BaseModel):
 
     def find(self, task_id: str) -> Task | None:
         return next((task for task in self.tasks if task.id == task_id), None)
+
+    def active_board(self) -> TaskBoard:
+        return TaskBoard(
+            tasks=self.tasks,
+            edges=tuple(
+                edge for edge in self.edges if edge.prerequisite not in self.completed_prerequisites
+            ),
+        )
 
     def allocate_id(self) -> str:
         return str(self.next_id)

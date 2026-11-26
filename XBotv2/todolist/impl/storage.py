@@ -106,21 +106,30 @@ class TaskStorage:
                 "after must be nonnegative and limit must be between 1 and 400"
             )
         if not await self.domain.exists():
-            return ()
+            return (), None
 
         def read(sql):
-            return tuple(
-                self._task(row)
-                for row in sql.execute(
-                    "SELECT task_id,subject,description,active_form,owner,status FROM todolist_tasks WHERE thread_id=? AND status='completed' AND CAST(task_id AS INTEGER)>? ORDER BY CAST(task_id AS INTEGER) LIMIT ?",
-                    (self.thread, after, limit),
-                )
+            rows = sql.execute(
+                "SELECT task_id,subject,description,active_form,owner,status,ordinal "
+                "FROM todolist_tasks WHERE thread_id=? AND status='completed' AND ordinal>? "
+                "ORDER BY ordinal LIMIT ?",
+                (self.thread, after, limit),
             )
+            return tuple(self._task(row) for row in rows), rows[-1][6] if len(
+                rows
+            ) == limit else None
 
         return await self.domain.transaction(read, write=False)
 
     async def change(
-        self, *, task=None, delete=None, additions=(), removals=(), max_tasks
+        self,
+        *,
+        task=None,
+        delete=None,
+        additions=(),
+        removals=(),
+        max_tasks,
+        create=False,
     ):
         await self.thread_repository.ensure()
 
@@ -135,7 +144,7 @@ class TaskStorage:
                 "CREATE TABLE IF NOT EXISTS todolist_counters(thread_id TEXT PRIMARY KEY,version INTEGER,next_id INTEGER,active_count INTEGER NOT NULL DEFAULT 0,completed_count INTEGER NOT NULL DEFAULT 0)"
             )
             sql.execute(
-                "CREATE INDEX IF NOT EXISTS todolist_tasks_status_id ON todolist_tasks(thread_id,status,CAST(task_id AS INTEGER))"
+                "CREATE INDEX IF NOT EXISTS todolist_tasks_status_order ON todolist_tasks(thread_id,status,ordinal)"
             )
             sql.execute(
                 "CREATE INDEX IF NOT EXISTS todolist_edges_dependent ON todolist_edges(thread_id,dependent)"
@@ -167,9 +176,13 @@ class TaskStorage:
                 )
             else:
                 existing = sql.execute(
-                    "SELECT status FROM todolist_tasks WHERE thread_id=? AND task_id=?",
+                    "SELECT status,ordinal FROM todolist_tasks WHERE thread_id=? AND task_id=?",
                     (self.thread, task.id),
                 )
+                if create and existing:
+                    raise TaskValidationError("duplicate_task", f"Task #{task.id} already exists")
+                if not create and not existing:
+                    raise TaskValidationError("task_not_found", f"Unknown task: #{task.id}")
                 if task.status != "completed" and (
                     not existing or existing[0][0] == "completed"
                 ):
@@ -183,19 +196,17 @@ class TaskStorage:
                         completed_count += 1
                     else:
                         active_count += 1
-                    if task.id != str(next_id):
-                        raise TaskValidationError(
-                            "invalid_task", "Task identity changed during creation"
-                        )
+                    ordinal = next_id
                     next_id += 1
-                elif existing[0][0] != task.status:
-                    if existing[0][0] == "completed":
-                        completed_count -= 1
-                        active_count += 1
-                    elif task.status == "completed":
-                        active_count -= 1
-                        completed_count += 1
-                ordinal = int(task.id)
+                else:
+                    previous_status, ordinal = existing[0]
+                    if previous_status != task.status:
+                        if previous_status == "completed":
+                            completed_count -= 1
+                            active_count += 1
+                        elif task.status == "completed":
+                            active_count -= 1
+                            completed_count += 1
                 sql.execute(
                     "INSERT INTO todolist_tasks VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(thread_id,task_id) DO UPDATE SET subject=excluded.subject,description=excluded.description,active_form=excluded.active_form,owner=excluded.owner,status=excluded.status",
                     (
@@ -249,6 +260,17 @@ class TaskStorage:
                         "blocked",
                         f"Task #{blocked[0][0]} is blocked by #{blocked[0][1]}",
                     )
+                if task.status == "completed" and existing and existing[0][0] != "completed":
+                    waiting = sql.execute(
+                        "SELECT p.task_id FROM todolist_edges e JOIN todolist_tasks p "
+                        "ON p.thread_id=e.thread_id AND p.task_id=e.prerequisite "
+                        "WHERE e.thread_id=? AND e.dependent=? AND p.status!='completed' LIMIT 1",
+                        (self.thread, task.id),
+                    )
+                    if waiting:
+                        raise TaskValidationError(
+                            "blocked", f"Task #{task.id} is blocked by #{waiting[0][0]}"
+                        )
             sql.execute(
                 "UPDATE todolist_counters SET version=?,next_id=?,active_count=?,completed_count=? WHERE thread_id=?",
                 (version + 1, next_id, active_count, completed_count, self.thread),

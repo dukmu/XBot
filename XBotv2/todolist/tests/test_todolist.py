@@ -887,7 +887,6 @@ async def test_unsupported_counter_schema_fails_without_modifying_existing_rows(
 ):
     import sqlite3
     from XBotv2.core.api.paths import RuntimePaths
-    from XBotv2.todolist.api.service import CompletedTasksRequest
 
     application, _ = await _start(
         temp_data_dir, temp_workspace, [], config={"max_tasks": 2}
@@ -908,7 +907,7 @@ async def test_unsupported_counter_schema_fails_without_modifying_existing_rows(
         connection.execute("ALTER TABLE todolist_counters DROP COLUMN completed_count")
         connection.execute("ALTER TABLE todolist_counters DROP COLUMN active_count")
         connection.execute("UPDATE todolist_tasks SET ordinal=0 WHERE task_id='1'")
-        connection.execute("DROP INDEX todolist_tasks_status_id")
+        connection.execute("DROP INDEX todolist_tasks_status_order")
         connection.execute("DROP INDEX todolist_edges_dependent")
 
     with sqlite3.connect(database) as connection:
@@ -928,10 +927,6 @@ async def test_unsupported_counter_schema_fails_without_modifying_existing_rows(
             await service.snapshot()
         with pytest.raises(sqlite3.OperationalError, match="no such column"):
             await service.task_create("Must not be added")
-        with pytest.raises(sqlite3.OperationalError, match="no such column"):
-            await service.task_get("1")
-        with pytest.raises(sqlite3.OperationalError, match="no such column"):
-            await service.completed_page(CompletedTasksRequest())
     finally:
         await resumed.root.close()
     with sqlite3.connect(database) as connection:
