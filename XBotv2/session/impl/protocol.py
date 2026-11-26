@@ -25,7 +25,13 @@ from XBotv2.protocol.api.http_util import (
 from XBotv2.protocol.api.models import ServerEvent
 from XBotv2.protocol.api.sse import encode_server_event
 from XBotv2.protocol.api.version import PROTOCOL_VERSION, SHARED_HTTP_VERSION
-from XBotv2.agentloop.api.outputs import LoopTurnEnded, LoopTurnStarted, TurnCancelled
+from XBotv2.agentloop.api.outputs import (
+    AssistantReasoningDelta,
+    AssistantTextDelta,
+    LoopTurnEnded,
+    LoopTurnStarted,
+    TurnCancelled,
+)
 from XBotv2.core.api.domain import SessionScope
 from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.history import HistoryPage
@@ -172,6 +178,18 @@ def _format_sse(
             )
             lifecycle = {"status": stage}
         payload = {"session_id": session_id, "thread_id": thread_id, "event": lifecycle}
+    elif (
+        protocol_version == SHARED_HTTP_VERSION
+        and isinstance(event, (AssistantTextDelta, AssistantReasoningDelta))
+        and event.message_id is not None
+    ):
+        kind = "assistant.delta" if isinstance(event, AssistantTextDelta) else "assistant.reasoning"
+        scope = SessionScope()
+        payload = {
+            "session_id": session_id,
+            "thread_id": thread_id,
+            "event": {"text": event.text, "message_id": event.message_id, "offset": event.offset},
+        }
     else:
         payload = _session_event_payload(event)
     return encode_server_event(

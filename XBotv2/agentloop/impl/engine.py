@@ -657,11 +657,13 @@ class Engine:
                 request_provenance.prompt_sources if request_provenance is not None else None,
                 request_provenance.compaction_summaries if request_provenance is not None else None,
             )
+            response_id = MessageId(f"assistant-{self.turn_count}-{iteration}-{uuid.uuid4().hex}")
             try:
                 response = None
                 response_timing = ModelTiming(total_ms=0.0)
                 async for model_event in self._stream_model_response(
                     model_request,
+                    response_id,
                 ):
                     if isinstance(model_event, _ModelResponseEvent):
                         response = model_event.response
@@ -783,7 +785,6 @@ class Engine:
                     f"LLM returned no assistant content or ToolUse{context} "
                     f"(stop_reason={stop_reason}, reasoning_chars={len(reasoning)})"
                 )
-            response_id = f"assistant-{self.turn_count}-{iteration}-{uuid.uuid4().hex}"
             observation = RequestObservation(
                 selection=model_request.selection,
                 purpose=TurnRequest(turn_id=self._request_id.get()),
@@ -1170,6 +1171,7 @@ class Engine:
     async def _stream_model_response(
         self,
         request: ModelRequest,
+        message_id: MessageId,
     ) -> AsyncIterator[LoopEvent | _ModelResponseEvent]:
         """Stream canonical provider events and return the completed response."""
         aggregate: ModelResponse | None = None
@@ -1177,19 +1179,24 @@ class Engine:
         first_delta_at: float | None = None
         chunk_count = 0
         terminal_seen = False
+        text_offset = reasoning_offset = 0
         async for chunk in self.model_client.astream(request):
             chunk_count += 1
             if terminal_seen:
-                raise RuntimeError(
-                    "Model stream produced an event after its terminal event"
-                )
+                raise RuntimeError("Model stream produced an event after its terminal event")
             if isinstance(chunk, (TextDelta, ReasoningDelta, ToolCallDelta)):
                 if first_delta_at is None:
                     first_delta_at = time.perf_counter()
                 if isinstance(chunk, TextDelta):
-                    yield AssistantTextDelta(text=chunk.text)
+                    yield AssistantTextDelta(
+                        text=chunk.text, message_id=message_id, offset=text_offset
+                    )
+                    text_offset += len(chunk.text.encode())
                 elif isinstance(chunk, ReasoningDelta):
-                    yield AssistantReasoningDelta(text=chunk.text)
+                    yield AssistantReasoningDelta(
+                        text=chunk.text, message_id=message_id, offset=reasoning_offset
+                    )
+                    reasoning_offset += len(chunk.text.encode())
                 else:
                     yield ToolCallArgumentsDelta(
                         call_id=chunk.call_id,
@@ -1209,10 +1216,22 @@ class Engine:
         if aggregate is None:
             raise RuntimeError("Model stream ended without a terminal event")
         finished = time.perf_counter()
+        if text_offset == 0:
+            for part in aggregate.parts:
+                if isinstance(part, TextPart) and part.text:
+                    yield AssistantTextDelta(
+                        text=part.text, message_id=message_id, offset=text_offset
+                    )
+                    text_offset += len(part.text.encode())
+        if reasoning_offset == 0:
+            for part in aggregate.parts:
+                if isinstance(part, ReasoningPart) and part.text:
+                    yield AssistantReasoningDelta(
+                        text=part.text, message_id=message_id, offset=reasoning_offset
+                    )
+                    reasoning_offset += len(part.text.encode())
         llm_ms = (finished - started) * 1000
-        ttft_ms = (
-            (first_delta_at - started) * 1000 if first_delta_at is not None else None
-        )
+        ttft_ms = (first_delta_at - started) * 1000 if first_delta_at is not None else None
         timing = ModelTiming(
             total_ms=round(llm_ms, 3),
             first_delta_ms=round(ttft_ms, 3) if ttft_ms is not None else None,

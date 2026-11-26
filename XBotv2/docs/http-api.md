@@ -154,8 +154,11 @@ The resource routes below continue to serve the Python clients.
 For the common stream envelope, add `protocol_version=xbot.v4` to the thread
 events URL. The shared lifecycle events are `turn/start` and `turn/end`.
 Each carries the scope, a sequence, and a typed lifecycle payload. The terminal
-status is `idle`, `cancelled`, or `error`. Other event kinds follow the runtime's
-own plugin contracts.
+status is `idle`, `cancelled`, or `error`. Both runtimes publish live text as
+`assistant.delta` and provider reasoning as `assistant.reasoning`. The payload's
+`event` holds `text`, `message_id`, and `offset`. Offsets count UTF-8 bytes
+starting at zero, separately for each message and channel. Other event kinds
+follow the runtime's plugin contracts.
 
 Use `server.stream.inspect` to read `first_cursor` and `last_event_id` for a
 scope. Add `snapshot=1` to read the retained window and close the response.

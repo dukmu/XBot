@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Annotated, Literal, TypeAlias, TypeGuard
 from pydantic import BaseModel, ConfigDict, Field
-from XBotv2.core.api.domain import UsageDelta
+from XBotv2.core.api.domain import MessageId, UsageDelta
 from XBotv2.core.api.messages import AssistantMessage
 from XBotv2.core.api.tools import ToolCall, ToolExecution
 from XBotv2.agentloop.api.storage import ExecutionRecord
@@ -22,11 +22,15 @@ class LoopTurnStarted(_LoopEventModel):
 class AssistantTextDelta(_LoopEventModel):
     kind: Literal["assistant_text_delta"] = "assistant_text_delta"
     text: str
+    message_id: MessageId | None = Field(default=None, exclude=True)
+    offset: int = Field(default=0, ge=0, exclude=True)
 
 
 class AssistantReasoningDelta(_LoopEventModel):
     kind: Literal["assistant_reasoning_delta"] = "assistant_reasoning_delta"
     text: str
+    message_id: MessageId | None = Field(default=None, exclude=True)
+    offset: int = Field(default=0, ge=0, exclude=True)
 
 
 class AssistantCompleted(_LoopEventModel):

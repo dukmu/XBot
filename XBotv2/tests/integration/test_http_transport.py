@@ -2001,6 +2001,22 @@ async def test_http_events_stream_turn_events(
     assert "".join(
         part.text for part in assistant.parts if isinstance(part, TextPart)
     ) == "hello from mock"
+    snapshot = await client.get(
+        "/sessions/stream1/threads/t/events",
+        params={"protocol_version": "xbot.v4", "snapshot": 1},
+    )
+    assert snapshot.status_code == 200
+    deltas = [
+        frame["payload"]["event"]
+        for frame in _parse_sse(snapshot.text)
+        if frame["kind"] == "assistant.delta"
+    ]
+    buffer = bytearray()
+    for delta in deltas:
+        assert delta["message_id"] == assistant.id
+        assert delta["offset"] == len(buffer)
+        buffer.extend(delta["text"].encode())
+    assert buffer.decode() == "hello from mock"
 
 
 @pytest.mark.asyncio
