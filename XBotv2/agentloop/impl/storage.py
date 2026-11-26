@@ -69,9 +69,7 @@ class MessageHistoryStore:
             version, identities = await self.store.sql(snapshot)
             if identities is None:
                 return None
-            messages = []
-            for start in range(0, len(identities), 128):
-                messages.extend(await self.store.messages(identities[start : start + 128]))
+            messages = await self.store.messages(identities)
             return version, tuple(messages)
 
     async def load_surface(self):
@@ -294,7 +292,7 @@ class MessageHistoryStore:
     async def _page(self, table, limit, cursor, before_id=None, after_id=None):
         async with self.store.operation():
             page = await self.page_refs(table, limit, cursor, before_id, after_id)
-            messages = tuple([await self.store.message(identity) for identity in page.items])
+            messages = tuple(await self.store.messages(page.items))
             return HistoryPage(messages, page.older_cursor, page.newer_cursor)
 
     async def page_refs(self, table, limit, cursor=None, before_id=None, after_id=None):
@@ -811,9 +809,15 @@ class ConversationStore:
         record = await self.stream.record(row[0])
         return await self._decode_message(record, row[1])
 
-    async def messages(self, identities):
+    async def messages(self, identities, *, project=None):
         if not identities:
             return ()
+        messages = []
+        for start in range(0, len(identities), 128):
+            messages.extend(await self._message_batch(identities[start : start + 128], project))
+        return messages
+
+    async def _message_batch(self, identities, project):
         marks = ",".join("?" for _ in identities)
         rows = await self.sql(lambda c: c.execute(
             "SELECT message_id,record_id,ordinal FROM message_refs WHERE stream_id=? "
@@ -828,7 +832,9 @@ class ConversationStore:
         async with aclosing(self.stream.records(tuple(refs))) as records:
             async for record in records:
                 for identity, ordinal in refs[record["id"]]:
-                    messages[identity] = await self._decode_message(record, ordinal)
+                    message = await self._decode_message(record, ordinal)
+                    # Display pages keep only the preview as the record stream advances.
+                    messages[identity] = message if project is None else await project(message)
         return [messages[identity] for identity in identities]
 
     async def _decode_message(self, record, ordinal):

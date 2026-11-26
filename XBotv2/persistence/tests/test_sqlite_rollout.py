@@ -398,6 +398,8 @@ async def test_install_workset_keeps_turn_markers_across_durable_batches(opened,
     assert await archive.turn_count("restored", "main") == 149
     page = await archive.message_page("restored", "main", limit=2)
     assert [message.id for message in page.items] == ["message-148", "message-149"]
+    display = await archive.display_page("restored", "main", limit=150)
+    assert [record.id for record in display.items] == [message["id"] for message in messages]
 
 
 async def test_staged_workset_index_failure_leaves_no_published_session(

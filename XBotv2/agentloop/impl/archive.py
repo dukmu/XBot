@@ -220,11 +220,12 @@ class ArchiveService:
             try:
                 async with store.operation():
                     page = await store.history.page_refs("transcript", limit or 160, cursor, before_id, after_id)
-                    records = []
-                    for identity in page.items:
-                        message = await store.message(identity)
+
+                    async def project(message):
                         args = await self._display_args(store, message) if isinstance(message, ToolMessage) else None
-                        records.append(display_record(message, args))
+                        return display_record(message, args)
+
+                    records = await store.messages(page.items, project=project)
                     return HistoryPage(tuple(records), page.older_cursor, page.newer_cursor)
             except HistoryCursorInvalid as error:
                 raise OperationError("invalid_cursor", str(error)) from error
