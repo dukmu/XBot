@@ -8,7 +8,7 @@ uv run xbot --help
 
 # or
 python -m pip install xbotv2
-python -m xbot --help
+xbot --help
 ```
 
 For a checkout, use `.venv/bin/python`/`.venv/bin/xbot` and set
@@ -26,6 +26,10 @@ compiled Web client included in the release wheel; `xbot acp` runs the ACP carri
 `xbot <mode> --help` for the installed version's flags. TUI history paging and
 retention flags and its client plugin settings are summarized in
 [clients](clients.md).
+
+The base install includes `web_search` and `web_fetch`. For interactive browser
+tools, install `xbotv2[browser]` in the same environment and run
+`python -m playwright install chromium` before starting XBot.
 
 An external plugin is a normal package. Its `impl/plugin.py` declares scope facet functions;
 public declarations belong in `api/contracts.py`, `api/events.py`, and

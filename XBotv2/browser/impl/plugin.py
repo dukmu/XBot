@@ -5,6 +5,7 @@ from XBotv2.sandbox.api.models import SANDBOX
 
 from XBotv2.agentloop.api.contracts import TOOLS
 from dataclasses import replace
+from importlib.util import find_spec
 from typing import Literal
 from pydantic import JsonValue
 from XBotv2.core.api.artifacts import ArtifactStorePort
@@ -33,18 +34,19 @@ class BrowserPlugin:
         ctx.pre_stop(self._dispose)
         self._artifacts = ctx.artifacts
         self._sandbox = ctx.require(SANDBOX)
-        for function in (
-            self.web_search,
-            self.web_fetch,
-            self.browser_open,
-            self.browser_snapshot,
-            self.browser_click,
-            self.browser_fill,
-            self.browser_press,
-            self.browser_select,
-            self.browser_screenshot,
-            self.browser_close,
-        ):
+        functions = (self.web_search, self.web_fetch)
+        if find_spec("playwright") is not None:
+            functions += (
+                self.browser_open,
+                self.browser_snapshot,
+                self.browser_click,
+                self.browser_fill,
+                self.browser_press,
+                self.browser_select,
+                self.browser_screenshot,
+                self.browser_close,
+            )
+        for function in functions:
             # Owners declare the model-facing category (web access).
             ctx.require(TOOLS).register(replace(
                 Tool.from_function(function), kind="fetch",

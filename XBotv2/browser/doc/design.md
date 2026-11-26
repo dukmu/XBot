@@ -1,9 +1,11 @@
 # Browser
 
-The browser plugin registers `web_search`, `web_fetch`, `browser_open`,
+The browser plugin registers `web_search` and `web_fetch` through the standard
+Tool service. When Playwright is installed, it also registers `browser_open`,
 `browser_snapshot`, `browser_click`, `browser_fill`, `browser_press`,
-`browser_select`, `browser_screenshot` and `browser_close` through the standard
-Tool service. It depends on the session, sandbox and artifact store. The lazy
+`browser_select`, `browser_screenshot` and `browser_close`. Install the
+`xbotv2[browser]` extra and run `python -m playwright install chromium` in the
+runtime environment. The plugin depends on the session, sandbox and artifact store. The lazy
 HTTP client and Chromium session are runtime resources, closed on plugin
 disposal; screenshots are written to thread artifacts. Page element references
 are temporary and can become stale after a page change.

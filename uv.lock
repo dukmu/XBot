@@ -2136,13 +2136,17 @@ dependencies = [
     { name = "jsonschema" },
     { name = "mcp" },
     { name = "openai" },
-    { name = "playwright" },
     { name = "pydantic" },
     { name = "pyyaml" },
     { name = "regex" },
     { name = "textual" },
     { name = "trafilatura" },
     { name = "uvicorn" },
+]
+
+[package.optional-dependencies]
+browser = [
+    { name = "playwright" },
 ]
 
 [package.dev-dependencies]
@@ -2162,7 +2166,7 @@ requires-dist = [
     { name = "jsonschema", specifier = ">=4.0" },
     { name = "mcp", specifier = ">=1.27,<2" },
     { name = "openai", specifier = ">=1.0" },
-    { name = "playwright", specifier = ">=1.50" },
+    { name = "playwright", marker = "extra == 'browser'", specifier = ">=1.50" },
     { name = "pydantic", specifier = ">=2.0" },
     { name = "pyyaml", specifier = ">=6.0" },
     { name = "regex", specifier = ">=2024.11.6" },
@@ -2170,6 +2174,7 @@ requires-dist = [
     { name = "trafilatura", specifier = ">=2.0" },
     { name = "uvicorn", specifier = ">=0.27" },
 ]
+provides-extras = ["browser"]
 
 [package.metadata.requires-dev]
 dev = [

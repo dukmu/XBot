@@ -48,6 +48,8 @@ Python 应用 wheel 已内置自研 XCore，保留现有 `xcore` 导入名，发
 
 Python 插件可以在自己的 wheel 中声明 `xbot.plugins.v1` 入口与依赖，安装后由用户通过 `pip:<id>` 显式启用。公开的 `PluginFacet` 同时声明配置类型、激活函数和服务依赖。仓外安装的独立插件 wheel 已通过 `pip check`，正式 `xbot` 入口读取了其 Pydantic 配置并执行了插件工具。 [插件入门](XBotv2/docs/getting-start.md)
 
+Python 基础 wheel 保留 `web_search`、`web_fetch` 和 `xbot-web-tools`。安装 `xbotv2[browser]` 后才注册交互浏览器工具。Python 3.13 的两套独立离线安装分别有 77 项和 80 项包通过依赖检查，并核对了实际工具目录。基础版的 MCP worker 可通过 stdio 启动。两端最新安装候选在仓外共用会话完成草稿、补丁、审批、命令检查和重开审阅，双方离线校验通过。Python 3.11 离线安装缺少已锁定的 lxml 缓存，Chromium 动态操作仍待用当前可选包复验。 [安装版交接](../.cache/xbot-dev-prod/release-browser-extra-x5HyDnTJ/handoff/store/sessions/26bbeca6a5cf4c44b9270d2d849fc08e/threads/main/rollout.jsonl) · [基础版安装](../.cache/xbot-dev-prod/release-browser-extra-x5HyDnTJ/python-install.log) · [浏览器版安装](../.cache/xbot-dev-prod/release-browser-extra-x5HyDnTJ/browser-install.log)
+
 插件 YAML 的原文和 revision 来自同一次读取，Python 与 C++ 使用相同的文档锁文件和 SHA-256 revision。保存前校验并在持锁时比较 revision，保留注释和引用，拒绝重名键和过期草稿。 [配置实现](XBotv2/config/impl/plugin_catalog.py)
 
 公开配置操作与 Textual 的原始 YAML 编辑共用保存校验。保存只核对 YAML 和声明格式，保留原文及文档 revision。插件配置、供应商和模型引用由各自 Runtime 在加载时解释。Textual 显示文件路径，格式无效时保留草稿并提示错误位置。 [配置操作](XBotv2/docs/http-api.md#plugin-configuration)

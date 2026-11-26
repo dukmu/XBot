@@ -78,6 +78,12 @@ uv pip install --no-deps --python /tmp/xbot-installed/bin/python /tmp/xbot-wheel
 uv pip check --python /tmp/xbot-installed/bin/python
 ```
 
+The base lock export installs the web search and fetch tools. Use
+`uv sync --extra browser` for interactive browser development. Add
+`--extra browser` to `uv export` when verifying the optional install.
+Run `python -m playwright install chromium` with the browser-enabled interpreter
+before exercising browser navigation.
+
 Inspect the wheel for `XBotv2/xcore.yaml`, both packages' `py.typed` markers,
 runtime documentation and the bundled plugin development skill. Tests, Web
 source, `node_modules`, build intermediates and local runtime data must be

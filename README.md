@@ -80,6 +80,14 @@ model or session store. The worker shares the Python browser plugin's public URL
 policy, search and text extraction. For proxied page fetches, set `SOCKS_PROXY`
 to a SOCKS5 proxy to preserve both the checked destination IP and HTTPS hostname.
 
+Interactive browser tools use the optional `browser` extra. Install it in the
+XBot environment, then install Chromium for that environment.
+
+```bash
+python -m pip install 'xbotv2[browser]'
+python -m playwright install chromium
+```
+
 Both runtimes can exchange a saved text and tool conversation workset:
 
 ```bash

@@ -12,7 +12,7 @@ from XBotv2.browser.api.models import BrowserSessionPolicy, NetworkPolicy
 from XBotv2.browser.impl.network import BrowserProxy, WebAccess, validate_url
 from XBotv2.core.api.artifacts import ArtifactKind
 from XBotv2.core.api.tools import ToolDenied, ToolFailed, ToolOutcome, ToolSucceeded, succeeded_text
-from XBotv2.agentloop.api.contracts import HumanInput, InboxItem
+from XBotv2.agentloop.api.contracts import HumanInput, InboxItem, TOOLS
 from XBotv2.core.api.domain import InboxTarget
 from XBotv2.agentloop.api.outputs import AssistantCompleted, LoopError, ToolCompleted
 from XBotv2.tests.runtime import thread_scope
@@ -38,6 +38,22 @@ def browser_approval_policy():
             },
         ]},
     }
+
+
+@pytest.mark.parametrize("playwright_installed", [False, True])
+async def test_interactive_tools_appear_only_with_playwright(tmp_path, monkeypatch, playwright_installed):
+    from XBotv2.browser.impl import plugin
+
+    monkeypatch.setattr(plugin, "find_spec", lambda _: object() if playwright_installed else None)
+    scope = await thread_scope(paths=RuntimePaths.from_data_dir(tmp_path), llm_override=MockLLM())
+    try:
+        tools = scope.require(TOOLS)
+        assert tools.resolve("web_search") is not None
+        assert tools.resolve("web_fetch") is not None
+        assert (tools.resolve("browser_open") is not None) == playwright_installed
+        assert (tools.resolve("browser_screenshot") is not None) == playwright_installed
+    finally:
+        await scope.root.close()
 
 
 def _text(result: ToolOutcome) -> str:
