@@ -7239,18 +7239,46 @@ async def test_configuration_resources_http(client: httpx.AsyncClient, http_app)
     assert resources[agent_id]["format"] == "markdown"
 
     policy_url = f"{base}/config:sandbox?scope=session"
+    config_path = http_app.state.paths.session("config-resource").config_file
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    original = b'# keep this comment\r\nplugins:\r\n  - id: llm # keep\r\n    config: {default_provider: "mock"}\r\n'
+    config_path.write_bytes(original)
     policy = (await client.get(policy_url)).json()
     assert policy["config_schema"]["properties"]["network"]
+    assert policy["inherited"] is True
     changed = {**policy, "content": {**policy["content"], "network": False}}
+    global_path = http_app.state.paths.config_dir / "plugins.yaml"
+    global_override = global_path.read_bytes()
+    global_path.write_text(
+        "plugins:\n  - id: sandbox\n    config: {workspace_write: deny}\n",
+        encoding="utf-8",
+    )
+    try:
+        assert (await client.get(policy_url)).json()["content"]["workspace_write"] == "deny"
+        assert (await client.put(policy_url, json=changed)).status_code == 409
+        assert config_path.read_bytes() == original
+    finally:
+        global_path.write_bytes(global_override)
+    from XBotv2.persistence.api.files import lock_text_document
+    with lock_text_document(config_path):
+        assert (await client.put(policy_url, json=changed)).status_code == 409
+    assert config_path.read_bytes() == original
     saved = await client.put(policy_url, json=changed)
     assert saved.status_code == 200, saved.text
     assert saved.json()["content"]["network"] is False
+    assert saved.json()["inherited"] is False
+    assert config_path.read_bytes() == original + b'  - {"id": "sandbox", "config": {"network": false}}\r\n'
     assert (await client.get("/sessions/config-resource/policy")).json()["sandbox"]["network"] is False
     assert (await client.put(policy_url, json=changed)).status_code == 409
     latest = saved.json()
     competing = {**latest, "content": {**latest["content"], "network": True}}
     outcomes = await asyncio.gather(client.put(policy_url, json=competing), client.put(policy_url, json=competing))
     assert sorted(result.status_code for result in outcomes) == [200, 409]
+    latest = next(result.json() for result in outcomes if result.status_code == 200)
+    reset = await client.put(policy_url, json={**latest, "content": None})
+    assert reset.status_code == 200, reset.text
+    assert reset.json()["inherited"] is True
+    assert config_path.read_bytes() == original + b'  - {"id": "sandbox"}\r\n'
     assert (await client.get(f"{base}/config:sandbox?scope=global")).status_code == 400
 
     agent_url = f"{base}/{agent_id}?scope=workspace"

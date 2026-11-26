@@ -1,11 +1,12 @@
 """Edit the source slices of YAML collections and verify the resulting tree."""
 
+import json
 from dataclasses import dataclass
 
 import yaml
 from yaml.nodes import MappingNode, ScalarNode
 
-from XBotv2.config.api.outline import OutlineEdit, SourceSpan, document_outline
+from XBotv2.config.api.outline import OutlineEdit, SourceSpan, document_outline, edit_outline_value
 from XBotv2.config.api.protocol import ConfigurationProblem, ListEditRequest, MappingEditRequest
 
 
@@ -298,3 +299,86 @@ def _edit_mapping(request: MappingEditRequest, nodes) -> OutlineEdit:
             items.append((key, value))
 
     return _verify(request.content, data, candidate, offset, size, apply)
+
+
+class YamlOverlayDraft:
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+    def nodes(self):
+        outline = document_outline(self.text)
+        if outline.error:
+            raise ValueError(outline.error.message)
+        if outline.truncated:
+            raise ValueError("Open this large configuration in the YAML editor.")
+        return outline.nodes
+
+    def find(self, path: tuple[str, ...]) -> int | None:
+        nodes = self.nodes()
+        start, end = 0, len(nodes)
+        for depth, label in enumerate(path):
+            index = next(
+                (
+                    i
+                    for i in range(start, end)
+                    if nodes[i].depth == depth and nodes[i].label == label
+                ),
+                None,
+            )
+            if index is None:
+                return None
+            start = index + 1
+            end = next((i for i in range(start, end) if nodes[i].depth <= depth), end)
+        return index
+
+    def apply(self, edit: OutlineEdit) -> None:
+        if edit.content is None:
+            raise ValueError(edit.error.message if edit.error else "Unable to edit the YAML draft.")
+        self.text = edit.content
+
+    def put(self, parent: tuple[str, ...], key: str, value) -> None:
+        literal = json.dumps(value, ensure_ascii=False)
+        if (index := self.find((*parent, key))) is not None:
+            self.apply(edit_outline_value(self.text, index, literal))
+            return
+        if parent:
+            index, action = self.find(parent), "add"
+        else:
+            first = self.nodes()[0]
+            index, action = 0, "add" if first.label == "(document)" else "add_sibling"
+        if index is None:
+            raise ValueError("Open this configuration in the YAML editor to edit its structure.")
+        self.apply(
+            edit_outline_mapping(
+                MappingEditRequest(
+                    content=self.text,
+                    index=index,
+                    operation=action,
+                    value=f"{json.dumps(key, ensure_ascii=False)}: {literal}",
+                )
+            )
+        )
+
+    def add_plugin(self, path: tuple[str, ...], entries: list, plugin: dict) -> None:
+        index = self.find(path or ((f"[{len(entries) - 1}]" if entries else "(document)"),))
+        if index is None:
+            raise ValueError("Open this configuration in the YAML editor to edit its plugin list.")
+        self.apply(
+            edit_outline_list(
+                ListEditRequest(
+                    content=self.text,
+                    index=index,
+                    operation="add",
+                    value=json.dumps(plugin, ensure_ascii=False),
+                )
+            )
+        )
+
+    def remove(self, path: tuple[str, ...]) -> None:
+        index = self.find(path)
+        if index is not None:
+            self.apply(
+                edit_outline_mapping(
+                    MappingEditRequest(content=self.text, index=index, operation="remove")
+                )
+            )

@@ -40,6 +40,8 @@ In Settings, F4 reviews the saved version and your draft. Esc returns to editing
 
 In a source editor or the YAML repair screen, press Ctrl+F to find literal text in the current draft. Enter moves to the next match and Up or Shift+Enter moves to the previous one. Matches wrap around the document and show their line and column. Esc returns to the source at the match.
 
+An explicit session permission or sandbox override shows an Inherit button. Press F6 or choose Inherit to draft `null`, F4 to review, and Ctrl+S to restore the inherited policy. The change applies to the live session. The session YAML keeps unrelated entries and comments.
+
 In a workspace session, use `/agent-new <name>` to open a Markdown draft. Ctrl+S saves it under `.agents/<name>.md` in the workspace. Use `/agent list` to see available roles and `/agent use <name>` to select one for the current thread.
 
 Use `/debug` to inspect the current session and thread, activity, event cursor, queue, and pending interactions. The `debug(client)` entry is available while a turn runs or when the client cannot attach. The command reads client state and leaves the conversation history unchanged.

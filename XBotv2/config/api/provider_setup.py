@@ -5,89 +5,13 @@ import re
 
 import yaml
 
-from XBotv2.config.api.collection_edit import edit_outline_list, edit_outline_mapping
-from XBotv2.config.api.outline import OutlineEdit, document_outline, edit_outline_value
+from XBotv2.config.api.collection_edit import YamlOverlayDraft
+from XBotv2.config.api.outline import OutlineEdit
 from XBotv2.config.api.protocol import (
     ConfigurationProblem,
-    ListEditRequest,
-    MappingEditRequest,
     ProviderSetupRequest,
 )
 from XBotv2.loader.api.contracts import load_plugin_yaml
-
-
-class ProviderDraft:
-    def __init__(self, text: str) -> None:
-        self.text = text
-
-    def nodes(self):
-        outline = document_outline(self.text)
-        if outline.error:
-            raise ValueError(outline.error.message)
-        if outline.truncated:
-            raise ValueError("Open this large configuration in the YAML editor.")
-        return outline.nodes
-
-    def find(self, path: tuple[str, ...]) -> int | None:
-        nodes = self.nodes()
-        start, end = 0, len(nodes)
-        for depth, label in enumerate(path):
-            index = next(
-                (
-                    i
-                    for i in range(start, end)
-                    if nodes[i].depth == depth and nodes[i].label == label
-                ),
-                None,
-            )
-            if index is None:
-                return None
-            start = index + 1
-            end = next((i for i in range(start, end) if nodes[i].depth <= depth), end)
-        return index
-
-    def apply(self, edit: OutlineEdit) -> None:
-        if edit.content is None:
-            raise ValueError(edit.error.message if edit.error else "Unable to edit the YAML draft.")
-        self.text = edit.content
-
-    def put(self, parent: tuple[str, ...], key: str, value) -> None:
-        literal = json.dumps(value, ensure_ascii=False)
-        if (index := self.find((*parent, key))) is not None:
-            self.apply(edit_outline_value(self.text, index, literal))
-            return
-        if parent:
-            index, action = self.find(parent), "add"
-        else:
-            first = self.nodes()[0]
-            index, action = 0, "add" if first.label == "(document)" else "add_sibling"
-        if index is None:
-            raise ValueError("Open this configuration in the YAML editor to edit its structure.")
-        self.apply(
-            edit_outline_mapping(
-                MappingEditRequest(
-                    content=self.text,
-                    index=index,
-                    operation=action,
-                    value=f"{json.dumps(key, ensure_ascii=False)}: {literal}",
-                )
-            )
-        )
-
-    def add_plugin(self, path: tuple[str, ...], entries: list, config: dict) -> None:
-        index = self.find(path or ((f"[{len(entries) - 1}]" if entries else "(document)"),))
-        if index is None:
-            raise ValueError("Open this configuration in the YAML editor to edit its plugin list.")
-        self.apply(
-            edit_outline_list(
-                ListEditRequest(
-                    content=self.text,
-                    index=index,
-                    operation="add",
-                    value=json.dumps({"id": "llm", "config": config}, ensure_ascii=False),
-                )
-            )
-        )
 
 
 def provider_setup(request: ProviderSetupRequest) -> OutlineEdit:
@@ -120,7 +44,7 @@ def _prepare(request: ProviderSetupRequest) -> str:
     if request.content == "plugins: []\n":
         return initial_yaml()
 
-    draft = ProviderDraft(request.content)
+    draft = YamlOverlayDraft(request.content)
     draft.nodes()
     document = load_plugin_yaml(draft.text)
     if document is None:
@@ -148,7 +72,7 @@ def _prepare(request: ProviderSetupRequest) -> str:
         if isinstance(item, dict) and (item.get("id") or item.get("name")) in ("llm", "xbot_llm")
     ]
     if not matches:
-        draft.add_plugin(path, entries, selected)
+        draft.add_plugin(path, entries, {"id": "llm", "config": selected})
         return draft.text
     if len(matches) != 1:
         raise ValueError("Multiple LLM entries found. Choose one in the YAML editor.")

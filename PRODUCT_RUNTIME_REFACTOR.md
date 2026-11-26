@@ -108,6 +108,8 @@ F2 的 YAML 编辑器新增节点视图。Ctrl+O 从当前草稿列出映射和�
 
 两端的配置源文件和启动修复页支持 Ctrl+F 查找字面文本。Enter 和 ↑ 在匹配之间循环，显示行列，Esc 回到该位置继续编辑。实际用含有中文和方括号的查询定位损坏配置，修好引号、重开并选中 YAML 声明的模型，再从 F2 找到注释原位修改。核对了保存前磁盘字节、保存后的完整原文和实际重开结果。 [Textual 配置](../.cache/xbot-dev-prod/config-find-terminal-final/python/data/config/plugins.yaml) · [Maya 配置](../.cache/xbot-dev-prod/config-find-terminal-final/cpp/data/config/plugins.yaml)
 
+F2 中的权限和沙箱覆盖可用 F6 起草恢复继承，F4 审阅后用 Ctrl+S 应用。Textual 的即时覆盖以会话为单位，Maya 的即时覆盖以线程为单位。Textual 策略保存复用会话 YAML 的文档锁和原子写入，只保存覆盖项，并拒绝基于已变化的继承值保存。实际在 Maya 清除线程覆盖后读到会话层的 `network: false`。Textual 清除会话覆盖，保留原注释、CRLF 和供应商配置，Maya 重开同一会话后读到全局配置的 `network: true`。 [共享会话 YAML](../.cache/xbot-dev-prod/policy-inheritance-terminal-final/store/sessions/shared-policy/config.yaml)
+
 共享会话层出现 YAML 语法错误时，同样能从修复页保存原文件。真实终端重开后读回了 C++ 写入的历史。两端 `once` 遇到损坏的全局 YAML 都返回退出码 2，并在标准错误指出文件和位置。 [共享会话配置](../.cache/xbot-dev-prod/syntax-repair-j25_tpw0/textual-shared-session/data/sessions/01a21343-04c6-7858-9c2a-3e672fdd1cf1/config.yaml)
 
 LLM 在加载时逐个校验供应商定义。有效的供应商可以继续使用，选中有误的条目时会显示具体配置原因。分别用本地和共享数据根打开 Textual，修正了不在模型目录中的 `default_model`，重启后选中了修正的模型。两种原生应用也分别确认了含错误条目时仍可显式选择另一供应商。 [本地配置](../.cache/xbot-dev-prod/provider-definition-recovery-a3ding94/textual-native/config/plugins.yaml) · [共享配置](../.cache/xbot-dev-prod/provider-definition-recovery-a3ding94/textual-shared/config/plugins.yaml)

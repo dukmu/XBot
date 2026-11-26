@@ -62,6 +62,7 @@ class SettingsPanel(Widget):
         ("escape", "cancel", "Close"),
         ("ctrl+s", "save", "Save"),
         Binding("ctrl+d", "discard", "Discard", priority=True),
+        Binding("f6", "inherit", "Restore inherited policy", priority=True),
         ("ctrl+o", "outline", "Nodes"),
         Binding("ctrl+f", "find", "Find in source", priority=True),
         Binding("up", "find_previous", "Previous match", show=False, priority=True),
@@ -131,6 +132,7 @@ class SettingsPanel(Widget):
                     with Horizontal(id="settings-actions"):
                         yield Button("Nodes", id="settings-mode", disabled=True)
                         yield Button("Review", id="settings-review", disabled=True)
+                        yield Button("Inherit", id="settings-inherit", disabled=True)
                         yield Button("Discard", id="settings-reload", disabled=True)
                         yield Button("Save", id="settings-save", disabled=True)
             yield Static("Enter select · Ctrl+F find · F4 review · Ctrl+S save · Esc back",
@@ -255,7 +257,11 @@ class SettingsPanel(Widget):
         self.query_one("#settings-heading", Static).update(
             "\n".join(
                 part
-                for part in (self.resource.title, self.document.source, self.resource.description)
+                for part in (
+                    self.resource.title, self.document.source, self.resource.description,
+                    "Inherited policy" if self.document.inherited is True else
+                    "Session override · F6 drafts inherited policy" if self.document.inherited is False else "",
+                )
                 if part
             )
         )
@@ -297,6 +303,8 @@ class SettingsPanel(Widget):
             await self.action_save()
         elif name == "settings-review":
             await self.action_preview()
+        elif name == "settings-inherit":
+            await self.action_inherit()
         elif name == "settings-reload":
             await self.action_discard()
         elif name == "settings-mode" and self.document is not None:
@@ -481,6 +489,9 @@ class SettingsPanel(Widget):
         self.query_one("#settings-reload", Button).disabled = (
             self._busy or self.document is None or self._preview_focus is not None or self._finding()
         )
+        inherit = self.query_one("#settings-inherit", Button)
+        inherit.display = self.document is not None and self.document.inherited is False
+        inherit.disabled = not self._can_inherit()
         review = self.query_one("#settings-review", Button)
         review.disabled = (
             self._busy or not self.has_draft or bool(self._outline)
@@ -540,6 +551,8 @@ class SettingsPanel(Widget):
             )
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        if action == "inherit":
+            return self._can_inherit()
         if action == "find_previous":
             return self._finding()
         if action in {"edit_outline", "edit_list", "add_mapping", "remove_node"}:
@@ -549,6 +562,28 @@ class SettingsPanel(Widget):
                 and self.query_one("#settings-outline", OptionList).has_focus
             )
         return super().check_action(action, parameters)
+
+    def _can_inherit(self) -> bool:
+        return (
+            self.document is not None
+            and self.document.inherited is False
+            and not (
+                self.read_only
+                or self._busy
+                or self._conflict
+                or self._finding()
+                or self._preview_focus is not None
+            )
+        )
+
+    async def action_inherit(self) -> None:
+        if not self._can_inherit():
+            return
+        self.content = None
+        self._invalid.clear()
+        self._raw_mode = True
+        await self._render_editor()
+        self._message("Restore inheritance draft. Ctrl+S applies.")
 
     def _finding(self) -> bool:
         return bool(self.query("#settings-find"))

@@ -4,7 +4,7 @@ from __future__ import annotations
 from functools import partial
 from xcore.api.plugins import bound_effect
 from XBotv2.agentloop.api.contracts import AGENT_LOOP
-from XBotv2.config.api.contracts import GET_POLICY, UPDATE_POLICY, PatchPluginConfig, PatchPolicy
+from XBotv2.config.api.contracts import GET_POLICY, UPDATE_POLICY, PatchPluginConfig, PatchPolicy, PluginConfigConflict
 from XBotv2.config.api.resources import ConfigurationCatalog, ConfigurationDocument, ConfigurationResource, ConfigurationResourceNotFound
 from XBotv2.config.impl.policy import policy_revision
 from XBotv2.config.api.overlay import PluginOverlayDocument
@@ -112,10 +112,20 @@ class ConfigResources:
         key = resource_id.removeprefix("config:")
         snapshot = await ctx.require(AGENT_LOOP).invoke(GET_POLICY, EmptyRequest())
         model = PermissionPolicy if key == "permissions" else SandboxConfig
-        effective = snapshot.effective_permissions if key == "permissions" else snapshot.effective_sandbox
+        effective = (
+            snapshot.effective_permissions if key == "permissions" else snapshot.effective_sandbox
+        )
         content = model.model_validate(effective).model_dump(mode="json")
-        revision = policy_revision(snapshot.policy.get(key, {}))
-        return ConfigurationDocument(id=resource_id, scope=scope, revision=revision, content=content, config_schema=model.model_json_schema())
+        revision = policy_revision([snapshot.policy.get(key, {}), effective])
+        return ConfigurationDocument(
+            id=resource_id,
+            scope=scope,
+            revision=revision,
+            content=content,
+            config_schema=model.model_json_schema(),
+            source=str(self.paths.session(session_id).config_file),
+            inherited=key not in snapshot.policy,
+        )
 
     async def save(self, ctx, document):
         session_id, workspace = ctx.thread_info.session_id, ctx.thread_info.workspace_root
@@ -133,12 +143,46 @@ class ConfigResources:
         elif document.id.startswith("config:plugin."):
             if not isinstance(document.content, dict):
                 raise ValueError("Plugin configuration must be an object")
-            update_plugin_config(self.paths, workspace, document.id.removeprefix("config:plugin."), PatchPluginConfig(scope=document.scope, revision=document.revision, config=document.content), session_id, loader=self.loader)
+            update_plugin_config(
+                self.paths,
+                workspace,
+                document.id.removeprefix("config:plugin."),
+                PatchPluginConfig(
+                    scope=document.scope, revision=document.revision, config=document.content
+                ),
+                session_id,
+                loader=self.loader,
+            )
         else:
             key = document.id.removeprefix("config:")
             model = PermissionPolicy if key == "permissions" else SandboxConfig
-            value = model.model_validate(document.content).model_dump(mode="json")
-            patch = (PatchPolicy(replace_permissions=value, revision_key=key, expected_revision=document.revision)
-                     if key == "permissions" else PatchPolicy(replace_sandbox=value, revision_key=key, expected_revision=document.revision))
-            await ctx.require(AGENT_LOOP).invoke(UPDATE_POLICY, patch)
+            loop = ctx.require(AGENT_LOOP)
+            snapshot = await loop.invoke(GET_POLICY, EmptyRequest())
+            previous = snapshot.policy.get(key, {})
+            effective = (
+                snapshot.effective_permissions
+                if key == "permissions"
+                else snapshot.effective_sandbox
+            )
+            if document.revision != policy_revision([previous, effective]):
+                raise PluginConfigConflict("Session policy changed; reload before saving")
+            options = {"revision_key": key, "expected_revision": policy_revision(previous)}
+            if document.content is None:
+                patch = PatchPolicy(reset=key, **options)
+            else:
+                baseline = model.model_validate(effective).model_dump(mode="json")
+                value = model.model_validate(document.content).model_dump(
+                    mode="json", exclude_unset=True
+                )
+                override = {
+                    name: field if field != baseline.get(name) else previous[name]
+                    for name, field in value.items()
+                    if field != baseline.get(name) or name in previous
+                }
+                patch = (
+                    PatchPolicy(replace_permissions=override, **options)
+                    if key == "permissions"
+                    else PatchPolicy(replace_sandbox=override, **options)
+                )
+            await loop.invoke(UPDATE_POLICY, patch)
         return await self.read(ctx, document.id, document.scope)
