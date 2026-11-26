@@ -74,6 +74,13 @@ prompt. The exit status is 0 for a completed input, 1 for an execution failure,
 The completed answer goes to stdout and execution notices go to stderr.
 Run `uv run xbot --help` for every mode and option.
 
+Run `xbot doctor --provider mock` to check local startup configuration, or omit
+`--provider` to check the configured default. Use `--json` for scripts. The
+check reports configuration layers, data directory access, shared store
+manifest validity, the selected model and credential status, and installed
+plugin declarations. It runs without loading plugins or making model requests.
+It returns 2 for a startup configuration error and 0 when only warnings remain.
+
 The wheel also installs `xbot-web-tools`, a stdio MCP worker that exposes
 `web_search` and `web_fetch` for clients such as xbot_cpp. It starts without a
 model or session store. The worker shares the Python browser plugin's public URL

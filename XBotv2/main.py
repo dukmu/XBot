@@ -37,7 +37,7 @@ if TYPE_CHECKING:
 __version__ = "0.2.0"
 
 
-_COMMANDS = {"serve", "tui", "web", "once", "acp", "session"}
+_COMMANDS = {"serve", "tui", "web", "once", "acp", "session", "doctor"}
 _WEB_STATIC_ROOT = Path(__file__).resolve().parent / "web_dist"
 # $HOME/.local/state/xbotv2 is the default state dir on Linux
 # on Windows, it will be %LOCALAPPDATA%\xbotv2\state
@@ -186,6 +186,9 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     once.add_argument("prompt", help="prompt to run")
 
+    doctor = commands.add_parser("doctor", parents=[common], help="check local Agent startup configuration")
+    doctor.add_argument("--json", action="store_true", help="emit the startup check as JSON")
+
     session = commands.add_parser("session", parents=[common], help="manage a conversation store or portable workset")
     session.add_argument(
         "action",
@@ -228,6 +231,10 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         data_root = RuntimePaths.from_data_dir(args.data_dir).data_dir
+        if args.command == "doctor":
+            from XBotv2.doctor import run_doctor
+
+            return run_doctor(args, data_root, _workspace_root(args), __version__)
         shared = (data_root / "store.json").exists()
         if args.command == "session":
             if args.action == "migrate":
