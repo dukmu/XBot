@@ -25,8 +25,20 @@ from openai import (
 from pydantic import JsonValue, TypeAdapter, ValidationError
 from XBotv2.core.api.domain import ProviderError, ProviderErrorCategory
 
+# OpenAI SDK 3 exposes stream-read errors from its HTTPX2 transport.
+try:
+    from httpx2 import TransportError as OpenAITransportError
+except ModuleNotFoundError as error:
+    if error.name != "httpx2":
+        raise
+    OpenAITransportError = httpx.TransportError
+
 _JSON_OBJECT = TypeAdapter(dict[str, JsonValue])
-_CONNECTION_ERRORS = (
+_TRANSPORT_ERRORS = (
+    ConnectionError,
+    TimeoutError,
+    httpx.TransportError,
+    OpenAITransportError,
     OpenAIAPIConnectionError,
     OpenAIAPITimeoutError,
     AnthropicAPIConnectionError,
@@ -55,10 +67,7 @@ def normalize_sdk_provider_error(error: Exception) -> ProviderError:
         category: ProviderErrorCategory = "authentication"
     elif status_code == 429 or isinstance(error, _RATE_LIMIT_ERRORS):
         category = "rate_limit"
-    elif isinstance(
-        error,
-        (ConnectionError, TimeoutError, httpx.TransportError, *_CONNECTION_ERRORS),
-    ):
+    elif isinstance(error, _TRANSPORT_ERRORS):
         category = "transport"
     else:
         category = "provider"
@@ -78,16 +87,7 @@ def retryable_provider_error(
 ) -> bool:
     if status_code is not None:
         return status_code in {408, 409, 429} or status_code >= 500
-    return isinstance(
-        error,
-        (
-            ConnectionError,
-            TimeoutError,
-            httpx.TransportError,
-            *_CONNECTION_ERRORS,
-            *_RATE_LIMIT_ERRORS,
-        ),
-    )
+    return isinstance(error, (*_TRANSPORT_ERRORS, *_RATE_LIMIT_ERRORS))
 
 
 def provider_context_overflow(
