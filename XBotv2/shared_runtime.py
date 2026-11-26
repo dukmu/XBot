@@ -652,7 +652,10 @@ class SharedChildren:
                 finish(event.input_ids, event.status)
 
         async def edited(event: HistoryChanged) -> None:
-            if event.operation in {"undo", "clear"}:
+            if event.operation in {"undo", "clear"} or (
+                event.operation == "compact:manual"
+                and not any(thread_id == info.thread_id for thread_id, _ in self.pending_inputs)
+            ):
                 await save()
 
         def require_acceptance(event: InputAccepted) -> None:
@@ -961,7 +964,10 @@ class SharedConversation:
             )
 
     async def _history_changed(self, event: HistoryChanged) -> None:
-        if event.operation not in {"undo", "clear"}:
+        operation = event.operation
+        if operation == "compact:manual" and not self.session.pending_inputs():
+            operation = "compact"
+        if operation not in {"undo", "clear", "compact"}:
             return
         if self.session.workset is None and not event.messages:
             return
@@ -976,7 +982,7 @@ class SharedConversation:
         if not workset["provider"]:
             workset["provider"] = previous.get("provider", "")
             workset["model"] = previous.get("model", "")
-        self.session.replace_history(event.operation, workset, self.workspace)
+        self.session.replace_history(operation, workset, self.workspace)
         self._projection_valid = True
 
     def close(self) -> None:

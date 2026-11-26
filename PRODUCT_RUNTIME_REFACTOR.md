@@ -6,6 +6,8 @@
 
 本轮发布范围以新建公共数据根为准。旧格式兼容与迁移移出验收，以下旧数据实测保留为历史记录。备份、完整性校验、写锁和中断恢复继续覆盖当前格式。
 
+共享会话的 `/compact` 在空闲时立即保存压缩后的模型工作集。原有日志和工具审计仍可读取。活跃回合中的压缩随其成功完成的工作集保存。用本轮安装包在源码目录外做双向交接，两端在对方执行 `/compact` 并退出后，第一次续聊请求都带上已保存的摘要和最近一轮。原日志前缀字节一致，两个方向在续聊前都只有一次摘要生成。 [Textual 交给 Maya](../.cache/xbot-dev-prod/release-closure-PHnxSWPV/compact-textual/sessions/release-compact/threads/main/rollout.jsonl) · [Maya 交给 Textual](../.cache/xbot-dev-prod/release-closure-PHnxSWPV/compact-maya/sessions/release-compact/threads/main/rollout.jsonl)
+
 两端新增 `xbot doctor`。它使用各自实际启动的配置解析器，检查配置层、数据目录访问、共享清单、所选模型和凭据状态、插件声明以及 Linux 沙箱程序。`--json` 提供共同字段，阻塞问题返回 2，只有警告时返回 0。`--session` 加入指定会话的配置覆盖层。两端 CLI 均通过了空目录、有效供应商、缺凭据、未知供应商、损坏的工作区 YAML 及已有共享根的检查。凭据和请求头值未出现在输出中，数据根没有新增文件，共享清单字节一致。供应商连通性、插件实际加载和沙箱执行需要运行时验收。 [使用说明](README.md#quick-start) · [现场数据清单](../.cache/xbot-dev-prod/doctor-check-kqlj02us/store/store.json)
 
 两端优先统一同一用户动作的工具名称、参数、权限和结果。Python 有额外的 `path`、丰富的 `read` 模式、网页与交互浏览器；这些能力各自解决路径整理、文件和媒体检查、公开资料读取与动态页面操作，保留并按任务披露。任务板、后台进程、子 Agent、团队在 C++ 已有合并入口，后续统一各自的动作语义和可见结果。标题、历史、压缩和申请权限继续由所属插件按需提供。
