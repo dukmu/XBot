@@ -5,7 +5,7 @@ from XBotv2.interactions.api.contracts import CLIENT_EVENTS, InteractionNotPendi
 from XBotv2.interactions.api.models import Answered
 from XBotv2.permissions.api.models import Allowed, Denied
 from XBotv2.persistence.api.contracts import PERSISTENCE
-from XBotv2.agentloop.api.contracts import AGENT_LOOP, HumanInput, InputPayload, RuntimeInput
+from XBotv2.agentloop.api.contracts import AGENT_LOOP, AgentLoopPort, HumanInput, InputPayload, RuntimeInput
 from XBotv2.agentloop.api.outputs import ExecutionEnded
 from XBotv2.agentloop.api.storage import (
     ARCHIVE,
@@ -156,6 +156,23 @@ class WaitInputRequest(WireModel):
     timeout_seconds: float = 0.0
 
 
+class InputIdentity(WireModel):
+    scope: OperationThreadScope = OperationThreadScope()
+    message_id: str = ""
+
+
+class QueueUpdate(InputIdentity):
+    operation: Literal["replace", "remove"] = "replace"
+    input: SubmittedHuman | None = None
+    delivery: Literal["queue", "steer"] | None = None
+
+
+class InputCancellation(WireModel):
+    message_id: str
+    cancelled: bool
+    status: Literal["idle", "succeeded", "cancelled", "error", "interrupting"]
+
+
 class InputOutput(WireModel):
     text: str
     turn: int
@@ -184,6 +201,12 @@ class InputOperations:
     def __init__(self, sessions: SessionsPort, archive: ConversationArchive) -> None:
         self.sessions = sessions
         self.archive = archive
+
+    @staticmethod
+    async def _validate_artifacts(ctx: Context, payload: HumanInput) -> None:
+        for item in (*payload.media, *payload.artifacts):
+            if await ctx.artifacts.reference(item.id) != item:
+                raise ValueError("Artifact reference does not match the scoped record")
 
     async def _receipt(
         self, ctx: Context, scope: OperationThreadScope, identity: str
@@ -257,9 +280,7 @@ class InputOperations:
                     scope=request.scope, message_id=identity, target="completed", duplicate=True
                 )
         try:
-            for item in (*payload.media, *payload.artifacts):
-                if await ctx.artifacts.reference(item.id) != item:
-                    raise ValueError("Artifact reference does not match the scoped record")
+            await self._validate_artifacts(ctx, payload)
             result = await ctx.require(AGENT_LOOP).send_message(
                 payload.content,
                 identity,
@@ -298,18 +319,23 @@ class InputOperations:
             duplicate=result.duplicate,
         )
 
+    async def _running_inputs(
+        self, runtime: AgentLoopPort, scope: OperationThreadScope
+    ) -> tuple[str | None, tuple[str, ...]]:
+        if (execution_id := runtime.execution_id) is not None:
+            execution = await self.archive.execution_for_turn(
+                scope.session_id, scope.thread_id, execution_id
+            )
+            if execution is not None and runtime.execution_id == execution_id:
+                return execution_id, tuple(execution.input_ids)
+        return execution_id, ()
+
     async def inspect(self, scope: OperationThreadScope) -> InputState | JSONResponse:
         ctx = await self._locate(scope)
         if isinstance(ctx, JSONResponse):
             return ctx
         runtime = ctx.require(AGENT_LOOP)
-        running_message_id = None
-        if (execution_id := runtime.execution_id) is not None:
-            execution = await self.archive.execution_for_turn(
-                scope.session_id, scope.thread_id, execution_id
-            )
-            if execution and execution.input_ids and runtime.execution_id == execution_id:
-                running_message_id = execution.input_ids[0]
+        _, input_ids = await self._running_inputs(runtime, scope)
         items = tuple(
             PendingInput(message_id=item.id, target=item.target, input=item.input)
             for item in runtime.inbox.pending
@@ -318,8 +344,79 @@ class InputOperations:
             scope=scope,
             status="running" if runtime.busy else "idle",
             pending_inputs=items,
-            running_message_id=running_message_id,
+            running_message_id=input_ids[0] if input_ids else None,
         )
+
+    async def cancel(self, request: InputIdentity) -> InputCancellation | JSONResponse:
+        ctx = await self._locate(request.scope)
+        if isinstance(ctx, JSONResponse):
+            return ctx
+        runtime = ctx.require(AGENT_LOOP)
+        identity = request.message_id
+        if not identity:
+            return InputProblem(
+                status=400, code="invalid_request", message="Input identity is required"
+            ).response()
+        if any(item.id == identity for item in runtime.inbox.pending):
+            try:
+                await runtime.update_pending_input(identity, "remove")
+            except OperationError as error:
+                if error.code != "queue_item_not_found":
+                    raise
+            else:
+                return InputCancellation(message_id=identity, cancelled=True, status="cancelled")
+        execution, input_ids = await self._running_inputs(runtime, request.scope)
+        if identity in input_ids and await runtime.interrupt(expected_execution_id=execution):
+            return InputCancellation(message_id=identity, cancelled=True, status="interrupting")
+        completion = await self._completion(
+            ctx, WaitInputRequest(scope=request.scope, message_id=identity)
+        )
+        if isinstance(completion, InputCompletion):
+            return InputCancellation(
+                message_id=identity,
+                cancelled=completion.status == "cancelled",
+                status=completion.status,
+            )
+        return InputProblem(status=404, code="input_not_found", message=identity).response()
+
+    async def interrupt(self, scope: OperationThreadScope) -> InputCancellation | JSONResponse:
+        ctx = await self._locate(scope)
+        if isinstance(ctx, JSONResponse):
+            return ctx
+        runtime = ctx.require(AGENT_LOOP)
+        execution, input_ids = await self._running_inputs(runtime, scope)
+        cancelled = execution is not None and await runtime.interrupt(
+            expected_execution_id=execution
+        )
+        return InputCancellation(
+            message_id=input_ids[0] if input_ids and cancelled else "",
+            cancelled=cancelled,
+            status="interrupting" if cancelled else "idle",
+        )
+
+    async def update(self, request: QueueUpdate) -> InputState | JSONResponse:
+        ctx = await self._locate(request.scope)
+        if isinstance(ctx, JSONResponse):
+            return ctx
+        runtime = ctx.require(AGENT_LOOP)
+        try:
+            if request.operation == "remove":
+                await runtime.update_pending_input(request.message_id, "remove")
+            else:
+                payload = None
+                if request.input is not None:
+                    payload = HumanInput.model_validate(request.input.model_dump())
+                    await self._validate_artifacts(ctx, payload)
+                await runtime.replace_pending_input(request.message_id, payload, request.delivery)
+        except OperationError as error:
+            if error.code == "queue_item_not_found":
+                return InputProblem(
+                    status=409, code="input_not_pending", message=request.message_id
+                ).response()
+            raise
+        except (KeyError, FileNotFoundError, ValueError) as error:
+            return InputProblem(status=400, code="invalid_input", message=str(error)).response()
+        return await self.inspect(request.scope)
 
     async def wait(self, request: WaitInputRequest) -> InputCompletion | JSONResponse:
         if not math.isfinite(request.timeout_seconds):
@@ -504,6 +601,11 @@ async def mount_input_operations(ctx: Context) -> None:
             owner.inspect,
         ),
         operation("agentloop", "agent.input.wait", "agent.input", 3, WaitInputRequest, owner.wait),
+        operation("agentloop", "agent.input.cancel", "agent.input", 3, InputIdentity, owner.cancel),
+        operation("agentloop", "agent.input.update", "agent.input", 3, QueueUpdate, owner.update),
+        operation(
+            "agentloop", "agent.input.interrupt", "agent.input", 3, OperationThreadScope, owner.interrupt
+        ),
         operation(
             "agentloop",
             "agent.input.recovery.list",

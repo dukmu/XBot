@@ -9,7 +9,7 @@ import time
 import uuid
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager, nullcontext
 from dataclasses import dataclass, field
-from typing import AsyncIterator
+from typing import AsyncIterator, Literal
 from XBotv2.agents.api.events import AGENT_CONFIGURED, AgentConfigured
 from XBotv2.agentloop.api.contracts import (
     Claimed,
@@ -359,6 +359,26 @@ class AgentLoop:
             ) from exc
         return self.pending_inputs()
 
+    async def replace_pending_input(
+        self,
+        message_id: str,
+        payload: HumanInput | None,
+        delivery: Literal["queue", "steer"] | None,
+    ) -> None:
+        target = None
+        if delivery is not None:
+            target = (
+                InboxTarget.NEXT_STEP
+                if delivery == "steer" and self.busy
+                else InboxTarget.NEXT_TURN
+            )
+        try:
+            await self._engine.inbox.replace(message_id, payload, target)
+        except KeyError as error:
+            raise OperationError(
+                "queue_item_not_found", f"Pending input {message_id!r} is no longer available."
+            ) from error
+
     async def send_message(
         self,
         content: str,
@@ -514,9 +534,11 @@ class AgentLoop:
             stats=conversation_stats(history.snapshot()),
         )
 
-    async def interrupt(self) -> bool:
+    async def interrupt(self, *, expected_execution_id: str | None = None) -> bool:
         task = self._turn_task
         if task is None or task.done():
+            return False
+        if expected_execution_id is not None and self.execution_id != expected_execution_id:
             return False
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)

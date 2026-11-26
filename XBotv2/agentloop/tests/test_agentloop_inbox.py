@@ -239,7 +239,7 @@ async def test_pending_input_mutations_keep_sink_and_live_queue_consistent():
         ("edit-me", "edited", InboxTarget.NEXT_STEP),
     ]
     assert events.changes[-3:] == [
-        Edited(id="edit-me", content="edited", content_sha256=content_digest("edited")),
+        Edited(id="edit-me", content="edited", content_sha256=content_digest("edited"), media=()),
         Retargeted(id="edit-me", target=InboxTarget.NEXT_STEP),
         Removed(id="remove-me"),
     ]

@@ -37,6 +37,22 @@ def _changed(sql, query, parameters=()):
     return sql.changed
 
 
+def _retarget(connection, thread, input_id, target, sequence):
+    connection.execute(
+        "UPDATE input_facts SET target=? WHERE thread_id=? AND input_id=?",
+        (target, thread, input_id),
+    )
+    if (
+        _changed(
+            connection,
+            "UPDATE inbox SET delivery=?,order_key=? WHERE thread_id=? AND input_id=?",
+            (target, sequence, thread, input_id),
+        )
+        != 1
+    ):
+        raise StreamCorrupt("Retargeted input is not pending")
+
+
 def _order(connection, table, thread):
     return _one(
         connection,
@@ -216,6 +232,7 @@ def project(connection, thread, records):
             _index_artifacts(
                 connection, thread,
                 tuple(ArtifactRef.model_validate(ref) for ref in data["artifacts"]),
+                tuple(ArtifactRef.model_validate(ref) for ref in data.get("media") or ()),
             )
             row = _one(
                 connection,
@@ -224,7 +241,7 @@ def project(connection, thread, records):
             )
             if row is None or row[1] or row[0] != data["previous"]:
                 raise StreamCorrupt("Edit does not refer to the current pending input")
-            if not data["content"].strip():
+            if not (data["content"].strip() or data["artifacts"] or data.get("media")):
                 raise StreamCorrupt("Empty input edit")
             connection.execute(
                 "UPDATE input_ids SET current_record=? WHERE thread_id=? AND input_id=?",
@@ -234,17 +251,10 @@ def project(connection, thread, records):
                 "UPDATE inbox SET body_ref=? WHERE thread_id=? AND input_id=?",
                 (identity, thread, data["input_id"]),
             )
+            if target := data.get("target"):
+                _retarget(connection, thread, data["input_id"], target, seq)
         elif kind == "input_retargeted":
-            connection.execute("UPDATE input_facts SET target=? WHERE thread_id=? AND input_id=?", (data["target"], thread, data["input_id"]))
-            if (
-                _changed(
-                    connection,
-                    "UPDATE inbox SET delivery=?,order_key=? WHERE thread_id=? AND input_id=?",
-                    (data["target"], seq, thread, data["input_id"]),
-                )
-                != 1
-            ):
-                raise StreamCorrupt("Retargeted input is not pending")
+            _retarget(connection, thread, data["input_id"], data["target"], seq)
         elif kind == "fork_boundary":
             if data.get("discard_pending") is not True:
                 raise StreamCorrupt("Invalid fork boundary pending-input selection")

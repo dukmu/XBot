@@ -528,12 +528,12 @@ class InboxStore:
                         "input_id": change.id,
                         "previous": row[0],
                         "content": change.content,
-                        "content_sha256": change.content_sha256 or content_digest(
-                            change.content
-                        ),
-                        "artifacts": [
-                            ref.model_dump(mode="json") for ref in change.artifacts
-                        ],
+                        "content_sha256": change.content_sha256 or content_digest(change.content),
+                        "artifacts": [ref.model_dump(mode="json") for ref in change.artifacts],
+                        "media": [ref.model_dump(mode="json") for ref in change.media]
+                        if change.media is not None
+                        else None,
+                        "target": change.target.value if change.target is not None else None,
                     },
                 )
             elif isinstance(change, Retargeted):
@@ -683,10 +683,13 @@ class ConversationStore:
         record = await self.stream.record(identity)
         edited_content = None
         edited_artifacts = None
+        edited_media = None
         if record["kind"] == "input_edited":
             edited_content = record["data"]["content"]
             from XBotv2.core.api.artifacts import ArtifactRef
             edited_artifacts = tuple(ArtifactRef.model_validate(ref) for ref in record["data"]["artifacts"])
+            if (media := record["data"].get("media")) is not None:
+                edited_media = tuple(ArtifactRef.model_validate(ref) for ref in media)
             accepted = await self.sql(
                 lambda sql: _one(
                     sql,
@@ -723,11 +726,10 @@ class ConversationStore:
             raise StreamCorrupt("Input body reference is not an accepted input")
         item = InboxItem.model_validate(record["data"]["item"])
         if edited_content is not None:
-            item = item.model_copy(
-                update={
-                    "input": item.input.model_copy(update={"content": edited_content, "artifacts": edited_artifacts})
-                }
-            )
+            values = {"content": edited_content, "artifacts": edited_artifacts}
+            if edited_media is not None:
+                values["media"] = edited_media
+            item = item.model_copy(update={"input": item.input.model_copy(update=values)})
         return item
 
     async def message(self, identity):

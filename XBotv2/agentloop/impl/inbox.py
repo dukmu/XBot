@@ -195,29 +195,62 @@ class AgentInbox:
                 await self._record(Consumed(ids=tuple(item.id for item in consumed)))
 
     async def edit(self, input_id: str, content: str) -> InboxItem:
-        async with self._artifacts.publication() if self._artifacts else nullcontext():
-            return await self._edit(input_id, content)
-
-    async def _edit(self, input_id: str, content: str) -> InboxItem:
         if not content.strip():
             raise ValueError("Inbox input content cannot be empty")
+        async with self._artifacts.publication() if self._artifacts else nullcontext():
+            return await self._edit(input_id, content=content)
+
+    async def replace(
+        self,
+        input_id: str,
+        payload: HumanInput | None,
+        target: InboxTarget | None,
+    ) -> InboxItem:
+        if payload is None:
+            if target is not None:
+                return await self.retarget(input_id, target)
+            async with self._lock:
+                await self._synchronize()
+                return self._pending_item(input_id)
+        if not (payload.content.strip() or payload.media or payload.artifacts):
+            raise ValueError("Inbox input requires content or media")
+        async with self._artifacts.publication() if self._artifacts else nullcontext():
+            return await self._edit(input_id, payload=payload, target=target)
+
+    async def _edit(
+        self,
+        input_id: str,
+        *,
+        content: str = "",
+        payload: HumanInput | None = None,
+        target: InboxTarget | None = None,
+    ) -> InboxItem:
         async with self._lock:
             await self._synchronize()
             current = self._pending_item(input_id)
             if not isinstance(current.input, HumanInput):
                 raise ValueError("Only human inputs can be edited")
-            digest = content_digest(content)
-            if await self._sink.current_content_sha256(input_id) == digest:
+            payload = payload or current.input.model_copy(update={"content": content})
+            target = target or current.target
+            digest = content_digest(payload.content)
+            if (
+                current.target == target
+                and current.input.media == payload.media
+                and current.input.artifacts == payload.artifacts
+                and await self._sink.current_content_sha256(input_id) == digest
+            ):
                 return current
-            updated = current.model_copy(
-                update={"input": current.input.model_copy(update={"content": content})}
-            )
+            updated = current.model_copy(update={"input": payload, "target": target})
             uncertain = None
             async with AsyncExitStack() as resources:
                 updated = await self._prepare(updated, resources, editing=True)
                 change = Edited(
-                    id=current.id, content=updated.input.content,
-                    artifacts=updated.input.artifacts, content_sha256=digest,
+                    id=current.id,
+                    content=updated.input.content,
+                    artifacts=updated.input.artifacts,
+                    content_sha256=digest,
+                    media=updated.input.media,
+                    target=target if target != current.target else None,
                 )
                 try:
                     await self._sink.append(change)
@@ -226,7 +259,11 @@ class AgentInbox:
             if uncertain is not None:
                 raise uncertain
             queue = self._queue(current.target)
-            queue[queue.index(current)] = updated
+            if target == current.target:
+                queue[queue.index(current)] = updated
+            else:
+                queue.remove(current)
+                self._queue(target).append(updated)
             await self._record(change)
             return updated
 

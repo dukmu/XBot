@@ -128,7 +128,8 @@ Use `kind=main&limit=1` to locate a session's main thread, or
 ## Messages, history, queue, and stream
 
 The shared operation catalog exposes `agent.input.submit`,
-`agent.input.inspect`, and `agent.input.wait` for conversation input. Submit
+`agent.input.inspect`, `agent.input.wait`, `agent.input.update`,
+`agent.input.cancel`, and `agent.input.interrupt` for conversation input. Submit
 uses `scope`, a client-generated `message_id`, delivery `queue` or `steer`, and
 `input` with `kind: "human"` and `content`. The reply reports the scheduled
 target and whether that input already existed. Reusing an identity with
@@ -139,6 +140,15 @@ accepts `scope`, `message_id`, and `timeout_seconds`. It returns the input's
 terminal status and the available result. A timed-out wait returns HTTP 408
 `wait_timeout` while the runtime continues processing the input. After
 reopening the scope, the client can fetch a completed result by the same ID.
+Update accepts `scope`, `message_id`, and `operation`. Use `replace` with an
+optional `input` and `delivery` to change the pending body and target together.
+Use `remove` to discard a pending input. Updates return the current queue
+state. Updating an input that has left the queue returns HTTP 409
+`input_not_pending`.
+Cancel accepts `scope` and `message_id`. It removes a queued input or requests
+an interruption of the running turn that owns that ID. Interrupt takes a scope
+and stops its current turn. It returns `idle` when there is no running turn.
+`agent.input.wait` reports the terminal result of a requested interruption.
 The resource routes below continue to serve the Python clients.
 
 For the common stream envelope, add `protocol_version=xbot.v4` to the thread

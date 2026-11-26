@@ -642,10 +642,14 @@ class SharedConversation:
             for identity in change.ids:
                 self.session.start_input(identity)
         elif isinstance(change, Edited):
+            plain_text = False if change.artifacts else None
+            if change.media is not None:
+                plain_text = not (change.artifacts or change.media)
             self.session.update_input(
                 change.id,
                 text=change.content,
-                plain_text=False if change.artifacts else None,
+                target=change.target.value if change.target is not None else None,
+                plain_text=plain_text,
             )
         elif isinstance(change, Retargeted):
             self.session.update_input(change.id, target=change.target.value)
