@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
-from typing import Literal
-
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+from XBotv2.core.api.task_board import DependencyEdge, Task, TaskStatus
 
 
-TaskStatus = Literal["pending", "in_progress", "completed"]
 TaskStatusInput = TaskStatus
 TASK_STATUSES = frozenset({"pending", "in_progress", "completed"})
 
@@ -28,31 +26,6 @@ class TaskValidationError(ValueError):
     def __init__(self, code: str, message: str) -> None:
         super().__init__(message)
         self.code = code
-
-
-class Task(BaseModel):
-    id: str = Field(min_length=1)
-    subject: str = Field(min_length=1)
-    description: str = ""
-    active_form: str = Field(default="", alias="activeForm")
-    owner: str = ""
-    status: TaskStatus = "pending"
-    model_config = ConfigDict(
-        extra="forbid",
-        frozen=True,
-        populate_by_name=True,
-    )
-
-    def display_label(self) -> str:
-        if self.status == "in_progress" and self.active_form:
-            return self.active_form
-        return self.subject
-
-
-class DependencyEdge(BaseModel):
-    prerequisite: str = Field(min_length=1)
-    dependent: str = Field(min_length=1)
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
 
 class TaskBoard(BaseModel):

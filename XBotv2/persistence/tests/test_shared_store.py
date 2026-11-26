@@ -4,6 +4,7 @@ import pytest
 
 from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.goal_checkpoint import GoalCheckpoint, GoalCounters
+from XBotv2.core.api.task_board import DependencyEdge, Task, TaskBoardChange
 from XBotv2.persistence.api.shared_store import (
     SharedJob,
     SharedModelSelection,
@@ -39,6 +40,38 @@ def test_workset_reads_cpp_tool_failure_without_optional_details():
     assert message.outcome.error.code == "tool_budget_exhausted"
     assert message.outcome.error.details == {}
     assert raw["outcome"]["error"]["details"] is None
+
+
+def test_shared_task_board_rejects_invalid_edits_before_append_and_recovers(tmp_path):
+    init_store(tmp_path)
+    first = Task(id="verify", subject="核对附件", activeForm="Verifying")
+    second = Task(id="ship", subject="Ship")
+    dependency = DependencyEdge(prerequisite=first.id, dependent=second.id)
+    with open_session(tmp_path, None) as session:
+        identity = session.identity
+        session.record_task_change(TaskBoardChange(expected_revision=0, create=True, task=first))
+        session.record_task_change(TaskBoardChange(expected_revision=1, create=True, task=second))
+        session.record_task_change(
+            TaskBoardChange(expected_revision=2, task=second, additions=(dependency,))
+        )
+        original = session.path.read_bytes()
+        with pytest.raises(ValueError, match="revision"):
+            session.record_task_change(TaskBoardChange(expected_revision=2, remove=first.id))
+        with pytest.raises(ValueError, match="blocked"):
+            session.record_task_change(
+                TaskBoardChange(
+                    expected_revision=3, task=second.model_copy(update={"status": "completed"})
+                )
+            )
+        assert session.path.read_bytes() == original
+
+    with open_session(tmp_path, identity) as session:
+        assert session.task_board.active() == ((first, second), (dependency,))
+        done = first.model_copy(update={"status": "completed"})
+        session.record_task_change(TaskBoardChange(expected_revision=3, task=done))
+        assert session.task_board.active() == ((second,), ())
+        assert session.task_board.completed_page(0, 1) == ((done,), 1)
+    assert verify_store(tmp_path, identity).records == 4
 
 
 def test_verify_store_reports_pending_and_rejects_damage_without_recovery(tmp_path):
@@ -223,6 +256,7 @@ def test_upgrade_keeps_store_identity_and_recovers_uncommitted_queue(tmp_path):
             "interaction-history",
             "goal-checkpoint",
             "thread-selection",
+            "task-board",
         ],
     }
     with open_session(root, identity) as session:
@@ -277,6 +311,7 @@ def test_interruption_distinguishes_execution_and_the_latest_queued_edit(tmp_pat
     manifest["features"].remove("interaction-history")
     manifest["features"].remove("goal-checkpoint")
     manifest["features"].remove("thread-selection")
+    manifest["features"].remove("task-board")
     manifest_path.write_text(json.dumps(manifest) + "\n")
     with open_session(root, None) as session:
         identity = session.identity

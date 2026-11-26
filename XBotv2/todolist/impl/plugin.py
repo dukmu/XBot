@@ -16,8 +16,9 @@ from xml.sax.saxutils import escape
 from xcore.api.context import Context
 from XBotv2.commands.api.contracts import COMMANDS, Command, CommandResult, command_usage
 from XBotv2.persistence.api.contracts import StatePort
+from XBotv2.persistence.api.shared_task_board import SHARED_TASK_BOARD
 from XBotv2.session.api.storage import THREAD_REPOSITORY
-from XBotv2.todolist.impl.storage import TaskStorage
+from XBotv2.todolist.impl.storage import SharedTaskStorage, TaskStorage
 from XBotv2.agentloop.api.events import Events, TurnStarted
 from XBotv2.agentloop.api.events import RUNTIME_EVENT
 from XBotv2.agentloop.api.events import RuntimeEvent
@@ -88,9 +89,10 @@ class TaskService:
         engine: AgentLoopPort,
         events: Context,
         config: TaskConfig,
+        shared_storage: SharedTaskStorage | None = None,
     ) -> None:
         self._store = store
-        self._storage = TaskStorage(store, thread_id, thread_repository)
+        self._storage = shared_storage or TaskStorage(store, thread_id, thread_repository)
         self._agent_name = agent_name
         self._engine = engine
         self._events = events
@@ -730,7 +732,7 @@ def _render_compaction_reminder(tasks: TaskList, unfinished: list[Task]) -> str:
 class TodolistRuntimeComponent:
     inject = {
         "required": [TOOLS, "state", "agent_loop", LOOP_STATE, THREAD_REPOSITORY],
-        "optional": [COMMANDS],
+        "optional": [COMMANDS, SHARED_TASK_BOARD],
     }
     name = "todolist"
     Config = TaskConfig
@@ -738,16 +740,23 @@ class TodolistRuntimeComponent:
     def apply(self, ctx: Context, config: TaskConfig | None = None) -> None:
         engine: AgentLoopPort = ctx.require(AGENT_LOOP)
         resolved = config or TaskConfig()
+        state = ctx.require(LOOP_STATE)
+        journal = ctx.get(SHARED_TASK_BOARD, strict=False)
+        shared_storage = (
+            SharedTaskStorage(journal)
+            if journal is not None
+            and journal.scope == (state.session.session_id, state.session.thread_id)
+            else None
+        )
         service = TaskService(
             ctx.state.namespace(self.name),
-            agent_name=ctx.require(
-                LOOP_STATE
-            ).metadata.value.runtime_selection.agent_name,
-            thread_id=ctx.require(LOOP_STATE).session.thread_id,
+            agent_name=state.metadata.value.runtime_selection.agent_name,
+            thread_id=state.session.thread_id,
             thread_repository=ctx.require(THREAD_REPOSITORY),
             engine=engine,
             events=ctx,
             config=resolved,
+            shared_storage=shared_storage,
         )
         ctx.set("todolist", service)
         ctx.on(GET_TODOS.name, service.get_snapshot)

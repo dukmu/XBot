@@ -1,11 +1,61 @@
 """Task-owned SQL state, with bounded active snapshots and historical reads."""
 
+from XBotv2.core.api.task_board import TaskBoardChange
+from XBotv2.persistence.api.shared_task_board import TaskBoardError, TaskBoardJournal
 from XBotv2.todolist.api.models import (
     TaskList,
     Task,
     DependencyEdge,
     TaskValidationError,
 )
+
+
+class SharedTaskStorage:
+    def __init__(self, journal: TaskBoardJournal):
+        self.journal = journal
+
+    async def load(self):
+        board = self.journal.board
+        tasks, edges = board.active()
+        return TaskList(
+            version=board.revision,
+            next_id=board.next_id,
+            tasks=tasks,
+            edges=edges,
+            completed_count=board.completed_count,
+        )
+
+    async def get(self, task_id):
+        return self.journal.board.get(task_id)
+
+    async def completed_page(self, after=0, limit=100):
+        if after < 0 or not 1 <= limit <= 400:
+            raise ValueError("after must be nonnegative and limit must be between 1 and 400")
+        return self.journal.board.completed_page(after, limit)
+
+    async def change(
+        self, *, task=None, delete=None, additions=(), removals=(), max_tasks, create=False
+    ):
+        board = self.journal.board
+        if task is not None and task.status != "completed" and board.active_count >= max_tasks:
+            previous = board.get(task.id)
+            if previous is None or previous[0].status == "completed":
+                raise TaskValidationError(
+                    "task_limit", f"A task list must not exceed {max_tasks} active tasks"
+                )
+        try:
+            self.journal.record(
+                TaskBoardChange(
+                    expected_revision=board.revision,
+                    create=create,
+                    task=task,
+                    remove=delete,
+                    additions=additions,
+                    removals=removals,
+                )
+            )
+        except TaskBoardError as error:
+            raise TaskValidationError(error.code, str(error)) from error
 
 
 class TaskStorage:

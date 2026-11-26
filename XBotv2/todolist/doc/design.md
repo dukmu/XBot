@@ -12,3 +12,5 @@ Tasks and edges are copied with the session's consistent database snapshot durin
 
 
 The owner maintains active and completed counts in the same transaction as each task change. Active snapshots and completed pages use the status and dependency indexes. An unsupported counter schema fails explicitly and is not migrated automatically.
+
+In a new shared data root, the `main` thread uses the session journal for task state. Each `task.changed` record carries one task edit and its expected board revision. The runtime validates the mutation before appending it under the shared session writer lock. Completing or removing a task releases its active dependency edges. Completed tasks stay available through paged history until removed. The standalone native backend uses its own SQL domain.

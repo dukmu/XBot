@@ -24,7 +24,7 @@ def board_operation(sessions: SessionsPort):
         tasks = await runtime.require(AGENT_LOOP).invoke(GET_TODOS, EmptyRequest())
         return JSONResponse(tasks.active_board().model_dump(mode="json", by_alias=True))
 
-    return operation("todolist", "task.board", "todolist", 3, OperationThreadScope, read)
+    return operation("todolist", "task.board", "todolist", 4, OperationThreadScope, read)
 
 
 def build_router(*, sessions: SessionsPort) -> APIRouter:

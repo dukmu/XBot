@@ -18,6 +18,8 @@ Python wheel 提供 `xbot-web-tools`，通过 MCP stdio 复用 `web_search` 和 
 
 两端任务板共用模型工具 `todo`、人工命令 `/tasks` 和 HTTP 读取操作 `task.board`。实测由模型按需发现后创建发布任务，设置依赖，拒绝依赖环、提前开工和提前完成。进程关闭后，Textual 与 Maya 各自重开会话，用 `/tasks` 看到相同的阻塞关系，随后完成前置并开始交付。Python 保留已完成任务详情。两端此次验证各用自己的任务 SQL，跨 Runtime 接手时的任务板持久状态仍待对齐。 [Python 会话](../.cache/xbot-dev-prod/common-task-board-0l1o_4m9/python/sessions/task-board/threads/main/rollout.jsonl) · [任务板合同](XBotv2/todolist/doc/design.md)
 
+新建公共数据根的 `main` 线程把任务增量写入会话日志，沿用会话写锁和 revision。用 Python 创建两个任务和一条依赖，关闭后由 Maya 重开查看阻塞，再用 C++ 完成前置并启动交付。Python 重新打开后读到活动任务和 C++ 完成的归档任务。五条有效变更保持连续 revision，被拒的修改没有进入日志，两端 `session verify` 均通过。原生任务板仍可在各自的 SQL 后端使用。 [共同会话](../.cache/xbot-dev-prod/shared-task-handoff-v7m02965/store/sessions/task-board/threads/main/rollout.jsonl)
+
 从 Python `ca0661ba` 和 C++ `5f918a3` 重新生成 Linux 安装候选。在源码目录外由 Textual 写入草稿，Maya 重开、选择带图像标记的模型、打补丁并经批准执行检查。Textual 重新打开同一会话，读到具体文件差异和命令退出码 0。两端的数据校验通过。Python wheel 用现有锁和缓存离线装配，80 个安装包通过兼容检查。C++ 沿用唯一 build 安装。跨端共用模型声明范围仍取两端已实现模态的交集，Python 当前只为 OpenAI Chat 与 Anthropic 实现图像输入。 [共享会话](../.cache/xbot-dev-prod/release-aligned-bYM2ae/installed-release/store/sessions/2254d16649ea44a89b06343df2f5782d/threads/main/rollout.jsonl) · [Python 安装](../.cache/xbot-dev-prod/release-aligned-bYM2ae/python-install.log) · [C++ 安装](../.cache/xbot-dev-prod/release-aligned-bYM2ae/cpp-install.log)
 
 首批闭合本地首启和 `once` 续聊。内置 mock 无需在线凭据，可以用同一数据根重开会话并继续发送。CLI 为每次提交生成独立输入身份，成功退出等待该输入的持久完成事件。失败和取消有各自的退出状态。MiniMax、DeepSeek 通过 `api_key_env` 在使用时读取凭据。回归覆盖无凭据首启、保留已选模型的续聊，以及在模型工具流程中失败后的退出状态。以下现场记录和缺口描述沿用审计基线。

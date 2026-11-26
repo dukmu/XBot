@@ -65,6 +65,7 @@ from XBotv2.interactions.api.contracts import (
 from XBotv2.jobs.api.contracts import JOB_HISTORY, Job, JobHistoryJournal, JobHistoryReply
 from XBotv2.permissions.api.models import Allowed, Denied, NamedPermission, PermissionRequest
 from XBotv2.persistence.api.files import run_file_io
+from XBotv2.persistence.api.shared_task_board import SHARED_TASK_BOARD, TaskBoardJournal
 from XBotv2.persistence.api.shared_store import (
     SharedFileChange,
     SharedInputReceipt,
@@ -281,6 +282,16 @@ def bind_goal_state(host: Context, session: SharedSession) -> None:
         session.save_goal_checkpoint(goal)
 
     host.provide(SHARED_GOAL_STATE, SharedGoalState((session.identity, "main"), read, write))
+
+
+def bind_task_board(host: Context, session: SharedSession) -> None:
+    if session.task_board is not None:
+        host.provide(
+            SHARED_TASK_BOARD,
+            TaskBoardJournal(
+                (session.identity, "main"), session.task_board, session.record_task_change
+            ),
+        )
 
 
 def bind_interaction_history(host: Context, session: SharedSession) -> None:

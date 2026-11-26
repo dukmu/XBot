@@ -20,9 +20,11 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from XBotv2.core.api.artifacts import ArtifactRef, ArtifactStorePort
 from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.goal_checkpoint import GoalCheckpoint
+from XBotv2.core.api.task_board import TaskBoardChange
 from XBotv2.core.api.messages import message_artifacts
 from XBotv2.persistence.api.files import write_bytes_atomic, write_text_atomic
 from XBotv2.persistence.api.shared_workset import WorksetDocument, decode_workset_message
+from XBotv2.persistence.api.shared_task_board import SharedTaskBoard
 
 try:
     import fcntl
@@ -43,6 +45,7 @@ JOB_HISTORY_FEATURE = "job-history"
 INTERACTION_HISTORY_FEATURE = "interaction-history"
 GOAL_CHECKPOINT_FEATURE = "goal-checkpoint"
 SELECTION_FEATURE = "thread-selection"
+TASK_BOARD_FEATURE = "task-board"
 _INTERACTIVE_FEATURES = [TEXT_FEATURE, BLOB_FEATURE, INTERACTIVE_FEATURE]
 _HISTORY_FEATURES = [*_INTERACTIVE_FEATURES, HISTORY_FEATURE]
 _INPUT_FEATURES = [*_HISTORY_FEATURES, INPUT_CHECKPOINTS_FEATURE]
@@ -52,7 +55,8 @@ _FILE_CHANGE_FEATURES = [*_OUTPUT_FEATURES, FILE_CHANGE_FEATURE]
 _JOB_FEATURES = [*_FILE_CHANGE_FEATURES, JOB_HISTORY_FEATURE]
 _INTERACTION_FEATURES = [*_JOB_FEATURES, INTERACTION_HISTORY_FEATURE]
 _GOAL_FEATURES = [*_INTERACTION_FEATURES, GOAL_CHECKPOINT_FEATURE]
-_CURRENT_FEATURES = [*_GOAL_FEATURES, SELECTION_FEATURE]
+_SELECTION_FEATURES = [*_GOAL_FEATURES, SELECTION_FEATURE]
+_CURRENT_FEATURES = [*_SELECTION_FEATURES, TASK_BOARD_FEATURE]
 _SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _DELIVERY_TARGETS = ("next-turn", "next-step")
 _HISTORY_OPERATIONS = ("undo", "clear", "import")
@@ -257,6 +261,7 @@ def _read_manifest(root: Path) -> dict:
             _JOB_FEATURES,
             _INTERACTION_FEATURES,
             _GOAL_FEATURES,
+            _SELECTION_FEATURES,
             _CURRENT_FEATURES,
         )
     ):
@@ -504,6 +509,7 @@ class SharedSession:
         self.interaction_history_enabled = INTERACTION_HISTORY_FEATURE in features
         self.goal_checkpoint_enabled = GOAL_CHECKPOINT_FEATURE in features
         self.selection_enabled = SELECTION_FEATURE in features
+        self.task_board = SharedTaskBoard() if TASK_BOARD_FEATURE in features else None
         self.goal_checkpoint: GoalCheckpoint | None = None
         self.has_goal_checkpoint = False
         self._pending_interactions: dict[str, SharedInteraction] = {}
@@ -681,6 +687,12 @@ class SharedSession:
             self.has_goal_checkpoint = True
             self.sequence += 1
             return
+        if kind == "task.changed":
+            self._read_task_change(payload).apply(
+                TaskBoardChange.model_validate(payload["task_change"])
+            )
+            self.sequence += 1
+            return
         if kind == "interaction.updated":
             item = self._interaction_update(payload)
             if item.state == "pending":
@@ -823,6 +835,10 @@ class SharedSession:
             self._interaction_update(payload)
         if kind == "goal.updated":
             self._read_goal_checkpoint(payload)
+        if kind == "task.changed":
+            self._read_task_change(payload).validate(
+                TaskBoardChange.model_validate(payload["task_change"])
+            )
         if input_id is not None:
             payload = {"input_id": input_id, **payload}
             if kind in {"tool.dispatched", "tool.finished"}:
@@ -1095,6 +1111,18 @@ class SharedSession:
                 if goal is not None
                 else None,
             },
+        )
+
+    def _read_task_change(self, payload: dict) -> SharedTaskBoard:
+        if self.task_board is None or set(payload) != {"task_change"}:
+            raise ValueError("Invalid shared task board record")
+        return self.task_board
+
+    def record_task_change(self, change: TaskBoardChange) -> None:
+        self._append(
+            "task.changed",
+            None,
+            {"task_change": change.model_dump(mode="json", by_alias=True, exclude_none=True)},
         )
 
     def update_input(
