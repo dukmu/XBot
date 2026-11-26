@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -29,10 +30,9 @@ from XBotv2.session.api.contracts import new_session_id
 from XBotv2.session.api.storage import ThreadFacts
 
 
-def _messages(document: WorksetDocument, *, allow_artifacts: bool = False):
+def _iter_messages(document: WorksetDocument, *, allow_artifacts: bool):
     seen = set()
     pending_calls = set()
-    messages = []
     for raw in document.messages:
         message = decode_workset_message(raw)
         if message.id in seen:
@@ -46,10 +46,13 @@ def _messages(document: WorksetDocument, *, allow_artifacts: bool = False):
             if message.call.id not in pending_calls:
                 raise ValueError(f"Workset has a tool result without a matching call: {message.call.id}")
             pending_calls.remove(message.call.id)
-        messages.append(message)
+        yield message
     if pending_calls:
         raise ValueError("Finish or recover outstanding tool calls before exporting the workset")
-    return messages
+
+
+def _messages(document: WorksetDocument, *, allow_artifacts: bool = False):
+    return list(_iter_messages(document, allow_artifacts=allow_artifacts))
 
 
 def _shared_ref(ref: ArtifactRef) -> ArtifactRef:
@@ -223,7 +226,11 @@ async def install_child_worksets(archive, session_id, workspace, children, objec
     async with archive.backend.use(session_id):
         for parent, agent, raw in children:
             document = WorksetDocument.model_validate(raw)
-            messages = _messages(document, allow_artifacts=objects is not None)
+            messages = []
+            for message in _iter_messages(document, allow_artifacts=objects is not None):
+                messages.append(message)
+                if len(messages) % 256 == 0:
+                    await asyncio.sleep(0)
             await _install_thread(
                 archive,
                 session_id,

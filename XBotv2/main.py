@@ -406,6 +406,7 @@ async def _serve_shared(args, root: Path) -> None:
         interactions,
         _,
         shared,
+        _,
     ):
         print(f"Session {key.session_id}", file=sys.stderr)
         if notice := _recovery_notice(
@@ -914,7 +915,8 @@ async def _run_shared_once(args, root: Path) -> int:
 
 
 @asynccontextmanager
-async def _open_shared_interactive(args, root: Path, *, repair_model: bool = False):
+async def _open_shared_interactive(args, root: Path, *, repair_model: bool = False,
+                                   preview_history: bool = False):
     from XBotv2.agentloop.api.storage import ARCHIVE
     from XBotv2.llm.api.contracts import model_selection_failure
     from XBotv2.persistence.api.shared_store import INTERACTIVE_FEATURE, open_session, read_manifest
@@ -969,6 +971,7 @@ async def _open_shared_interactive(args, root: Path, *, repair_model: bool = Fal
             children = SharedChildren(shared, archive, workspace)
             children.bind(host)
             model_warning = ""
+            prepare = None
             try:
                 if not current and workset is not None:
                     await archive.install_workset(
@@ -998,12 +1001,19 @@ async def _open_shared_interactive(args, root: Path, *, repair_model: bool = Fal
                 model_warning = str(failure)
                 logging.getLogger("xbotv2.llm").warning("Session model unavailable: %s", failure)
             else:
-                await children.restore(thread, current=current)
-                bind_thread_selection(
-                    thread, shared, seed=bool(args.agent or args.provider or args.workspace)
-                )
-                adapter = SharedConversation(shared, archive, workspace, projection, children)
-                adapter.bind(host, thread)
+                async def finish_restore():
+                    nonlocal adapter
+                    await children.restore(thread, current=current)
+                    bind_thread_selection(
+                        thread, shared, seed=bool(args.agent or args.provider or args.workspace)
+                    )
+                    adapter = SharedConversation(shared, archive, workspace, projection, children)
+                    adapter.bind(host, thread)
+
+                if preview_history and not current and shared.children:
+                    prepare = finish_restore
+                else:
+                    await finish_restore()
             yield (
                 host,
                 key,
@@ -1014,6 +1024,7 @@ async def _open_shared_interactive(args, root: Path, *, repair_model: bool = Fal
                 shared.interrupted_interactions,
                 model_warning,
                 shared,
+                prepare,
             )
         finally:
             await host.close()
@@ -1073,13 +1084,17 @@ async def _run_shared_tui(args, root: Path) -> int:
 async def _open_shared_terminal(args, root: Path, drafts, notice: str):
     from tempfile import gettempdir
 
+    from XBotv2.agentloop.api.storage import ARCHIVE
+    from XBotv2.core.api.history import HistoryPage
     from XBotv2.persistence.api.shared_store import (
         check_shared_session_switch,
         shared_session_catalog,
     )
     from XBotv2.server.api.contracts import HTTP_LISTENER
     from XBotv2.session.api.contracts import SessionSummary
-    from XBotv2.tui.api.service import LocalSessionNavigation, resolve_local_workspace
+    from XBotv2.tui.api.service import (
+        LocalSessionNavigation, LocalSessionStartup, resolve_local_workspace,
+    )
 
     if args.server:
         raise ValueError("Shared Textual sessions use a local server")
@@ -1092,7 +1107,7 @@ async def _open_shared_terminal(args, root: Path, drafts, notice: str):
     server = None
     handoff = None
     try:
-        async with _open_shared_interactive(args, root, repair_model=True) as (
+        async with _open_shared_interactive(args, root, repair_model=True, preview_history=True) as (
             host,
             key,
             paths,
@@ -1102,17 +1117,32 @@ async def _open_shared_terminal(args, root: Path, drafts, notice: str):
             interactions,
             model_warning,
             shared,
+            prepare,
         ):
-            server = asyncio.create_task(host.require(HTTP_LISTENER).serve(uds=str(socket)))
             url = "http://localhost"
-            if not await asyncio.to_thread(
-                _wait_for_health, url, timeout=15.0, uds_path=str(socket)
-            ):
-                if server.done():
-                    await server
-                raise OperationError(
-                    "server_start_failed", f"Local server did not start at {socket}"
+
+            async def start_listener():
+                nonlocal server
+                if prepare is not None:
+                    await prepare()
+                server = asyncio.create_task(host.require(HTTP_LISTENER).serve(uds=str(socket)))
+                if not await asyncio.to_thread(
+                    _wait_for_health, url, timeout=15.0, uds_path=str(socket)
+                ):
+                    if server.done():
+                        await server
+                    raise OperationError(
+                        "server_start_failed", f"Local server did not start at {socket}"
+                    )
+
+            startup = None
+            if prepare is None:
+                await start_listener()
+            else:
+                page = await host.require(ARCHIVE).display_page(
+                    key.session_id, key.thread_id, limit=args.history_window or 50
                 )
+                startup = LocalSessionStartup(HistoryPage(page.items, None), start_listener)
             local_args = argparse.Namespace(
                 **{**vars(args), "session": key.session_id, "workspace": str(workspace)}
             )
@@ -1167,6 +1197,7 @@ async def _open_shared_terminal(args, root: Path, drafts, notice: str):
                     request=request,
                     draft=drafts.get(key.session_id),
                     notice=notice,
+                    startup=startup,
                     reload=lambda _session, _thread, _workspace, draft, _unactivated: request(
                         key.session_id, draft
                     ),

@@ -34,7 +34,9 @@ from XBotv2.commands.api.contracts import CommandDescription, CommandsPort, spli
 from XBotv2.tui.impl.attachments import load_image
 from XBotv2.tui.impl.commands import CommandRegistry, format_command_help
 from XBotv2.tui.impl.controller import TuiController
-from XBotv2.tui.impl.events import ConnectionChanged, InteractionRequest, LocalNotice
+from XBotv2.tui.impl.events import (
+    ConnectionChanged, DisplayHistoryLoaded, InteractionRequest, LocalNotice,
+)
 from XBotv2.tui.impl.theme import TUI_CSS
 from XBotv2.tui.impl.state import SessionState
 from XBotv2.tui.impl.transport import (
@@ -51,7 +53,9 @@ from XBotv2.tui.impl.view.pickers import (
 from XBotv2.tui.impl.view.selection import Option, SelectionPanel
 from XBotv2.tui.impl.view.settings import SettingsPanel
 from XBotv2.tui.impl.status import Connection, ServerTurn, derive, status_label
-from XBotv2.tui.api.service import LocalSessionNavigation, TerminalDraft, resolve_local_workspace
+from XBotv2.tui.api.service import (
+    LocalSessionNavigation, LocalSessionStartup, TerminalDraft, resolve_local_workspace,
+)
 from XBotv2.tui.impl.view.composer import Composer, ComposerModel, composer_can_submit
 from XBotv2.tui.impl.view.entries import BlockVisibility, block_choice
 from XBotv2.tui.impl.view.footer import FooterBar
@@ -289,9 +293,14 @@ class TuiApp(App[None]):
         )
         self.completion.attach(self.query_one("#completion", CompletionPopup))
         self.query_one("#composer", Composer).focus()
-        await self._boot()
-        if self.local_session_navigation is not None:
-            navigation = self.local_session_navigation
+        navigation = self.local_session_navigation
+        startup = navigation.startup if navigation else None
+        if startup is None:
+            await self._boot()
+        else:
+            self.controller.dispatch(DisplayHistoryLoaded(startup.history))
+            self._notify("session", "Restoring child threads…")
+        if navigation is not None:
             if navigation.draft:
                 self.view.composer.load_text(navigation.draft.text)
                 self._recalled_input_is_text = navigation.draft.literal
@@ -305,10 +314,31 @@ class TuiApp(App[None]):
                 name="tui-render",
             )
         )
+        if startup is None:
+            self._show_startup_notice()
+        else:
+            await self.controller.flush()
+            self._tasks.append(
+                asyncio.create_task(self._finish_startup(startup), name="tui-startup")
+            )
+
+    def _show_startup_notice(self) -> None:
+        assert self.controller is not None
         if self._startup_notice:
             self.controller.dispatch(
                 LocalNotice(notice_kind="recovery", text=self._startup_notice, level="warning")
             )
+
+    async def _finish_startup(self, startup: LocalSessionStartup) -> None:
+        assert self.controller is not None
+        try:
+            await startup.wait_ready()
+        except Exception as exc:  # noqa: BLE001 — keep the preview and show the startup error
+            self.controller.dispatch(ConnectionChanged(Connection.DISCONNECTED, str(exc)))
+            self._notify("runtime", f"Could not finish opening the session: {exc}", level="error")
+        else:
+            await self._boot()
+            self._show_startup_notice()
 
     async def _boot(self) -> None:
         assert self.controller is not None
