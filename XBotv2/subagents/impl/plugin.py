@@ -10,7 +10,8 @@ from xcore.api.context import Context
 from XBotv2.subagents.impl.service import SubagentCatalogPrompt, SubagentLauncher, SubagentTools
 from XBotv2.context_builder.api.events import CONTEXT_COMPONENTS_BUILT
 from XBotv2.core.api.tools import Tool
-from XBotv2.subagents.api.contracts import SubagentsConfig, SUBAGENTS
+from XBotv2.subagents.api.contracts import SubagentsConfig, SUBAGENTS, SUBAGENT_CONTROL
+from XBotv2.subagents.impl.control import ChildControl, mount_operations
 from XBotv2.subagents.impl.service import SubagentCoordinator
 from XBotv2.session.api.contracts import SESSION_INFO, SESSIONS
 
@@ -20,13 +21,16 @@ class SubagentsRuntimeComponent:
         SUBAGENTS,
         "thread_info",
         "sessions",
-        AGENT_CATALOG, AGENT_RUNTIME,
+        AGENT_CATALOG,
+        AGENT_RUNTIME,
         "thread_info",
         "no_plugins",
-        ARCHIVE, INBOX,
+        ARCHIVE,
+        INBOX,
         TOOLS,
     ]
     name = "xbot.subagents"
+    provide = [SUBAGENT_CONTROL]
 
     def apply(
         self,
@@ -53,10 +57,20 @@ class SubagentsRuntimeComponent:
         handlers = SubagentTools(
             launcher=launcher,
         )
+        runtime = ctx.require(AGENT_RUNTIME)
+        control = ChildControl(
+            launcher, lambda: runtime.current_selection().active, timeout_seconds
+        )
+        ctx.provide(SUBAGENT_CONTROL, control)
         ctx.pre_stop(launcher.close)
+        tools = ctx.require(TOOLS)
+        for name, handler in (("subagent", control.subagent), ("interact", control.interact_tool)):
+            tools.register(
+                replace(Tool.from_function(handler, name=name), disclosure_group="subagents")
+            )
         ctx.require(TOOLS).register(
             replace(Tool.from_function(handlers.spawn_subagent), disclosure_group="subagents"),
-            timeout_seconds=timeout_seconds,
+            timeout_seconds=timeout_seconds or None,
         )
         for handler in (
             handlers.send_message,
@@ -67,17 +81,30 @@ class SubagentsRuntimeComponent:
             handlers.cancel_subagent,
             handlers.close_subagent,
         ):
-            ctx.require(TOOLS).register(replace(
-                Tool.from_function(handler), disclosure_group="subagents",
-            ))
+            ctx.require(TOOLS).register(
+                replace(
+                    Tool.from_function(handler),
+                    disclosure_group="subagents",
+                )
+            )
 
 
 async def mount_thread(ctx, config):
     await ctx.plugin(SubagentsRuntimeComponent(), config)
 
+
 mount_thread.inject = ("thread_info",)
-mount_thread.provide = ()
+mount_thread.provide = (SUBAGENT_CONTROL,)
 mount_thread.Config = SubagentsConfig
+
+
+def mount_process(ctx, config):
+    ctx.inject(["server", SESSIONS], mount_operations)
+
+
+mount_process.inject = ()
+mount_process.provide = ()
+mount_process.Config = SubagentsConfig
 
 
 def mount_session(ctx, config):
@@ -85,6 +112,7 @@ def mount_session(ctx, config):
     sessions = ctx.require(SESSIONS)
     sessions.set_child_limit(session.session_id, config.max_live_threads)
     ctx.provide(SUBAGENTS, SubagentCoordinator(session, sessions))
+
 
 mount_session.inject = (SESSION_INFO, SESSIONS)
 mount_session.provide = (SUBAGENTS,)

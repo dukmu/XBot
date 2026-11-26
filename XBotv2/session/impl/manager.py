@@ -200,8 +200,8 @@ class SessionManager(SessionsPort):
                 return thread_id
 
     def set_child_limit(self, session_id: str, limit: int | None) -> None:
-        if limit is not None and limit < 1:
-            raise ValueError("child thread limit must be positive")
+        if limit is not None and limit < 0:
+            raise ValueError("child thread limit must be nonnegative")
         if session_id not in self._owners and session_id not in self._session_opening:
             raise SessionNotFound(session_id)
         if limit is None:

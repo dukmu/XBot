@@ -68,9 +68,9 @@ class SubagentLauncher:
     def parent_thread_id(self):
         return self._session.thread_id
 
-    def _definition(self, agent):
+    def _definition(self, agent, *, allow_primary=False):
         definition = self._catalog.get(agent)
-        if definition is None or definition.mode == "primary":
+        if definition is None or (definition.mode == "primary" and not allow_primary):
             raise SubagentAgentError(f"Unknown subagent: {agent}")
         return definition
 
@@ -78,13 +78,19 @@ class SubagentLauncher:
         try:
             summary = await self._sessions.thread_summary(self._session.session_id, thread_id)
         except SessionNotFound as exc:
-            raise SubagentAgentError(f"Unknown child thread: {thread_id}") from exc
+            raise SubagentAgentError(
+                f"Unknown child thread: {thread_id}", "thread_not_found", thread_id
+            ) from exc
         if summary.kind != "subagent" or summary.parent_thread_id != self.parent_thread_id:
-            raise SubagentAgentError(f"Unknown child thread: {thread_id}")
+            raise SubagentAgentError(
+                f"Control actions require your direct child thread: {thread_id}",
+                "not_subagent",
+                thread_id,
+            )
         return summary
 
-    async def ensure_open(self, thread_id, agent, *, create=False):
-        definition = self._definition(agent)
+    async def ensure_open(self, thread_id, agent, *, create=False, allow_primary=False):
+        definition = self._definition(agent, allow_primary=allow_primary)
         if not create:
             summary = await self.resolve(thread_id)
             if summary.status == "active":
@@ -100,9 +106,20 @@ class SubagentLauncher:
         scope = await self._sessions.locate(self._session.session_id, thread_id)
         await scope.require(AGENT_LOOP).submit_input(item, wake=wake)
 
-    async def start(self, thread_id, agent, message, *, create=False):
+    async def start(
+        self,
+        thread_id,
+        agent,
+        message,
+        *,
+        create=False,
+        allow_primary=False,
+        reopen=True,
+        timeout_seconds=0,
+    ):
         async with self._coordinator.lock(thread_id):
-            await self.ensure_open(thread_id, agent, create=create)
+            if create or reopen:
+                await self.ensure_open(thread_id, agent, create=create, allow_primary=allow_primary)
             scope = await self._sessions.locate(self._session.session_id, thread_id)
             loop = scope.require(AGENT_LOOP)
             current = self._coordinator.turns.get(thread_id)
@@ -121,19 +138,63 @@ class SubagentLauncher:
                 if create:
                     await self.close_thread(thread_id)
                 raise
-            self._track(thread_id, turn, subscription)
+            self._track(thread_id, turn, subscription, timeout_seconds=timeout_seconds)
             await asyncio.sleep(0)
             return turn
 
-    def _track(self, thread_id, turn, subscription):
+    def _track(self, thread_id, turn, subscription, *, timeout_seconds=0):
         task = asyncio.create_task(self._observe(thread_id, turn, subscription))
         self._coordinator.observers[thread_id] = task
+        deadline = None
+        if timeout_seconds:
+            deadline = asyncio.get_running_loop().call_later(
+                timeout_seconds, lambda: asyncio.create_task(self._expire(thread_id, turn))
+            )
+
         def release(completed):
+            if deadline is not None:
+                deadline.cancel()
             if self._coordinator.observers.get(thread_id) is completed:
                 self._coordinator.observers.pop(thread_id, None)
             if not completed.cancelled() and completed.exception() is not None:
                 logging.getLogger(__name__).error("Child observer failed", exc_info=completed.exception())
         task.add_done_callback(release)
+
+    async def _expire(self, thread_id, turn):
+        if self._coordinator.turns.get(thread_id) is not turn or turn.done.is_set():
+            return
+        try:
+            await self.interrupt(thread_id, turn)
+        except (SessionNotFound, ThreadNotActive):
+            return
+        except Exception:
+            logging.getLogger(__name__).exception("Child deadline interruption failed")
+
+    async def interrupt(self, thread_id, turn):
+        scope = await self._sessions.locate(self._session.session_id, thread_id)
+        loop = scope.require(AGENT_LOOP)
+        if not turn.claimed:
+            try:
+                await loop.update_pending_input(turn.input_id, "remove")
+            except OperationError as error:
+                if error.code != "queue_item_not_found":
+                    raise
+            else:
+                turn.status = "cancelled"
+                observer = self._coordinator.observers.get(thread_id)
+                if self._coordinator.turns.get(thread_id) is turn and observer is not None:
+                    observer.cancel()
+                    await asyncio.gather(observer, return_exceptions=True)
+                turn.done.set()
+                return
+        execution_id = turn.turn_id
+        if execution_id is None:
+            record = await self._archive.execution_for_input(
+                self._session.session_id, thread_id, turn.input_id
+            )
+            execution_id = record.turn_id if record else None
+        if execution_id is not None:
+            await loop.interrupt(expected_execution_id=execution_id)
 
     async def current_turn(self, thread_id, summary):
         async with self._coordinator.lock(thread_id):
@@ -448,7 +509,10 @@ class SubagentCatalogPrompt:
         self._tools = tools
 
     def contribute(self, event: BuiltContext) -> None:
-        if self._tools.resolve("spawn_subagent") is None:
+        if (
+            self._tools.resolve("subagent") is None
+            and self._tools.resolve("spawn_subagent") is None
+        ):
             return
         visible = [
             definition
@@ -460,7 +524,12 @@ class SubagentCatalogPrompt:
         lines = []
         if self._tools.resolve("discover_tools") is not None:
             lines.append("Use discover_tools with group subagents to load delegation tools.")
-        lines.append("Pass the thread ID from spawn_subagent to send_message or followup_task.")
+        if self._tools.resolve("subagent") is not None:
+            lines.append(
+                "Use subagent to start delegated work and interact with its thread ID to follow up."
+            )
+        else:
+            lines.append("Pass the thread ID from spawn_subagent to send_message or followup_task.")
         lines.append("Available subagents:")
         lines.extend(
             f"- {definition.name}: {definition.description}" for definition in visible
@@ -481,6 +550,7 @@ def _message_item(
     content: str,
     event: str,
     target: InboxTarget,
+    parent: bool = True,
 ) -> InboxItem:
     guidance = (
         "Temporary input from your parent agent. Incorporate it into the "
@@ -488,6 +558,8 @@ def _message_item(
         if event == "message"
         else "Task from your parent agent."
     )
+    if not parent:
+        guidance = "Message from another agent in this session."
     return InboxItem(
         id=input_id,
         target=target,

@@ -22,6 +22,8 @@ Python wheel 提供 `xbot-web-tools`，通过 MCP stdio 复用 `web_search` 和 
 
 用 Python `44b43fb7` 的离线 wheel 与 C++ `c72fbc9` 的现有 build 安装候选，在源码目录外用两个正式 `xbot once` 依次操作同一任务板。Python 建立任务，C++ 沿用原任务 ID，继承原工作区并写入、读回发布检查回执。两端验证了同一份会话，两个任务均完成。此次使用本机协议夹具。 [安装版会话](../.cache/xbot-dev-prod/shared-task-handoff-rqrn5yf_/store/sessions/task-board/threads/main/rollout.jsonl) · [工作区回执](../.cache/xbot-dev-prod/shared-task-handoff-rqrn5yf_/work/verification-receipt.txt)
 
+两端模型按需加载 `subagent` 和 `interact`，HTTP 客户端共用 `subagent.spawn/list/interact`。父线程实测派发一次工作区核对，等待子 Agent 读到实际文件，再用同一线程 ID 跟进。两个终端各自重开后用 `/thread reviewer` 查看了跟进结果。中断正在运行的后续任务后，两端以原输入 ID 读回 `cancelled`。两端也验证了等待会覆盖该线程已排队的跟进。等待、关闭、恢复与中断都限定在直接子线程，已经核对兄弟线程的控制请求被拒。此次验收分别使用原生会话存储。 [Python 父会话](../.cache/xbot-dev-prod/common-subagents-pxk60_ap/python/sessions/coordination/threads/main/rollout.jsonl) · [Python 子会话](../.cache/xbot-dev-prod/common-subagents-pxk60_ap/python/sessions/coordination/threads/reviewer/rollout.jsonl)
+
 从 Python `ca0661ba` 和 C++ `5f918a3` 重新生成 Linux 安装候选。在源码目录外由 Textual 写入草稿，Maya 重开、选择带图像标记的模型、打补丁并经批准执行检查。Textual 重新打开同一会话，读到具体文件差异和命令退出码 0。两端的数据校验通过。Python wheel 用现有锁和缓存离线装配，80 个安装包通过兼容检查。C++ 沿用唯一 build 安装。跨端共用模型声明范围仍取两端已实现模态的交集，Python 当前只为 OpenAI Chat 与 Anthropic 实现图像输入。 [共享会话](../.cache/xbot-dev-prod/release-aligned-bYM2ae/installed-release/store/sessions/2254d16649ea44a89b06343df2f5782d/threads/main/rollout.jsonl) · [Python 安装](../.cache/xbot-dev-prod/release-aligned-bYM2ae/python-install.log) · [C++ 安装](../.cache/xbot-dev-prod/release-aligned-bYM2ae/cpp-install.log)
 
 首批闭合本地首启和 `once` 续聊。内置 mock 无需在线凭据，可以用同一数据根重开会话并继续发送。CLI 为每次提交生成独立输入身份，成功退出等待该输入的持久完成事件。失败和取消有各自的退出状态。MiniMax、DeepSeek 通过 `api_key_env` 在使用时读取凭据。回归覆盖无凭据首启、保留已选模型的续聊，以及在模型工具流程中失败后的退出状态。以下现场记录和缺口描述沿用审计基线。

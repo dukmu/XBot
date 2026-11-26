@@ -120,12 +120,13 @@ async def test_launcher_resumes_only_a_direct_inactive_child():
 
     sibling = child.model_copy(update={"parent_thread_id": "another-parent"})
     launcher, _sessions = _launcher(_definition(), threads=(sibling,))
-    with pytest.raises(SubagentAgentError, match="Unknown child thread"):
+    with pytest.raises(SubagentAgentError) as refused:
         await launcher.ensure_open(
             thread_id="child-explorer",
             agent="explorer",
             create=False,
         )
+    assert refused.value.code == "not_subagent"
 
 @pytest.mark.asyncio
 async def test_wait_freezes_the_current_child_turn():
