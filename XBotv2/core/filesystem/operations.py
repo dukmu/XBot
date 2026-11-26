@@ -11,7 +11,6 @@ import os
 import re
 import shutil
 import struct
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -364,56 +363,47 @@ def _patch(
     review_path: str | None = None,
 ) -> dict[str, JsonValue]:
     target = Path(path)
-    if review_path is not None and target.is_symlink():
-        review_path = None
+    if target.is_symlink():
+        raise FilesystemError(
+            "invalid_patch", "Use the target file path when patching a symbolic link", path=path
+        )
     before = _existing_text(target)
+    if before is not None and "\0" in before:
+        raise FilesystemError("unsupported_format", "Patch requires UTF-8 text", path=path)
     _check_hash(target, before, expected_sha256)
-    if not patch.strip() or "@@ " not in patch:
-        raise FilesystemError("invalid_patch", "patch must contain a unified diff hunk", path=path)
-    _validate_patch_headers(target, patch)
-    executable = shutil.which("patch")
-    if executable is None:
-        raise FilesystemError("patch_unavailable", "The system patch executable is not installed")
-
-    target.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(
-        prefix=f".{target.name}.patch-",
-        dir=target.parent,
-    ) as directory:
-        candidate = Path(directory) / target.name
-        if before is not None:
-            candidate.write_text(before, encoding="utf-8", newline="")
-            shutil.copymode(target, candidate)
-        command = [executable, "--batch", "--forward", "--silent", "--reject-file=-"]
-        _run_patch([*command, "--dry-run", str(candidate)], patch, target)
-        _run_patch([*command, str(candidate)], patch, target)
-        if candidate.exists():
-            after = _existing_text(candidate)
-            assert after is not None
-            os.replace(candidate, target)
-            return {
-                **_write_metadata(
-                    target,
-                    before,
-                    after,
-                    created=before is None,
-                    changed=before != after,
-                    review_path=review_path,
-                ),
-                "patched": True,
-            }
-        if target.exists():
-            target.unlink()
-        result = {
-            "path": str(target),
-            "deleted": True,
-            "before_sha256": _sha256_bytes(before.encode("utf-8")) if before is not None else None,
-            "sha256": None,
+    after = _apply_file_patch(target, before, patch)
+    if after is not None and "\0" in after:
+        raise FilesystemError("invalid_patch", "Patch result must be UTF-8 text", path=path)
+    if target.is_symlink() or _existing_text(target) != before:
+        raise FilesystemError(
+            "content_changed", "Patch target changed before publication. Read it again.", path=path
+        )
+    if after is not None:
+        if before != after:
+            _atomic_write(target, after)
+        return {
+            **_write_metadata(
+                target,
+                before,
+                after,
+                created=before is None,
+                changed=before != after,
+                review_path=review_path,
+            ),
             "patched": True,
         }
-        if review_path is not None and before is not None and "\0" not in before:
-            result["file_change"] = _file_change(review_path, before, None)
-        return result
+    assert before is not None
+    target.unlink()
+    result = {
+        "path": str(target),
+        "deleted": True,
+        "patched": True,
+        "before_sha256": _sha256_bytes(before.encode("utf-8")),
+        "sha256": None,
+    }
+    if review_path is not None and "\0" not in before:
+        result["file_change"] = _file_change(review_path, before, None)
+    return result
 
 
 def _move(source: str, destination: str, overwrite: bool = False) -> dict[str, JsonValue]:
@@ -581,10 +571,14 @@ def _write_metadata(
     return result
 
 
+def _lf_lines(text: str) -> list[str]:
+    return re.findall(r"[^\n]*\n|[^\n]+$", text)
+
+
 def _file_change(path: str, before: str | None, after: str | None) -> dict[str, JsonValue]:
     """Generate one unified hunk using the unchanged prefix and suffix."""
-    old = re.findall(r"[^\n]*\n|[^\n]+$", before or "")
-    new = re.findall(r"[^\n]*\n|[^\n]+$", after or "")
+    old = _lf_lines(before or "")
+    new = _lf_lines(after or "")
     prefix = 0
     while prefix < min(len(old), len(new)) and old[prefix] == new[prefix]:
         prefix += 1
@@ -726,50 +720,112 @@ def _prepare_destination(path: Path, overwrite: bool) -> None:
         path.unlink()
 
 
-def _validate_patch_headers(target: Path, patch: str) -> None:
-    headers = [
-        line[4:].split("\t", 1)[0].strip()
-        for line in patch.splitlines()
-        if line.startswith(("--- ", "+++ "))
-    ]
-    if len(headers) != 2:
+_PATCH_HUNK = re.compile(r"@@ -([0-9]+(?:,[0-9]+)?) \+([0-9]+(?:,[0-9]+)?) @@.*")
+
+
+def _patch_control(line: str) -> str:
+    return line.removesuffix("\n").removesuffix("\r")
+
+
+def _patch_null_path(line: str, marker: str, target: Path) -> bool:
+    if not line.startswith(marker):
         raise FilesystemError(
-            "invalid_patch",
-            "patch must contain exactly one old/new file header pair",
-            path=str(target),
+            "invalid_patch", "Expected a single old/new file header pair", path=str(target)
         )
+    name = _patch_control(line[len(marker) :]).split("\t", 1)[0].strip()
+    if not name:
+        raise FilesystemError("invalid_patch", "Patch file name is empty", path=str(target))
+    if name.startswith('"'):
+        try:
+            name = json.loads(name)
+        except json.JSONDecodeError as exc:
+            raise FilesystemError(
+                "invalid_patch", "Invalid quoted patch path", path=str(target)
+            ) from exc
+    if name == "/dev/null":
+        return True
+    if Path(name).name != target.name:
+        raise FilesystemError(
+            "patch_path_mismatch", f"Patch headers do not target {target.name}", path=str(target)
+        )
+    return False
+
+
+def _patch_range(text: str) -> tuple[int, int]:
+    start, _, count = text.partition(",")
+    position, length = int(start), int(count) if count else 1
+    if position == 0 and length:
+        raise ValueError("Nonempty patch ranges use one-based line numbers")
+    return position - bool(length), length
+
+
+def _apply_file_patch(target: Path, before: str | None, diff: str) -> str | None:
+    patch = _lf_lines(diff)
+    i = next((i for i, line in enumerate(patch) if line.startswith("--- ")), len(patch))
+    if len(patch) - i < 3 or not any(line.startswith("@@ ") for line in patch[i + 2 :]):
+        raise FilesystemError(
+            "invalid_patch", "Patch requires file headers and a unified diff hunk", path=str(target)
+        )
+    creates = _patch_null_path(patch[i], "--- ", target)
+    deletes = _patch_null_path(patch[i + 1], "+++ ", target)
+    if creates == (before is not None) or (creates and deletes):
+        raise FilesystemError(
+            "invalid_patch", "Patch headers do not match whether the file exists", path=str(target)
+        )
+    source = _lf_lines(before or "")
+    result: list[str] = []
+    cursor = 0
+    i += 2
+
+    def append(line: str) -> None:
+        if result and not result[-1].endswith("\n"):
+            raise ValueError("Patch adds text after a line marked without a newline")
+        result.append(line)
+
     try:
-        headers = [json.loads(value) if value.startswith('"') else value for value in headers]
-    except json.JSONDecodeError as exc:
-        raise FilesystemError(
-            "invalid_patch", "Invalid quoted patch path", path=str(target)
-        ) from exc
-    names = [
-        Path(value.removeprefix("a/").removeprefix("b/")).name
-        for value in headers
-        if value != "/dev/null"
-    ]
-    if any(name != target.name for name in names):
-        raise FilesystemError(
-            "patch_path_mismatch",
-            f"patch headers do not target {target.name}",
-            path=str(target),
-        )
-
-
-def _run_patch(command: list[str], patch: str, target: Path) -> None:
-    completed = subprocess.run(
-        command,
-        input=patch,
-        text=True,
-        encoding="utf-8",
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        check=False,
-    )
-    if completed.returncode:
-        detail = completed.stdout.strip() or "patch rejected"
-        raise FilesystemError("patch_failed", detail, path=str(target))
+        while i < len(patch):
+            hunk = _PATCH_HUNK.fullmatch(_patch_control(patch[i]))
+            if hunk is None:
+                raise ValueError("Expected a unified diff hunk")
+            offset, old_count = _patch_range(hunk[1])
+            new_offset, new_count = _patch_range(hunk[2])
+            i += 1
+            if not cursor <= offset <= len(source):
+                raise ValueError("Patch does not match the current file at the declared lines")
+            for line in source[cursor:offset]:
+                append(line)
+            cursor = offset
+            if len(result) != new_offset:
+                raise ValueError("Patch has incorrect output line numbers")
+            while old_count or new_count:
+                if i == len(patch):
+                    raise ValueError("Patch hunk ended before its declared length")
+                kind, line = patch[i][0], patch[i][1:]
+                i += 1
+                if i < len(patch) and _patch_control(patch[i]) == "\\ No newline at end of file":
+                    line = line.removesuffix("\n")
+                    i += 1
+                if kind not in "+- ":
+                    raise ValueError("Unexpected line in patch hunk")
+                if kind != "+":
+                    if not old_count or cursor == len(source) or source[cursor] != line:
+                        raise ValueError(
+                            "Patch does not match the current file at the declared lines"
+                        )
+                    cursor += 1
+                    old_count -= 1
+                if kind != "-":
+                    if not new_count:
+                        raise ValueError("Patch hunk exceeds its declared length")
+                    append(line)
+                    new_count -= 1
+        for line in source[cursor:]:
+            append(line)
+        if deletes and any(result):
+            raise ValueError("A deletion patch must remove the complete file")
+    except ValueError as exc:
+        raise FilesystemError("patch_failed", str(exc), path=str(target)) from exc
+    return None if deletes else "".join(result)
 
 
 def _is_text(path: Path) -> bool:

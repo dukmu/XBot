@@ -477,7 +477,7 @@ class TestFilesystemMutation:
         assert path.read_text(encoding="utf-8") == "value = 1\nvalue = 2\n"
 
     @pytest.mark.asyncio
-    async def test_patch_uses_system_parser_and_rejects_bad_hunks(self, tmp_path):
+    async def test_patch_rejects_bad_hunks(self, tmp_path):
         path = tmp_path / "code.py"
         path.write_text("one\ntwo\n", encoding="utf-8")
         valid = (
@@ -495,6 +495,40 @@ class TestFilesystemMutation:
         _success(applied)
         assert _failure(rejected).error.code == "patch_failed"
         assert path.read_text(encoding="utf-8") == "one\nTWO\n"
+
+    @pytest.mark.asyncio
+    async def test_patch_rejects_a_matching_hunk_at_a_different_line(self, tmp_path):
+        path = tmp_path / "code.py"
+        original = b"extra\r\none\r\n"
+        path.write_bytes(original)
+        header = "--- a/code.py\n+++ b/code.py\n"
+        stale = "@@ -1 +1 @@\n-one\r\n+ONE\r\n"
+        rejected = await patch_file(str(path), header + stale)
+        assert _failure(rejected).error.code == "patch_failed"
+        assert path.read_bytes() == original
+
+        _success(await patch_file(str(path), header + stale.replace("-1 +1", "-2 +2")))
+        assert path.read_bytes() == b"extra\r\nONE\r\n"
+
+    @pytest.mark.asyncio
+    async def test_patch_creates_and_deletes_a_file_without_a_trailing_newline(self, tmp_path):
+        path = tmp_path / "notes.txt"
+        no_newline = "\\ No newline at end of file\n"
+        _success(
+            await patch_file(
+                str(path),
+                "--- /dev/null\n+++ b/notes.txt\n@@ -0,0 +1 @@\n+中文\n" + no_newline,
+            )
+        )
+        assert path.read_bytes() == "中文".encode()
+
+        _success(
+            await patch_file(
+                str(path),
+                "--- a/notes.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-中文\n" + no_newline,
+            )
+        )
+        assert not path.exists()
 
     @pytest.mark.asyncio
     async def test_directory_lifecycle(self, tmp_path):

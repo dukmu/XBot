@@ -108,7 +108,9 @@ Agent 可以在共享主线程按需发现 `job_history`，用作业 ID 和字�
 
 两端本地线程会记住 `read` 看到的文本内容。实际在 Textual 和 Maya 各自完成读取后，从终端外改动状态行，再让 Agent 分别尝试整文件覆盖和精确替换。两次都返回 `content_changed`，没有生成文件变更记录。重新读取显示新内容，随后只修改标题，保留人工修改、中文及 CRLF。两端离线校验通过，成功记录中的前置哈希对应人工修改后的字节。观测保存在活动线程内，重开后需要重新读取。 [共享会话](../.cache/xbot-dev-prod/edit-file-observation-k777k6r_/store/sessions/01a21537-59b4-71c1-b784-a9c1ae4f125d/threads/main/rollout.jsonl)
 
-两端的 `edit` 都接受 `mode: patch` 和单文件统一差异。真实终端中，Textual 应用含两个补丁块的改动，Maya 接力时拒绝了第二块不匹配的版本，文件保持原字节。Maya 随后更正并应用补丁，获批后删除一个无末尾换行的文件。Textual 重开读到了删除差异，两端共享日志离线校验通过。C++ 测试也覆盖了补丁创建。C++ 按已声明的行号和字节精确匹配，Python 的系统 `patch` 仍按自身规则定位上下文。 [共享会话](../.cache/xbot-dev-prod/portable-file-patch-vyccigw4/store/sessions/01a2153d-222d-7eab-b53a-e8f72efe5029/threads/main/rollout.jsonl)
+两端的 `edit` 都接受 `mode: patch` 和单文件统一差异。真实终端中，Textual 应用含两个补丁块的改动，Maya 接力时拒绝了第二块不匹配的版本，文件保持原字节。Maya 随后更正并应用补丁，获批后删除一个无末尾换行的文件。Textual 重开读到了删除差异，两端共享日志离线校验通过。C++ 测试也覆盖了补丁创建。[共享会话](../.cache/xbot-dev-prod/portable-file-patch-vyccigw4/store/sessions/01a2153d-222d-7eab-b53a-e8f72efe5029/threads/main/rollout.jsonl)
+
+补丁模式现已统一按声明行号和原始字节校验，Textual 直接解析单文件统一差异。真实终端中，两端分别拒绝了旧文本存在于别处的偏移补丁，修正行号后才写入。共同日志中两次失败均无文件变更，成功记录的前后哈希与实际字节一致，人工插入的中文行和 CRLF 完整保留。两端离线校验通过。 [共享会话](../.cache/xbot-dev-prod/exact-patch-alignment-j9ljds51/store/sessions/01a21542-3927-76c2-aeef-c14c33e8efb2/threads/main/rollout.jsonl)
 
 旧共享根可以执行 `xbot session upgrade --data-dir PATH`。各用原运行时重开一个此前原生保存的暂停目标，将它接入共同日志，再由另一端读取原目标、暂停原因和 `0/3` 额度。升级命令保持原日志字节不变，第一次读取目标时才追加记录。 [Maya 旧目标](../.cache/xbot-dev-prod/legacy-goal-adoption-pqiz95kn/maya/store/sessions/01a213de-cdbf-764d-92cd-539332ac94d6/threads/main/rollout.jsonl) · [Textual 旧目标](../.cache/xbot-dev-prod/legacy-goal-adoption-pqiz95kn/textual/store/sessions/01a213de-ecdc-7563-b9d4-64aa6730fdd2/threads/main/rollout.jsonl)
 
