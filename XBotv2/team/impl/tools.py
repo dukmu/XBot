@@ -1,87 +1,112 @@
-"""Agent-facing team operations registered through the normal tool registry."""
+"""The optional team tool uses the same operations as HTTP clients."""
+
+from hashlib import sha256
+from typing import Literal
+
+from pydantic import ValidationError
+
 from XBotv2.core.api.tools import ToolInvocation, failed_text, succeeded_text
-from XBotv2.team.impl.service import scoped_id
-from XBotv2.team.impl.storage import stream_id
+from XBotv2.protocol.api.models import OperationThreadScope, WireModel
+from XBotv2.team.api.models import (
+    After,
+    ByIds,
+    Count,
+    Latest,
+    ManageRequest,
+    PublishRequest,
+    ReadRequest,
+)
+from XBotv2.team.impl.storage import TeamFailure
+
+
+class ReadParameters(WireModel):
+    mode: Literal["count", "latest", "ids", "after"] = "latest"
+    count: int | None = None
+    ids: tuple[str, ...] = ()
+    after: str = ""
+
+    def selection(self):
+        if self.mode == "count":
+            return Count(total=True)
+        if self.mode == "latest":
+            return Latest(latest=10 if self.count is None else self.count)
+        if self.mode == "ids":
+            return ByIds(ids=self.ids)
+        return After(after=self.after, count=self.count)
 
 
 class TeamTools:
-    def __init__(self, service, artifacts, thread_id):
-        self.service, self.artifacts, self.thread_id = service, artifacts, thread_id
+    def __init__(self, service, actor: OperationThreadScope):
+        self.service = service
+        self.actor = actor
 
-    async def team_members(self, team: str):
-        """List the current member thread IDs of a team."""
-        return succeeded_text(', '.join(await self.service.members(team)) or 'No members.')
+    async def team(
+        self,
+        action: Literal["list", "create", "update", "dissolve", "publish", "read"],
+        team_id: str = "",
+        name: str | None = None,
+        members: list[str] | None = None,
+        expected_revision: int | None = None,
+        text: str = "",
+        mentions: list[str] | None = None,
+        notify: Literal["none", "mentions", "all"] = "mentions",
+        delivery: Literal["queue", "steer"] = "steer",
+        selection: dict | None = None,
+        *,
+        invocation: ToolInvocation,
+    ):
+        """Manage the same-session team board and publish messages to its members.
 
-    async def team_add_member(self, team: str, thread: str):
-        """Add an existing thread to a team."""
+        List returns your teams. Create takes name and existing member thread IDs.
+        The creator becomes manager and a member. Only the manager can update
+        name or members, or dissolve the team. Supply expected_revision to check
+        for concurrent edits. Publish takes team_id and text; mentions must be
+        members. Use notify=none to save without waking anyone, or all to notify
+        every other member. Delivery can steer or queue. Read with team_id and a
+        selection mode of count, latest, ids, or after. Latest defaults to ten
+        messages. After starts after the supplied message ID and accepts a count.
+        """
         try:
-            changed = await self.service.add_member(team, thread)
-            return succeeded_text('Member added.' if changed else 'Already a member.')
-        except ValueError as exc:
-            return failed_text('team_invalid', str(exc))
-
-    async def team_remove_member(self, team: str, thread: str):
-        """Remove a thread from a team."""
-        changed = await self.service.remove_member(team, thread)
-        return succeeded_text('Member removed.' if changed else 'Not a member.')
-
-    async def team_count(self, team: str):
-        """Count committed team board messages."""
-        return succeeded_text(str(await self.service.count(team)))
-
-    async def _range(self, team, start, cut):
-        if cut <= start:
-            return succeeded_text('No messages.')
-        ref = await self.artifacts.reference_records(stream_id(team, 'board'), after_seq=start, through_seq=cut, name='team-board.jsonl')
-        return succeeded_text(f'Fixed team board selection: {ref.id} ({ref.size} bytes).', artifacts=(ref,))
-
-    async def team_latest(self, team: str, n: int):
-        """Attach the latest n team messages in chronological order."""
-        try:
-            storage = self.service.storage(team)
-            await storage.prepare_read()
-            start, cut = await storage.bounds(latest=n)
-            return await self._range(team, start, cut)
-        except ValueError as exc:
-            return failed_text('team_invalid', str(exc))
-
-    async def team_after(self, team: str, message_id: str, n: int | None = None):
-        """Attach messages following the ID, bounded by the current durable head."""
-        try:
-            storage = self.service.storage(team)
-            await storage.prepare_read()
-            start, cut = await storage.bounds(after_id=message_id, limit=n)
-            return await self._range(team, start, cut)
-        except ValueError as exc:
-            return failed_text('team_invalid', str(exc))
-
-    async def team_get(self, team: str, ids: list[str]):
-        """Attach specified messages in caller order, reporting unknown IDs."""
-        found, missing = [], []
-        async for identity, record in self.service.get(team, ids):
-            (found if record else missing).append(identity)
-        if not found:
-            return succeeded_text(f'Missing IDs: {missing}' if missing else 'No messages.')
-        ref = await self.artifacts.reference_records(stream_id(team, 'board'), record_ids=found, name='team-board.jsonl')
-        return succeeded_text(f'Selected records: {ref.id}. Missing IDs: {missing}', artifacts=(ref,))
-
-    async def team_publish(self, team: str, content: str, mentions: list[str], *, invocation: ToolInvocation):
-        """Publish text to the team board and notify mentioned members."""
-        try:
-            identity = 'tool-' + scoped_id(self.thread_id, str(invocation.assistant_message_id), str(invocation.call_id))
-            result = await self.service.publish(team, identity, self.thread_id, content, mentions)
-            return await self._published(team, result)
-        except ValueError as exc:
-            return failed_text('team_invalid', str(exc))
-
-    async def team_retry(self, team: str, message_id: str):
-        """Retry delivery of an existing team message to its original mentions."""
-        try:
-            return await self._published(team, await self.service.retry(team, message_id))
-        except ValueError as exc:
-            return failed_text('team_invalid', str(exc))
-
-    async def _published(self, team, result):
-        record = result["record"]
-        ref = await self.artifacts.reference_records(stream_id(team, "board"), after_seq=record["seq"] - 1, through_seq=record["seq"], name="team-message.jsonl")
-        return succeeded_text(f"Published {record['id']}. Deliveries: {result['deliveries']}", artifacts=(ref,))
+            identity = None
+            if invocation is not None:
+                parts = (self.actor.thread_id, invocation.assistant_message_id, invocation.call_id)
+                identity = "tool-" + sha256("\0".join(parts).encode()).hexdigest()
+            if action == "list":
+                result = await self.service.list(self.actor)
+            elif action == "publish":
+                result = await self.service.publish(
+                    PublishRequest(
+                        actor=self.actor,
+                        team_id=team_id,
+                        text=text,
+                        mentions=mentions or (),
+                        notify=notify,
+                        delivery=delivery,
+                        operation_id=identity,
+                    )
+                )
+            elif action == "read":
+                result = await self.service.read(
+                    ReadRequest(
+                        actor=self.actor,
+                        team_id=team_id,
+                        selection=ReadParameters.model_validate(selection or {}).selection(),
+                    )
+                )
+            else:
+                result = await self.service.manage(
+                    ManageRequest(
+                        actor=self.actor,
+                        action=action,
+                        team_id=team_id,
+                        name=name,
+                        members=members,
+                        expected_revision=expected_revision,
+                        operation_id=identity,
+                    )
+                )
+        except TeamFailure as failure:
+            return failed_text(failure.error.code, failure.error.message)
+        except ValidationError as error:
+            return failed_text("invalid_request", str(error))
+        return succeeded_text(result.model_dump_json(exclude_none=True))

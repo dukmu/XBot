@@ -1,103 +1,105 @@
-"""Team operations and delivery to active thread inboxes."""
-from __future__ import annotations
-import base64
-import json
-from collections.abc import Sequence
+"""Session-scoped team operations and notification delivery."""
+
+from hashlib import sha256
+
 from XBotv2.agentloop.api.contracts import AGENT_LOOP, InboxItem, RuntimeInput
 from XBotv2.core.api.domain import InboxTarget, MessageId
-from XBotv2.team.impl.storage import TeamStorage, stream_id
-
-
-def scoped_id(*values: str) -> str:
-    data = json.dumps(values, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
-    return base64.urlsafe_b64encode(data).decode('ascii').rstrip('=')
+from XBotv2.session.api.contracts import SessionNotFound, ThreadNotActive
+from XBotv2.session.api.storage import THREAD_REPOSITORY
+from XBotv2.team.api.models import DeliveryResult, Published
+from XBotv2.team.impl.storage import TeamFailure, TeamStorage
 
 
 class TeamService:
-    def __init__(self, backend, sessions, session_id, enabled):
-        self.backend, self.sessions = backend, sessions
-        self.session_id, self.enabled = session_id, enabled
+    def __init__(self, backend, sessions, session_id):
+        self.sessions = sessions
+        self.session_id = session_id
+        self.storage = TeamStorage(backend, session_id)
 
-    def require_enabled(self):
-        if not self.enabled:
-            raise ValueError("Team is disabled")
+    async def _thread(self, session_id, thread_id, *, active=False, durable=False):
+        if session_id != self.session_id or not thread_id:
+            raise TeamFailure(404, "thread_not_found", "Thread does not exist in this session")
+        try:
+            scope = await self.sessions.locate(session_id, thread_id)
+        except ThreadNotActive as error:
+            if active:
+                raise TeamFailure(409, "thread_closed", "Thread is closed") from error
+            if await self.sessions.thread_repository(session_id, thread_id).load() is not None:
+                return
+            raise TeamFailure(
+                404, "thread_not_found", "Thread does not exist in this session"
+            ) from error
+        except (SessionNotFound, ValueError) as error:
+            raise TeamFailure(
+                404, "thread_not_found", "Thread does not exist in this session"
+            ) from error
+        if durable:
+            await scope.require(THREAD_REPOSITORY).ensure()
 
-    def storage(self, team, thread=None):
-        self.require_enabled()
-        repository = self.sessions.thread_repository(self.session_id, thread) if thread else None
-        return TeamStorage(self.backend, self.session_id, team, repository)
+    @staticmethod
+    def _check_operation(identity):
+        if identity == "":
+            raise TeamFailure(400, "invalid_operation", "operation_id must be nonempty")
 
-    async def members(self, team):
-        storage = self.storage(team)
-        await storage.prepare_read()
-        return await storage.members()
+    async def manage(self, request):
+        actor = request.actor
+        await self._thread(actor.session_id, actor.thread_id, active=True)
+        self._check_operation(request.operation_id)
+        if result := await self.storage.before_manage(request):
+            return result
+        if request.action != "dissolve":
+            for thread in request.members or ():
+                await self._thread(actor.session_id, thread, durable=True)
+        await self._thread(actor.session_id, actor.thread_id, active=True, durable=True)
+        return await self.storage.manage(request)
 
-    async def count(self, team):
-        storage = self.storage(team)
-        await storage.prepare_read()
-        return await storage.count()
+    async def list(self, actor):
+        await self._thread(actor.session_id, actor.thread_id)
+        return await self.storage.list(actor.thread_id)
 
-    async def add_member(self, team, thread):
-        if await self.sessions.thread_repository(self.session_id, thread).load() is None:
-            raise ValueError(f"Unknown thread: {thread}")
-        return await self.storage(team, thread).change_member(thread, True)
+    async def read(self, request):
+        await self._thread(request.actor.session_id, request.actor.thread_id)
+        return await self.storage.read(request)
 
-    async def remove_member(self, team, thread):
-        if thread not in await self.members(team):
-            return False
-        return await self.storage(team, thread).change_member(thread, False)
+    async def publish(self, request):
+        actor = request.actor
+        await self._thread(actor.session_id, actor.thread_id, active=True, durable=True)
+        self._check_operation(request.operation_id)
+        team, message = await self.storage.publish(request)
+        targets = team.members if request.notify == "all" else request.mentions
+        deliveries = []
+        if request.notify != "none":
+            for thread in dict.fromkeys(targets):
+                if thread != actor.thread_id and thread in team.members:
+                    deliveries.append(await self._deliver(team, message, thread, request.delivery))
+        return Published(message=message, deliveries=tuple(deliveries))
 
-    async def latest(self, team, n):
-        storage = self.storage(team)
-        await storage.prepare_read()
-        start, cut = await storage.bounds(latest=n)
-        async for record in storage.read(start, cut):
-            yield record
-
-    async def after(self, team, message_id, n=None):
-        storage = self.storage(team)
-        await storage.prepare_read()
-        start, cut = await storage.bounds(after_id=message_id, limit=n)
-        async for record in storage.read(start, cut):
-            yield record
-
-    async def get(self, team, ids):
-        storage = self.storage(team)
-        await storage.prepare_read()
-        async for item in storage.get(ids):
-            yield item
-
-    async def publish(self, team, identity, sender, content, mentions: Sequence[str]):
-        if not identity or not content:
-            raise ValueError("Publish identity and content must not be empty")
-        if len(set(mentions)) != len(mentions):
-            raise ValueError("Mentions must be unique")
-        storage = self.storage(team, sender)
-        record = await storage.publish(identity, sender, content, mentions)
-        return await self._deliver(team, record)
-
-    async def retry(self, team, message_id):
-        async for _, record in self.get(team, [message_id]):
-            if record is None:
-                raise ValueError(f"Unknown message: {message_id}")
-            return await self._deliver(team, record)
-
-    async def _deliver(self, team, record):
-        identity = record['id']
-        sender = record['data']['sender']
-        mentions = record['data']['mentions']
-        ref = await self.backend.artifacts(self.session_id, sender).reference_records(
-            stream_id(team, "board"), after_seq=record['seq'] - 1, through_seq=record['seq'], name="team-message.jsonl")
-        deliveries = {}
-        for target in mentions:
-            input_id = MessageId('team-' + scoped_id(team, identity, target))
-            try:
-                scope = await self.sessions.locate(self.session_id, target)
-                await scope.require(AGENT_LOOP).submit_input(InboxItem(
-                    id=input_id, target=InboxTarget.NEXT_STEP,
-                    input=RuntimeInput(source='team', event='message',
-                        content=f"Team {team}: message {identity} from {sender}; see attached record.", artifacts=(ref,))), wake=True)
-                deliveries[target] = {"status": "accepted"}
-            except Exception as exc:
-                deliveries[target] = {"status": "failed", "error": str(exc)}
-        return {"published": True, "record": record, "deliveries": deliveries}
+    async def _deliver(self, team, message, thread_id, delivery):
+        parts = (b"team-notification", message.message_id.encode(), thread_id.encode())
+        digest = sha256(
+            b"".join(str(len(part)).encode() + b":" + part for part in parts)
+        ).hexdigest()
+        try:
+            scope = await self.sessions.locate(self.session_id, thread_id)
+            loop = scope.require(AGENT_LOOP)
+            target = (
+                InboxTarget.NEXT_STEP
+                if delivery == "steer" and loop.busy
+                else InboxTarget.NEXT_TURN
+            )
+            await loop.submit_input(
+                InboxItem(
+                    id=MessageId(digest),
+                    target=target,
+                    input=RuntimeInput(
+                        source="teams",
+                        event="teams.message.published",
+                        content=f"Team {team.name} [{team.team_id}]\nMessage {message.message_id} from {message.author}:\n{message.text}",
+                    ),
+                ),
+                wake=True,
+            )
+        # Delivery failures belong to the target, even when its input plugin fails.
+        except Exception as error:  # noqa: BLE001
+            return DeliveryResult(thread_id=thread_id, error=str(error))
+        return DeliveryResult(thread_id=thread_id, accepted=True)
