@@ -417,7 +417,15 @@ def list_sessions(root: Path) -> tuple[str, ...]:
 
 
 def shared_session_catalog(root: Path) -> tuple[SharedSessionEntry, ...]:
-    return tuple(_session_entry(root, identity) for identity in reversed(list_sessions(root)))
+    def last_write(identity: str) -> tuple[int | float, str]:
+        path = root / "sessions" / identity / "threads" / "main" / "rollout.jsonl"
+        try:
+            return path.stat().st_mtime_ns, identity
+        except OSError:
+            return -float("inf"), identity
+
+    identities = sorted(list_sessions(root), key=last_write, reverse=True)
+    return tuple(_session_entry(root, identity) for identity in identities)
 
 
 def _session_entry(root: Path, identity: str) -> SharedSessionEntry:

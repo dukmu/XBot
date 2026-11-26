@@ -1,4 +1,5 @@
 import json
+import os
 
 import pytest
 
@@ -14,12 +15,23 @@ from XBotv2.persistence.api.shared_store import (
     open_session,
     publish_tool_text,
     read_tool_output,
+    shared_session_catalog,
     upgrade_store,
     verify_store,
 )
 from XBotv2.persistence.api.shared_workset import decode_workset_message
 from XBotv2.team.api.journal import TeamChange, TeamReceipt
 from XBotv2.team.api.models import ByIds, Message, Team
+
+
+def test_shared_session_picker_orders_by_journal_activity(tmp_path):
+    init_store(tmp_path)
+    for identity, modified in (("a-recent", 3), ("z-earlier", 2), ("b-earlier", 2)):
+        with open_session(tmp_path, identity, create=True) as session:
+            os.utime(session.path, ns=(modified, modified))
+    assert tuple(
+        entry.session_id for entry in shared_session_catalog(tmp_path)
+    ) == ("a-recent", "z-earlier", "b-earlier")
 
 
 def test_workset_reads_cpp_tool_failure_without_optional_details():

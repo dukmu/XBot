@@ -787,14 +787,13 @@ class TuiApp(App[None]):
             catalog = navigation.catalog
 
             async def load():
-                items = catalog()
+                items = await asyncio.to_thread(catalog)
                 return session_options(items, current=self._config.session_id)
 
             await self._choose(
                 title="Sessions",
                 load=load,
                 apply=self._apply_session,
-                initial_value=self._config.session_id,
             )
             return
 
