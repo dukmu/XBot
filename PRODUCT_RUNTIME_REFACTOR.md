@@ -10,6 +10,8 @@ Python 应用 wheel 已内置自研 XCore，保留现有 `xcore` 导入名，发
 
 从本地提交 `b720d1e9` 导出源码并离线打包。安装环境的 81 项依赖通过兼容性检查，两个安装版在源码仓库外共用同一会话，C++ 继承工作区后成功读取实际文件。 [安装版交接会话](../.cache/xbot-dev-prod/installed-handoff-hxcghsov/store/sessions/57d805a37aab4625afbcedb7b533b6ed/threads/main/rollout.jsonl)
 
+用 Python `a04c248b` 和 C++ `485772d` 生成 Linux 安装候选。Python wheel 从 Git 导出构建，内置 XCore，按 `uv.lock` 离线新装，独立环境中 80 个已安装包通过兼容性检查。C++ 从现有 `build` 安装到新前缀。验收从源码目录外启动两个安装版，Textual 创建会话并写入草稿，Maya 沿用保存的工作区、Agent 和模型，应用补丁并在用户批准后运行检查命令。Textual 重开读到差异与退出码 0，两端离线校验通过。本候选覆盖 Linux CLI 与两套终端，Web 资源为可选构建项。 [共享会话](../.cache/xbot-dev-prod/release-candidate-ciksWeg5/store/sessions/e94f1dc42b0246b99ab8935ef3f80fae/threads/main/rollout.jsonl) · [Python 安装检查](../.cache/xbot-dev-prod/release-candidate-ciksWeg5/python-install.log) · [C++ 安装日志](../.cache/xbot-dev-prod/release-candidate-ciksWeg5/cpp-install.log)
+
 Python 插件可以在自己的 wheel 中声明 `xbot.plugins.v1` 入口与依赖，安装后由用户通过 `pip:<id>` 显式启用。公开的 `PluginFacet` 同时声明配置类型、激活函数和服务依赖。仓外安装的独立插件 wheel 已通过 `pip check`，正式 `xbot` 入口读取了其 Pydantic 配置并执行了插件工具。 [插件入门](XBotv2/docs/getting-start.md)
 
 插件 YAML 的原文和 revision 来自同一次读取，Python 与 C++ 使用相同的文档锁文件和 SHA-256 revision。保存前校验并在持锁时比较 revision，保留注释和引用，拒绝重名键和过期草稿。 [配置实现](XBotv2/config/impl/plugin_catalog.py)

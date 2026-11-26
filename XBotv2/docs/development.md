@@ -55,31 +55,36 @@ factory, parallel runtime service bag or session business-forwarding layer.
 
 ## Installed distribution checks
 
-Build the Web assets first, then build both workspace wheels from the checkout:
+Build the single `xbotv2` wheel from a clean checkout. The wheel contains XCore
+under its public `xcore` import name.
 
 ```bash
-cd XBotv2/web && npm run build
-cd ../..
-uv build --all-packages --wheel --out-dir /tmp/xbot-wheels
+uv build --wheel --out-dir /tmp/xbot-wheels
+uv venv /tmp/xbot-installed
+uv pip install --python /tmp/xbot-installed/bin/python /tmp/xbot-wheels/xbotv2-*.whl
 ```
 
-Install frontend dependencies with `npm ci` if they are not present. The ignored
-`XBotv2/web_dist` directory is a build input; the wheel contains its index and
-assets, and `xbot web` never invokes npm. Build the wheel directly from the
-checkout after generating these files. Use a clean checkout: setuptools can
-retain deleted modules in a previous `build/` directory. Install
-both wheels in a separate uv environment and run its `xbot` from outside the
-checkout with `PYTHONPATH` unset. Check `xbot --help`, then start `xbot serve`
-with a disposable data directory, query `/health` and `/sessions`, and shut it
-down. Startup must not create any session records.
+Run the installed `xbot` from outside the checkout with `PYTHONPATH` unset.
+Check `xbot --help`, then start `xbot serve` with a disposable data directory,
+query `/health` and `/sessions`, and shut it down. Startup must leave the
+session list empty. For release verification, install the checked-in lock into
+the new environment before installing the wheel.
 
-Inspect the actual wheel contents as well: `XBotv2/xcore.yaml`, both packages'
-`py.typed` markers, runtime documentation and the bundled plugin development
-skill, and the built `web_dist` index and assets must be present. Generated Web
-assets remain ignored by Git but are included in the wheel. Tests, Web source,
-`node_modules`, build intermediates and local runtime data must be absent. Provider interoperability and the final
-post-refactor distribution require their own checks; a healthy idle server
-only proves this installation and startup path.
+```bash
+uv export --locked --no-dev --no-emit-project --format requirements-txt \
+  --output-file /tmp/xbot-dependencies.txt
+uv pip sync --python /tmp/xbot-installed/bin/python /tmp/xbot-dependencies.txt
+uv pip install --no-deps --python /tmp/xbot-installed/bin/python /tmp/xbot-wheels/xbotv2-*.whl
+uv pip check --python /tmp/xbot-installed/bin/python
+```
+
+Inspect the wheel for `XBotv2/xcore.yaml`, both packages' `py.typed` markers,
+runtime documentation and the bundled plugin development skill. Tests, Web
+source, `node_modules`, build intermediates and local runtime data must be
+absent. If the distribution includes the Web interface, run `npm ci` as needed
+and `npm run build` in `XBotv2/web` before building the wheel. The generated
+`XBotv2/web_dist` index and assets are bundled from that build, and `xbot web`
+serves them directly.
 
 The focused runtime acceptance command exercises real CLI processes, the
 loopback OpenAI-compatible provider, streamed tool execution and history/artifact
