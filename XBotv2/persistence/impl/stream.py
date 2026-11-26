@@ -46,6 +46,21 @@ def read_record(path, offset, length):
     return decode_record(read_record_bytes(path, offset, length), path, offset)
 
 
+def read_indexed_records(path, rows):
+    records = []
+    with path.open("rb") as stream:
+        for identity, offset, length in rows:
+            stream.seek(offset)
+            data = stream.read(length)
+            if len(data) != length or not data.endswith(b"\n"):
+                raise StreamCorrupt(f"Invalid indexed range at {path}:{offset}")
+            record = decode_record(data, path, offset)
+            if not isinstance(record, dict) or record.get("id") != identity:
+                raise StreamCorrupt(f"Rollout identity disagrees with index at {path}:{offset}")
+            records.append(record)
+    return records
+
+
 def sync_parents(directory, stop):
     while True:
         descriptor = os.open(directory, os.O_RDONLY)
@@ -371,13 +386,41 @@ class Stream:
         )
 
     async def append(self, kind, data, *, identity=None):
+        seq, offset = await self._prepare_append()
+        record, payload = self._encode_record(seq + 1, kind, data, identity)
+        await self._publish_batch([(record, offset, len(payload))], payload)
+        return record
+
+    async def append_many(self, entries):
+        """Write a sequence of records in bounded, recoverable file batches."""
+        seq, offset = await self._prepare_append()
+        limits = self.resources.limits
+        batch = []
+        encoded_batch = bytearray()
+        for kind, data in entries:
+            seq += 1
+            record, payload = self._encode_record(seq, kind, data)
+            if batch and (
+                len(batch) >= limits.replay_records
+                or len(encoded_batch) + len(payload) > limits.replay_bytes
+            ):
+                await self._publish_batch(batch, encoded_batch)
+                batch = []
+                encoded_batch = bytearray()
+            batch.append((record, offset, len(payload)))
+            encoded_batch.extend(payload)
+            offset += len(payload)
+        if batch:
+            await self._publish_batch(batch, encoded_batch)
+
+    async def _prepare_append(self):
         self._require_lease(write=True)
         # Caller holds the full stream operation lock, including validation.
         self.resources.require_writer(self.paths.session)
         await self.resources.materialize_database(self.paths.session.database_file)
         await self.initialize()
         await self.recover()
-        seq, offset = await self._sql(
+        return await self._sql(
             lambda c: tuple(
                 c.execute(
                     "SELECT indexed_seq,indexed_offset FROM stream_heads WHERE stream_id=?",
@@ -385,8 +428,10 @@ class Stream:
                 ).fetchone()
             )
         )
+
+    def _encode_record(self, seq, kind, data, identity=None):
         record = {
-            "seq": seq + 1,
+            "seq": seq,
             "id": identity or uuid4().hex,
             "kind": kind,
             "data": data,
@@ -394,11 +439,17 @@ class Stream:
         payload = encoded(record)
         if len(payload) > self.resources.limits.record_bytes:
             raise ValueError("Rollout record exceeds the configured byte budget")
+        return record, payload
+
+    async def _publish_batch(self, batch, payload):
+        offset = batch[0][1]
+        first, last = batch[0][0]["seq"], batch[-1][0]["seq"]
+        position = f"{self.thread}:{first}" if first == last else f"{self.thread}:{first}-{last}"
 
         def validate(c):
             c.execute("SAVEPOINT rollout_validation")
             try:
-                self._apply(c, [(record, offset, len(payload))])
+                self._apply(c, batch)
             finally:
                 c.execute("ROLLBACK TO rollout_validation")
                 c.execute("RELEASE rollout_validation")
@@ -414,10 +465,9 @@ class Stream:
                 self.paths.runtime.data_dir.parent,
             )
         except asyncio.CancelledError as exc:
-            # File I/O has drained, so the complete record may now be durable.
-            # The owner must retain objects until same-ID recovery decides.
+            # File I/O has drained. Recovery checks the durable prefix.
             raise CommitUncertain(
-                f"Rollout {self.thread}:{seq + 1} append completed during cancellation; retry its identity"
+                f"Rollout {position} append completed during cancellation; retry its identity"
             ) from exc
         current_file = file_signature(self.paths.rollout_file)
         self.resources.record_cache.advance(
@@ -427,7 +477,7 @@ class Stream:
         try:
 
             def apply(c):
-                self._apply(c, [(record, offset, len(payload))])
+                self._apply(c, batch)
                 c.execute(
                     "UPDATE stream_heads SET indexed_mtime_ns=? WHERE stream_id=?",
                     (mtime, self.thread),
@@ -436,15 +486,40 @@ class Stream:
             await self._sql(apply, size=len(payload))
         except (Exception, asyncio.CancelledError) as exc:
             raise CommitUncertain(
-                f"Rollout {self.thread}:{seq + 1} is durable; retry the original record identity"
+                f"Rollout {position} is durable; retry the original record identity"
             ) from exc
-        return record
 
     async def record(self, identity):
         async with self.resources.handle_use(
             self.paths.session_id, self.binding, write=False
         ):
             return await self._record(identity)
+
+    async def records(self, identities):
+        identities = tuple(dict.fromkeys(identities))
+        if not identities:
+            return
+        if len(identities) > 128:
+            raise ValueError("Indexed reads accept up to 128 record identities")
+        marks = ",".join("?" for _ in identities)
+        async with self.resources.handle_use(self.paths.session_id, self.binding, write=False):
+            rows = await self._sql(lambda c: c.execute(
+                f"SELECT record_id,offset,length FROM records WHERE stream_id=? "
+                f"AND record_id IN ({marks}) ORDER BY offset",
+                (self.thread, *identities),
+            ).fetchall())
+            if len(rows) != len(identities):
+                raise StreamCorrupt("Missing indexed rollout record")
+            path = self.paths.rollout_file
+            start = size = 0
+            for index, (_, _, length) in enumerate(rows):
+                if size and size + length > self.resources.limits.replay_bytes:
+                    for record in await file_io(read_indexed_records, path, rows[start:index]):
+                        yield record
+                    start, size = index, 0
+                size += length
+            for record in await file_io(read_indexed_records, path, rows[start:]):
+                yield record
 
     async def _record(self, identity):
         row = await self._sql(

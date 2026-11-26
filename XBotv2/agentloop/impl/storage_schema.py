@@ -2,6 +2,7 @@
 
 TABLES = (
     "message_refs",
+    "message_timing",
     "tool_call_owners",
     "conversation_artifacts",
     "surface",
@@ -20,6 +21,7 @@ SCHEMA = (
     "CREATE TABLE IF NOT EXISTS conversation_artifacts(thread_id TEXT NOT NULL,artifact_id TEXT NOT NULL,metadata TEXT NOT NULL,PRIMARY KEY(thread_id,artifact_id))",
     "CREATE TABLE IF NOT EXISTS tool_call_owners(thread_id TEXT NOT NULL,call_id TEXT NOT NULL,assistant_id TEXT NOT NULL,PRIMARY KEY(thread_id,call_id,assistant_id))",
     "CREATE TABLE IF NOT EXISTS message_refs(stream_id TEXT NOT NULL,message_id TEXT NOT NULL,record_id TEXT NOT NULL,ordinal INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(stream_id,message_id))",
+    "CREATE TABLE IF NOT EXISTS message_timing(thread_id TEXT NOT NULL,message_id TEXT NOT NULL,steps INTEGER NOT NULL,llm_ms REAL NOT NULL,tool_ms REAL NOT NULL,ttft_ms REAL NOT NULL,ttft_steps INTEGER NOT NULL,decode_ms REAL NOT NULL,decode_tokens INTEGER NOT NULL,PRIMARY KEY(thread_id,message_id))",
     "CREATE TABLE IF NOT EXISTS surface(thread_id TEXT NOT NULL,order_key INTEGER NOT NULL,record_id TEXT NOT NULL,PRIMARY KEY(thread_id,order_key),UNIQUE(thread_id,record_id))",
     "CREATE TABLE IF NOT EXISTS transcript(thread_id TEXT NOT NULL,order_key INTEGER NOT NULL,record_id TEXT NOT NULL,PRIMARY KEY(thread_id,order_key),UNIQUE(thread_id,record_id))",
     "CREATE TABLE IF NOT EXISTS lineage(thread_id TEXT NOT NULL,summary_id TEXT NOT NULL,order_key INTEGER NOT NULL,source_id TEXT NOT NULL,PRIMARY KEY(thread_id,summary_id,order_key))",

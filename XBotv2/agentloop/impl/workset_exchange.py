@@ -250,7 +250,4 @@ async def _install_thread(archive, session_id, thread_id, messages, objects, fac
         references = {ref for message in messages for ref in message_artifacts(message)}
         for ref in references:
             await artifacts.import_file(blob_path(objects, ref.sha256), ref)
-    for message in messages:
-        await store.history.append((message,))
-        if isinstance(message, HumanInputMessage) and not message.steering:
-            await store.history.begin_turn(message.id)
+    await store.history.install_workset(messages)

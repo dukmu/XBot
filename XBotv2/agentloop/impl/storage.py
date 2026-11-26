@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 import json
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from datetime import datetime, timezone
 from XBotv2.agentloop.api.contracts import (
     InboxItem,
@@ -28,6 +28,7 @@ from XBotv2.core.api.history import (
 from XBotv2.core.api.domain import HistoryRevision, InboxTarget
 from XBotv2.core.api.messages import HumanInputMessage, RuntimeNoticeMessage
 from XBotv2.core.api.parts import TextPart, MediaPart
+from XBotv2.core.api.timing import SessionStats
 from XBotv2.persistence.api.models import StreamCorrupt
 from XBotv2.agentloop.impl.inbox import input_fingerprint, content_digest
 from XBotv2.agentloop.impl import storage_projection
@@ -68,10 +69,10 @@ class MessageHistoryStore:
             version, identities = await self.store.sql(snapshot)
             if identities is None:
                 return None
-            messages = tuple(
-                [await self.store.message(identity) for identity in identities]
-            )
-            return version, messages
+            messages = []
+            for start in range(0, len(identities), 128):
+                messages.extend(await self.store.messages(identities[start : start + 128]))
+            return version, tuple(messages)
 
     async def load_surface(self):
         return (await self.surface_state())[1]
@@ -88,6 +89,45 @@ class MessageHistoryStore:
                 )[0]
             )
 
+    async def surface_stats(self):
+        if not await self.store.has_history():
+            return 0, SessionStats()
+        async with self.store.operation():
+
+            def read(sql):
+                turns = _one(
+                    sql,
+                    "SELECT turn_count FROM history_state WHERE thread_id=?",
+                    (self.store.thread_id,),
+                )[0]
+                row = _one(
+                    sql,
+                    """
+                    SELECT COUNT(*), COALESCE(SUM(steps),0), COALESCE(SUM(llm_ms),0),
+                           COALESCE(SUM(tool_ms),0), COALESCE(SUM(ttft_ms),0),
+                           COALESCE(SUM(ttft_steps),0), COALESCE(SUM(decode_ms),0),
+                           COALESCE(SUM(decode_tokens),0)
+                    FROM surface s LEFT JOIN message_timing m
+                      ON m.thread_id=s.thread_id AND m.message_id=s.record_id
+                    WHERE s.thread_id=?
+                    """,
+                    (self.store.thread_id,),
+                )
+                return turns, row
+
+            turns, row = await self.store.sql(read, write=False)
+        count, steps, llm, tool, ttft, ttft_steps, decode, tokens = row
+        return count, SessionStats(
+            turns=turns,
+            steps=steps,
+            llm_ms=llm,
+            tool_ms=tool,
+            ttft_ms=ttft,
+            ttft_steps=ttft_steps,
+            decode_ms=decode,
+            decode_tokens=tokens,
+        )
+
     async def begin_turn(self, input_id):
         async with self.store.operation(write=True):
             await self.stream.append("turn_started", {"input_id": input_id})
@@ -98,6 +138,22 @@ class MessageHistoryStore:
                     (self.store.thread_id,),
                 )[0]
             )
+
+    async def install_workset(self, messages):
+        """Materialize archived messages and turn starts in a new thread."""
+        if not messages:
+            return
+
+        def records():
+            for message in messages:
+                yield "message", {"message": message.model_dump(mode="json")}
+                if isinstance(message, HumanInputMessage) and not message.steering:
+                    yield "turn_started", {"input_id": message.id}
+
+        async with self.store.operation(write=True):
+            if await self.stream.present():
+                raise ValueError("Workset import requires a new conversation")
+            await self.stream.append_many(records())
 
     async def _check_version(self, expected):
         if expected is None or not await self.store.has_history():
@@ -619,7 +675,8 @@ class ConversationStore:
             await self.sql(
                 lambda sql: _one(
                     sql,
-                    "SELECT 1 FROM history_state WHERE thread_id=?",
+                    "SELECT 1 FROM history_state h JOIN message_timing m ON m.thread_id=h.thread_id "
+                    "WHERE h.thread_id=? AND m.message_id=''",
                     (self.thread_id,),
                 )
             )
@@ -657,6 +714,15 @@ class ConversationStore:
                 await self.sql(create, write=True)
                 await self.stream.initialize()
                 await self.stream.reset()
+                # An empty message ID marks a derived index ready to replay.
+                # Publish it only after the old rollout offsets have been reset.
+                await self.sql(
+                    lambda sql: sql.execute(
+                        "INSERT INTO message_timing VALUES(?, '', 0, 0, 0, 0, 0, 0, 0)",
+                        (self.thread_id,),
+                    ),
+                    write=True,
+                )
             finally:
                 if claim is not None:
                     claim.release()
@@ -743,11 +809,34 @@ class ConversationStore:
         if row is None:
             raise StreamCorrupt(f"Missing message identity: {identity}")
         record = await self.stream.record(row[0])
+        return await self._decode_message(record, row[1])
+
+    async def messages(self, identities):
+        if not identities:
+            return ()
+        marks = ",".join("?" for _ in identities)
+        rows = await self.sql(lambda c: c.execute(
+            "SELECT message_id,record_id,ordinal FROM message_refs WHERE stream_id=? "
+            f"AND message_id IN ({marks})", (self.thread_id, *identities),
+        ))
+        if len(rows) != len(identities):
+            raise StreamCorrupt("Missing message identities in conversation surface")
+        refs = {}
+        for identity, record_id, ordinal in rows:
+            refs.setdefault(record_id, []).append((identity, ordinal))
+        messages = {}
+        async with aclosing(self.stream.records(tuple(refs))) as records:
+            async for record in records:
+                for identity, ordinal in refs[record["id"]]:
+                    messages[identity] = await self._decode_message(record, ordinal)
+        return [messages[identity] for identity in identities]
+
+    async def _decode_message(self, record, ordinal):
         data = record["data"]
         if record["kind"] == "message":
             return MESSAGE.validate_python(data["message"])
         if record["kind"] == "surface_replaced":
-            return MESSAGE.validate_python(data["messages"][row[1]])
+            return MESSAGE.validate_python(data["messages"][ordinal])
         if record["kind"] != "input_committed":
             raise StreamCorrupt("Message reference has invalid kind")
         item = await self.input(data["body_ref"])

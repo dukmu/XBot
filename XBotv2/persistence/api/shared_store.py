@@ -601,9 +601,7 @@ class SharedSession:
                 or header.get("session_id") != self.identity or header.get("thread_id") != "main"
             ):
                 raise ValueError("Invalid shared session header")
-            if not repair_tail and (
-                not isinstance(header.get("generation"), str) or not header["generation"]
-            ):
+            if not isinstance(header.get("generation"), str) or not header["generation"]:
                 raise ValueError("Invalid shared session header generation")
             for line_number, line in enumerate(iter(stream.readline, b""), start=2):
                 if not line.endswith(b"\n"):
@@ -763,7 +761,8 @@ class SharedSession:
             return
         if kind == "child.saved":
             identity, parent, agent, workset, prefix, inputs = self._read_child(payload)
-            messages = self.children[identity][2]["messages"][:prefix] if prefix else []
+            messages = self.children[identity][2]["messages"] if prefix else []
+            del messages[prefix:]
             messages.extend(workset["messages"])
             self.children[identity] = (parent, agent, {**workset, "messages": messages})
             for input_id in inputs:
@@ -814,6 +813,8 @@ class SharedSession:
         input_id = payload["input_id"]
         if kind == "input.accepted":
             self._check_accept(input_id, payload.get("target"))
+            if input_id in self._input_locations:
+                raise ValueError("Input identity was already accepted in this session")
             checkpointed = payload.get("checkpointed", False)
             if (
                 not isinstance(payload.get("text"), str)

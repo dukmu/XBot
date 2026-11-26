@@ -25,9 +25,8 @@ from pydantic import JsonValue
 from XBotv2.session.impl.storage import SessionRepository
 from XBotv2.session.api.storage import ForkState, FORK_COPY_STATE, FORK_COPY_THREAD, FORK_FINALIZE
 from XBotv2.usage.api.service import USAGE_COUNTERS_KEY, USAGE_STATE_NAMESPACE
-from XBotv2.core.api.domain import ReasoningGenerationMode, TokenCounters, UsageSnapshot
+from XBotv2.core.api.domain import ReasoningGenerationMode, TokenCounters
 from XBotv2.core.api.providers import Provider
-from XBotv2.core.api.timing import conversation_stats
 from xcore.api.context import Context
 from XBotv2.agentloop.api.state import LOOP_STATE
 from XBotv2.agentloop.api.contracts import AGENT_LOOP
@@ -1381,13 +1380,13 @@ async def _thread_summary(
     active: Context | None,
 ) -> ThreadSummary:
     if active is not None:
-        snapshot = await _snapshot(active)
-        metadata = snapshot.metadata
+        state = active.require(LOOP_STATE)
+        metadata = state.metadata.value
         parent_thread_id = metadata.parent_thread_id
-        mode = metadata.runtime_selection.model.generation.mode
-        stats = conversation_stats(snapshot.messages).model_copy(
-            update={"turns": active.require(LOOP_STATE).turn_count}
-        )
+        model = metadata.runtime_selection.model
+        mode = model.generation.mode
+        count, stats = await manager._root.require(ARCHIVE).surface_stats(session_id, thread_id)
+        stats = stats.model_copy(update={"turns": state.turn_count})
         return ThreadSummary(
             session_id=session_id,
             thread_id=thread_id,
@@ -1396,17 +1395,15 @@ async def _thread_summary(
             turn_status="running" if active.require(AGENT_LOOP).busy else "idle",
             parent_thread_id=parent_thread_id,
             agent=metadata.runtime_selection.agent_name,
-            provider=active.require(
-                LOOP_STATE
-            ).metadata.value.runtime_selection.model.route.provider,
-            model=metadata.runtime_selection.model.route.model,
+            provider=model.route.provider,
+            model=model.route.model,
             model_mode=mode.effort if isinstance(mode, ReasoningGenerationMode) else "",
-            context_window=metadata.runtime_selection.model.context_window,
-            message_count=len(snapshot.messages),
-            usage=snapshot.usage,
+            context_window=model.context_window,
+            message_count=count,
+            usage=active.require(USAGE).snapshot(),
             session_stats=stats,
             pending_interactions=pending_interactions(active),
-            status_slots=snapshot.status_slots,
+            status_slots=await status_slots(active),
             workspace_root=str(active.require(THREAD_INFO).workspace_root),
             title=metadata.title,
         )
@@ -1416,14 +1413,7 @@ async def _thread_summary(
     if metadata is None:
         raise SessionNotFound(f"{session_id}/{thread_id}")
     parent_thread_id = metadata.parent_thread_id
-    messages = await manager._root.require(ARCHIVE).surface(session_id, thread_id)
-    stats = conversation_stats(messages).model_copy(
-        update={
-            "turns": await manager._root.require(ARCHIVE).turn_count(
-                session_id, thread_id
-            )
-        }
-    )
+    count, stats = await manager._root.require(ARCHIVE).surface_stats(session_id, thread_id)
     return ThreadSummary(
         session_id=session_id,
         thread_id=thread_id,
@@ -1434,7 +1424,7 @@ async def _thread_summary(
         provider=metadata.provider_override or "",
         model=metadata.model_override or "",
         model_mode=metadata.effort_override or "",
-        message_count=len(messages),
+        message_count=count,
         usage=await manager._root.require(USAGE_ARCHIVE).read(session_id, thread_id),
         session_stats=stats,
         workspace_root=metadata.workspace_root,
@@ -1515,24 +1505,3 @@ async def _unreadable_summary(
 def pending_interactions(ctx: Context) -> list[str]:
     """List pending requests through the application client-event router."""
     return ctx.require(CLIENT_EVENTS).pending_request_ids()
-
-
-from dataclasses import dataclass
-
-
-@dataclass(frozen=True, slots=True)
-class _Snapshot:
-    metadata: object
-    messages: tuple
-    usage: UsageSnapshot
-    status_slots: dict[str, str]
-
-
-async def _snapshot(scope):
-    state = scope.require(LOOP_STATE)
-    return _Snapshot(
-        state.metadata.value,
-        state.history.snapshot(),
-        scope.require(USAGE).snapshot(),
-        await status_slots(scope),
-    )

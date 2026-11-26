@@ -12,6 +12,7 @@ from XBotv2.agentloop.api.contracts import InboxItem
 from XBotv2.core.api.domain import Cursor, InboxTarget
 from XBotv2.core.api.history import HistoryPage, TrajectoryRead
 from XBotv2.core.api.messages import ConversationMessage
+from XBotv2.core.api.timing import SessionStats
 from XBotv2.core.api.tools import ToolOutcome
 from XBotv2.core.api.artifacts import ArtifactRef, ArtifactStorePort
 from XBotv2.persistence.api.models import ArtifactPayload
@@ -97,6 +98,7 @@ class ConversationArchive(Protocol):
         self, session_id: str, thread_id: str
     ) -> tuple[ConversationMessage, ...]: ...
     async def turn_count(self, session_id: str, thread_id: str) -> int: ...
+    async def surface_stats(self, session_id: str, thread_id: str) -> tuple[int, SessionStats]: ...
     async def message_count(self, session_id: str, thread_id: str) -> int: ...
     async def message_page(
         self,

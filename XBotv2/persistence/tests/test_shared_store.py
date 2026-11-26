@@ -140,9 +140,15 @@ def test_shared_child_records_hold_a_fixed_parent_on_reopen(tmp_path):
             session.save_child("missing", "reviewer", workset)
         with pytest.raises(ValueError, match="child thread identity or parent"):
             session.save_child("reviewer", "reviewer", workset)
+        first = {"kind": "human_input", "id": "before", "parts": []}
+        old = {"kind": "human_input", "id": "old", "parts": []}
+        replacement = {"kind": "human_input", "id": "replacement", "parts": []}
+        session.save_child("main", "reviewer", {**workset, "messages": [first, old]})
+        session.save_child("main", "reviewer", {**workset, "messages": [first, replacement]})
+        workset = {**workset, "messages": [first, replacement]}
     with open_session(tmp_path, "child-test") as session:
         assert session.children == {"reviewer": ("main", "reviewer", workset)}
-    assert verify_store(tmp_path, "child-test").records == 1
+    assert verify_store(tmp_path, "child-test").records == 3
 
 
 def test_interrupted_child_inputs_preserve_phase_and_latest_draft(tmp_path):
@@ -462,6 +468,27 @@ def test_upgrade_keeps_store_identity_and_recovers_uncommitted_queue(tmp_path):
             {"input_id": "queued", "status": "interrupted"},
             {"input_id": "later", "status": "interrupted"},
         ]
+
+
+def test_replay_rejects_duplicate_input_identity_after_terminal_result(tmp_path):
+    init_store(tmp_path)
+    with open_session(tmp_path, "duplicate", create=True) as session:
+        identity = session.accept("Initial", "native", "python")
+        session.finish(identity, "cancelled")
+        path = session.path
+    original = path.read_bytes()
+    _, accepted, _ = original.splitlines()
+    duplicate = json.loads(accepted)
+    duplicate.update(seq=3, id="duplicate-record")
+    damaged = original + json.dumps(duplicate).encode() + b"\n"
+    path.write_bytes(damaged)
+
+    with pytest.raises(ValueError, match="Line 4: Input identity was already accepted"):
+        verify_store(tmp_path, "duplicate")
+    with pytest.raises(ValueError, match="Line 4: Input identity was already accepted"):
+        with open_session(tmp_path, "duplicate"):
+            pytest.fail("An ambiguous receipt must stop recovery")
+    assert path.read_bytes() == damaged
 
 
 def test_interruption_distinguishes_execution_and_the_latest_queued_edit(tmp_path):

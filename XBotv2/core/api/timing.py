@@ -40,22 +40,28 @@ class SessionStats(BaseModel):
         return round(value, 3)
 
 
+def message_stats(message: ConversationMessage) -> SessionStats | None:
+    if isinstance(message, HumanInputMessage):
+        return SessionStats(turns=1)
+    if isinstance(message, AssistantMessage):
+        timing = message.exchange.timing
+        counters = message.exchange.usage.counters
+        return SessionStats(
+            steps=1,
+            llm_ms=timing.total_ms,
+            ttft_ms=timing.first_delta_ms or 0.0,
+            ttft_steps=1 if timing.first_delta_ms is not None else 0,
+            decode_ms=timing.decode_ms or 0.0,
+            decode_tokens=counters.output if timing.decode_ms is not None else 0,
+        )
+    if isinstance(message, ToolMessage):
+        return SessionStats(tool_ms=message.timing.duration_ms)
+    return None
+
+
 def conversation_stats(messages: Iterable[ConversationMessage]) -> SessionStats:
     stats = SessionStats()
     for message in messages:
-        if isinstance(message, HumanInputMessage):
-            stats = stats.add(SessionStats(turns=1))
-        elif isinstance(message, AssistantMessage):
-            timing = message.exchange.timing
-            counters = message.exchange.usage.counters
-            stats = stats.add(SessionStats(
-                steps=1,
-                llm_ms=timing.total_ms,
-                ttft_ms=timing.first_delta_ms or 0.0,
-                ttft_steps=1 if timing.first_delta_ms is not None else 0,
-                decode_ms=timing.decode_ms or 0.0,
-                decode_tokens=counters.output if timing.decode_ms is not None else 0,
-            ))
-        elif isinstance(message, ToolMessage):
-            stats = stats.add(SessionStats(tool_ms=message.timing.duration_ms))
+        if (value := message_stats(message)) is not None:
+            stats = stats.add(value)
     return stats

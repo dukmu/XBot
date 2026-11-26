@@ -5,6 +5,7 @@ from pydantic import TypeAdapter
 from XBotv2.core.api.artifacts import ArtifactRef
 from XBotv2.core.api.messages import ToolMessage
 from XBotv2.core.api.parts import MediaPart
+from XBotv2.core.api.timing import message_stats
 from XBotv2.core.api.tools import ToolCall, ToolSucceeded, ToolFailed
 from XBotv2.core.api.messages import (
     AssistantMessage,
@@ -84,6 +85,25 @@ def _index_tool_calls(connection, thread, message):
             connection,
             "INSERT INTO tool_call_owners VALUES(?,?,?)",
             ((thread, str(part.id), str(message.id)) for part in message.parts if isinstance(part, ToolCall)),
+        )
+
+
+def _index_message_timing(connection, thread, message):
+    if isinstance(message, (AssistantMessage, ToolMessage)):
+        timing = message_stats(message)
+        connection.execute(
+            "INSERT INTO message_timing VALUES(?,?,?,?,?,?,?,?,?)",
+            (
+                thread,
+                message.id,
+                timing.steps,
+                timing.llm_ms,
+                timing.tool_ms,
+                timing.ttft_ms,
+                timing.ttft_steps,
+                timing.decode_ms,
+                timing.decode_tokens,
+            ),
         )
 
 
@@ -326,6 +346,7 @@ def project(connection, thread, records):
             message = MESSAGE.validate_python(data["message"])
             _message_artifacts(connection, thread, message)
             _index_tool_calls(connection, thread, message)
+            _index_message_timing(connection, thread, message)
             _add_message(connection, thread, message.id, identity)
             if isinstance(message, (HumanInputMessage, RuntimeNoticeMessage)):
                 connection.execute(
@@ -339,6 +360,7 @@ def project(connection, thread, records):
             for ordinal, message in enumerate(replacements):
                 _message_artifacts(connection, thread, message)
                 _index_tool_calls(connection, thread, message)
+                _index_message_timing(connection, thread, message)
                 connection.execute(
                     "INSERT INTO message_refs VALUES(?,?,?,?)",
                     (thread, message.id, identity, ordinal),

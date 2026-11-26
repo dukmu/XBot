@@ -363,6 +363,43 @@ async def test_multiple_inputs_start_one_turn_and_restore_one_turn(opened):
     resumed=await manager.open(OpenSession('session','main',None,None,'resume',False,model_override=model))
     assert resumed.require(LOOP_STATE).turn_count==1
 
+async def test_install_workset_keeps_turn_markers_across_durable_batches(opened, tmp_path, monkeypatch):
+    paths, scope, _ = opened
+    from XBotv2.persistence.impl import stream
+
+    appends = []
+    original = stream.append_file
+
+    def append_file(path, payload, offset, durable_parent):
+        appends.append(payload.count(b"\n"))
+        return original(path, payload, offset, durable_parent)
+
+    monkeypatch.setattr(stream, "append_file", append_file)
+    messages = [
+        {"kind": "human_input", "id": f"message-{index}", "parts": [],
+         "steering": index == 3}
+        for index in range(150)
+    ]
+    document = {
+        "format": "xbot.session-workset", "version": 1,
+        "source_session": "source", "source_thread": "main",
+        "title": "Imported", "provider": "mock", "model": "mock", "messages": messages,
+    }
+    archive = scope.root.require(ARCHIVE)
+    await archive.install_workset(document, tmp_path, None, "restored")
+
+    rollout = paths.session("restored").thread("main").rollout_file
+    records = [json.loads(line) for line in rollout.read_bytes().splitlines()]
+    assert appends == [128, 128, 43]
+    assert [record["seq"] for record in records] == list(range(1, 300))
+    assert [record["data"]["input_id"] for record in records if record["kind"] == "turn_started"] == [
+        message["id"] for message in messages if not message["steering"]
+    ]
+    assert await archive.turn_count("restored", "main") == 149
+    page = await archive.message_page("restored", "main", limit=2)
+    assert [message.id for message in page.items] == ["message-148", "message-149"]
+
+
 async def test_canonical_export_import_preserves_surface_and_retires_pending(opened,tmp_path):
     paths,scope,model=opened
     loop=scope.require(AGENT_LOOP)
@@ -641,6 +678,7 @@ async def test_display_tool_index_rebuilds_existing_rollout(tmp_path):
     from XBotv2.core.api.messages import AssistantMessage, ToolMessage
     from XBotv2.core.api.tools import ToolCall, ToolCallRef, ToolSucceeded, ToolOutput
     from XBotv2.core.api.domain import ToolTiming
+    from XBotv2.core.api.timing import conversation_stats
     from XBotv2.tests.acp.test_adapter import _exchange
 
     paths = RuntimePaths.from_data_dir(tmp_path / "data")
@@ -651,15 +689,26 @@ async def test_display_tool_index_rebuilds_existing_rollout(tmp_path):
             AssistantMessage(id="assistant", parts=(ToolCall(id="call", name="read", args={"path": "文档"}),), exchange=_exchange()),
             ToolMessage(id="result", call=ToolCallRef(id="call", name="read"), outcome=ToolSucceeded(output=ToolOutput()), timing=ToolTiming(duration_ms=1)),
         ))
+        expected_stats = conversation_stats(history)
     finally:
         await scope.root.close()
     with sqlite3.connect(paths.session("rebuild").database_file) as db:
         db.execute("DROP TABLE tool_call_owners")
+        db.execute("DROP TABLE message_timing")
     resumed = await thread_scope(paths=paths, session_id="rebuild", mode="resume", llm_override=MockLLM())
     try:
-        page = await resumed.root.require(ARCHIVE).display_page("rebuild", "main", limit=1)
+        archive = resumed.root.require(ARCHIVE)
+        page = await archive.display_page("rebuild", "main", limit=1)
         assert page.items[0].id == "result"
         assert "文档" in page.items[0].fields["args"].preview
+        assert await archive.surface_stats("rebuild", "main") == (2, expected_stats)
+        history = resumed.require(LOOP_STATE).history
+        await history.replace_range(
+            0, 2, (CompactionSummaryMessage(id="summary", summary="condensed"),),
+            operation="compact", preserve_transcript=True,
+        )
+        assert await archive.surface_stats("rebuild", "main") == (1, conversation_stats(history))
+        assert [message.id for message in await archive.surface("rebuild", "main")] == ["summary"]
     finally:
         await resumed.root.close()
 

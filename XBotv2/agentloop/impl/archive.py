@@ -175,6 +175,10 @@ class ArchiveService:
         async with self.backend.use(session_id):
             return await self._store(session_id, thread_id).history.count_turns()
 
+    async def surface_stats(self, session_id, thread_id):
+        async with self.backend.use(session_id):
+            return await self._store(session_id, thread_id).history.surface_stats()
+
     async def message_page(self, session_id, thread_id, *, cursor=None, limit=160, before_id=None, after_id=None):
         async with self.backend.use(session_id):
             try:
