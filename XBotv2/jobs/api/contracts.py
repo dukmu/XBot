@@ -7,8 +7,8 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Literal, Protocol
 from XBotv2.core.api.operations import EmptyRequest, Operation
-from XBotv2.core.api.artifacts import ArtifactStorePort
-from pydantic import BaseModel, ConfigDict, Field
+from XBotv2.core.api.artifacts import ArtifactRef, ArtifactStorePort
+from pydantic import BaseModel, ConfigDict, Field, JsonValue
 from xcore.api.services import ServiceKey
 from xcore.api.events import EventKey
 
@@ -37,6 +37,12 @@ class JobResult(Protocol):
     def retained_bytes(self) -> int:
         """Estimate all memory retained by this result, including its references."""
         ...
+
+
+@dataclass(frozen=True, slots=True)
+class JobToolResult:
+    fields: dict[str, JsonValue]
+    artifacts: tuple[ArtifactRef, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -279,7 +285,7 @@ __all__ = [
     "JOBS", "CancelResult", "CancelledBeforeStart", "CancelledRunning", "FailedBeforeStart", "FailedRunning",
     "Job", "JobCatalog", "JobError", "JobExecutionError", "JobId", "JobIdentity", "JobNotFound",
     "JobRegistryClosed", "JobResult", "JobRunner",
-    "JobSpec", "JobState", "JobStateName", "JobView", "JobsCommandPort", "JobsPort",
+    "JobSpec", "JobState", "JobStateName", "JobToolResult", "JobView", "JobsCommandPort", "JobsPort",
     "JOB_COMPLETED", "JOB_UPDATED", "LIST_JOBS", "MAX_SUMMARY_CHARS", "OutputPage", "Queued",
     "Running", "STOP_ALL_JOBS", "STOP_JOB", "StopJob", "StoppedJobs", "Succeeded",
     "WaitMode", "WaitResult", "parse_job_status",

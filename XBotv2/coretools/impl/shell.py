@@ -26,7 +26,7 @@ from typing import Literal
 from pydantic import JsonValue
 from XBotv2.core.api.artifacts import ArtifactKind, ArtifactRef, ArtifactStorePort
 from XBotv2.jobs.api.contracts import (
-    JobExecutionError, Job, JobNotFound, JobRegistryClosed, JobsPort, OutputPage,
+    JobExecutionError, Job, JobNotFound, JobRegistryClosed, JobsPort, JobToolResult, OutputPage,
     WaitResult, parse_job_status,
 )
 from XBotv2.core.api.parts import TextPart
@@ -116,6 +116,12 @@ class ShellJobResult:
     output_ref: ArtifactRef
     exit_code: int
 
+    def tool_result(self) -> JobToolResult:
+        return JobToolResult(
+            {"exit_code": self.exit_code, "output_bytes": self.output_ref.size},
+            (self.output_ref,),
+        )
+
     def retained_bytes(self) -> int:
         ref = self.output_ref
         return (
@@ -196,9 +202,8 @@ async def shell(
     output, including when the failure is expected during diagnosis.
 
     With ``background=true`` the command runs as a session-owned job and the
-    tool returns only its job ID; use ``wait_shell`` when later work depends
-    on completion, ``list_shells`` to inspect it without waiting, and
-    ``read_shell`` to read captured output. Starting a background shell does
+    tool returns its job ID; use ``job`` to wait, inspect the status and
+    captured output, or cancel it. Starting a background shell does
     not mean its command succeeded; check the returned status and exit code.
 
     Commands run in the sandbox by default; writes outside it fail read-only.
@@ -560,6 +565,7 @@ def shell_tools(
             tool,
             sandbox_escape=_sandbox_escape if tool.name == "shell" else None,
             kind="execute",
+            disclosure_group="shell_jobs" if tool.name != "shell" else None,
             grant_selectors=(
                 ("command", "cwd", "sandbox_permissions")
                 if tool.name == "shell"

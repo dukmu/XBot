@@ -188,7 +188,7 @@
     rules:
       - {tool_pattern: '(?:create_goal|get_goal|update_goal)', decision: allow}
       - {tool_pattern: compact, decision: allow}
-      - {tool_pattern: '(?:list_shells|wait_shell|read_shell|cancel_shell|job_history)', decision: allow}
+      - {tool_pattern: '(?:job|list_shells|wait_shell|read_shell|cancel_shell|job_history)', decision: allow}
       - {tool_pattern: '(?:spawn_subagent|list_subagents|wait_subagent|read_subagent|cancel_subagent|close_subagent)', decision: allow}
       - {tool_pattern: '(?:notify_user|send_message|followup_task|ask_user|request_permission)', decision: allow}
       - {tool_pattern: '(?:search|discover_tools)', decision: allow}
@@ -199,6 +199,12 @@
       - tool_pattern: edit
         path_scope: '$${workspace}/.*'
         decision: allow
+      - tool_pattern: path
+        param_patterns: {operation: '(?:move|delete)'}
+        decision: ask
+      - tool_pattern: path
+        param_patterns: {overwrite: '(?:true|True)'}
+        decision: ask
       - tool_pattern: path
         path_scope: '$${workspace}/.*'
         decision: allow

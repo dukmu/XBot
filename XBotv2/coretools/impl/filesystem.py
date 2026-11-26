@@ -154,10 +154,14 @@ async def read(
                     f"{result.get('size_bytes')} bytes{dimensions}, "
                     f"sha256={result.get('sha256')})", artifacts=references,
                 )
-            return _success(
-                _with_line_numbers(content, offset + 1) if line_numbers else content,
-                artifacts=references,
-            )
+            if line_numbers:
+                content = _with_line_numbers(content, offset + 1)
+            if result.get("truncated_after"):
+                content += (
+                    f"\n[read truncated; continue with offset={result['next_offset']} "
+                    f"and char_offset={result['next_char_offset']}]"
+                )
+            return _success(content, artifacts=references)
         if mode == "binary":
             result = await _operation("read_bytes", {"path": path}, sandbox, immutable_roots=immutable_roots)
             if not result.get("ok"):

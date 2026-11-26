@@ -67,8 +67,8 @@ class ToolPresentation:
         """Find optional tools by a name or brief task, then load matching schemas.
 
         Use planning for task tracking, access for permission or sandbox
-        requests, and session for older history, titles or compaction. Use
-        browser for interactive pages, subagents for delegated work, skills
+        requests, and session for older history, titles or compaction. Use web
+        for search or page text, browser for interactive pages, subagents for delegated work, skills
         for procedures, or mcp for external tool servers. Leave both blank to
         list families. A query searches all families unless a group is given.
         Give up to three exact tool names in query, separated by spaces or

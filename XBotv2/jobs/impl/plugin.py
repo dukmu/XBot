@@ -37,6 +37,7 @@ from XBotv2.jobs.api.contracts import (
     JobView,
 )
 from XBotv2.jobs.impl.protocol import build_jobs_router
+from XBotv2.jobs.impl.tools import build_job_tool
 from XBotv2.jobs.api.protocol import job_completed_event, job_updated_event
 from XBotv2.jobs.impl.registry import JobRegistry
 from xcore.api.services import ServiceKey
@@ -113,10 +114,12 @@ class JobsRuntimeComponent:
         for command in build_jobs_commands(registry, history):
             ctx.require(COMMANDS).register(command)
         tools = ctx.get(TOOLS, strict=False)
-        if tools is not None and history() is not None:
-            tools.register(
-                replace(Tool.from_function(job_history), kind="read", disclosure_group="planning")
-            )
+        if tools is not None:
+            tools.register(build_job_tool(registry))
+            if history() is not None:
+                tools.register(
+                    replace(Tool.from_function(job_history), kind="read", disclosure_group="planning")
+                )
         handlers = JobHandlers(registry, ctx.require(AGENT_LOOP), ctx)
         ctx.on(JOB_UPDATED, handlers.publish_update)
         ctx.on(JOB_COMPLETED, handlers.publish_completion)

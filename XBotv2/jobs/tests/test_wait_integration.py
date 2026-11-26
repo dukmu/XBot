@@ -33,7 +33,7 @@ async def test_model_wait_yields_to_pending_steer_and_consumes_it(tmp_path):
                 yield event
 
     provider = Provider(responses=[
-        {"tool_calls": [{"id": "wait", "name": "wait_shell", "args": {}}]},
+        {"tool_calls": [{"id": "wait", "name": "job", "args": {}}]},
         {"content": "acknowledged"},
     ])
     scope = await thread_scope(
@@ -73,7 +73,7 @@ async def test_model_wait_yields_to_pending_steer_and_consumes_it(tmp_path):
         result = next(message for message in messages if isinstance(message, ToolMessage))
         payload = json.loads(result.outcome.output.parts[0].text)
         assert payload["reason"] == "steered"
-        assert payload["pending"] == [job.id]
+        assert [(item["id"], item["state"]) for item in payload["jobs"]] == [(job.id, "running")]
         assert job.status == "running"
         assert sum(isinstance(message, HumanInputMessage) and message.id == "steer-wait" for message in messages) == 1
         assert any(

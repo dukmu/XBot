@@ -10,6 +10,8 @@
 
 Python wheel 提供 `xbot-web-tools`，通过 MCP stdio 复用 `web_search` 和 `web_fetch`。worker 沿用 Python 浏览器插件的 DDGS、HTTPX 和 Trafilatura，按公共 URL 策略验证跳转和 TLS。现场通过既有 SOCKS 代理取得公开示例页正文。交互浏览器仍由 Playwright 插件负责。
 
+模型常用的后台作业入口收敛到 `job`，提供 `list/get/wait/cancel`。它只管理调用线程的任务，列表仅返回元数据，等待或读取可返回退出码和已有输出引用。旧 shell 子工具放入按需目录，长输出仍可按页查。读取文本在截断处提供下一次 `offset` 和 `char_offset`，修改路径的移动、删除和覆盖按正式配置要求批准。只读网页工具放入 `web` 组，交互式浏览器保持独立组。
+
 首批闭合本地首启和 `once` 续聊。内置 mock 无需在线凭据，可以用同一数据根重开会话并继续发送。CLI 为每次提交生成独立输入身份，成功退出等待该输入的持久完成事件。失败和取消有各自的退出状态。MiniMax、DeepSeek 通过 `api_key_env` 在使用时读取凭据。回归覆盖无凭据首启、保留已选模型的续聊，以及在模型工具流程中失败后的退出状态。以下现场记录和缺口描述沿用审计基线。
 
 Python 应用 wheel 已内置自研 XCore，保留现有 `xcore` 导入名，发行依赖中已移除单独的 `xcore`。用锁定依赖装配的独立环境通过安装检查，在仓库外的工作目录以安装后的 `xbot` 创建并保存 mock 会话。 [开发与发布](XBotv2/docs/development.md)

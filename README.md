@@ -30,7 +30,8 @@ and injected services, never by reaching into the loop.
   UTF-8, binary, media, diffs, path operations, and search — one permission
   path per concrete operation.
 - **One job lifecycle for background work.** Background shell commands and
-  subagents share a single `JobRegistry` with `wait` / `read` / `cancel`.
+  subagents share job lifecycle controls. The model's `job` tool can list,
+  inspect, wait for, and cancel background work in the calling thread.
 - **Workspace-native.** `AGENTS.md` is read for every model request,
   `<workspace>/.agents/*.md` define workspace Agents, and
   `<workspace>/.xbot/plugins.yaml` overlays the plugin tree — all owned by

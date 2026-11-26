@@ -287,7 +287,7 @@ class TestFilesystemRead:
             str(path), offset=1, limit=2, line_numbers=True
         )
 
-        assert _text(result) == "2: b\n3: c\n"
+        assert _text(result) == "2: b\n3: c\n\n[read truncated; continue with offset=3 and char_offset=0]"
 
     @pytest.mark.asyncio
     async def test_long_single_line_can_be_resumed_by_character(self, tmp_path):
@@ -297,8 +297,8 @@ class TestFilesystemRead:
         first = await read_file(str(path), max_chars=30)
         second = await read_file(str(path), offset=0, char_offset=30, max_chars=30)
 
-        assert _text(first) == "x" * 30
-        assert _text(second) == "x" * 30
+        assert _text(first) == "x" * 30 + "\n[read truncated; continue with offset=0 and char_offset=30]"
+        assert _text(second) == "x" * 30 + "\n[read truncated; continue with offset=0 and char_offset=60]"
 
     @pytest.mark.asyncio
     async def test_non_text_file_returns_metadata_and_image_dimensions(self, tmp_path):
