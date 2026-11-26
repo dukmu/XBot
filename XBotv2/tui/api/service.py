@@ -1,13 +1,11 @@
 """Foreground terminal client capability."""
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 from XBotv2.agentloop.api.models import MediaInput
-from XBotv2.core.api.history import HistoryPage
 from XBotv2.session.api.contracts import SessionSummary
-from XBotv2.session.api.records import DisplayRecord
 from xcore.api.services import ServiceKey
 from XBotv2.loader.api.tree import OverlayYamlError
 
@@ -31,12 +29,6 @@ class TerminalDraft:
 
 
 @dataclass(frozen=True, slots=True)
-class LocalSessionStartup:
-    history: HistoryPage[DisplayRecord]
-    wait_ready: Callable[[], Awaitable[None]]
-
-
-@dataclass(frozen=True, slots=True)
 class LocalSessionNavigation:
     catalog: Callable[[], tuple[SessionSummary, ...]] | None = None
     request: Callable[[str | None, TerminalDraft, str | None], None] | None = None
@@ -45,7 +37,6 @@ class LocalSessionNavigation:
     reload: Callable[[str, str, str, TerminalDraft, bool], None] | None = None
     preserve_unactivated: bool = False
     open_unactivated: bool = False
-    startup: LocalSessionStartup | None = None
 
 
 LOCAL_SESSION_NAVIGATION = ServiceKey[LocalSessionNavigation]("local_session_navigation")

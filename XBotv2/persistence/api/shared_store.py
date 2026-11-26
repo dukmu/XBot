@@ -22,7 +22,8 @@ from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.goal_checkpoint import GoalCheckpoint
 from XBotv2.core.api.task_board import TaskBoardChange
 from XBotv2.core.api.messages import message_artifacts
-from XBotv2.persistence.api.files import write_bytes_atomic, write_text_atomic
+from XBotv2.persistence.api.files import run_file_io, write_bytes_atomic, write_text_atomic
+from XBotv2.persistence.api.models import ArtifactPayload
 from XBotv2.persistence.api.shared_workset import WorksetDocument, decode_workset_message
 from XBotv2.persistence.api.shared_task_board import SharedTaskBoard
 from XBotv2.persistence.api.shared_teams import TeamBoards
@@ -383,6 +384,41 @@ def _verified_stream(objects: Path, output: SharedOutput):
         if file_digest(stream, "sha256").hexdigest() != output.sha256:
             raise ValueError("Shared artifact checksum does not match")
         yield stream
+
+
+async def open_shared_artifact(
+    objects: Path, ref: ArtifactRef, offset: int, limit: int | None
+) -> ArtifactPayload:
+    if offset < 0 or (limit is not None and limit < 0):
+        raise ValueError("Artifact offset and limit must be non-negative")
+    output = SharedOutput(ref.sha256, ref.size)
+    try:
+        _, present = await run_file_io(_published_blob, objects, output)
+    except (OSError, ValueError) as error:
+        raise OperationError("artifact_not_found", "Referenced artifact is unavailable") from error
+    if not present:
+        raise OperationError("artifact_not_found", "Referenced artifact is unavailable")
+    available = ref.size - min(offset, ref.size)
+    size = available if limit is None else min(available, limit)
+
+    async def chunks():
+        if size == 0:
+            return
+        remaining = size
+        handle = _verified_stream(objects, output)
+        try:
+            stream = await run_file_io(handle.__enter__)
+            await run_file_io(stream.seek, offset)
+            while remaining:
+                data = await run_file_io(stream.read, min(remaining, 256 * 1024))
+                if not data:
+                    break
+                remaining -= len(data)
+                yield data
+        finally:
+            handle.__exit__(None, None, None)
+
+    return ArtifactPayload(chunks(), ref.media_type, ref.name, size)
 
 
 def read_tool_output(objects: Path, output: SharedOutput, offset: int) -> tuple[str, int]:

@@ -15,12 +15,10 @@ from textual.screen import Screen
 from textual.widgets import Button, Checkbox, OptionList, Static
 
 from XBotv2.client import XBotClientError
-from XBotv2.core.api.history import HistoryPage
 from XBotv2.interactions.api.models import Answered, UserInputRecorded, UserInputRequest
 from XBotv2.permissions.api.models import NamedPermission, PermissionRequest
 from XBotv2.protocol.api.models import ErrorResponse
-from XBotv2.session.api.records import AssistantRecord, DisplayBody, DisplayRecord
-from XBotv2.tui.api.service import LocalSessionNavigation, LocalSessionStartup
+from XBotv2.session.api.records import AssistantRecord
 from XBotv2.tui.impl.app import TuiApp
 from XBotv2.tui.impl.events import InteractionOpened, InteractionResolved
 from XBotv2.tui.impl.transport import TransportConfig
@@ -101,55 +99,6 @@ def transcript_text(app: TuiApp) -> str:
 
 
 # --- booting --------------------------------------------------------------
-
-
-async def test_startup_history_allows_reading_and_drafting_before_attachment() -> None:
-    ready = asyncio.Event()
-    text = "Saved reply while child history is restoring"
-    history = HistoryPage(
-        (
-            DisplayRecord(
-                kind="assistant",
-                id="reply",
-                fields={
-                    "content": DisplayBody(preview=text, length=len(text)),
-                    "reasoning": DisplayBody(preview="", length=0),
-                },
-            ),
-        ),
-        None,
-    )
-    reply = AssistantRecord.model_validate(assistant_record("reply", text))
-    backend = ScriptedBackend(session=snapshot(history=(reply,)))
-    app = tui_app(
-        backend,
-        config=TransportConfig(session_id=SESSION, thread_id=THREAD),
-        local_navigation=LocalSessionNavigation(
-            startup=LocalSessionStartup(history, ready.wait),
-        ),
-    )
-
-    async with app.run_test(size=(80, 24)) as pilot:
-        await settle(pilot)
-        assert text in transcript_text(app)
-        assert "Connecting" in status_text(app)
-        assert not backend.opened
-        composer = app.query_one("#composer", Composer)
-        composer.load_text("Keep this until the session opens")
-        await pilot.press("enter")
-        assert composer.text == "Keep this until the session opens"
-        assert not backend.sent
-
-        ready.set()
-        async with asyncio.timeout(3):
-            while "Connecting" in status_text(app):
-                await settle(pilot)
-        assert len(backend.opened) == 1
-        assert transcript_text(app).count(text) == 1
-        assert composer.text == "Keep this until the session opens"
-        assert not backend.sent
-        await pilot.press("enter")
-        assert [item["content"] for item in backend.sent] == ["Keep this until the session opens"]
 
 
 @pytest.mark.parametrize("startup_warning", [True, False])

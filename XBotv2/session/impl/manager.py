@@ -577,6 +577,8 @@ class SessionManager(SessionsPort):
             had_persisted_session = mode == "resume" and persisted_thread
             if mode == "new" and persisted_thread:
                 raise SessionExists(f"{session_id}/{thread_id}")
+            if mode == "resume" and parent_thread_id:
+                await self._root.require(ARCHIVE).prepare_history(session_id, thread_id)
             extra_plugins = [
                 {"id": name, "config": config}
                 for name, config in (plugin_configs or {}).items()

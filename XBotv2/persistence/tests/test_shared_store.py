@@ -151,6 +151,139 @@ def test_shared_child_records_hold_a_fixed_parent_on_reopen(tmp_path):
     assert verify_store(tmp_path, "child-test").records == 3
 
 
+async def test_shared_child_history_is_prepared_only_for_selected_threads(tmp_path):
+    from XBotv2.agentloop.api.state import LOOP_STATE
+    from XBotv2.agentloop.api.storage import ARCHIVE
+    from XBotv2.core.api.artifacts import ArtifactKind, ArtifactRef
+    from XBotv2.core.api.parts import TextPart
+    from XBotv2.core.tests.test_timing import _assistant
+    from XBotv2.persistence.api.shared_workset import encode_workset_message
+    from XBotv2.main import _open_shared_interactive, _parse_args
+    from XBotv2.session.api.contracts import OpenThread, SESSIONS
+    from XBotv2.core.api.tools import ToolCall
+
+    root = tmp_path / "store"
+    init_store(root)
+    with open_session(root, "recovery", create=True) as shared:
+        document = {
+            "format": "xbot.session-workset",
+            "version": 1,
+            "source_session": shared.identity,
+            "source_thread": "main",
+            "title": "Recovery",
+            "provider": "mock",
+            "model": "mock",
+            "messages": [{"kind": "human_input", "id": "main-old", "parts": []}],
+        }
+        shared.replace_history("import", document, tmp_path)
+        saved_output = publish_tool_text(shared.objects, "archived file contents")
+        ref = ArtifactRef(
+            id=f"tool_results/{saved_output.sha256}",
+            kind=ArtifactKind.TOOL_RESULT,
+            name="output.txt",
+            media_type="text/plain",
+            size=saved_output.size,
+            sha256=saved_output.sha256,
+        )
+        review = [
+            encode_workset_message(
+                _assistant().model_copy(
+                    update={
+                        "id": "review-call",
+                        "parts": (
+                            TextPart(text="Opening the file"),
+                            ToolCall(id="read-notes", name="read", args={"path": "notes.md"}),
+                        ),
+                    }
+                )
+            ),
+            {
+                "kind": "tool",
+                "id": "review-result",
+                "call": {"id": "read-notes", "name": "read"},
+                "outcome": {
+                    "kind": "succeeded",
+                    "output": {"artifacts": [ref.model_dump(mode="json")]},
+                },
+                "timing": {"duration_ms": 1},
+            },
+        ]
+        for thread in ("review", "write", "waiting"):
+            shared.save_child(
+                "main",
+                "default",
+                {
+                    **document,
+                    "source_thread": thread,
+                    "messages": [
+                        {"kind": "human_input", "id": f"{thread}-old", "parts": []},
+                        *(review if thread == "review" else []),
+                    ],
+                },
+            )
+        original = shared.path.read_bytes()
+    args = _parse_args(["tui", "--data-dir", str(root), "--session", "recovery"])[1]
+
+    async with _open_shared_interactive(args, root) as (host, key, paths, *_):
+        sessions = host.require(SESSIONS)
+        archive = host.require(ARCHIVE)
+        session = paths.session(key.session_id)
+        children = (await sessions.list_threads(key.session_id, kind="subagent")).items
+        assert [(child.thread_id, child.status, child.message_count) for child in children] == [
+            ("review", "inactive", 3),
+            ("waiting", "inactive", 1),
+            ("write", "inactive", 1),
+        ]
+        assert all(not session.thread(child.thread_id).rollout_file.exists() for child in children)
+
+        page = await archive.display_page(key.session_id, "review", limit=1)
+        assert [message.id for message in page.items] == ["review-result"]
+        assert json.loads(page.items[0].fields["args"].preview) == {"path": "notes.md"}
+        older = await archive.message_page(
+            key.session_id, "review", cursor=page.older_cursor, limit=1
+        )
+        assert [message.id for message in older.items] == ["review-call"]
+        newer = await archive.display_page(key.session_id, "review", cursor=older.newer_cursor)
+        assert [message.id for message in newer.items] == ["review-result"]
+        earlier = await archive.display_page(key.session_id, "review", before_id="review-call")
+        assert [message.id for message in earlier.items] == ["review-old"]
+        args_page = await archive.display_body(
+            key.session_id, "review", "review-result", field="args"
+        )
+        assert json.loads(args_page.content) == {"path": "notes.md"}
+        output_page = await archive.display_body(
+            key.session_id,
+            "review",
+            "review-result",
+            field=f"artifact:{ref.id}",
+            offset=9,
+            limit=4,
+        )
+        assert output_page.content == "file"
+        assert [message.id for message in await archive.surface(key.session_id, "review")] == [
+            "review-old", "review-call", "review-result",
+        ]
+        assert not session.thread("review").rollout_file.exists()
+        assert (key.session_id, "review") not in await sessions.active_threads()
+
+        worker = await sessions.open_thread(
+            OpenThread(key.session_id, "write", "main", None, None, "resume", False),
+        )
+        assert [message.id for message in worker.require(LOOP_STATE).history] == ["write-old"]
+        assert session.thread("write").rollout_file.exists()
+        assert not session.thread("waiting").rollout_file.exists()
+
+    async with _open_shared_interactive(args, root) as (host, key, paths, *_):
+        session = paths.session(key.session_id)
+        assert session.thread("write").rollout_file.exists()
+        assert not session.thread("review").rollout_file.exists()
+        page = await host.require(ARCHIVE).display_page(
+            key.session_id, "review", after_id="review-call"
+        )
+        assert [message.id for message in page.items] == ["review-result"]
+    assert (root / "sessions/recovery/threads/main/rollout.jsonl").read_bytes() == original
+
+
 def test_interrupted_child_inputs_preserve_phase_and_latest_draft(tmp_path):
     init_store(tmp_path)
     with open_session(tmp_path, "child-test", create=True) as session:

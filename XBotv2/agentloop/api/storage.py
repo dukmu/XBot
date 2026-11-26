@@ -1,6 +1,6 @@
 """Canonical conversation archive, independently of an active loop."""
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Protocol
@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, JsonValue
 from xcore.api.services import ServiceKey
 
 from XBotv2.agentloop.api.contracts import InboxItem
-from XBotv2.core.api.domain import Cursor, InboxTarget
+from XBotv2.core.api.domain import Cursor, HistoryRevision, InboxTarget
 from XBotv2.core.api.history import HistoryPage, TrajectoryRead
 from XBotv2.core.api.messages import ConversationMessage
 from XBotv2.core.api.timing import SessionStats
@@ -61,7 +61,23 @@ class InputRecord(BaseModel):
     target: InboxTarget
 
 
+@dataclass(frozen=True, slots=True)
+class ArchivedWorkset:
+    revision: HistoryRevision
+    messages: Sequence[dict]
+    objects: Path
+
+
+class DeferredHistory(Protocol):
+    async def prepare(self, session_id: str, thread_id: str) -> None: ...
+    async def summary(self, session_id: str, thread_id: str) -> tuple[int, SessionStats] | None: ...
+    def workset(self, session_id: str, thread_id: str) -> ArchivedWorkset | None: ...
+
+
 class ConversationArchive(Protocol):
+    def bind_deferred_history(self, history: DeferredHistory) -> None: ...
+    async def prepare_history(self, session_id: str, thread_id: str) -> None: ...
+    async def register_child_worksets(self, session_id, workspace, children): ...
     async def install_child_worksets(self, session_id, workspace, children, objects): ...
     async def read_workset(
         self,

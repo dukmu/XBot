@@ -1,5 +1,6 @@
 """Attach the native conversation lifecycle to a leased shared journal."""
 
+import asyncio
 import json
 from pathlib import Path
 
@@ -29,6 +30,7 @@ from XBotv2.agentloop.api.storage import (
     SHARED_INPUT_RECEIPTS,
     TOOL_DISPATCH_JOURNAL,
     TOOL_RECOVERY,
+    ArchivedWorkset,
     ConversationArchive,
     ExecutionRecord,
     ToolOutcomeRecorder,
@@ -44,10 +46,12 @@ from XBotv2.commands.api.contracts import (
 )
 from XBotv2.core.api.artifacts import ArtifactKind, ArtifactRef, ArtifactStorePort
 from pydantic import TypeAdapter
+from XBotv2.core.api.domain import HistoryRevision
 from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.goal_checkpoint import GoalCheckpoint
 from XBotv2.core.api.metadata import THREAD_METADATA_CHANGED, ThreadMetadata, ThreadMetadataChanged
 from XBotv2.core.api.parts import TextPart
+from XBotv2.core.api.timing import SessionStats, message_stats
 from XBotv2.core.api.tools import (
     FileChangeOutput,
     ShellExitOutput,
@@ -66,6 +70,7 @@ from XBotv2.jobs.api.contracts import JOB_HISTORY, Job, JobHistoryJournal, JobHi
 from XBotv2.permissions.api.models import Allowed, Denied, NamedPermission, PermissionRequest
 from XBotv2.persistence.api.files import run_file_io
 from XBotv2.persistence.api.shared_task_board import SHARED_TASK_BOARD, TaskBoardJournal
+from XBotv2.persistence.api.shared_workset import decode_workset_message
 from XBotv2.team.api.journal import SHARED_TEAMS
 from XBotv2.persistence.api.shared_store import (
     SharedFileChange,
@@ -492,20 +497,91 @@ class SharedChildren:
         self.workspace = workspace
         self.valid_projection = True
         self.pending_inputs: set[tuple[str, str]] = set()
+        self._deferred: set[str] = set()
+        self._failed: set[str] = set()
+        self._restore_lock = asyncio.Lock()
+        self._projection: Path | None = None
+        self._revision = session.child_sequence
+        self._summaries: dict[str, tuple[int, SessionStats]] = {}
 
     def bind(self, host: Context) -> None:
         if self.session.child_threads_enabled:
             host.on(THREAD_OPENED, self._opened, descendants=True)
 
     async def restore(self, main: Context, *, current: bool) -> None:
-        if not current and self.session.children:
+        if not self.session.children:
+            return
+        paths = main.runtime_paths
+        self._projection = paths.data_dir
+        if not current:
             await main.require(THREAD_REPOSITORY).ensure()
-            await self.archive.install_child_worksets(
+            await self.archive.register_child_worksets(
                 self.session.identity,
                 self.workspace,
                 tuple(self.session.children.values()),
+            )
+        session_paths = paths.session(self.session.identity)
+        self._deferred = {
+            identity for identity, (_, _, workset) in self.session.children.items()
+            if workset["messages"] and not session_paths.thread(identity).rollout_file.is_file()
+        }
+        if self._deferred:
+            self.archive.bind_deferred_history(self)
+
+    def workset(self, session_id: str, thread_id: str) -> ArchivedWorkset | None:
+        if session_id == self.session.identity and thread_id in self._deferred:
+            return ArchivedWorkset(
+                HistoryRevision(f"{session_id}/{thread_id}:workset:{self._revision}"),
+                self.session.children[thread_id][2]["messages"],
                 self.session.objects,
             )
+        return None
+
+    async def summary(self, session_id: str, thread_id: str) -> tuple[int, SessionStats] | None:
+        workset = self.workset(session_id, thread_id)
+        if workset is None:
+            return None
+        if thread_id in self._summaries:
+            return self._summaries[thread_id]
+        stats = SessionStats()
+        for index, raw in enumerate(workset.messages, start=1):
+            if raw["kind"] != "human_input" or not raw.get("steering"):
+                value = message_stats(decode_workset_message(raw))
+                if value is not None:
+                    stats = stats.add(value)
+            if index % 256 == 0:
+                await asyncio.sleep(0)
+        summary = len(workset.messages), stats
+        if thread_id in self._deferred:
+            self._summaries[thread_id] = summary
+        return summary
+
+    async def prepare(self, session_id: str, thread_id: str) -> None:
+        if session_id != self.session.identity or thread_id not in self._deferred:
+            return
+        async with self._restore_lock:
+            if thread_id in self._failed:
+                raise OperationError(
+                    "history_restore_failed",
+                    "Reopen the shared session to retry this history.",
+                )
+            if thread_id not in self._deferred:
+                return
+            assert self._projection is not None
+            self.session.invalidate_projection(self._projection)
+            try:
+                await self.archive.install_child_worksets(
+                    session_id,
+                    self.workspace,
+                    (self.session.children[thread_id],),
+                    self.session.objects,
+                )
+            except (Exception, asyncio.CancelledError):
+                self._failed.add(thread_id)
+                self.valid_projection = False
+                raise
+            self._deferred.remove(thread_id)
+            self._summaries.pop(thread_id, None)
 
     async def _opened(self, thread: Context) -> None:
         info = thread.require(THREAD_INFO)

@@ -11,6 +11,13 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from XBotv2.agentloop.impl.exchange import encoded, io
 from XBotv2.core.api.artifacts import ArtifactRef
+from XBotv2.core.api.errors import OperationError
+from XBotv2.core.api.history import (
+    HistoryCursorInvalid,
+    HistoryPage,
+    decode_history_cursor,
+    encode_history_cursor,
+)
 from XBotv2.core.api.messages import (
     AssistantMessage,
     HumanInputMessage,
@@ -28,6 +35,65 @@ from XBotv2.persistence.api.shared_workset import (
 )
 from XBotv2.session.api.contracts import new_session_id
 from XBotv2.session.api.storage import ThreadFacts
+
+
+def workset_position(workset, message_id):
+    for index in range(len(workset.messages) - 1, -1, -1):
+        if workset.messages[index].get("id") == message_id:
+            return index
+    return None
+
+
+def workset_page(workset, limit, cursor, before_id, after_id):
+    if limit < 1 or limit > 500:
+        raise ValueError("History page limit must be between 1 and 500")
+    if sum(value is not None for value in (cursor, before_id, after_id)) > 1:
+        raise HistoryCursorInvalid("Pass only one history cursor or record anchor")
+    count = len(workset.messages)
+    boundary = count + 1
+    # Use one-based exclusive anchors; a negative cursor pages toward the tail.
+    if cursor is not None:
+        boundary = decode_history_cursor(cursor, workset.revision)
+    elif before_id is not None or after_id is not None:
+        position = workset_position(workset, before_id if before_id is not None else after_id)
+        if position is None:
+            raise HistoryCursorInvalid("History anchor is not in the transcript")
+        boundary = -(position + 1) if after_id is not None else position + 1
+    if not 1 <= abs(boundary) <= count + 1:
+        raise HistoryCursorInvalid("Invalid history cursor range")
+    if boundary < 0:
+        start = -boundary
+        end = min(count, start + limit)
+    else:
+        end = boundary - 1
+        start = max(0, end - limit)
+    return HistoryPage(
+        tuple(range(start, end)),
+        encode_history_cursor(workset.revision, start + 1) if 0 < start < end else None,
+        encode_history_cursor(workset.revision, -end) if start < end < count else None,
+    )
+
+
+def workset_tool_args(workset, position, call_id):
+    for index in range(position - 1, -1, -1):
+        raw = workset.messages[index]
+        if raw.get("kind") == "assistant":
+            for part in raw["parts"]:
+                if isinstance(part, dict) and part.get("id") == call_id:
+                    if part.get("kind", part.get("type")) == "tool_call":
+                        return part.get("args", {})
+    raise OperationError("tool_call_not_found", f"No assistant call for {call_id}")
+
+
+async def workset_artifact(workset, artifact_id):
+    for index, raw in enumerate(reversed(workset.messages), start=1):
+        if raw.get("kind") in {"human_input", "runtime_notice", "tool"}:
+            for ref in message_artifacts(decode_workset_message(raw)):
+                if ref.id == artifact_id:
+                    return ref
+        if index % 256 == 0:
+            await asyncio.sleep(0)
+    return None
 
 
 def _iter_messages(document: WorksetDocument, *, allow_artifacts: bool):
@@ -237,21 +303,41 @@ async def install_child_worksets(archive, session_id, workspace, children, objec
                 document.source_thread,
                 messages,
                 objects,
-                ThreadFacts(
-                    parent_thread_id=parent,
-                    agent_ref=agent,
-                    workspace_root=str(workspace),
-                    provider_override=document.provider or None,
-                    model_override=document.model or None,
-                    title=document.title,
-                ),
+                _child_facts(workspace, parent, agent, raw),
             )
 
 
-async def _install_thread(archive, session_id, thread_id, messages, objects, facts):
+def _child_facts(workspace, parent, agent, raw):
+    return ThreadFacts(
+        parent_thread_id=parent,
+        agent_ref=agent,
+        workspace_root=str(workspace),
+        provider_override=raw["provider"] or None,
+        model_override=raw["model"] or None,
+        title=raw["title"],
+    )
+
+
+async def register_child_worksets(archive, session_id, workspace, children):
+    async with archive.backend.use(session_id):
+        for parent, agent, raw in children:
+            await _register_thread(
+                archive,
+                session_id,
+                raw["source_thread"],
+                _child_facts(workspace, parent, agent, raw),
+            )
+
+
+async def _register_thread(archive, session_id, thread_id, facts):
     store = archive._store(session_id, thread_id, staged=True)
     await store.thread_repository.remember(facts)
     await store.thread_repository.ensure()
+    return store
+
+
+async def _install_thread(archive, session_id, thread_id, messages, objects, facts):
+    store = await _register_thread(archive, session_id, thread_id, facts)
     if objects is not None:
         artifacts = archive.backend.artifacts(session_id, thread_id)
         references = {ref for message in messages for ref in message_artifacts(message)}
