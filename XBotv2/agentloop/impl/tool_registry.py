@@ -75,10 +75,7 @@ class ToolRegistry:
         del self._entries[name]
         del self._schemas[name]
         self._enabled_schemas = None
-        if not isinstance(self._selection, AllTools):
-            self._selection = tuple(
-                selected for selected in self._selection if selected != name
-            )
+        # Selection belongs to the Agent and survives a tool owner's remount.
         return True
 
     def get(self, name: str) -> ToolRegistration | None:
