@@ -719,6 +719,15 @@ class Context:
                     ancestor = ancestor.parent
                 if ancestor is None:
                     continue
+                if (
+                    fiber.state is FiberState.LOADING
+                    and fiber._settle_task is not asyncio.current_task()
+                ):
+                    # A dependency notification can start a fiber before this pass reaches it.
+                    async with fiber._settle_lock:
+                        pass
+                    progressed = True
+                    continue
                 if fiber.state not in (FiberState.PENDING, FiberState.RUNNING):
                     continue
                 if fiber._next_action(_TARGET_CONVERGE) is None:

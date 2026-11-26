@@ -322,6 +322,36 @@ async def test_ready_waits_for_complete_graph_and_stays_in_its_scope():
         await root.close()
 
 
+async def test_scope_start_waits_for_plugin_already_loading():
+    root = Context()
+    await root.start()
+    scope = root.scope("child", provides=("loaded",))
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def plugin(ctx, config):
+        entered.set()
+        await release.wait()
+        ctx.set("loaded", True)
+
+    plugin.inject = ()
+    plugin.provide = ("loaded",)
+    scope.plugin(plugin)
+    start = None
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        start = asyncio.create_task(scope.start())
+        done, _ = await asyncio.wait({start}, timeout=0.05)
+        assert not done
+        release.set()
+        await asyncio.wait_for(start, 5)
+        assert scope.require("loaded") is True
+    finally:
+        release.set()
+        if start is not None:
+            await start
+        await root.close()
+
+
 async def test_ready_dispatch_boundary_expires_in_inherited_background_tasks():
     from xcore.api.plugins import FiberState
     root = Context()
