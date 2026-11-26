@@ -3799,7 +3799,7 @@ async def test_goal_agent_tools_create_read_and_complete_real_state(
 
         async def _astream_once(self, request):
             self._state.request_history.append(request)
-            if not any(tool.name == "create_goal" for tool in request.tools):
+            if not any(tool.name == "goal" for tool in request.tools):
                 yield ModelCompleted(response=self.to_response({
                     "content": "Goal session",
                 }))
@@ -3807,12 +3807,12 @@ async def test_goal_agent_tools_create_read_and_complete_real_state(
             self.phase += 1
             if self.phase == 1:
                 response = {"tool_calls": [{
-                    "id": "create", "name": "create_goal",
-                    "args": {"objective": "verify the API"},
+                    "id": "create", "name": "goal",
+                    "args": {"action": "start", "objective": "verify the API"},
                 }], "usage_metadata": {"input_tokens": 2, "output_tokens": 1}}
             elif self.phase == 2:
                 response = {"tool_calls": [{
-                    "id": "read", "name": "get_goal", "args": {},
+                    "id": "read", "name": "goal", "args": {"action": "snapshot"},
                 }]}
             elif self.phase == 3:
                 text = _goal_request_text(request)
@@ -3820,11 +3820,11 @@ async def test_goal_agent_tools_create_read_and_complete_real_state(
                     r"Goal: ([a-f0-9]+) revision (\d+)", text
                 )[-1]
                 response = {"tool_calls": [{
-                    "id": "stale", "name": "update_goal",
+                    "id": "stale", "name": "goal",
                     "args": {
                         "goal_id": identity[0],
                         "revision": int(identity[1]) + 1,
-                        "status": terminal_status,
+                        "action": "block" if terminal_status == "blocked" else "complete",
                         "reason": "Deliberately stale update.",
                     },
                 }]}
@@ -3836,11 +3836,11 @@ async def test_goal_agent_tools_create_read_and_complete_real_state(
                     r"Goal: ([a-f0-9]+) revision (\d+)", text
                 )[-1]
                 response = {"tool_calls": [{
-                    "id": "complete", "name": "update_goal",
+                    "id": "complete", "name": "goal",
                     "args": {
                         "goal_id": identity[0],
                         "revision": int(identity[1]),
-                        "status": terminal_status,
+                        "action": "block" if terminal_status == "blocked" else "complete",
                         "reason": "Verified by the requested checks.",
                     },
                 }]}
@@ -3868,7 +3868,7 @@ async def test_goal_agent_tools_create_read_and_complete_real_state(
         ).json()["items"]
         assert [
             item["call"]["name"] for item in messages if item["kind"] == "tool"
-        ] == ["create_goal", "get_goal", "update_goal", "update_goal"]
+        ] == ["goal"] * 4
         if terminal_status == "blocked":
             resumed = await skills_client.post(
                 "/sessions/goal-agent-tools/threads/t/commands",

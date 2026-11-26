@@ -35,7 +35,7 @@ def build_job_tool(registry: JobsPort) -> Tool:
         action: Literal["list", "get", "wait", "cancel"] = "wait",
         id: str = "",
         timeout_seconds: float = 0,
-        ids: tuple[str, ...] = (),
+        ids: list[str] | None = None,
         mode: WaitMode = "any",
     ) -> ToolOutcome:
         """Inspect or control background work owned by the current thread.

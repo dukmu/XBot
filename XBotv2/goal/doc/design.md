@@ -8,7 +8,7 @@ An Agent step or tool-call limit pauses the goal, preserving its checkpoint and 
 
 An execution error on a goal-owned turn blocks that goal and preserves its progress. Provider failures show a category alongside the live runtime error. In a shared main thread, use `/recover-tools` and `/changes` to inspect confirmed results before resuming. The resumed Agent receives the saved next action and a reminder to check earlier effects before repeating changes.
 
-The Agent tools `create_goal`, `get_goal`, and `update_goal` use the current goal ID and revision. With `status="checkpoint"`, `update_goal` requires new `progress` and one `next_action`. A successful round can schedule one continuation for that checkpoint. A round without a new checkpoint leaves the next step to the user. Running background jobs defer an eligible continuation until completion. The continuation carries the objective, progress, and next action in a runtime input. Changes emit `GoalChanged` through the application runtime event.
+The model uses `goal` to start, inspect, checkpoint, pause, block, or complete a goal. A checkpoint needs the current goal ID and revision, new `progress`, and one `next_action`. A successful round can schedule one continuation for that checkpoint. Running background jobs defer an eligible continuation until completion. The continuation carries the objective, progress, and next action in a runtime input. Changes emit `GoalChanged` through the application runtime event.
 
 `api/models.py` defines the states, usage stats, and snapshot. The `goal` namespace stores the snapshot, usage baseline, and the last dispatched revision. An interruption, error, or scope close disarms the running instance. Stats account for goal rounds, tool calls, and model usage.
 

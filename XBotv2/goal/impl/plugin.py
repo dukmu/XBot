@@ -162,6 +162,34 @@ class GoalService:
         """Read the exact current goal, revision, activation, and status."""
         return await self.status()
 
+    async def goal(
+        self,
+        action: Literal["start", "checkpoint", "complete", "pause", "block", "snapshot"],
+        objective: str = "",
+        goal_id: str = "",
+        revision: int = 0,
+        progress: str = "",
+        next_action: str = "",
+        reason: str = "",
+        round_limit: int | None = None,
+    ) -> ToolOutcome:
+        """Manage the durable goal for the current thread.
+
+        Start only on an explicit user request; set a round limit only if
+        requested. Snapshot reads the goal ID and revision. Checkpoint needs
+        the current ID, revision, verified progress and one next action.
+        Complete, pause and block need the current ID, revision and a reason.
+        The user resumes a paused or restored goal.
+        """
+        if action == "start":
+            return await self.create_goal(objective, round_limit)
+        if action == "snapshot":
+            return await self.status()
+        if action == "checkpoint":
+            return await self._checkpoint(goal_id, revision, progress, next_action)
+        phase = {"complete": "complete", "pause": "paused", "block": "blocked"}[action]
+        return await self._transition(goal_id, revision, phase, reason)
+
     async def update_goal(
         self,
         goal_id: str,
@@ -460,8 +488,8 @@ class GoalService:
             return
         text = (
             f"Active goal: {json.dumps(state.objective, ensure_ascii=False)}. "
-            "Follow the user's immediate direction. Read the current goal with get_goal "
-            "before recording progress or changing its phase with update_goal."
+            "Follow the user's immediate direction. Use goal with action=snapshot before "
+            "recording a checkpoint or changing the phase."
         )
         context.components.append(InlinePromptComponent("context_suffix", "goal", text))
 
@@ -715,9 +743,9 @@ def _render_continuation(goal: ActiveGoal) -> str:
         '<system_reminder source="goal" event="continue">\n'
         f"Objective: {json.dumps(goal.objective, ensure_ascii=False)}\n"
         f"{progress}\n"
-        f"Use update_goal with goal_id={json.dumps(goal.goal_id)}, revision={goal.revision}. "
-        'Choose status="complete" after verifying the result or status="blocked" when work needs help. '
-        'Record status="checkpoint" with verified progress and one next_action before continuing. '
+        f"Use goal with goal_id={json.dumps(goal.goal_id)}, revision={goal.revision}. "
+        'Choose action="complete" after verifying the result or action="block" when work needs help. '
+        'Record action="checkpoint" with verified progress and one next_action before continuing. '
         "If an earlier attempt stopped, inspect saved tool results or verify the workspace before "
         "repeating changes. "
         "A turn without a new checkpoint leaves the next step to the user.\n</system_reminder>"
@@ -845,9 +873,11 @@ class GoalPlugin:
         ctx.on(Events.SESSION_RESUME, service.on_session_resume)
         ctx.on(Events.SESSION_CLOSE, service.on_session_close)
         ctx.on(COLLECT_STATUS_SLOTS, service.contribute_status)
+        tools = ctx.require(TOOLS)
+        tools.register(replace(Tool.from_function(service.goal), kind="think"))
         for function in (service.create_goal, service.get_goal, service.update_goal):
-            ctx.require(TOOLS).register(
-                replace(Tool.from_function(function), kind="think")
+            tools.register(
+                replace(Tool.from_function(function), kind="think", disclosure_group="goals")
             )
         ctx.require(COMMANDS).register(
             Command(

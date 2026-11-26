@@ -68,9 +68,10 @@ class ToolPresentation:
 
         Use planning for task tracking, access for permission or sandbox
         requests, and session for older history, titles or compaction. Use web
-        for search or page text, browser for interactive pages, subagents for delegated work, skills
-        for procedures, or mcp for external tool servers. Leave both blank to
-        list families. A query searches all families unless a group is given.
+        for search or page text, browser for interactive pages, subagents for
+        delegated work, skills for procedures, or mcp for external tool servers.
+        Leave both blank to list families. A query searches all families unless
+        a group is given.
         Give up to three exact tool names in query, separated by spaces or
         commas, to load them together. Loaded schemas are visible on the next
         step.

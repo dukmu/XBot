@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import json
+from dataclasses import replace
 from typing import Literal
 from XBotv2.core.api.parts import TextPart
 from XBotv2.core.api.tools import (
@@ -118,4 +119,6 @@ def build_ask_user_tool(interactions: InteractionsPort) -> Tool:
     )
 
 
-notify_user = Tool.from_function(send_message_to_user, name="notify_user")
+notify_user = replace(
+    Tool.from_function(send_message_to_user, name="notify_user"), disclosure_group="interactions"
+)

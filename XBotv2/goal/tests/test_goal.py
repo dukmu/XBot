@@ -117,7 +117,7 @@ async def test_command_goal_reserves_one_same_session_continuation(goal_storage)
     queued = engine.pending_inputs[0]
     assert isinstance(queued.input, RuntimeInput)
     assert (queued.input.source, queued.input.event) == ("goal", "continue")
-    assert "update_goal" in queued.input.content
+    assert "Use goal with goal_id=" in queued.input.content
 
 
 @pytest.mark.asyncio

@@ -15,9 +15,11 @@ def effective_args(
     args: dict[str, JsonValue],
     workspace: str | None,
 ) -> dict[str, JsonValue]:
-    """Match the shell's omitted/empty cwd using its runtime workspace default."""
+    """Match permission rules against the arguments the operation will use."""
     if tool == "shell" and not args.get("cwd") and workspace is not None:
         return {**args, "cwd": workspace}
+    if tool == "path":
+        return {"operation": "mkdir", "overwrite": False, **args}
     return args
 
 

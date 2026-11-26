@@ -186,7 +186,7 @@
   config:
     default_decision: ask
     rules:
-      - {tool_pattern: '(?:create_goal|get_goal|update_goal)', decision: allow}
+      - {tool_pattern: '(?:goal|create_goal|get_goal|update_goal)', decision: allow}
       - {tool_pattern: compact, decision: allow}
       - {tool_pattern: '(?:job|list_shells|wait_shell|read_shell|cancel_shell|job_history)', decision: allow}
       - {tool_pattern: '(?:spawn_subagent|list_subagents|wait_subagent|read_subagent|cancel_subagent|close_subagent)', decision: allow}
@@ -200,12 +200,11 @@
         path_scope: '$${workspace}/.*'
         decision: allow
       - tool_pattern: path
-        param_patterns: {operation: '(?:move|delete)'}
-        decision: ask
+        param_patterns: {operation: mkdir}
+        path_scope: '$${workspace}/.*'
+        decision: allow
       - tool_pattern: path
-        param_patterns: {overwrite: '(?:true|True)'}
-        decision: ask
-      - tool_pattern: path
+        param_patterns: {operation: copy, overwrite: '(?:false|False)'}
         path_scope: '$${workspace}/.*'
         decision: allow
       - {tool_pattern: shell, decision: allow}

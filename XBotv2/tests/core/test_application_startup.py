@@ -949,6 +949,12 @@ mount_thread.Config = getattr(NormalClosePlugin, "Config", None)""",
                 assert application.permissions.check(
                     "edit", {"path": "ordinary.txt", "mode": mode}
                 ) == "allow"
+            assert application.permissions.check("path", {"path": "stage"}) == "allow"
+            copy = {"operation": "copy", "source": "a.txt", "destination": "b.txt"}
+            assert application.permissions.check("path", copy) == "allow"
+            assert application.permissions.check("path", {**copy, "overwrite": True}) == "ask"
+            assert application.permissions.check("path", {**copy, "operation": "move"}) == "ask"
+            assert application.permissions.check("path", {"operation": "delete", "path": "a.txt"}) == "ask"
 
             shell = engine_of(application).tools.resolve("shell")
             assert shell is not None and shell.sandbox_escape is not None
@@ -1179,9 +1185,7 @@ mount_thread.Config = getattr(ConfiguredPlugin, "Config", None)
             session_id="test-session",
             thread_id="test-thread",
             plugin_dirs=[],
-            llm_override=MockLLM(responses=[
-            {"content": "session title"},  # caption auto-titles the first message
-{"content": "Hello from application_startup!"}]),
+            llm_override=MockLLM(responses=[{"content": "Hello from application_startup!"}]),
         )
         # Override workspace for the sandbox
         application.sandbox.workspace_root = temp_workspace
@@ -1270,8 +1274,6 @@ mount_thread.Config = getattr(ConfiguredPlugin, "Config", None)
         instructions = temp_workspace / "AGENTS.md"
         instructions.write_text("Workspace rule version one.", encoding="utf-8")
         llm = MockLLM(responses=[
-            {"content": "session title"},  # caption auto-titles the first message
-
             {"content": "first"},
             {"content": "second"},
             {"content": "third"},
@@ -1289,10 +1291,9 @@ mount_thread.Config = getattr(ConfiguredPlugin, "Config", None)
         instructions.unlink()
         _ = await _run_turn(engine_of(application), "third turn")
 
-        # Call 0 belongs to the automatic caption; the three turns are 1..3.
-        first_system = _system_prompt(llm, 1)
-        second_system = _system_prompt(llm, 2)
-        third_system = _system_prompt(llm, 3)
+        first_system = _system_prompt(llm, 0)
+        second_system = _system_prompt(llm, 1)
+        third_system = _system_prompt(llm, 2)
         assert "Workspace rule version one." in first_system
         assert "Workspace rule version two." not in first_system
         assert "Workspace rule version two." in second_system
@@ -1588,13 +1589,13 @@ mount_thread.Config = getattr(ConfiguredPlugin, "Config", None)
             await host.close()
 
     @pytest.mark.asyncio
-    async def test_goal_provider_error_disarms_without_retrying_forever(
+    async def test_goal_provider_error_blocks_without_retrying_forever(
         self, temp_data_dir, temp_workspace
     ):
         from XBotv2.commands.api.contracts import EXECUTE_COMMAND, ExecuteCommand
         from XBotv2.core.api.domain import ProviderError
         from XBotv2.core.api.stream import ModelFailed
-        from XBotv2.goal.api.models import ActiveGoal
+        from XBotv2.goal.api.models import BlockedGoal
 
         class FailingGoalLLM(MockLLM):
             async def _astream_once(self, request):
@@ -1623,16 +1624,15 @@ mount_thread.Config = getattr(ConfiguredPlugin, "Config", None)
                 ),
             )
             assert result.status == "ok"
-            async def wait_until_disarmed():
+            async def wait_until_blocked():
                 while True:
                     snapshot = await application.require("goal").snapshot()
-                    if snapshot.activation == "disarmed":
+                    if isinstance(snapshot.state, BlockedGoal):
                         return snapshot
                     await asyncio.sleep(0.01)
 
-            snapshot = await asyncio.wait_for(wait_until_disarmed(), timeout=5)
-            assert isinstance(snapshot.state, ActiveGoal)
-            assert snapshot.activation == "disarmed"
+            snapshot = await asyncio.wait_for(wait_until_blocked(), timeout=5)
+            assert snapshot.activation == "none"
             assert len(llm.request_history) == 1
             assert engine_of(application).pending_input_count == 0
         finally:
@@ -1646,8 +1646,6 @@ mount_thread.Config = getattr(ConfiguredPlugin, "Config", None)
             "default_decision": "ask",
         }}})
         llm = MockLLM(responses=[
-            {"content": "session title"},  # caption auto-titles the first message
-
             {
                 "content": "checking cwd",
                 "tool_calls": [
