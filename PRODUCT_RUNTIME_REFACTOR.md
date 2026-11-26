@@ -12,6 +12,12 @@ Python wheel 提供 `xbot-web-tools`，通过 MCP stdio 复用 `web_search` 和 
 
 模型常用的后台作业入口收敛到 `job`，提供 `list/get/wait/cancel`。它只管理调用线程的任务，列表仅返回元数据，等待或读取可返回退出码和已有输出引用。旧 shell 子工具放入按需目录，长输出仍可按页查。读取文本在截断处提供下一次 `offset` 和 `char_offset`，修改路径的移动、删除和覆盖按正式配置要求批准。只读网页工具放入 `web` 组，交互式浏览器保持独立组。
 
+默认 `once` 请求在两端各公开 8 个工具。Python 与 C++ 一样通过 `goal` 读写线程目标，旧的分立目标工具和主动通知按需发现。用同一份发布工作区脚本驱动两个正式 CLI，在本机协议夹具上逐步核对中文续读、创建目录、后台命令及退出码。拒绝移动命令时原文件留在暂存目录。 [Python 会话](../.cache/xbot-dev-prod/shared-workspace-tools-y_geiche/python/data/sessions/20261126-125604-34fe/threads/main/rollout.jsonl) · [C++ 会话](../.cache/xbot-dev-prod/shared-workspace-tools-y_geiche/cpp/data/sessions/01a21635-fc16-7881-91d4-04d6c3cf4fda/threads/agent/rollout.jsonl)
+
+默认服务的完整工具目录实测为 Python 46 项、C++ 17 项。Python 的差额主要来自九项 Playwright 工具、分立的 shell/目标/任务/子 Agent 操作，以及历史、压缩、权限和会话交互。会话和权限能力保留各自的 owner，模型按需使用。后续用 C++ 已有的 `todo`、`subagent`、`interact` 对齐用户动作，逐步收敛分立入口。浏览器继续作为可选能力。示例、插件开发和实现专用工具留在各自运行时的目录。C++ 配置 Web worker 后追加已有的 `web_search`、`web_fetch`。
+
+从 Python `ca0661ba` 和 C++ `5f918a3` 重新生成 Linux 安装候选。在源码目录外由 Textual 写入草稿，Maya 重开、选择带图像标记的模型、打补丁并经批准执行检查。Textual 重新打开同一会话，读到具体文件差异和命令退出码 0。两端的数据校验通过。Python wheel 用现有锁和缓存离线装配，80 个安装包通过兼容检查。C++ 沿用唯一 build 安装。跨端共用模型声明范围仍取两端已实现模态的交集，Python 当前只为 OpenAI Chat 与 Anthropic 实现图像输入。 [共享会话](../.cache/xbot-dev-prod/release-aligned-bYM2ae/installed-release/store/sessions/2254d16649ea44a89b06343df2f5782d/threads/main/rollout.jsonl) · [Python 安装](../.cache/xbot-dev-prod/release-aligned-bYM2ae/python-install.log) · [C++ 安装](../.cache/xbot-dev-prod/release-aligned-bYM2ae/cpp-install.log)
+
 首批闭合本地首启和 `once` 续聊。内置 mock 无需在线凭据，可以用同一数据根重开会话并继续发送。CLI 为每次提交生成独立输入身份，成功退出等待该输入的持久完成事件。失败和取消有各自的退出状态。MiniMax、DeepSeek 通过 `api_key_env` 在使用时读取凭据。回归覆盖无凭据首启、保留已选模型的续聊，以及在模型工具流程中失败后的退出状态。以下现场记录和缺口描述沿用审计基线。
 
 Python 应用 wheel 已内置自研 XCore，保留现有 `xcore` 导入名，发行依赖中已移除单独的 `xcore`。用锁定依赖装配的独立环境通过安装检查，在仓库外的工作目录以安装后的 `xbot` 创建并保存 mock 会话。 [开发与发布](XBotv2/docs/development.md)
@@ -148,11 +154,11 @@ Agent 可以在共享主线程按需发现 `job_history`，用作业 ID 和字�
 
 同一 HTTP 客户端分别在两个服务打开、检查、激活及恢复各自的作用域。以不同的会话身份定位同一个工作区，Python 保存工作区插件 YAML 后 C++ 读回相同字节与 revision。 [作用域操作](XBotv2/session/impl/http.py)
 
-两端均可通过 `agent.input.submit/inspect/wait` 提交对话、查看队列并取回结果。用同一个客户端重开两个独立进程，分别读回原生持久化答复，再完成一条新输入。重试原 ID 复用已存结果，正文变化返回冲突。会话列表、完整输入操作与事件流继续对齐。 [输入操作](XBotv2/docs/http-api.md#messages-history-queue-and-stream)
+两端均可通过 `agent.input.submit/inspect/wait` 提交对话、查看队列并取回结果。用同一个客户端重开两个独立进程，分别读回原生持久化答复，再完成一条新输入。重试原 ID 复用已存结果，正文变化返回冲突。同一 HTTP 客户端也验证了 `agent.input.update/cancel/interrupt`。编辑待处理的正文和投递目标后，取消保留修订后的正文。运行中的取消和中断都能通过原 ID 等到持久终态。 [输入操作](XBotv2/docs/http-api.md#messages-history-queue-and-stream) · [Python 会话](../.cache/xbot-dev-prod/common-input-control-c12sziq2/python/sessions/input-control/threads/main/rollout.jsonl) · [C++ 会话](../.cache/xbot-dev-prod/common-input-control-c12sziq2/cpp/sessions/input-control/threads/main/rollout.jsonl)
 
 两端 `serve` 可接入共同数据根中选定的 `main` 线程。用真实本机 HTTP 客户端由 Python 接收输入，C++ 继承工作区并读取文件，Python 再打开时读到了工具结果。随后双方均用原输入 ID 获取另一 Runtime 的答复，重试检查保持日志字节一致。回执由共同日志重建，查找只保留记录位置。 [共同原生轨迹](../.cache/xbot-dev-prod/shared-headless-53yjksz5/store/sessions/b57b87686c094c46b9be149ac1024eef/threads/main/rollout.jsonl)
 
-从公共配置 API 保存了一个 `llm` provider 和 model。两边各自新建作用域，均从同一份 YAML 选择 `release-preview` 并返回配好的本地 mock 答复。共同 SSE 客户端在两个独立作用域读取 `turn/start` 和 `turn/end`，用 `Last-Event-ID` 取回后续事件，游标超出保留窗口时收到可恢复冲突。流式文本、审批、作业和各插件事件还有各自的原生合同。 [配置源文件](../.cache/xbot-dev-prod/shared-headless-53yjksz5/store/config/plugins.yaml) · [HTTP/SSE 合同](XBotv2/docs/http-api.md#messages-history-queue-and-stream)
+从公共配置 API 保存了一个 `llm` provider 和 model。两边各自新建作用域，均从同一份 YAML 选择 `release-preview` 并返回配好的本地 mock 答复。共同 SSE 客户端在两个独立作用域读取 `turn/start` 和 `turn/end`，用 `Last-Event-ID` 取回后续事件，游标超出保留窗口时收到可恢复冲突。同一个客户端也在供应商结束前收到 `assistant.delta` 与 `assistant.reasoning`。断开后续读中文和 emoji 所在回复，核对了消息 ID 及 UTF-8 字节偏移。审批、作业和其他插件事件仍有各自的原生合同。 [配置源文件](../.cache/xbot-dev-prod/shared-headless-53yjksz5/store/config/plugins.yaml) · [HTTP/SSE 合同](XBotv2/docs/http-api.md#messages-history-queue-and-stream) · [流式答复](../.cache/xbot-dev-prod/common-output-stream-o06bpc51/python/sessions/input-control/threads/main/rollout.jsonl)
 
 共同客户端从两端发现 `/goal`，用 `command.execute_raw` 查询当前目标。Python 复用线程命令注册及执行路径，忙碌时仍可查状态。两端接受带前导空白和 Tab 的命令，未知名称返回可展示的命令错误，空命令返回 HTTP 400。这条查询未创建模型回合，共同会话日志保持原字节。 [命令合同](XBotv2/docs/http-api.md#commands-and-tools)
 
