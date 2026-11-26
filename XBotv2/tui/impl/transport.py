@@ -51,6 +51,7 @@ from XBotv2.session.api.protocol import (
 )
 from XBotv2.session.api.records import ConversationRecord, DisplayRecord, DisplayBodyPage
 from XBotv2.tui.impl.events import (
+    ArchivedThreadOpened,
     ConnectionChanged,
     DisplayHistoryLoaded,
     InterruptAsked,
@@ -301,6 +302,8 @@ class TransportSession:
         self._watchdog_failed = False
         self._cursor_recoveries = 0
         self._baseline_rebuilds = 0
+        self._archived: ThreadSummary | None = None
+        self._switch_lock = asyncio.Lock()
         # Switching sessions moves the read loop onto another subscription. The
         # old one is idle, so it cannot be waited on for a frame to notice.
         self._restart = asyncio.Event()
@@ -323,6 +326,10 @@ class TransportSession:
     def thread_id(self) -> str:
         return self._thread_id
 
+    @property
+    def archived(self) -> bool:
+        return self._archived is not None
+
     def stop(self) -> None:
         self._stopped = True
         # The read loop may be blocked waiting for a frame on an idle
@@ -331,7 +338,7 @@ class TransportSession:
 
     # --- connect ------------------------------------------------------
 
-    async def connect(self) -> OpenSessionResponse:
+    async def connect(self) -> OpenSessionResponse | ThreadSummary:
         """Handshake and adopt the session baseline.
 
         Raises whatever the server raised, after reporting it: the caller decides
@@ -347,12 +354,12 @@ class TransportSession:
             self._translator = FrameTranslator(
                 session_id=self._session_id, thread_id=self._thread_id
             )
-            opened = await self._open(
+            opened = await self._open_view(
                 mode=self._config.mode,
                 session_id=self._session_id or None,
+                thread_id=self._thread_id,
                 workspace_root=self._config.workspace_root,
             )
-            await self._adopt(opened)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -385,30 +392,61 @@ class TransportSession:
             raise
         # The descriptor carries no turn answer, so the thread read is what
         # settles whether a turn is already running on attach.
-        await self.watchdog_once()
+        if not self.archived:
+            await self.watchdog_once()
         self._emit(ConnectionChanged(Connection.CONNECTED))
         return opened
 
-    def _attached_to(
-        self,
-        opened: OpenSessionResponse,
-    ) -> None:
-        """Adopt the identity owned by the opened thread resource."""
-        self._session_id = opened.data.key.session_id
-        self._thread_id = opened.data.key.thread_id
-        self._translator = FrameTranslator(
-            session_id=self._session_id, thread_id=self._thread_id
-        )
+    def _attached_to(self, session_id: str, thread_id: str) -> None:
+        self._session_id, self._thread_id = session_id, thread_id
+        self._translator = FrameTranslator(session_id=session_id, thread_id=thread_id)
 
     async def _adopt(self, opened: OpenSessionResponse) -> None:
         key = opened.data.key
         page = await self._backend.list_display_messages(key.session_id, key.thread_id, limit=self._config.history_window)
-        self._attached_to(opened)
+        self._attached_to(key.session_id, key.thread_id)
+        self._archived = None
         self._emit(opened)
         self._emit(DisplayHistoryLoaded(page))
         for event in replay_pending_interactions(opened.data.pending_interactions):
             self._emit(event)
         self._cursor = opened.data.event_cursor
+
+    async def _open_view(
+        self,
+        *,
+        mode: SessionMode,
+        session_id: str | None,
+        thread_id: str,
+        workspace_root: str | None,
+    ) -> OpenSessionResponse | ThreadSummary:
+        summary = (
+            await self._backend.get_thread(session_id, thread_id)
+            if mode == "resume" and session_id
+            else None
+        )
+        if summary is not None and summary.kind == "subagent" and summary.status == "inactive":
+            page = await self._backend.list_display_messages(
+                summary.session_id,
+                summary.thread_id,
+                limit=self._config.history_window,
+            )
+            self._attached_to(summary.session_id, summary.thread_id)
+            self._archived = summary
+            self._watchdog_failed = False
+            self._cursor = 0
+            self._emit(ArchivedThreadOpened(summary))
+            self._emit(DisplayHistoryLoaded(page))
+            return summary
+        opened = await self._open(
+            mode=mode,
+            session_id=session_id,
+            thread_id=thread_id,
+            workspace_root=workspace_root,
+            summary=summary,
+        )
+        await self._adopt(opened)
+        return opened
 
     async def switch(
         self,
@@ -417,27 +455,27 @@ class TransportSession:
         thread_id: str,
         mode: SessionMode = "resume",
         workspace_root: str | None = None,
-    ) -> OpenSessionResponse:
+    ) -> None:
         """Attach to another session without tearing the client down.
 
         A failed switch changes nothing: the client stays where it was, and the
         caller decides what to tell the user.
         """
-        if not thread_id:
-            thread_id = await self._main_thread(session_id)
-        opened = await self._open(
-            mode=mode,
-            session_id=session_id or None,
-            thread_id=thread_id,
-            workspace_root=workspace_root,
-        )
-        self._cursor_recoveries = 0
-        self._baseline_rebuilds = 0
-        await self._adopt(opened)
-        self._restart.set()
-        await self.watchdog_once()
-        self._emit(ConnectionChanged(Connection.CONNECTED))
-        return opened
+        async with self._switch_lock:
+            if not thread_id:
+                thread_id = await self._main_thread(session_id)
+            await self._open_view(
+                mode=mode,
+                session_id=session_id or None,
+                thread_id=thread_id,
+                workspace_root=workspace_root,
+            )
+            self._cursor_recoveries = 0
+            self._baseline_rebuilds = 0
+            self._restart.set()
+            if not self.archived:
+                await self.watchdog_once()
+            self._emit(ConnectionChanged(Connection.CONNECTED))
 
     async def _main_thread(self, session_id: str) -> str:
         """Find the session's main thread without scanning other pages."""
@@ -459,10 +497,14 @@ class TransportSession:
         return await self._backend.list_jobs(self._session_id, self._thread_id)
 
     async def configuration(self) -> ConfigurationCatalog:
-        return await self._backend.list_configuration(self._session_id, self._thread_id)
+        return await self._backend.list_configuration(
+            self._session_id, self._thread_id, overlay_only=self.archived,
+        )
 
     async def configuration_document(self, resource_id: str, *, scope: PluginConfigScope) -> ConfigurationDocument:
-        return await self._backend.get_configuration(self._session_id, self._thread_id, resource_id, scope=scope)
+        return await self._backend.get_configuration(
+            self._session_id, self._thread_id, resource_id, scope=scope, overlay_only=self.archived,
+        )
 
     async def save_configuration(self, document: ConfigurationDocument) -> ConfigurationDocument:
         return await self._backend.save_configuration(self._session_id, self._thread_id, document)
@@ -502,6 +544,8 @@ class TransportSession:
 
     async def list_commands(self) -> Sequence[CommandDescription]:
         """The commands the server offers for the attached thread."""
+        if self.archived:
+            return ()
         response = await self._backend.list_commands(self._session_id, self._thread_id)
         return tuple(response.commands)
 
@@ -591,6 +635,11 @@ class TransportSession:
         The frame read races the restart signal, because a switch must take
         effect while the current subscription is simply idle.
         """
+        if self.archived:
+            await self._restart.wait()
+            self._restart.clear()
+            self._restarting = True
+            return 0
         applied = 0
         stream = self._backend.stream_events(
             self._session_id, self._thread_id, after=self._cursor
@@ -686,6 +735,7 @@ class TransportSession:
         session_id: str | None,
         thread_id: str | None = None,
         workspace_root: str | None = None,
+        summary: ThreadSummary | None = None,
     ) -> OpenSessionResponse:
         """Attach to one thread, window included.
 
@@ -696,7 +746,7 @@ class TransportSession:
         """
         target_thread = thread_id or self._thread_id
         if mode == "resume" and session_id:
-            summary = await self._backend.get_thread(session_id, target_thread)
+            summary = summary or await self._backend.get_thread(session_id, target_thread)
             if summary.kind == "subagent":
                 return await self._backend.open_thread(
                     session_id,
@@ -736,24 +786,67 @@ class TransportSession:
         Reports a failure only when it is the first of a run, so an unreachable
         server is visible without one error line per tick.
         """
+        identity = self._session_id, self._thread_id
         try:
-            summary = await self._backend.get_thread(self._session_id, self._thread_id)
+            summary = await self._backend.get_thread(*identity)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             self._note_watchdog_failure(str(exc))
             return False
+        if identity != (self._session_id, self._thread_id):
+            return False
         self._watchdog_failed = False
         self._emit(summary)
         return True
 
-    async def watch(self, should_poll: Callable[[], bool]) -> None:
-        """Check an unsettled turn until its authoritative terminal state arrives."""
+    async def _follow_archived_thread(self) -> bool:
+        async with self._switch_lock:
+            previous = self._archived
+            if previous is None:
+                return False
+            try:
+                summary = await self._backend.get_thread(self._session_id, self._thread_id)
+                if summary.status == "inactive":
+                    # A short run can finish between watchdog ticks. Read the new
+                    # tail while leaving any separately paged history view intact.
+                    if summary != previous:
+                        page = await self._backend.list_display_messages(
+                            self._session_id,
+                            self._thread_id,
+                            limit=self._config.history_window,
+                        )
+                        self._archived = summary
+                        self._emit(summary)
+                        self._emit(DisplayHistoryLoaded(page))
+                    self._watchdog_failed = False
+                    return False
+                opened = await self._open(
+                    mode="resume", session_id=self._session_id, summary=summary
+                )
+                await self._adopt(opened)
+            except Exception as exc:  # the archive remains usable until the server is reachable
+                self._note_watchdog_failure(str(exc) or type(exc).__name__)
+                return False
+            self._watchdog_failed = False
+            self._emit(summary)
+            self._restart.set()
+            return True
+
+    async def watch(
+        self,
+        should_poll: Callable[[], bool],
+        on_live: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
+        """Follow archived activity and settle live turn status."""
         while not self._stopped:
             await self._sleep(self._config.watchdog_seconds)
             if self._stopped:
                 return
-            if should_poll():
+            if self.archived:
+                if await self._follow_archived_thread() and on_live is not None:
+                    await on_live()
+            elif should_poll():
                 await self.watchdog_once()
 
     def _note_watchdog_failure(self, message: str) -> None:

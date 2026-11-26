@@ -352,7 +352,7 @@ class TuiApp(App[None]):
         self._tasks.extend(
             [
                 asyncio.create_task(self.controller.run(), name="tui-read"),
-                asyncio.create_task(self.controller.watch(), name="tui-watch"),
+                asyncio.create_task(self.controller.watch(self._adopt_commands), name="tui-watch"),
             ]
         )
 
@@ -378,12 +378,16 @@ class TuiApp(App[None]):
         """
         if self.controller is None:
             return
+        state = self.controller.state
+        identity = state.session_id, state.thread_id
         try:
             catalog = await self.controller.commands()
         except Exception as exc:  # noqa: BLE001 — the user must see why discovery failed
-            self._notify("command", f"Could not list server commands: {exc}")
+            if identity == (state.session_id, state.thread_id):
+                self._notify("command", f"Could not list server commands: {exc}")
             return
-        self.merge_commands(catalog)
+        if identity == (state.session_id, state.thread_id):
+            self.merge_commands(catalog)
 
     @on(TextArea.Changed)
     def _composer_changed(self, event: TextArea.Changed) -> None:
@@ -1104,13 +1108,15 @@ class TuiApp(App[None]):
         try:
             await self.controller.switch_thread(thread_id)
         except Exception as exc:  # noqa: BLE001 — a failed read must be visible
-            self._notify("thread", f"Could not read thread {label}: {exc}")
+            detail = str(exc) or type(exc).__name__
+            self._notify("thread", f"Could not read thread {label}: {detail}")
             return
         await self._adopt_commands()
         if self.controller.state.read_only:
+            kind = "archived subagent" if self.controller.transport.archived else "subagent"
             self._notify(
                 "thread",
-                f"Viewing subagent thread {self.controller.state.thread_id} (read-only)",
+                f"Viewing {kind} thread {self.controller.state.thread_id} (read-only)",
             )
         else:
             self._notify("thread", "Back on the main thread")

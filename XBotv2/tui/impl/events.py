@@ -71,6 +71,11 @@ class DisplayHistoryLoaded:
 
 
 @dataclass(frozen=True)
+class ArchivedThreadOpened:
+    summary: ThreadSummary
+
+
+@dataclass(frozen=True)
 class StreamGapDetected:
     """The frame sequence skipped; the user must be told."""
 
@@ -164,6 +169,7 @@ class UserInputFailed:
 
 UiEvent = Union[
     DisplayHistoryLoaded,
+    ArchivedThreadOpened,
     ConnectionChanged,
     OpenSessionResponse,
     AgentConfiguredEvent,

@@ -16,6 +16,8 @@ Approvals, questions, and selection lists appear inline in the TUI. Ctrl+Q opens
 
 F3 and `/session` open the session picker. Choose a session there or run `/session <id>`. In a local terminal, `/new [workspace]` opens a fresh session. Omit the path to use the current workspace, or give an existing directory. Relative paths start from the current workspace, and quotes allow spaces, as in `/new '../Release notes'`. A session opens again in its saved workspace. Switch after the turn, queue, approvals and background work are clear. Switching sessions keeps the unsent draft and attachments for each visited session in memory. The server-backed `/session` and `/thread` pickers read one page at a time, with previous and next rows for navigation.
 
+An inactive subagent thread opens as read-only history. Page Up loads earlier messages and Esc returns to the main thread. When the runtime starts that subagent again, the view follows its live event stream. A short run that completes between status checks appears in the archived transcript on the next check.
+
 The local shared-store picker opens with the most recently updated session first and marks your current session. Type to filter by title, session ID, or saved workspace. Separate terms with spaces to match them together.
 
 The command palette and completion consume the server's published command

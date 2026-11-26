@@ -850,6 +850,84 @@ async def test_switching_to_a_subagent_uses_the_typed_thread_endpoint(
     }
 
 
+@pytest.mark.parametrize("direct", [False, True])
+async def test_archived_thread_shows_saved_results_and_follows_a_live_activation(
+    backend: ScriptedBackend,
+    direct: bool,
+) -> None:
+    child = thread(
+        thread_id="archive",
+        kind="subagent",
+        status="inactive",
+        parent_thread_id=THREAD,
+        provider="mock",
+        model="mock",
+        agent="reviewer",
+        message_count=1,
+    )
+    tick = asyncio.Event()
+    polled = asyncio.Event()
+
+    async def wait_for_tick(_seconds: float) -> None:
+        polled.set()
+        await tick.wait()
+        tick.clear()
+
+    backend.threads = (thread(), child)
+    recorder = Recorder(SessionState())
+    archived = snapshot(thread_id="archive", history=(human_record("saved", "saved note"),))
+    if direct:
+        backend.session = archived
+        transport = build(backend, recorder, sleep=wait_for_tick, thread_id="archive", mode="resume")
+        await transport.connect()
+        assert not backend.opened
+    else:
+        transport = await connected(backend, recorder, sleep=wait_for_tick)
+        backend.session = archived
+        await transport.switch(session_id=SESSION, thread_id="archive")
+
+    assert not backend.opened_threads
+    assert recorder.state.read_only
+    assert recorder.state.model == "mock"
+    assert recorder.state.timeline.get("saved").content == "saved note"
+    reader = asyncio.create_task(transport.run())
+    live = asyncio.Event()
+
+    async def on_live() -> None:
+        live.set()
+
+    watcher = asyncio.create_task(transport.watch(lambda: False, on_live))
+    try:
+        async with asyncio.timeout(2):
+            await polled.wait()
+            assert not backend.subscriptions
+            backend.threads = (thread(), child.model_copy(update={"message_count": 2}))
+            backend.session = snapshot(
+                thread_id="archive", history=(human_record("new", "quick run"),)
+            )
+            polled.clear()
+            tick.set()
+            await polled.wait()
+            assert not backend.opened_threads
+            assert recorder.state.timeline.get("new").content == "quick run"
+
+            backend.threads = (thread(), child.model_copy(update={"status": "active"}))
+            backend.session = snapshot(thread_id="archive", event_cursor=12)
+            backend.streams = [StreamScript(hold=True)]
+            tick.set()
+            await live.wait()
+            while not backend.subscriptions:
+                await asyncio.sleep(0)
+        assert recorder.state.read_only
+        assert backend.opened_threads[-1]["thread_id"] == "archive"
+        assert backend.subscriptions[-1].thread_id == "archive"
+        assert backend.subscriptions[-1].after == 12
+    finally:
+        transport.stop()
+        watcher.cancel()
+        await asyncio.gather(reader, watcher, return_exceptions=True)
+
+
 async def test_a_baseline_rebuild_keeps_the_window_bounded(
     backend: ScriptedBackend,
 ) -> None:

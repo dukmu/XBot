@@ -27,6 +27,7 @@ from XBotv2.agentloop.api.models import PendingInputData, MediaInput
 from XBotv2.session.api.events import HistoryUpdatedEvent
 from XBotv2.session.api.protocol import OpenSessionResponse
 from XBotv2.tui.impl.events import (
+    ArchivedThreadOpened,
     InteractionRequest,
     LocalNotice,
     TranscriptCleared,
@@ -136,7 +137,7 @@ class TuiController:
 
     def dispatch(self, event: UiEvent) -> None:
         """Apply one event and mark the views stale. Never renders."""
-        if isinstance(event, (OpenSessionResponse, HistoryUpdatedEvent, TranscriptCleared)):
+        if isinstance(event, (OpenSessionResponse, ArchivedThreadOpened, HistoryUpdatedEvent, TranscriptCleared)):
             self._history_generation += 1
             self._history_state = None
             self._history_newer = None
@@ -273,8 +274,13 @@ class TuiController:
         finally:
             await self.flush()
 
-    async def watch(self) -> None:
-        await self.transport.watch(self._watchdog_needed)
+    async def watch(self, on_live: Callable[[], Awaitable[None]] | None = None) -> None:
+        async def refresh_live_thread() -> None:
+            await self._refresh_jobs()
+            if on_live is not None:
+                await on_live()
+
+        await self.transport.watch(self._watchdog_needed, refresh_live_thread)
 
     def _watchdog_needed(self) -> bool:
         facts = self.state.facts
@@ -332,9 +338,14 @@ class TuiController:
 
     async def _refresh_jobs(self) -> None:
         """Replace task state after attach; never retain another thread's jobs."""
+        if self.transport.archived:
+            return
+        identity = self.state.session_id, self.state.thread_id
         try:
             response = await self.transport.list_jobs()
         except Exception as exc:  # noqa: BLE001 — the missing state must be visible
+            if identity != (self.state.session_id, self.state.thread_id):
+                return
             self.dispatch(JobListResponse(
                 session_id=self.state.session_id,
                 thread_id=self.state.thread_id,
@@ -345,7 +356,8 @@ class TuiController:
                 level="warning",
             ))
             return
-        self.dispatch(response)
+        if identity == (self.state.session_id, self.state.thread_id):
+            self.dispatch(response)
 
     async def configuration(self) -> ConfigurationCatalog:
         return await self.transport.configuration()

@@ -71,6 +71,7 @@ from XBotv2.core.api.tools import ToolCancelled, ToolDenied, ToolFailed, ToolSuc
 from XBotv2.session.api.contracts import ThreadSummary
 from XBotv2.session.api.protocol import OpenSessionResponse
 from XBotv2.tui.impl.events import (
+    ArchivedThreadOpened,
     DisplayHistoryLoaded,
     ConnectionChanged,
     InteractionOpened,
@@ -188,26 +189,34 @@ class SessionState:
 
     @property
     def agent_name(self) -> str:
-        return self.runtime_selection.agent_name if self.runtime_selection else ""
+        if self.runtime_selection is not None:
+            return self.runtime_selection.agent_name
+        return self.thread.agent if self.thread else ""
 
     @property
     def provider(self) -> str:
-        return self.runtime_selection.model.route.provider if self.runtime_selection else ""
+        if self.runtime_selection is not None:
+            return self.runtime_selection.model.route.provider
+        return self.thread.provider if self.thread else ""
 
     @property
     def model(self) -> str:
-        return self.runtime_selection.model.route.model if self.runtime_selection else ""
+        if self.runtime_selection is not None:
+            return self.runtime_selection.model.route.model
+        return self.thread.model if self.thread else ""
 
     @property
     def model_mode(self) -> str:
         if self.runtime_selection is None:
-            return ""
+            return self.thread.model_mode if self.thread else ""
         mode = self.runtime_selection.model.generation.mode
         return mode.effort if isinstance(mode, ReasoningGenerationMode) else ""
 
     @property
     def context_window(self) -> int:
-        return self.runtime_selection.model.context_window if self.runtime_selection else 0
+        if self.runtime_selection is not None:
+            return self.runtime_selection.model.context_window
+        return self.thread.context_window if self.thread else 0
 
     @property
     def read_only(self) -> bool:
@@ -241,6 +250,18 @@ def reduce(state: SessionState, event: UiEvent, *, now: float | None = None) -> 
     elif isinstance(event, OpenSessionResponse):
         _adopt_snapshot(state, event)
 
+    elif isinstance(event, ArchivedThreadOpened):
+        summary = event.summary
+        _reset_thread(state, summary.session_id, summary.thread_id)
+        state.thread = summary
+        state.title = summary.title
+        state.runtime_selection = None
+        state.status_slots = dict(summary.status_slots)
+        state.usage = summary.usage
+        state.turn = summary.session_stats.turns
+        state.queue = ()
+        state.facts = replace(state.facts, server_turn=ServerTurn.IDLE, turn_open=False)
+
     elif isinstance(event, DisplayHistoryLoaded):
         _rebuild_display_items(state, event.payload.items)
         state.older = _older_from_cursor(event.payload.older_cursor)
@@ -252,7 +273,10 @@ def reduce(state: SessionState, event: UiEvent, *, now: float | None = None) -> 
         turn_status = ServerTurn(event.turn_status)
         state.thread = event
         state.title = event.title
-        if event.status_slots:
+        if event.status == "inactive":
+            state.usage = event.usage
+            state.status_slots = dict(event.status_slots)
+        elif event.status_slots:
             state.status_slots = dict(event.status_slots)
         # A fresh client has not seen the historical turn frames.  The thread
         # read already carries the count derived from the canonical persisted
@@ -778,8 +802,7 @@ def _adopt_snapshot(state: SessionState, snapshot: OpenSessionResponse) -> None:
     """
     opened = snapshot.data
     metadata = opened.metadata
-    state.session_id = opened.key.session_id
-    state.thread_id = opened.key.thread_id
+    _reset_thread(state, opened.key.session_id, opened.key.thread_id)
     state.thread = None
     state.title = metadata.title
     state.runtime_selection = metadata.runtime_selection
@@ -789,9 +812,24 @@ def _adopt_snapshot(state: SessionState, snapshot: OpenSessionResponse) -> None:
     # Unanswered prompts arrive as ``pending_interactions``; the transport
     # replays each one as an ``InteractionOpened`` event so a reconnecting
     # client rebuilds the dialog through the same path as a live one.
-    state.pending_submissions.clear()
     _rebuild_from_items(state, opened.history.items)
     state.older = _older_from_cursor(opened.history.older_cursor)
+
+
+def _reset_thread(state: SessionState, session_id: str, thread_id: str) -> None:
+    changed = (state.session_id, state.thread_id) != (session_id, thread_id)
+    state.session_id = session_id
+    state.thread_id = thread_id
+    state.pending_submissions.clear()
+    state.pending_interactions.clear()
+    state.facts = replace(state.facts, interaction=Interaction.NONE)
+    if changed:
+        state.jobs.clear()
+        state.turn_started_at = 0
+        state.facts = replace(
+            state.facts, compaction=False, interrupt=Interrupt.NONE,
+            jobs_running=0, last_error=None,
+        )
 
 
 def _rebuild_from_items(
