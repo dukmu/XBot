@@ -11,6 +11,7 @@ models it is handed and owns the transcript's scroll position; it derives nothin
 from __future__ import annotations
 
 import asyncio
+import shlex
 from functools import partial
 from dataclasses import replace
 from pathlib import Path
@@ -316,7 +317,7 @@ class TuiApp(App[None]):
             self.controller.dispatch(
                 LocalNotice(
                     notice_kind="model",
-                    text=f"{self._model_warning} Edit settings with F2, then {self._reload_instruction()}.",
+                    text=f"{self._model_warning} Use /setup <provider> or F2, then {self._reload_instruction()}.",
                     level="warning",
                 )
             )
@@ -858,11 +859,16 @@ class TuiApp(App[None]):
             return
         state = self.controller.state
         try:
+            unactivated = navigation.open_unactivated
+            if navigation.preserve_unactivated and state.facts.connection is Connection.CONNECTED:
+                scope = await self._backend.inspect_scope(state.session_id, state.thread_id)
+                unactivated = not scope.activated
             navigation.reload(
                 state.session_id or self._config.session_id,
                 state.thread_id or self._config.thread_id,
                 self.workspace,
                 draft,
+                unactivated,
             )
         except (OSError, ValueError, RuntimeError) as exc:
             self._notify("reload", f"Could not reload the session: {exc}", level="warning")
@@ -897,6 +903,17 @@ class TuiApp(App[None]):
             return
         await self._open_settings()
 
+    async def _cmd_setup(self, args: str) -> None:
+        try:
+            parts = shlex.split(args)
+        except ValueError as error:
+            self._notify("settings", str(error))
+            return
+        if len(parts) not in (1, 2):
+            self._notify("settings", "Usage: /setup <provider> [API_KEY_ENV]")
+            return
+        await self._open_settings((parts[0], parts[1] if len(parts) == 2 else None))
+
     async def _cmd_debug(self, args: str) -> None:
         if args.strip():
             self._notify("debug", "Usage: /debug")
@@ -917,7 +934,7 @@ class TuiApp(App[None]):
         )
         await self.action_live()
 
-    async def _open_settings(self) -> None:
+    async def _open_settings(self, setup: tuple[str, str | None] | None = None) -> None:
         if self.controller is None:
             return
         try:
@@ -941,6 +958,7 @@ class TuiApp(App[None]):
                 save=save,
                 read_only=self.controller.state.read_only,
                 reload_runtime=self._can_reload_runtime(),
+                setup=setup,
             ),
             callback=lambda _: self._restore_composer_focus(),
         )

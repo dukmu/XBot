@@ -2,7 +2,7 @@
 from __future__ import annotations
 from typing import Literal, Protocol, TypeAlias
 from pydantic import Field, model_validator
-from XBotv2.protocol.api.models import ResourceResponse, WireModel
+from XBotv2.protocol.api.models import OperationThreadScope, ResourceResponse, WireModel
 from XBotv2.session.api.contracts import SessionMode, OpenedThread, ThreadSummary, SessionSummary
 from XBotv2.agentloop.api.models import PendingInputData, MediaInput, AttachmentInput
 
@@ -14,6 +14,21 @@ class OpenSessionRequest(WireModel):
     agent: str | None = None
     history_limit: int | None = Field(default=None, ge=1, le=500)
     include_history: bool = True
+
+
+class ScopeInfo(WireModel):
+    key: OperationThreadScope
+    title: str
+    status: Literal["active", "inactive"]
+    kind: Literal["main", "subagent"]
+    parent_thread_id: str
+    workspace_root: str
+    activated: bool
+    title_source: Literal["default"] | None = None
+
+
+class ScopeFound(WireModel):
+    scope: ScopeInfo
 
 
 class ThreadListResponse(WireModel):

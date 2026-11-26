@@ -29,6 +29,7 @@ from XBotv2.protocol.api.models import ErrorResponse, HealthResponse, HelloReque
 from XBotv2.protocol.api.models import OperationRequest, OperationThreadScope
 from XBotv2.agentloop.api.models import AttachmentInput, HistoryMutation, MediaInput
 from XBotv2.session.api.contracts import SessionMode, SessionSummary, ThreadSummary
+from XBotv2.session.api.protocol import ScopeFound, ScopeInfo
 from XBotv2.session.api.protocol import CloseResponse, DeleteSessionResponse, ForkResponse, InterruptResponse, MessageRequest, OpenSessionRequest, OpenSessionResponse, OpenThreadRequest, PendingInputListResponse, PendingInputUpdateRequest, RegenerateRequest, SessionListResponse, ThreadListResponse, UndoRequest
 from XBotv2.commands.api.protocol import CommandListResponse, CommandRequest, CommandResponse
 from XBotv2.workspaces.api.protocol import WorkspaceListResponse, WorkspaceSessionPageResponse
@@ -202,6 +203,14 @@ class XBotClient:
         return await self._request(
             "GET", f"/sessions/{_segment(session_id)}", SessionSummary
         )
+
+    async def inspect_scope(self, session_id: str, thread_id: str) -> ScopeInfo:
+        scope = OperationThreadScope(session_id=session_id, thread_id=thread_id)
+        result = await self._request(
+            "POST", "/operations", ScopeFound,
+            OperationRequest(operation="session.scope.inspect", request=scope.model_dump()),
+        )
+        return result.scope
 
     async def list_configuration(
         self,

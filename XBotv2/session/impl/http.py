@@ -24,6 +24,7 @@ from XBotv2.session.api.contracts import (
     ThreadNotActive,
 )
 from XBotv2.session.api.storage import THREAD_REPOSITORY
+from XBotv2.session.api.protocol import ScopeFound, ScopeInfo
 from XBotv2.session.impl.config import SessionConfig
 
 
@@ -33,21 +34,6 @@ class ScopeOpen(WireModel):
     workspace_root: str | None = None
     mode: Literal["new", "reuse", "resume"] = "new"
     parent_thread_id: str = ""
-
-
-class ScopeInfo(WireModel):
-    key: OperationThreadScope
-    title: str
-    status: Literal["active", "inactive"]
-    kind: Literal["main", "subagent"]
-    parent_thread_id: str
-    workspace_root: str
-    activated: bool
-    title_source: Literal["default"] | None = None
-
-
-class ScopeFound(WireModel):
-    scope: ScopeInfo
 
 
 class StreamCursor(WireModel):

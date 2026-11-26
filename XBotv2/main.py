@@ -429,15 +429,20 @@ def _run_tui(args) -> None:
     pending = None
     draft = None
     reloading = False
+    open_unactivated = False
 
-    def reload(session, thread, workspace, current_draft):
+    def reload(session, thread, workspace, current_draft, unactivated):
         nonlocal pending, draft
-        pending = session, thread, workspace
+        pending = session, thread, workspace, unactivated
         draft = current_draft
 
     while True:
         pending = None
-        navigation = LocalSessionNavigation(reload=reload, draft=draft) if not args.server else None
+        navigation = (
+            LocalSessionNavigation(reload=reload, draft=draft, preserve_unactivated=True,
+                                   open_unactivated=open_unactivated)
+            if not args.server else None
+        )
         try:
             server_url, uds_path, spawned_server = _local_server(args, "xbotv2")
             try:
@@ -460,7 +465,7 @@ def _run_tui(args) -> None:
         if pending is None:
             return
         reloading = True
-        session, thread, workspace = pending
+        session, thread, workspace, open_unactivated = pending
         args = argparse.Namespace(
             **{
                 **vars(args),
@@ -1155,7 +1160,7 @@ async def _open_shared_terminal(args, root: Path, drafts, notice: str):
                     request=request,
                     draft=drafts.get(key.session_id),
                     notice=notice,
-                    reload=lambda _session, _thread, _workspace, draft: request(
+                    reload=lambda _session, _thread, _workspace, draft, _unactivated: request(
                         key.session_id, draft
                     ),
                 ),

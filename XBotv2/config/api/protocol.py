@@ -26,6 +26,12 @@ class OutlineRequest(WireModel):
     content: str = ""
 
 
+class ProviderSetupRequest(WireModel):
+    content: str
+    provider: str
+    api_key_env: str | None = None
+
+
 class OutlineEditRequest(WireModel):
     content: str
     index: int

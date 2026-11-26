@@ -90,6 +90,8 @@ Textual 输入区接受多行粘贴，保留换行和中文，按 Enter 确认�
 
 外部改坏全局 YAML 时，Textual 在本地打开对应文件的编辑页并显示 `warning(config)` 和行列。会话加载工作区 YAML 失败时，正常界面显示同样的诊断，F2 仍可定位原文件。真实终端核对了无效保存保留原文件，修正时保留注释，随后通过常规入口重开。修复页与普通设置共用 revision、文档锁和原子写入。 [全局配置](../.cache/xbot-dev-prod/syntax-repair-l2jmx3ie/textual-global/data/config/plugins.yaml) · [工作区配置](../.cache/xbot-dev-prod/syntax-repair-l2jmx3ie/textual-workspace/workspace/.xbot/plugins.yaml)
 
+首次配置可在两个终端执行 `/setup <provider> [API_KEY_ENV]`。命令打开全局 YAML 草稿，保留已有注释和配置，凭据只引用环境变量名。Ctrl+S 保存，F5 应用。Textual 修复了空白会话重载时尝试从磁盘恢复而失联的问题。两端从全新数据根开场，只配置 `opencode-go`，在本机协议夹具上核对工作区文件读取、凭据环境引用和实际会话请求头。 [Textual 会话](../.cache/xbot-dev-prod/provider-setup-terminal-ds9kdliv/python/sessions/20261126-161057-0825/threads/main/rollout.jsonl) · [Maya 会话](../.cache/xbot-dev-prod/provider-setup-terminal-ds9kdliv/cpp/sessions/01a216e8-7643-7ca6-a28a-b5cdff9fe9b5/threads/agent/rollout.jsonl)
+
 F2 的 YAML 编辑器新增节点视图。Ctrl+O 从当前草稿列出映射和列表节点，Enter 跳到原文的行列。保存继续使用原文和 revision，保留未改动的注释、缩进和引号。真实终端中，Maya 定位并保存嵌套供应商端口，Textual 读取同一文件，再从节点视图跳回原文修改。最终文件除目标端口外与初始字节一致。 [共享配置文件](../.cache/xbot-dev-prod/config-node-terminal-xb3ybgmc/store/config/plugins.yaml)
 
 节点视图可以用 `e` 编辑所选节点的单行值。Enter 只更新当前草稿，Ctrl+S 使用现有 revision 保存。真实终端中，Maya 拒绝了缺少结束引号的输入，随后保存有效值。Textual 读回同一文档并继续修改。两端都核对了 Enter 后磁盘内容保持原字节，以及保存后除目标字面值外没有变化。锚点、别名和多行值仍通过原文编辑。 [共享配置文件](../.cache/xbot-dev-prod/config-scalar-terminal-4wg3v4rm/store/config/plugins.yaml)

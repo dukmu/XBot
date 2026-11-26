@@ -45,7 +45,10 @@ class TextualTerminalClient:
                 history_window=config.history_window,
                 history_retention=config.history_retention,
                 workspace_root=config.workspace,
-                mode="resume" if session_id else "new",
+                mode=(
+                    "resume" if session_id and not (local_navigation and local_navigation.open_unactivated)
+                    else "new"
+                ),
             ),
             workspace=config.workspace or "",
             startup_notice=config.startup_notice,

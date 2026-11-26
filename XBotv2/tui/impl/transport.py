@@ -69,6 +69,7 @@ from XBotv2.tui.impl.config import DEFAULT_HISTORY_WINDOW, DEFAULT_HISTORY_RETEN
 if TYPE_CHECKING:
     from XBotv2.config.api.contracts import PatchPluginConfig, PluginConfigCatalog, PluginConfigScope
     from XBotv2.config.api.protocol import SessionPolicyResponse
+    from XBotv2.session.api.protocol import ScopeInfo
 
 CURSOR_EXPIRED = "session_event_cursor_expired"
 
@@ -85,6 +86,8 @@ class SessionBackend(Protocol):
     async def read_recovery_draft(
         self, session_id: str, thread_id: str, message_id: str
     ) -> RecoveryDraft: ...
+
+    async def inspect_scope(self, session_id: str, thread_id: str) -> ScopeInfo: ...
 
     async def hello(
         self,

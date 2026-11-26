@@ -51,6 +51,10 @@ def register_client_commands(commands: CommandsPort, app) -> None:
             app._cmd_help,
         ),
         _client_command("settings", "Open this TUI's settings", "/settings", app._cmd_settings),
+        _client_command(
+            "setup", "Prepare a provider configuration in Settings",
+            "/setup <provider> [API_KEY_ENV]", app._cmd_setup,
+        ),
         _client_command("debug", "Show client diagnostics", "/debug", app._cmd_debug),
         _client_command(
             "session",

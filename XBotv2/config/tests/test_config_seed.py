@@ -3,6 +3,8 @@ from dataclasses import replace
 import pytest
 import yaml
 from XBotv2.config.api.contracts import PluginConfigConflict
+from XBotv2.config.api.protocol import ProviderSetupRequest
+from XBotv2.config.api.provider_setup import provider_setup
 from XBotv2.config.impl.plugin_catalog import read_overlay_document, write_overlay_document
 from XBotv2.config.impl.seed import ensure_initial_config
 from XBotv2.core.api.paths import RuntimePaths
@@ -46,6 +48,25 @@ def test_plugin_yaml_keeps_quoted_scalars_and_reports_duplicate_keys() -> None:
     }
     with pytest.raises(yaml.YAMLError, match="duplicate key 'mode'"):
         load_plugin_yaml("scope:\n  mode: a\n  mode: b\n")
+
+
+def test_provider_setup_keeps_other_yaml_and_accepts_new_aliases() -> None:
+    original = (
+        "# Keep this comment\nplugins:\n  - id: llm\n    config:\n"
+        "      default_provider: old # selection\n"
+        "      providers:\n        future-provider:\n          api_key_env: OLD_KEY # reference\n"
+        "  - id: jobs\n    config: {keep: true}\n"
+    )
+    request = ProviderSetupRequest(
+        content=original, provider="future-provider", api_key_env="XBOT_TEST_KEY"
+    )
+    expected = original.replace("old #", '"future-provider" #').replace(
+        "OLD_KEY #", '"XBOT_TEST_KEY" #'
+    )
+    assert provider_setup(request).content == expected
+    assert provider_setup(request.model_copy(update={"content": expected})).content == expected
+    invalid = provider_setup(request.model_copy(update={"api_key_env": "not a variable"}))
+    assert invalid.error.code == "provider_setup_failed"
 
 
 def test_overlay_saves_exact_yaml_and_rejects_a_stale_draft(tmp_path: Path) -> None:

@@ -15,8 +15,9 @@ from textual.widget import Widget
 from textual.widgets import Button, Checkbox, Input, OptionList, Select, Static, TextArea
 
 from XBotv2.config.api.outline import OutlineNode, document_outline, edit_outline_value
-from XBotv2.config.api.protocol import ListEditRequest, MappingEditRequest
+from XBotv2.config.api.protocol import ListEditRequest, MappingEditRequest, ProviderSetupRequest
 from XBotv2.config.api.collection_edit import edit_outline_list, edit_outline_mapping
+from XBotv2.config.api.provider_setup import provider_setup
 from XBotv2.tui.impl.view.plugin_config import SchemaField, schema_fields
 
 if TYPE_CHECKING:
@@ -74,6 +75,7 @@ class SettingsPanel(Widget):
         save: Callable[[ConfigurationDocument], Awaitable[ConfigurationDocument]],
         read_only: bool = False,
         reload_runtime: bool = False,
+        setup: tuple[str, str | None] | None = None,
     ) -> None:
         super().__init__()
         self.on_result: Callable[[None], None] | None = None
@@ -82,6 +84,7 @@ class SettingsPanel(Widget):
         self.save = save
         self.read_only = read_only
         self.reload_runtime = reload_runtime
+        self.setup = setup
         self.resource: Any = None
         self.document: Any = None
         self.content: Any = None
@@ -122,7 +125,7 @@ class SettingsPanel(Widget):
         self.query_one("#settings-list", OptionList).focus()
         if self._filtered:
             if self._filtered[0].scopes:
-                await self._load(self._filtered[0], self._filtered[0].scopes[0])
+                await self._load(self._filtered[0], self._filtered[0].scopes[0], setup=self.setup)
             else:
                 self._message("This resource has no available scope.")
 
@@ -168,7 +171,7 @@ class SettingsPanel(Widget):
             return
         await self._load(self.resource, event.value)
 
-    async def _load(self, resource, scope: str) -> None:
+    async def _load(self, resource, scope: str, *, setup: tuple[str, str | None] | None = None) -> None:
         self._busy = True
         try:
             document = await self.read(resource.id, scope=scope)
@@ -187,12 +190,29 @@ class SettingsPanel(Widget):
         self._scalar_index = None
         self._pending_edit = "value"
         self._conflict = False
+        notice = ""
+        if setup and document.id == "config:overlay" and scope == "global" and not self.read_only:
+            provider, env = setup
+            prepared = provider_setup(ProviderSetupRequest(
+                content=document.content, provider=provider, api_key_env=env,
+            ))
+            if prepared.error:
+                notice = prepared.error.message
+            else:
+                self.content = prepared.content
+                notice = (
+                    "Provider is already configured in this file."
+                    if self.content == document.content
+                    else "Provider draft ready. Review the YAML, then press Ctrl+S to save."
+                )
         selector = self.query_one("#settings-scope", Select)
         selector.set_options([(scope.title(), scope) for scope in resource.scopes])
         selector.disabled = len(resource.scopes) < 2
         selector.value = document.scope
         await self._render_editor()
-        self._message("")
+        if setup and not self.read_only and resource.format == "yaml":
+            self.query_one("#settings-text", TextArea).focus()
+        self._message(notice)
         self._busy = False
         self._refresh_actions()
 

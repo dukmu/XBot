@@ -34,7 +34,9 @@ class LocalSessionNavigation:
     request: Callable[[str | None, TerminalDraft, str | None], None] | None = None
     draft: TerminalDraft | None = None
     notice: str = ""
-    reload: Callable[[str, str, str, TerminalDraft], None] | None = None
+    reload: Callable[[str, str, str, TerminalDraft, bool], None] | None = None
+    preserve_unactivated: bool = False
+    open_unactivated: bool = False
 
 
 LOCAL_SESSION_NAVIGATION = ServiceKey[LocalSessionNavigation]("local_session_navigation")
