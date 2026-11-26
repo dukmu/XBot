@@ -400,3 +400,5 @@ Textual 在主线程可读后先显示最近一页，由后台任务恢复归档
 主线程启动登记子线程身份和父子关系，归档的普通分页、正文和附件直接从共享工作集读取。提交或显式恢复通过 Session 的原有打开入口，只为目标子线程准备原生日志和运行实例。子线程的只读浏览使用正常历史视图，启动预览界面已移除。三子线程回归覆盖了跨页工具调用参数、附件范围读取、独立唤醒和重开后复用。原生轨迹和原生日志导出仍需为请求的线程准备本地投影。 [Python 恢复入口](XBotv2/shared_runtime.py) · [会话管理](XBotv2/session/impl/manager.py) · [Codex 的子 Agent 恢复](https://github.com/openai/codex/blob/main/codex-rs/core/src/agent/control/spawn.rs)
 
 同一份 100,000 条共享记录和 66,664 条子线程消息的冷副本在 7.036 秒可用。`/thread review-log` 在 2.150 秒显示归档尾页，过程中没有生成该子线程的原生日志，主线程的共享日志 SHA-256 保持一致。主线程就绪及打开归档时的进程 RSS 分别约为 351 和 355 MiB。单独打开共享读取器的进程从约 36 MiB 升至 238 MiB。共享日志扫描仍保留全部子线程消息和 33,332 个已完成子输入 ID，进程的基线内存仍随历史而增长。回收空闲运行实例可以释放执行器工作集，无法释放共享日志持有的数据。下一步用持久位置索引查找归档页和精确核对完成 ID，进程只保留线程目录、当前页及有上限的缓存。超大子线程显式唤醒的时延也需单独验收。 [终端使用的持久日志](../.cache/xbot-dev-prod/cold-tui-python-5wggkbq1/sessions/long-history/threads/main/rollout.jsonl)
+
+Maya 已对齐按需子线程恢复。三子线程交接中，它只唤醒提交所选的 `write` 线程，Textual 随后打开同一共享会话读到了该线程新保存的回合。 [C++ 产品报告](../xbot_cpp/PRODUCT_RUNTIME_REFACTOR.md) · [交接会话](../.cache/xbot-dev-prod/maya-deferred-resume-d4_pisws/sessions/long-history/threads/main/rollout.jsonl)
