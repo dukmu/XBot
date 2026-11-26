@@ -19,6 +19,7 @@ from typing import Awaitable, Callable, Literal, Sequence
 
 from textual.app import App, ComposeResult
 from textual.binding import Binding
+from textual.widget import Widget
 from textual.containers import Horizontal, Vertical
 from textual import on
 from textual.widgets import Collapsible, TextArea
@@ -217,6 +218,7 @@ class TuiApp(App[None]):
         self._queue_edit: tuple[str, str, str, str] | None = None
         self._recalled_input_is_text = False
         self._active_panel = None
+        self._suspended_settings: tuple[SettingsPanel, Widget | None] | None = None
         self._history_loading = False
         self._native_drafts: dict[tuple[str, str], TerminalDraft] = {}
 
@@ -532,7 +534,9 @@ class TuiApp(App[None]):
                 and panel is not self._active_interaction_screen):
             self._notify("interaction", "Respond to the current request first.")
             return
-        if self._active_panel is not None:
+        if isinstance(self._active_panel, SettingsPanel) and self._active_panel.has_draft:
+            self._suspend_settings(self._active_panel)
+        elif self._active_panel is not None:
             await self._close_panel(self._active_panel)
         container = self.query_one("#inline-panel", Vertical)
         self._active_panel = panel
@@ -548,6 +552,35 @@ class TuiApp(App[None]):
 
         panel.on_result = finish
         await container.mount(panel)
+
+    def _suspend_settings(self, panel: SettingsPanel) -> None:
+        self._suspended_settings = (panel, self.focused)
+        self._active_panel = None
+        panel.display = False
+        self.query_one("#inline-panel", Vertical).display = False
+        self.screen.remove_class("editing-configuration")
+        self.query_one("#composer", Composer).focus()
+
+    async def _resume_settings(self) -> SettingsPanel | None:
+        if self._suspended_settings is None:
+            return None
+        if self._active_panel is not None:
+            await self._close_panel(self._active_panel)
+        panel, previous_focus = self._suspended_settings
+        self._suspended_settings = None
+        self._active_panel = panel
+        self.query_one("#inline-panel", Vertical).display = True
+        self.screen.add_class("editing-configuration")
+        panel.display = True
+        if previous_focus is not None and previous_focus.is_mounted:
+            self.call_after_refresh(previous_focus.focus)
+        return panel
+
+    def _has_settings_draft(self) -> bool:
+        active = self._active_panel
+        return (isinstance(active, SettingsPanel) and active.has_draft) or (
+            self._suspended_settings is not None and self._suspended_settings[0].has_draft
+        )
 
     async def _present_interaction(
         self, request: InteractionRequest | None
@@ -877,6 +910,9 @@ class TuiApp(App[None]):
 
     def _local_handoff_draft(self, action: str) -> TerminalDraft | None:
         assert self.controller is not None and self.view is not None
+        if self._has_settings_draft():
+            self._notify("settings", f"Press F2 to save or discard the settings draft before {action}.", level="warning")
+            return None
         state = self.controller.state
         if (
             state.facts.turn_open
@@ -937,17 +973,33 @@ class TuiApp(App[None]):
     async def _open_settings(self, setup: tuple[str, str | None] | None = None) -> None:
         if self.controller is None:
             return
-        try:
-            if self.controller.state.facts.connection is Connection.CONNECTED:
-                catalog = await self.controller.configuration()
-                read = self.controller.configuration_document
-                save = self.controller.save_configuration
+        active = self._active_panel
+        if active is not None and active is self._active_interaction_screen:
+            self._notify("interaction", "Respond to the current request first.")
+            return
+        if isinstance(active, SettingsPanel) and setup is None:
+            if active.has_draft:
+                self._suspend_settings(active)
             else:
-                transport = self.controller.transport
-                target = (transport.session_id, transport.thread_id)
-                catalog = await self._backend.list_configuration(*target, overlay_only=True)
-                read = partial(self._backend.get_configuration, *target, overlay_only=True)
-                save = partial(self._backend.save_configuration, *target, overlay_only=True)
+                await self._close_panel(active)
+            return
+        settings = active if isinstance(active, SettingsPanel) else await self._resume_settings()
+        if settings is not None:
+            if setup is None or settings.has_draft:
+                if setup is not None:
+                    settings.warn_unsaved()
+                return
+            await self._close_panel(settings)
+        try:
+            transport = self.controller.transport
+            target = (transport.session_id, transport.thread_id)
+            options = (
+                {} if self.controller.state.facts.connection is Connection.CONNECTED
+                else {"overlay_only": True}
+            )
+            catalog = await self._backend.list_configuration(*target, **options)
+            read = partial(self._backend.get_configuration, *target, **options)
+            save = partial(self._backend.save_configuration, *target, **options)
         except Exception as exc:
             self._notify("settings", f"Could not load configuration resources: {exc}")
             return
@@ -1231,6 +1283,15 @@ class TuiApp(App[None]):
         self._notify("copy", f"Copied {len(text)} characters.")
 
     async def _cmd_exit(self, _args: str) -> None:
+        await self.action_quit()
+
+    async def action_quit(self) -> None:
+        if self._has_settings_draft():
+            if isinstance(self._active_panel, SettingsPanel):
+                self._active_panel.warn_unsaved()
+            else:
+                self._notify("settings", "Press F2 to save or discard the settings draft before quitting.", level="warning")
+            return
         self.exit()
 
     async def action_copy_or_quit(self) -> None:
@@ -1253,7 +1314,7 @@ class TuiApp(App[None]):
                 markup=False,
             )
             return
-        self.exit()
+        await self.action_quit()
 
     async def action_interrupt(self) -> None:
         if self._queue_edit is not None and self.view is not None:

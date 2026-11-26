@@ -34,6 +34,8 @@ If the session cannot load its provider or model, `warning(model)` explains the 
 
 Use `/setup <provider> [API_KEY_ENV]` to prepare the global provider selection in Settings. The optional argument is the name of an environment variable. A built-in provider supplies its existing endpoint and models. For a custom provider, fill in the endpoint, protocol, and model in the preview. Press Ctrl+S to save, then close Settings and press F5 to apply the change.
 
+In Settings, F4 reviews the saved version and your draft. Esc returns to editing and Ctrl+S saves. F2 hides the settings draft while you return to the conversation. A save conflict preserves the draft. To start again from the latest version, leave the review and press Ctrl+D or choose Discard.
+
 Use `/debug` to inspect the current session and thread, activity, event cursor, queue, and pending interactions. The `debug(client)` entry is available while a turn runs or when the client cannot attach. The command reads client state and leaves the conversation history unchanged.
 
 `/context` shows the latest Agent model request for the active thread in this runtime. It reports the model, message counts by role, estimated input tokens, prompt sources, compaction summaries, and tool count. Use `/context tools` to see tool names.

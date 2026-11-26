@@ -6,10 +6,12 @@ import copy
 import json
 import math
 from collections.abc import Awaitable, Callable
+from difflib import unified_diff
 from typing import TYPE_CHECKING, Any
 
 from textual import on
 from textual.app import ComposeResult
+from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widget import Widget
 from textual.widgets import Button, Checkbox, Input, OptionList, Select, Static, TextArea
@@ -57,7 +59,9 @@ class SettingsPanel(Widget):
     BINDINGS = [
         ("escape", "cancel", "Close"),
         ("ctrl+s", "save", "Save"),
+        Binding("ctrl+d", "discard", "Discard", priority=True),
         ("ctrl+o", "outline", "Nodes"),
+        ("f4", "preview", "Review changes"),
         ("e", "edit_outline", "Edit value"),
         ("a", "edit_list('add')", "Add list item"),
         ("m", "add_mapping(False)", "Add key"),
@@ -99,6 +103,7 @@ class SettingsPanel(Widget):
         self._actions: dict[str, tuple[str, str]] = {}
         self._busy = False
         self._conflict = False
+        self._preview_focus: Widget | None = None
 
     def compose(self) -> ComposeResult:
         with Vertical(id="settings"):
@@ -115,9 +120,10 @@ class SettingsPanel(Widget):
                     yield Static("", id="settings-message", markup=False)
                     with Horizontal(id="settings-actions"):
                         yield Button("Nodes", id="settings-mode", disabled=True)
+                        yield Button("Review", id="settings-review", disabled=True)
                         yield Button("Discard", id="settings-reload", disabled=True)
                         yield Button("Save", id="settings-save", disabled=True)
-            yield Static("Enter select · Tab controls · Ctrl+S save · Esc close", id="settings-help")
+            yield Static("Enter select · F4 review · Ctrl+S save · Esc back", id="settings-help")
 
     async def on_mount(self) -> None:
         self.query_one("#settings-editor", VerticalScroll).can_focus = False
@@ -190,6 +196,7 @@ class SettingsPanel(Widget):
         self._scalar_index = None
         self._pending_edit = "value"
         self._conflict = False
+        self._preview_focus = None
         notice = ""
         if setup and document.id == "config:overlay" and scope == "global" and not self.read_only:
             provider, env = setup
@@ -222,6 +229,7 @@ class SettingsPanel(Widget):
         self._actions.clear()
         editor = self.query_one("#settings-editor", VerticalScroll)
         await editor.remove_children()
+        self._preview_focus = None
         if self.document is None:
             return
         self.query_one("#settings-heading", Static).update(
@@ -267,8 +275,10 @@ class SettingsPanel(Widget):
         name = event.button.id or ""
         if name == "settings-save":
             await self._save()
-        elif name == "settings-reload" and self.document is not None:
-            await self._load(self.resource, self.document.scope)
+        elif name == "settings-review":
+            await self.action_preview()
+        elif name == "settings-reload":
+            await self.action_discard()
         elif name == "settings-mode" and self.document is not None:
             if self.resource.format == "yaml":
                 await self.action_outline()
@@ -342,6 +352,54 @@ class SettingsPanel(Widget):
     def _dirty(self) -> bool:
         return self.document is not None and self.content != self.document.content
 
+    @property
+    def has_draft(self) -> bool:
+        return self._dirty() or bool(self._invalid) or self._scalar_index is not None
+
+    def warn_unsaved(self) -> None:
+        self._message("Unsaved changes. Ctrl+S saves. F2 keeps the draft. Discard reloads the file.")
+
+    def _draft_text(self) -> str:
+        if self.resource.format == "json" and not self._raw_mode:
+            return json.dumps(self.content, ensure_ascii=False, indent=2)
+        return self.query_one("#settings-text", TextArea).text
+
+    async def action_preview(self) -> None:
+        if self._preview_focus is not None:
+            await self._close_preview()
+            return
+        if self._busy or self.document is None or self._outline or self._scalar_index is not None:
+            return
+        saved = (
+            json.dumps(self.document.content, ensure_ascii=False, indent=2)
+            if self.resource.format == "json"
+            else self.document.content
+        )
+        draft = self._draft_text()
+        if draft == saved:
+            self._message("No changes to review.")
+            return
+        difference = _settings_diff(saved, draft)
+        editor = self.query_one("#settings-editor", VerticalScroll)
+        self._preview_focus = self.app.focused or self.query_one("#settings-review", Button)
+        for child in editor.children:
+            child.display = False
+        preview = TextArea(difference, id="settings-preview", read_only=True)
+        await editor.mount(preview)
+        preview.focus()
+        self._message("Review changes · F4 or Esc returns to the draft · Ctrl+S saves")
+        self._refresh_actions()
+
+    async def _close_preview(self) -> None:
+        await self.query_one("#settings-preview", TextArea).remove()
+        for child in self.query_one("#settings-editor", VerticalScroll).children:
+            child.display = True
+        focus, self._preview_focus = self._preview_focus, None
+        if focus is not None:
+            focus.focus()
+        self._message("")
+        self._refresh_actions()
+
     async def _save(self) -> None:
         if (
             self._busy
@@ -397,8 +455,18 @@ class SettingsPanel(Widget):
             or self._conflict
             or bool(self._outline)
         )
-        self.query_one("#settings-reload", Button).disabled = self._busy or self.document is None
+        self.query_one("#settings-reload", Button).disabled = (
+            self._busy or self.document is None or self._preview_focus is not None
+        )
+        review = self.query_one("#settings-review", Button)
+        review.disabled = (
+            self._busy or not self.has_draft or bool(self._outline) or self._scalar_index is not None
+        )
+        review.label = "Edit" if self._preview_focus is not None else "Review"
         mode = self.query_one("#settings-mode", Button)
+        if self._preview_focus is not None:
+            mode.disabled = True
+            return
         if self.resource is not None and self.resource.format == "yaml":
             mode.disabled = self._busy or self._scalar_index is not None
             mode.label = "YAML" if self._outline else "Nodes"
@@ -409,6 +477,7 @@ class SettingsPanel(Widget):
     async def action_outline(self) -> None:
         if (
             self._busy
+            or self._preview_focus is not None
             or self._scalar_index is not None
             or self.resource is None
             or self.resource.format != "yaml"
@@ -614,17 +683,37 @@ class SettingsPanel(Widget):
         self._refresh_actions()
 
     async def action_cancel(self) -> None:
+        if self._preview_focus is not None:
+            await self._close_preview()
+            return
         if self._scalar_index is not None:
             await self._close_scalar()
             return
         if self._outline:
             await self._open_yaml()
             return
+        if self._busy or self.has_draft:
+            self.warn_unsaved()
+            return
         if self.on_result is not None:
             self.on_result(None)
 
     async def action_save(self) -> None:
         await self._save()
+
+    async def action_discard(self) -> None:
+        if not self._busy and self.document is not None and self._preview_focus is None:
+            await self._load(self.resource, self.document.scope)
+            if self.resource.format != "json":
+                self.query_one("#settings-text", TextArea).focus()
+
+
+def _settings_diff(saved: str, draft: str) -> str:
+    before, after = saved.splitlines(keepends=True), draft.splitlines(keepends=True)
+    if max(len(saved), len(draft)) > 512 * 1024 or (len(before) + 1) * (len(after) + 1) > 1_000_000:
+        return f"Large change · full saved and draft values\n\n--- Saved\n{saved}\n+++ Draft\n{draft}"
+    lines = unified_diff(before, after, fromfile="Saved", tofile="Draft")
+    return "".join(line if line.endswith("\n") else line + "\n\\ No newline at end of file\n" for line in lines)
 
 
 def _reject_constant(value: str) -> None:

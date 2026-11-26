@@ -2106,6 +2106,14 @@ async def test_settings_uses_server_resources_through_the_client() -> None:
         assert editor.cursor_location[0] < 30
         editor.load_text("changed")
         await pilot.pause()
+        await pilot.press("f4", "f2")
+        await settle(pilot)
+        assert app.focused is app.query_one("#composer", Composer).input
+        assert not editor.has_focus and editor.text == "changed"
+        await pilot.press("f2")
+        await settle(pilot)
+        preview = app.query_one("#settings-preview", TextArea)
+        assert preview.has_focus and "+changed" in preview.text
         await pilot.press("ctrl+s")
         await settle(pilot)
         assert backend.saved.id == "fresh:source"

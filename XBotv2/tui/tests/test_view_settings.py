@@ -276,6 +276,31 @@ async def test_conflict_retains_draft_until_explicit_discard():
         assert app.panel.document.revision == "r4"
 
 
+async def test_review_shows_form_changes_and_saves_only_on_request():
+    backend = Backend()
+    app = Harness(backend)
+    async with app.run_test(size=(80, 28)) as pilot:
+        field = app.query_one("#settings-field-1", Input)
+        field.value = "8"
+        field.focus()
+        await pilot.press("f4")
+        preview = app.query_one("#settings-preview", TextArea)
+        assert preview.read_only
+        assert '-  "count": 2,' in preview.text
+        assert '+  "count": 8,' in preview.text
+        assert backend.calls == [("read", "new:one", "global")]
+
+        await pilot.press("escape")
+        assert field.has_focus and field.value == "8"
+        await pilot.press("escape")
+        assert app.result == []
+        assert "Unsaved changes" in str(app.query_one("#settings-message", Static).content)
+
+        await pilot.press("f4", "ctrl+s")
+        assert backend.documents[("new:one", "global")].content["count"] == 8
+        assert backend.calls[-1][-1] == "r1"
+
+
 @pytest.mark.parametrize("read_only", [False, True])
 async def test_narrow_view_supports_keyboard_and_read_only(read_only):
     backend = Backend()
