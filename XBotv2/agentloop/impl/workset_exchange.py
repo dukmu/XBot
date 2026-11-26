@@ -242,7 +242,7 @@ async def install_child_worksets(archive, session_id, workspace, children, objec
 
 
 async def _install_thread(archive, session_id, thread_id, messages, objects, facts):
-    store = archive._store(session_id, thread_id)
+    store = archive._store(session_id, thread_id, staged=True)
     await store.thread_repository.remember(facts)
     await store.thread_repository.ensure()
     if objects is not None:

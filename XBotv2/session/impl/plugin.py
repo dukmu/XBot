@@ -62,7 +62,7 @@ def mount_thread(ctx: Context, config: SessionConfig) -> None:
     info = ctx.require(THREAD_INFO)
     paths = ctx.runtime_paths
     thread_paths = paths.session(info.session_id).thread(info.thread_id)
-    repository = ctx.require(SESSIONS)._repository.bind_thread(
+    repository = ctx.require(SESSIONS).bind_thread_repository(
         info.session_id, info.thread_id
     )
     ctx.provide(THREAD_REPOSITORY, repository)

@@ -391,9 +391,11 @@ class Stream:
         await self._publish_batch([(record, offset, len(payload))], payload)
         return record
 
-    async def append_many(self, entries):
-        """Write a sequence of records in bounded, recoverable file batches."""
+    async def append_many(self, entries, *, staged=False):
+        """Write bounded file batches, optionally into a new unpublished rollout."""
         seq, offset = await self._prepare_append()
+        if staged and (seq or offset):
+            raise ValueError("Staged rollout must be empty")
         limits = self.resources.limits
         batch = []
         encoded_batch = bytearray()
@@ -404,14 +406,14 @@ class Stream:
                 len(batch) >= limits.replay_records
                 or len(encoded_batch) + len(payload) > limits.replay_bytes
             ):
-                await self._publish_batch(batch, encoded_batch)
+                await self._publish_batch(batch, encoded_batch, staged=staged)
                 batch = []
                 encoded_batch = bytearray()
             batch.append((record, offset, len(payload)))
             encoded_batch.extend(payload)
             offset += len(payload)
         if batch:
-            await self._publish_batch(batch, encoded_batch)
+            await self._publish_batch(batch, encoded_batch, staged=staged)
 
     async def _prepare_append(self):
         self._require_lease(write=True)
@@ -441,7 +443,7 @@ class Stream:
             raise ValueError("Rollout record exceeds the configured byte budget")
         return record, payload
 
-    async def _publish_batch(self, batch, payload):
+    async def _publish_batch(self, batch, payload, *, staged=False):
         offset = batch[0][1]
         first, last = batch[0][0]["seq"], batch[-1][0]["seq"]
         position = f"{self.thread}:{first}" if first == last else f"{self.thread}:{first}-{last}"
@@ -454,7 +456,10 @@ class Stream:
                 c.execute("ROLLBACK TO rollout_validation")
                 c.execute("RELEASE rollout_validation")
 
-        await self._sql(validate, size=len(payload))
+        # A staged rollout has no readers until its owner publishes it. Its
+        # regular index projection still validates every record after append.
+        if not staged:
+            await self._sql(validate, size=len(payload))
         previous_file = file_signature(self.paths.rollout_file)
         try:
             await file_io(

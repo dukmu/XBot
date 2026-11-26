@@ -244,6 +244,9 @@ class ThreadInfo:
 
 class SessionsPort(Protocol):
     def thread_repository(self, session_id: str, thread_id: str): ...
+    def bind_thread_repository(self, session_id: str, thread_id: str):
+        """Bind a new repository to the current storage lease."""
+        ...
 
     """Transport-neutral process API for persistent sessions and threads."""
 

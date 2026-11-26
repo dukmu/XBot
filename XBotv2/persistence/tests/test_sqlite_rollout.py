@@ -400,6 +400,46 @@ async def test_install_workset_keeps_turn_markers_across_durable_batches(opened,
     assert [message.id for message in page.items] == ["message-148", "message-149"]
 
 
+async def test_staged_workset_index_failure_leaves_no_published_session(
+    opened, tmp_path, monkeypatch
+):
+    paths, scope, _ = opened
+    from XBotv2.agentloop.impl import storage_projection
+
+    project = storage_projection.project
+    failure_injected = False
+
+    def fail_later_batch(connection, thread, batch):
+        nonlocal failure_injected
+        if batch[0][0]["seq"] > 128 and not failure_injected:
+            failure_injected = True
+            raise sqlite3.OperationalError("controlled staged index failure")
+        return project(connection, thread, batch)
+
+    monkeypatch.setattr(storage_projection, "project", fail_later_batch)
+    document = {
+        "format": "xbot.session-workset",
+        "version": 1,
+        "source_session": "source",
+        "source_thread": "main",
+        "title": "Imported",
+        "provider": "mock",
+        "model": "mock",
+        "messages": [
+            {"kind": "human_input", "id": f"message-{index}", "parts": []} for index in range(70)
+        ],
+    }
+    archive = scope.root.require(ARCHIVE)
+    with pytest.raises(CommitUncertain):
+        await archive.install_workset(document, tmp_path, None, "restored")
+    assert not paths.session("restored").root.exists()
+
+    await archive.install_workset(document, tmp_path, None, "restored")
+    assert await archive.turn_count("restored", "main") == 70
+    page = await archive.message_page("restored", "main", limit=1)
+    assert [message.id for message in page.items] == ["message-69"]
+
+
 async def test_canonical_export_import_preserves_surface_and_retires_pending(opened,tmp_path):
     paths,scope,model=opened
     loop=scope.require(AGENT_LOOP)

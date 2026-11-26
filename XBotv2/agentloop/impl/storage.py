@@ -153,7 +153,7 @@ class MessageHistoryStore:
         async with self.store.operation(write=True):
             if await self.stream.present():
                 raise ValueError("Workset import requires a new conversation")
-            await self.stream.append_many(records())
+            await self.stream.append_many(records(), staged=True)
 
     async def _check_version(self, expected):
         if expected is None or not await self.store.has_history():

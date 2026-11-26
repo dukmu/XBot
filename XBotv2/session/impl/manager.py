@@ -124,6 +124,9 @@ class SessionManager(SessionsPort):
     def thread_repository(self, session_id, thread_id):
         return self._repository.thread(session_id, thread_id)
 
+    def bind_thread_repository(self, session_id, thread_id):
+        return self._repository.bind_thread(session_id, thread_id)
+
     async def _session_owner(self, session_id, workspace, tree):
         row = await self._repository.row(session_id)
         if row is not None and Path(row["workspace"]) != workspace:

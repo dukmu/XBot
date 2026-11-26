@@ -14,13 +14,13 @@ class ArchiveService:
         self.backend = backend
         self.sessions = sessions
 
-    def _store(self, session_id, thread_id):
-        return ConversationStore(
-            self.backend,
-            session_id,
-            thread_id,
-            self.sessions.thread_repository(session_id, thread_id),
+    def _store(self, session_id, thread_id, *, staged=False):
+        repository = (
+            self.sessions.bind_thread_repository(session_id, thread_id)
+            if staged
+            else self.sessions.thread_repository(session_id, thread_id)
         )
+        return ConversationStore(self.backend, session_id, thread_id, repository)
 
     async def flush(self, session_id, thread_id):
         async with self.backend.use(session_id):
