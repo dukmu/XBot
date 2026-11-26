@@ -10,9 +10,9 @@ import socket
 from dataclasses import dataclass
 from typing import Literal
 from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.request import getproxies
 import httpx
 from XBotv2.core.api.tools import ToolFailed, ToolOutcome, failed_text, succeeded_text
-from XBotv2.sandbox.api.models import SandboxPort
 from XBotv2.browser.api.models import NetworkPolicy
 
 
@@ -380,9 +380,21 @@ class WebAccess:
 
     def __init__(self, policy: NetworkPolicy) -> None:
         self.policy = policy
+        proxies = getproxies()
+        proxy = proxies.get("socks") or proxies.get("https") or proxies.get("all", "")
+        if proxy.startswith("socks://"):
+            proxy = "socks5://" + proxy.removeprefix("socks://")
+        # HTTP CONNECT in httpcore selects TLS SNI from the CONNECT host. A
+        # SOCKS tunnel preserves the checked IP and the original TLS hostname.
+        use_socks = proxy.startswith(("socks5://", "socks5h://"))
+        self._fetch_proxy_unsupported = bool(proxy or proxies.get("http")) and not use_socks
         self._client = httpx.AsyncClient(
             timeout=policy.timeout,
             follow_redirects=False,
+            proxy=proxy if use_socks else None,
+            trust_env=False,
+            # A pinned IP can serve more than one TLS hostname.
+            limits=httpx.Limits(max_keepalive_connections=0),
             headers={"User-Agent": "XBotv2/0.2 web research tool"},
         )
 
@@ -487,6 +499,8 @@ class WebAccess:
 
     async def _download(self, url: str) -> tuple[str, httpx.Response, bytes]:
         current = await validate_url(url, self.policy)
+        if self._fetch_proxy_unsupported:
+            raise ValueError("Set SOCKS_PROXY to fetch public pages through a proxy with checked DNS")
         for _ in range(6):
             async with self._client.stream(
                 "GET",

@@ -718,11 +718,18 @@ async def test_web_fetch_rejects_redirect_to_private_destination(monkeypatch):
         lambda _hostname: {ipaddress.ip_address("93.184.216.34")},
     )
     monkeypatch.setattr(
+        "XBotv2.browser.impl.network.getproxies",
+        lambda: {"https": "http://proxy.test:80", "socks": "socks://proxy.test:1080"},
+    )
+
+    def client(**kwargs):
+        assert kwargs.pop("proxy") == "socks5://proxy.test:1080"
+        assert kwargs["trust_env"] is False
+        return real_async_client(transport=httpx.MockTransport(respond), **kwargs)
+
+    monkeypatch.setattr(
         "XBotv2.browser.impl.network.httpx.AsyncClient",
-        lambda **kwargs: real_async_client(
-            transport=httpx.MockTransport(respond),
-            **kwargs,
-        ),
+        client,
     )
     access = WebAccess(NetworkPolicy())
     try:
@@ -746,8 +753,6 @@ async def test_web_fetch_does_not_follow_dns_rebinding_to_private_address(
 ):
     import ipaddress
     import socket
-    import httpx
-
     private_requests = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -781,11 +786,7 @@ async def test_web_fetch_does_not_follow_dns_rebinding_to_private_address(
         "XBotv2.browser.impl.network._resolve_addresses",
         lambda _hostname: {ipaddress.ip_address("93.184.216.34")},
     )
-    real_async_client = httpx.AsyncClient
-    monkeypatch.setattr(
-        "XBotv2.browser.impl.network.httpx.AsyncClient",
-        lambda **kwargs: real_async_client(trust_env=False, **kwargs),
-    )
+    monkeypatch.setattr("XBotv2.browser.impl.network.getproxies", dict)
     monkeypatch.setattr(
         "XBotv2.browser.impl.network.socket.getaddrinfo",
         resolve_to_private_after_policy_check,

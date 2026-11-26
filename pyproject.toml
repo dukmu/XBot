@@ -18,7 +18,7 @@ dependencies = [
     # HTTP/SSE transport for the TUI server and clients.
     "fastapi>=0.110",
     "uvicorn>=0.27",
-    "httpx>=0.27",
+    "httpx[socks]>=0.27",
     "mcp>=1.27,<2",
     "ddgs>=9.0",
     "trafilatura>=2.0",
@@ -28,6 +28,7 @@ dependencies = [
 
 [project.scripts]
 xbot = "XBotv2.main:main"
+xbot-web-tools = "XBotv2.browser.impl.mcp_server:main"
 
 [dependency-groups]
 dev = [

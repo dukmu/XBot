@@ -73,6 +73,12 @@ prompt. The exit status is 0 for a completed input, 1 for an execution failure,
 The completed answer goes to stdout and execution notices go to stderr.
 Run `uv run xbot --help` for every mode and option.
 
+The wheel also installs `xbot-web-tools`, a stdio MCP worker that exposes
+`web_search` and `web_fetch` for clients such as xbot_cpp. It starts without a
+model or session store. The worker shares the Python browser plugin's public URL
+policy, search and text extraction. For proxied page fetches, set `SOCKS_PROXY`
+to a SOCKS5 proxy to preserve both the checked destination IP and HTTPS hostname.
+
 Both runtimes can exchange a saved text and tool conversation workset:
 
 ```bash

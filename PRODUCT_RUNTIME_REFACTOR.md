@@ -4,6 +4,12 @@
 
 ## `dev-prod` 实施进度
 
+本轮发布范围以新建公共数据根为准。旧格式兼容与迁移移出验收，以下旧数据实测保留为历史记录。备份、完整性校验、写锁和中断恢复继续覆盖当前格式。
+
+两端优先统一同一用户动作的工具名称、参数、权限和结果。Python 有额外的 `path`、丰富的 `read` 模式、网页与交互浏览器；这些能力各自解决路径整理、文件和媒体检查、公开资料读取与动态页面操作，保留并按任务披露。任务板、后台进程、子 Agent、团队在 C++ 已有合并入口，后续统一各自的动作语义和可见结果。标题、历史、压缩和申请权限继续由所属插件按需提供。
+
+Python wheel 提供 `xbot-web-tools`，通过 MCP stdio 复用 `web_search` 和 `web_fetch`。worker 沿用 Python 浏览器插件的 DDGS、HTTPX 和 Trafilatura，按公共 URL 策略验证跳转和 TLS。现场通过既有 SOCKS 代理取得公开示例页正文。交互浏览器仍由 Playwright 插件负责。
+
 首批闭合本地首启和 `once` 续聊。内置 mock 无需在线凭据，可以用同一数据根重开会话并继续发送。CLI 为每次提交生成独立输入身份，成功退出等待该输入的持久完成事件。失败和取消有各自的退出状态。MiniMax、DeepSeek 通过 `api_key_env` 在使用时读取凭据。回归覆盖无凭据首启、保留已选模型的续聊，以及在模型工具流程中失败后的退出状态。以下现场记录和缺口描述沿用审计基线。
 
 Python 应用 wheel 已内置自研 XCore，保留现有 `xcore` 导入名，发行依赖中已移除单独的 `xcore`。用锁定依赖装配的独立环境通过安装检查，在仓库外的工作目录以安装后的 `xbot` 创建并保存 mock 会话。 [开发与发布](XBotv2/docs/development.md)
@@ -310,17 +316,17 @@ Go 实测用 `https://opencode.ai/inference/go/openai/v1`、`deepseek-v4.1-flash
 
 当前 Python `state.sqlite3` 按进程及会话分布。线程 `rollout.jsonl` 以 `{seq,id,kind,data}` 记录输入接纳、执行、消息和处理结果，按协作投影更新 SQLite。C++ 已改为根 state/index SQLite 和有 header 的 `{format,seq,id,type,payload}`。二者使用同类物理媒介，权威状态的地址、事件 schema、artifact ID 及索引契约不同。同名 JSONL 路径会进入不同解析器。 [Python 路径](XBotv2/core/api/paths.py) · [Python append/replay](XBotv2/persistence/impl/stream.py) · [Python 存储设计](XBotv2/persistence/doc/design.md)
 
-采用 C++ 配套报告定义的共同布局和版本化事件。一个数据根可由任一实现直接读写，两个进程竞争同一个 session writer lease。JSONL 保存可读的顺序事实、文件内容用 SHA-256 寻址、SQLite 保存结构化权威事实以及单独的可重建索引。Python 当前的流有界 I/O、owner 限表、幂等恢复、内容选择、reader lease 和文件组提交保留其语义。删除依赖 per-session 数据库位置、私有字节偏移和 Python 类名的跨插件协议。新数据根只打开公共格式，旧 Python 数据由显式离线工具迁入并产生逐项校验报告。
+采用 C++ 配套报告定义的共同布局和版本化事件。一个数据根可由任一实现直接读写，两个进程竞争同一个 session writer lease。JSONL 保存可读的顺序事实，文件内容用 SHA-256 寻址，SQLite 保存结构化权威事实以及单独的可重建索引。Python 当前的流有界 I/O、owner 限表、幂等恢复、内容选择、reader lease 和文件组提交保留其语义。删除依赖 per-session 数据库位置、私有字节偏移和 Python 类名的跨插件协议。新建数据根采用公共格式。
 
 | Python 模块 | 改造动作 |
 | --- | --- |
 | `persistence/api` 和 `impl/database.py` | 按 state/index 划分物理连接，保留一个有界写入口，为长查询提供受限快照读池。SQL 领域通过 owner 注册命名、带版本语句和迁移，业务层无需知道数据库路径或提交线程。 |
-| `persistence/impl/stream.py` 与 `agentloop` 历史 | 实现公共 header、record codec 和 durable head。旧 footprint 中的 input/mailbox/compaction/turn 记录映射到规范事件。有界 replay 以固定文件切点构建 workset，分页使用位置索引。 |
+| `persistence/impl/stream.py` 与 `agentloop` 历史 | 实现公共 header、record codec 和 durable head。input/mailbox/compaction/turn 按共同事件记录。有界 replay 以固定文件切点构建 workset，分页使用位置索引。 |
 | `session`、`jobs`、`team`、`todolist` 和 `interactions` | 统一 scope、job 和许可身份。会话与线程先准备再发布。待交互、队列和 crash 的取舍按共同协议对齐。fork 复制已提交前缀和可移植状态，排空读写 lease 后才销毁。 |
 | `persistence/impl/artifacts.py` 与 `record_artifacts.py` | 不可变 blob 身份、媒体信息和作用域 ref 对齐。记录选择保留 manifest 中的 stream generation 和稳定记录范围，生成时绑定读 lease，实现跨端的相同读片段和校验和。 |
 | `usage`、`compact`、`llm` 和 `context_builder` | 每次调用使用可去重身份，非对话模型调用单独记账。统一 logical provider/model/effort 表述以及实际计量。持久化工作集的引用，按需解析当前 artifact 路径和厂商可识别的 reasoning 前缀。 |
 
-迁移命令提供 `plan / apply / verify`，输入以只读打开。先在同文件系统的临时区按新格式写入，验证会话、event IDs、用量、工作集和附件 SHA 后原子发布。不存在无损映射的私有插件状态保存在 owner namespaced 包，并明确列出不可启用的能力。保留源数据，回滚选择原始数据根。迁移成功后执行 Python 写入 → C++ 读写 → Python 再读；反向再跑一组。跨进程抢占、同 ID 重试、杀进程发生在 fsync、投影、fork 或删除中间的故障同样纳入。
+对新建数据根验收 Python 写入 → C++ 读写 → Python 再读，再覆盖反向交接。核对会话身份、工作集、用量、附件 SHA 和跨进程写锁。故障验收覆盖相同 ID 重试以及写入、投影、fork 或删除中断。
 
 ## 7. 改造顺序和发布验收
 
@@ -330,7 +336,7 @@ Go 实测用 `https://opencode.ai/inference/go/openai/v1`、`deepseek-v4.1-flash
 | P0 共同契约 | 冻结操作、能力协商、错误、流、输入、权限和持久版本。生成 schema 与黄金轨迹，两个 CLI/SDK 使用同一输入，对比语义投影、错误码和输出。建立多版本 reader/writer 的门禁。 |
 | P1 插件 SDK 与生命周期 | 以官方示例验证 pip 安装和依赖解析，再迁移内置插件。外部插件仅使用公开类型，启动失败与卸载测试验证资源回收和原因可查。 |
 | P1 配置编辑 | 全部 owner 资源在 TUI 可发现，并可用键盘操作。验证 schema 错误、保存冲突、多资源变更、运行态更新、密钥不进入日志或导出、配置无损往返。 |
-| P1 持久化和互操作 | 完成公共 schema、迁移工具和 fixture。CI 双向跨端续聊、fork/delete、附件大文件、写入失败恢复、只读打开和并发会话。长期数据用维护命令验证完整性并重建索引。 |
+| P1 持久化和互操作 | 完成当前公共 schema 和 fixture。CI 验收新数据根的双向跨端续聊、fork/delete、附件大文件、写入失败恢复、只读打开和并发会话。长期数据用维护命令验证完整性并重建索引。 |
 | P2 交付与性能 | 覆盖安装包三客户端、API/ACP、用户可理解的诊断、恢复和离线模式。版本清单标清可用平台、沙箱、插件及媒体能力。安装包必须由同一提交和锁构建，具体结果链接回对应提交。 |
 
 推进依赖为 `首启与关键入口修复 → 共同行为、格式与作用域定稿 → 用一次真实工作闭合 SDK、设置与存储 → 扩展能力与平台发行`。每阶段在可追溯的安装包和数据快照上验证，支持独立发布和回退。设置原文、工作区真实副作用、会话事实及供应商计量先齐全，才评价交互与执行是否改善。SDK 和新存储可用共享例子逐项接入，避免大批量更换实现后才进行第一次真实使用。
