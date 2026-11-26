@@ -36,7 +36,7 @@ Python wheel 提供 `xbot-web-tools`，通过 MCP stdio 复用 `web_search` 和 
 
 从 Python `ca0661ba` 和 C++ `5f918a3` 重新生成 Linux 安装候选。在源码目录外由 Textual 写入草稿，Maya 重开、选择带图像标记的模型、打补丁并经批准执行检查。Textual 重新打开同一会话，读到具体文件差异和命令退出码 0。两端的数据校验通过。Python wheel 用现有锁和缓存离线装配，80 个安装包通过兼容检查。C++ 沿用唯一 build 安装。跨端共用模型声明范围仍取两端已实现模态的交集，Python 当前只为 OpenAI Chat 与 Anthropic 实现图像输入。 [共享会话](../.cache/xbot-dev-prod/release-aligned-bYM2ae/installed-release/store/sessions/2254d16649ea44a89b06343df2f5782d/threads/main/rollout.jsonl) · [Python 安装](../.cache/xbot-dev-prod/release-aligned-bYM2ae/python-install.log) · [C++ 安装](../.cache/xbot-dev-prod/release-aligned-bYM2ae/cpp-install.log)
 
-Maya 在同一会话依次使用 Chat Completions、Anthropic Messages 和 Responses，并在重启后继续提交原有的图片、PDF、工具媒体和 Word 附件。本机协议夹具核对请求字节。Textual 所属的 Python Runtime 通过离线完整性校验，读取到同一会话的 20 条日志记录和 4 个对象。 [Maya 多模态配置](../xbot_cpp/docs/model-providers.md) · [共享会话](../.cache/xbot-dev-prod/cpp-multimodal-shared-8wrnju3h/oai/sessions/01a2170b-b947-741f-a75d-9629e2023aa9/threads/main/rollout.jsonl)
+Maya 在同一会话依次使用 Chat Completions、Anthropic Messages 和 Responses，并在重启后继续使用原有的图片、PDF、工具媒体、Word 和 CSV。切到 Anthropic 后，终端指出历史中不兼容的 CSV，切回 Responses 后继续了原会话。本机协议夹具核对请求字节，Python 和 C++ 的离线完整性校验都读取到同一会话的 28 条记录和 5 个对象。 [Maya 多模态配置](../xbot_cpp/docs/model-providers.md) · [共享会话](../.cache/xbot-dev-prod/cpp-multimodal-shared-8f2u65ft/oai/sessions/01a2174b-64ed-7b8b-81a7-677ace309c31/threads/main/rollout.jsonl)
 
 首批闭合本地首启和 `once` 续聊。内置 mock 无需在线凭据，可以用同一数据根重开会话并继续发送。CLI 为每次提交生成独立输入身份，成功退出等待该输入的持久完成事件。失败和取消有各自的退出状态。MiniMax、DeepSeek 通过 `api_key_env` 在使用时读取凭据。回归覆盖无凭据首启、保留已选模型的续聊，以及在模型工具流程中失败后的退出状态。以下现场记录和缺口描述沿用审计基线。
 
