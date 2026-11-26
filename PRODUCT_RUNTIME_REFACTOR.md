@@ -104,7 +104,9 @@ Agent 可以在共享主线程按需发现 `job_history`，用作业 ID 和字�
 
 目标拥有的回合发生执行错误时，Textual 现在会保存阻塞阶段、错误类别、检查点和下一步。实际用本地供应商在写入发布草稿后返回 HTTP 401。Maya 重开同一会话，显示阻塞原因，并通过 `/recover-tools` 和 `/changes` 检查已保存的写入。用户恢复目标后，Agent 按需发现 `recover_tools`，核对历史结果及现有文件，然后完成目标。共享日志只记录一次文件写入，文件修改时间也与首次写入一致。Textual 重开后读到目标完成。两端离线校验通过。 [共享会话](../.cache/xbot-dev-prod/goal-failure-resume-kx46tndr/store/sessions/01a21525-6d86-7154-baab-2a0bb2dd542a/threads/main/rollout.jsonl)
 
-共同 Agent 的整文件写入和精确替换可使用同一套 `edit` 参数。真实终端中，Textual 切换供应商后保留了 Agent 选择的 `edit` 和 `read`，创建带中文及 CRLF 的发布文件。Maya 接续后，旧 `write` 规则要求审批，确认后才覆盖正文，再做精确替换。Textual 重开并通过 `/changes` 读回差异，两端离线校验通过。C++ 目前提供 `write` 和 `replace` 两种 `edit` 模式，共同补丁模式和读取后的内容校验仍待对齐。 [共享会话](../.cache/xbot-dev-prod/common-edit-write-y8wqohe0/store/sessions/01a2152d-d50e-72fe-b695-f5e76bde9f34/threads/main/rollout.jsonl)
+共同 Agent 的整文件写入和精确替换可使用同一套 `edit` 参数。真实终端中，Textual 切换供应商后保留了 Agent 选择的 `edit` 和 `read`，创建带中文及 CRLF 的发布文件。Maya 接续后，旧 `write` 规则要求审批，确认后才覆盖正文，再做精确替换。Textual 重开并通过 `/changes` 读回差异，两端离线校验通过。[共享会话](../.cache/xbot-dev-prod/common-edit-write-y8wqohe0/store/sessions/01a2152d-d50e-72fe-b695-f5e76bde9f34/threads/main/rollout.jsonl)
+
+两端本地线程会记住 `read` 看到的文本内容。实际在 Textual 和 Maya 各自完成读取后，从终端外改动状态行，再让 Agent 分别尝试整文件覆盖和精确替换。两次都返回 `content_changed`，没有生成文件变更记录。重新读取显示新内容，随后只修改标题，保留人工修改、中文及 CRLF。两端离线校验通过，成功记录中的前置哈希对应人工修改后的字节。观测保存在活动线程内，重开后需要重新读取；C++ 的补丁模式仍待对齐。 [共享会话](../.cache/xbot-dev-prod/edit-file-observation-k777k6r_/store/sessions/01a21537-59b4-71c1-b784-a9c1ae4f125d/threads/main/rollout.jsonl)
 
 旧共享根可以执行 `xbot session upgrade --data-dir PATH`。各用原运行时重开一个此前原生保存的暂停目标，将它接入共同日志，再由另一端读取原目标、暂停原因和 `0/3` 额度。升级命令保持原日志字节不变，第一次读取目标时才追加记录。 [Maya 旧目标](../.cache/xbot-dev-prod/legacy-goal-adoption-pqiz95kn/maya/store/sessions/01a213de-cdbf-764d-92cd-539332ac94d6/threads/main/rollout.jsonl) · [Textual 旧目标](../.cache/xbot-dev-prod/legacy-goal-adoption-pqiz95kn/textual/store/sessions/01a213de-ecdc-7563-b9d4-64aa6730fdd2/threads/main/rollout.jsonl)
 
