@@ -84,10 +84,11 @@ and explicit read-only mounts supply system executables/libraries, Python's
 base installation, and selected resolver/TLS files. Workspace/data/resources
 retain their explicit mounts. This intentionally exposes runtime dependencies.
 
-`/tmp` is a private tmpfs per invocation. Use the workspace for cross-call
-temporary files. Runtime data and workspace `.xbot` remain read-only; a writable
-workspace gets the directory created before its read-only mount is installed.
-Denied resources are masked. Permission grants do not change these mounts.
+Sandboxed tools share a private `/tmp` and `TMPDIR` for the runtime's lifetime.
+The runtime removes it on shutdown. It is separate from the host's `/tmp` and
+the next runtime gets a fresh directory. Runtime data and workspace `.xbot`
+remain read-only. A writable workspace gets its configuration directory before
+the read-only mount is installed. Denied resources are masked.
 
 Bubblewrap isolates Tool subprocesses, not the server or trusted Python plugin
 process. Shared networking can reach host services. Read-only sockets are not

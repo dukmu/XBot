@@ -36,6 +36,7 @@ from XBotv2.coretools.api.execution import (
     NetworkAccess,
 )
 from XBotv2.sandbox.impl.policy import SandboxPolicy
+from XBotv2.sandbox.impl.bwrap import SandboxScratch
 from XBotv2.session.api.events import COLLECT_STATUS_SLOTS, StatusSlots
 from XBotv2.session.api.contracts import SESSIONS
 from XBotv2.sandbox.impl.tools import (
@@ -57,6 +58,7 @@ class SandboxComponent:
         "interactive",
         SESSIONS,
         AGENT_CATALOG,
+        "sandbox_scratch",
     ]
     """Register the sandbox policy as ``ctx.sandbox`` and its guard."""
 
@@ -78,6 +80,7 @@ class SandboxComponent:
             variables=ctx.variables,
             artifacts=ctx.artifacts,
             parent=parent_policy,
+            scratch=ctx.require("sandbox_scratch"),
         )
         ctx.set(SANDBOX, policy)
         ctx.require(TOOLS).guard(policy.make_guard())
@@ -181,3 +184,14 @@ mount_thread.required_in_subagents = True
 mount_thread.inject = getattr(SandboxComponent, "inject", ())
 mount_thread.provide = ("sandbox",)
 mount_thread.Config = getattr(SandboxComponent, "Config", None)
+
+
+def mount_process(ctx: Context, config: SandboxConfig) -> None:
+    scratch = SandboxScratch()
+    ctx.set("sandbox_scratch", scratch)
+    ctx.dispose(scratch.close)
+
+
+mount_process.provide = ("sandbox_scratch",)
+mount_process.inject = ()
+mount_process.Config = SandboxConfig

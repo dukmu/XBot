@@ -5,12 +5,15 @@ import os
 import shlex
 import sys
 from pathlib import Path
+from uuid import uuid4
 import pytest
 from XBotv2.jobs.impl.shell import run_shell_command
 from XBotv2.sandbox.impl.policy import SandboxPolicy
 from XBotv2.sandbox.api.models import SandboxConfig, SandboxResourceConfig
 from XBotv2.sandbox.impl.bwrap import _build_args
 from XBotv2.core.api.variables import RuntimeVariables
+from XBotv2.core.api.paths import RuntimePaths
+from XBotv2.runtime import open_runtime
 from dataclasses import asdict
 
 class TestSandboxPolicyBasics:
@@ -180,6 +183,42 @@ class TestBubblewrapBuildArgs:
 
 
 class TestBubblewrapCapabilities:
+    async def test_private_tmp_is_shared_until_runtime_shutdown(self, tmp_path):
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        marker = f"/tmp/xbot-test-{uuid4().hex}"
+        paths = RuntimePaths.from_data_dir(tmp_path / "data")
+        config = SandboxConfig(external_read="deny")
+        runtime = await open_runtime(paths=paths)
+        try:
+            scratch = runtime.require("sandbox_scratch")
+            first = SandboxPolicy(config, workspace_root=workspace, data_root=paths.data_dir, scratch=scratch)
+            second = SandboxPolicy(config, workspace_root=workspace, data_root=paths.data_dir, scratch=scratch)
+            if not first.backend_available:
+                pytest.skip("bubblewrap is not installed")
+            shell = os.environ["SHELL"]
+            output = tmp_path / "capture"
+            assert await first.run_shell_to_file(
+                f'test "$TMPDIR" = /tmp && printf stable >{marker}', output, shell=shell,
+            ) == 0
+            result = json.loads(await second.filesystem("read", {"path": marker}))
+            assert result["content"] == "stable"
+            assert await second.run_shell(f"cat {marker}", shell=shell) == "stable"
+            backing_path = scratch.path
+            assert not Path(marker).exists()
+        finally:
+            await runtime.close()
+
+        assert not backing_path.exists()
+        restarted = await open_runtime(paths=paths)
+        try:
+            scratch = restarted.require("sandbox_scratch")
+            policy = SandboxPolicy(config, workspace_root=workspace, data_root=paths.data_dir, scratch=scratch)
+            assert await policy.run_shell(f"test ! -e {marker} && echo fresh", shell=shell) == "fresh\n"
+            assert backing_path != scratch.path
+        finally:
+            await restarted.close()
+
     @pytest.mark.asyncio
     async def test_real_session_mount_and_shell(self, tmp_path, monkeypatch, artifact_store):
         monkeypatch.setenv("XBOT_SANDBOX_TEST_ENV", "from-host")

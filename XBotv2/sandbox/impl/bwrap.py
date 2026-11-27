@@ -18,6 +18,29 @@ from pathlib import Path
 from typing import BinaryIO, Iterable, Literal
 
 
+SANDBOX_TMP = Path("/tmp")
+
+
+class SandboxScratch:
+    """One private temporary directory for the lifetime of a runtime."""
+
+    def __init__(self) -> None:
+        self._directory: tempfile.TemporaryDirectory | None = None
+
+    @property
+    def path(self) -> Path:
+        if self._directory is None:
+            self._directory = tempfile.TemporaryDirectory(
+                prefix="xbot-sandbox-", dir=Path(tempfile.gettempdir()).resolve(),
+            )
+        return Path(self._directory.name)
+
+    def close(self) -> None:
+        if self._directory is not None:
+            self._directory.cleanup()
+            self._directory = None
+
+
 @dataclass(frozen=True)
 class SandboxMountSpec:
     source: Path
@@ -152,8 +175,10 @@ def _build_args(
         *root_args,
         "--dev", "/dev",
         "--proc", "/proc",
-        "--tmpfs", "/tmp",
+        "--setenv", "TMPDIR", str(SANDBOX_TMP),
     ]
+    if not any(mount.target == SANDBOX_TMP for mount in mounts):
+        args.extend(["--tmpfs", str(SANDBOX_TMP)])
     if network:
         # Share the host network namespace so DNS and TCP egress
         # work inside the sandbox. Without this, --unshare-net is

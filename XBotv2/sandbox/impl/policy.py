@@ -22,7 +22,9 @@ from XBotv2.core.api.filesystem import PATH_ACCESS, WORKER_PATH
 from XBotv2.coretools.api.filesystem import resolve_operation
 from XBotv2.sandbox.impl.bwrap import (
     BubblewrapBackend,
+    SANDBOX_TMP,
     SandboxMountSpec,
+    SandboxScratch,
     backend_available,
 )
 from XBotv2.sandbox.api.models import PathAccess, SandboxConfig, SandboxPort
@@ -52,10 +54,12 @@ class SandboxPolicy(SandboxPort):
         variables: RuntimeVariables | None = None,
         artifacts=None,
         parent: SandboxPolicy | None = None,
+        scratch: SandboxScratch | None = None,
     ) -> None:
         self.artifacts = artifacts
         self._enabled = enabled
         self._parent = parent
+        self._scratch = parent._scratch if parent is not None else scratch or SandboxScratch()
         self.data_root = Path(data_root).resolve()
         self.workspace_root = Path(workspace_root).resolve()
         self.session_root = Path(session_root).resolve() if session_root is not None else None
@@ -198,7 +202,8 @@ class SandboxPolicy(SandboxPort):
                 external_access or "readonly",
                 "dir",
                 mask=external_access is None,
-            )
+            ),
+            SandboxMountSpec(self._scratch.path, SANDBOX_TMP, "readwrite", "dir"),
         ]
         if external_access is None:
             # A hidden host root still needs the interpreter, shell and shared libraries.
@@ -214,6 +219,8 @@ class SandboxPolicy(SandboxPort):
                 "/etc/ssl",
                 "/etc/resolv.conf",
                 "/etc/hosts",
+                *(("/system", "/apex", "/vendor", "/product", "/odm", "/linkerconfig")
+                  if sys.platform == "android" else ()),
             ):
                 source = Path(path).resolve()
                 if source.exists():
@@ -323,7 +330,7 @@ class SandboxPolicy(SandboxPort):
                 continue
             if target.is_relative_to(self.workspace_root) or (
                 self.session_root is not None and target.is_relative_to(self.session_root)
-            ):
+            ) or self._inside_private_tmp(target):
                 continue
             parent = _nearest_existing_parent(target)
             if parent == Path("/"):
@@ -459,6 +466,8 @@ class SandboxPolicy(SandboxPort):
         if self._parent is not None and self._parent._path_decision(path, write=write) != "allow":
             return "deny"
         lexical = _absolute_path(path)
+        if self._inside_private_tmp(lexical):
+            return "allow"
         target = path.resolve()
         if write and any(
             candidate.is_relative_to(root)
@@ -485,6 +494,16 @@ class SandboxPolicy(SandboxPort):
             if target.is_relative_to(rule_path):
                 return _access_decision(rule.access, write=write)
         return _access_decision(self._configured_access(target, write=write), write=write)
+
+    def _inside_private_tmp(self, path: Path) -> bool:
+        if not self.enabled or not path.is_relative_to(SANDBOX_TMP):
+            return False
+        explicit = [self.workspace_root, self.data_root, self.session_root, self.artifacts_root]
+        explicit.extend(Path(self.resolve_resource_path(rule.path)) for rule in (*self._once, *self._grants, *self._rules))
+        return not any(
+            root is not None and root.is_relative_to(SANDBOX_TMP) and path.is_relative_to(root)
+            for root in explicit
+        )
 
     def _configured_access(self, path: Path | None, *, write: bool) -> str:
         if path is not None and path.is_relative_to(self.workspace_root):
