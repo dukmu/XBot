@@ -16,11 +16,18 @@ integrations may still declare an exact module or supply a plugin directory.
 The installed entry-point path uses the environment's package manager and
 keeps import paths intact.
 
-Installed plugins can declare a typed `PluginFacet` using `XBotv2.sdk`. A
-facet names its configuration model, activation callable and typed service
-dependencies. XCore reads the declaration during activation, and the Loader
-uses the same facet to expose schema and check service publication. The
-resolved module is reused for later scopes within the same runtime.
+Installed and built-in plugins follow the same function declaration. XCore
+reads it during activation. The loader uses it to expose the configuration
+schema and check service publication. The resolved module is reused within
+the same runtime.
+
+A plugin opts its thread facet into child threads by declaring
+`mount_thread.supports_subagents = True`. The default is false. A guard
+can also declare `mount_thread.required_in_subagents = True`. When that
+guard mounted on the parent, the loader requires the same entry to
+activate on the child. The flag controls mounting. Tool availability
+and the effective permission and sandbox ceilings are enforced by their
+owning services.
 
 The process owns one XCore root. A business scope uses `Context.scope` and
 isolates the services declared for that scope, including declarations from

@@ -1,135 +1,113 @@
-# First plugin
+# Build and install an independent plugin
 
-An external plugin is a regular Python package with `api/`, `impl/`, `doc/`
-and `tests/`. Keep package `__init__.py` files empty. For example:
+The [release-note sample](../assets/release-note/pyproject.toml) can be
+copied into a separate project. It saves one bounded value per thread,
+exposes grouped model tools and a human read command, and publishes a typed
+event after a committed change. It is small enough to use as a starting
+project for a different feature.
+The [sample design](../assets/release-note/doc/design.md) fills in the same
+six contract sections used by bundled plugins.
 
-```text
-extensions/
-└── hello_plugin/
-    ├── __init__.py
-    ├── api/
-    │   ├── __init__.py
-    │   └── contracts.py
-    ├── impl/
-    │   ├── __init__.py
-    │   └── plugin.py
-    ├── doc/design.md
-    └── tests/test_plugin.py
+## Locate the installed sample
+
+Use the same interpreter that runs XBot. This prints the bundled sample
+directory from a wheel or editable installation.
+
+```bash
+python -c 'from importlib.resources import files; print(files("XBotv2").joinpath(".agents", "skills", "xbot-plugin-development", "assets", "release-note"))'
 ```
 
-The loader discovers `hello_plugin.impl.plugin` under an explicitly supplied
-plugin directory. Distribute an installed plugin using a named `xbot.plugins.v1` entry point. Do not export a `plugin` singleton or put
-registration at the package root.
+Copy that directory into an independent workspace such as
+`./release-note`. The distribution is `xbot-release-note-example`, the
+import package is `xbot_release_note`, and the configured tree ID is
+`example-release-note`. The package looks up a process-owned schema and
+mounts a thread service with the active writer lease. Its public event is
+in `src/xbot_release_note/api.py` and activation is in
+`src/xbot_release_note/plugin.py`.
 
-Define the shared contract in `api/contracts.py`:
+## Wire a facet and load the module
 
-```python
-from typing import Protocol
-from xcore.api.services import ServiceKey
+A wheel's `[project.entry-points."xbot.plugins.v1"]` declaration names a
+**module**, for example `"example.release-note" = "xbot_release_note.plugin"`.
+The module exposes `mount_process`, `mount_session`, or `mount_thread` as
+ordinary functions with `inject` and `provide` attributes. Set `Config`
+to the Pydantic configuration model when the facet has typed settings.
+A missing facet is
+skipped. An existing facet with missing required services fails to activate.
+The loader rejects an entry point with zero or multiple matching
+distributions, or one that resolves to a symbol instead of a module.
 
-class Greeting(Protocol):
-    def text(self) -> str: ...
-
-GREETING = ServiceKey[Greeting]("hello.greeting")
-```
-
-Define the actual facets in `impl/plugin.py`:
-
-```python
-from pydantic import BaseModel
-from hello_plugin.api.contracts import GREETING
-
-class Config(BaseModel):
-    message: str = "Hello"
-
-class GreetingService:
-    def __init__(self, message):
-        self.message = message
-
-    def text(self):
-        return self.message
-
-def mount_process(ctx, config):
-    ctx.provide(GREETING, GreetingService(config.message))
-
-mount_process.inject = ()
-mount_process.provide = (GREETING,)
-mount_process.Config = Config
-
-def mount_thread(ctx, config):
-    # This callback owns a thread-local registration. XCore removes it at close.
-    ctx.on("hello/read", lambda _: ctx.require(GREETING).text())
-
-mount_thread.inject = (GREETING,)
-mount_thread.provide = ()
-mount_thread.Config = Config
-mount_thread.supports_subagents = True
-```
-
-A function is mounted only for its declared scope. There is no factory layer.
-Declarations are real runtime boundaries: publish only services in `provide`,
-list required services in `inject`, and never depend on a private service
-falling through to a parent. Config validation occurs before activation.
-
-Publish the module through a named wheel entry point:
-
-```toml
-[project.entry-points."xbot.plugins.v1"]
-"example.hello" = "hello_plugin.impl.plugin"
-```
-
-Then enable it in the overlay with its entry-point name:
+Install the wheel in the XBot environment and add the entry to
+`<data-dir>/config/plugins.yaml`. The `pip:` suffix matches the entry
+point name, while `id` is the key used in later configuration overlays.
 
 ```yaml
-- id: hello
-  name: pip:example.hello
+- id: example-release-note
+  name: pip:example.release-note
   optional: true
+  profiles: [agent, server]
   config:
-    message: Hello from the plugin
+    max_characters: 400
 ```
 
-Required import/configuration/activation/dependency failures prevent opening.
-Optional failures dispose just that facet. A module with no scope functions is
-an error. An enabled module with only another scope's facet is valid and skipped.
-`no_plugins` removes optional entries, including directory discoveries.
+Set `optional: false` for a dependency whose failure must stop that
+runtime. An optional activation failure drains that facet. Review startup
+logs if it disappears. `--no-plugins` excludes optional entries from the
+Agent composition. The example declares `mount_thread.supports_subagents = False`.
+Enable that flag for a capability with a defined delegated use.
 
-Exercise the same public loader as production in a focused test:
+An embedded host can also pass `plugin_dirs=[path]` to
+`XBotv2.runtime.open_runtime`. Directory discovery expects
+`<path>/<package>/impl/plugin.py` and adds optional entries. For a wheel
+use the entry point above. An installed module of another shape can be
+selected by its explicit module name in `name`.
 
-```python
-import pytest
-from xcore.api.context import Context
-from XBotv2.loader.api.service import create_loader
-from XBotv2.loader.api.contracts import PluginEntry, PluginTree
-from hello_plugin.api.contracts import GREETING
+## Verify a wheel outside its source tree
 
-@pytest.mark.asyncio
-async def test_process_and_thread():
-    root = Context()
-    loader = create_loader()
-    tree = PluginTree([PluginEntry("hello", "hello_plugin.impl.plugin")])
-    try:
-        await loader.mount(root, tree, kind="process")
-        thread = loader.scope(root, "thread:main", kind="thread", tree=tree)
-        await loader.mount(thread, tree, kind="thread")
-        assert thread.require(GREETING) is root.require(GREETING)
-        await thread.close()
-        assert root.require(GREETING).text() == "Hello"
-    finally:
-        await root.close()
+Build the sample and install it with the intended XBot release in a fresh
+environment. These commands start in a directory containing the copied
+`release-note` project and an XBot wheel from the same release.
+
+```bash
+uv build --wheel ./release-note --out-dir ./wheels
+uv venv ./.venv
+uv pip install --python ./.venv/bin/python ./xbotv2-0.2.0-py3-none-any.whl ./wheels/xbot_release_note_example-0.1.0-py3-none-any.whl
+env -u PYTHONPATH ./.venv/bin/python ./release-note/verify.py
 ```
 
-Use `ctx.pre_stop` for asynchronous drain: reject new work, cancel and await
-owned tasks/started workers, then let disposal revoke services and release
-resources. A synchronous disposer cannot stand in for completion. Register
-Agent tools through the public `TOOLS` registry and its normal guard/execution
-path. Human slash commands, Agent tools and prompt expansion remain separate.
+`verify.py` uses the bundled mock provider and a fresh disposable data root.
+It checks installed entry-point metadata, real discovery and Tool execution,
+one publication for two identical saves, stable system instructions across
+requests, the attributed tail note, the absence of registrations on a child
+thread and with optional plugins disabled, and the persisted result through
+the human command after process restart for both the source and a session fork.
+Expected output ends with
+`Verified tool discovery, execution, events, request stability and restart.`
+This is a structural cache test. Follow [Context and cache](context-and-cache.md)
+for measurement with an actual provider.
 
-For a full runtime test use `XBotv2.runtime.open_runtime`, locate/open a thread
-through `SESSIONS`, then require the responsible owner's API. The session API
-returns an actual Context. Main thread ID is `main`; child IDs identify the
-thread independently of the selected Agent definition.
+## Try the human surface
 
-When a facet is safe for a delegated thread, declare `supports_subagents`
-on its function or SDK `PluginFacet`. Its Tools still follow the live
-parent's tool and authorization boundaries. For durable plugin data and
-prompt hooks, see [extension patterns](extension-patterns.md).
+The adjacent `plugins.yaml` is a smoke configuration. It scripts provider
+replies to call `discover_tools` then `save_release_note`, and explicitly
+allows only the three sample tool names in its test-specific permissions
+overlay. Use it with a separate data directory.
+
+```bash
+mkdir -p ./sample-data/config ./sample-workspace
+cp ./release-note/plugins.yaml ./sample-data/config/plugins.yaml
+./.venv/bin/xbot once --provider mock --data-dir ./sample-data --workspace ./sample-workspace "Save today's release note"
+./.venv/bin/xbot session list --data-dir ./sample-data
+./.venv/bin/xbot once --provider mock --data-dir ./sample-data --workspace ./sample-workspace --session SESSION_ID /release-note
+```
+
+The first command reports `[save_release_note succeeded] Release note saved.`
+on stderr. Replace `SESSION_ID` with the listed ID. The last command prints
+`Fix release notes in the wheel.` from plugin storage. `xbot once` routes a
+registered server command before submitting a model request.
+
+For a new plugin, copy the sample, change its distribution, package, entry
+point, schema owner, and tool and command names together. Remove the smoke
+permission rules and mock provider overlay from deployment configuration.
+Document real defaults and failure behavior with the
+[plugin template](../../../../docs/plugin-template.md).

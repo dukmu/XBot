@@ -121,7 +121,7 @@ restrictive boundaries: deny wins, then ask, and all must allow a call.
 Matching once/session grants can satisfy a call unless an explicit deny rule
 matches; a parent layer can still reject it. A one-shot grant is consumed only
 after the execution guard reaches a final allow. A session grant is persisted
-in the current Agent thread's `permissions` StateService namespace and is
+in the current Agent thread's `permissions` storage domain and is
 restored when that thread resumes.
 
 `PermissionsPort.check()` is a read-only policy query. The registered

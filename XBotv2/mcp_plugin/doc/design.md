@@ -1,5 +1,31 @@
 # MCP plugin
 
+## Plugin contract
+
+### Loading and configuration
+
+Tree `mcp_plugin` is optional and supports eligible child threads. `MCPConfig.servers` defaults to an empty map. An entry defaults to enabled and non-required.
+
+### Public surfaces and ownership
+
+MCP's discovered actions register through `TOOLS`, with per-server namespaces and normal authorization. Supported sampling and elicitation use the active model and interaction owners.
+
+### Events and failure behavior
+
+Connects at `THREAD_INITIALIZED` and drains at `SESSION_CLOSE` or `pre_stop`. Required connection failure aborts initialization. Optional server failures surface as warnings or status.
+
+### Model context and cache
+
+MCP Tool schemas are model input when their role/group permits them. Discovering or reconnecting changed catalogs can alter the schema prefix. Sampling is an auxiliary model request with separate usage.
+
+### State and lifecycle
+
+Transport clients, registered actions and pending callbacks live in the thread facet. All are removed on teardown. External server state remains owned by that server.
+
+### Verification
+
+Use `mcp_plugin/tests/test_mcp.py` to test connection failure, Tool calls, sampling and disposal. Verify denied calls cannot skip the standard guards.
+
 The MCP plugin connects configured servers, discovers their Tools, and registers
 those Tools and supported resource, prompt and completion bridges through the
 standard Tool service. It depends on Tools, the model, interactions, session,

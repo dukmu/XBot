@@ -1,114 +1,114 @@
-# XBot plugin extension patterns
+# Choose an extension boundary
 
-Start with [First plugin](first-plugin.md) for composition and packaging.
-Keep business logic in named service methods so tests and carriers can use
-the same implementation.
+The [sample plugin](first-plugin.md) demonstrates composition. Use the
+owning `api` contract for each additional integration, and check the
+[owner contracts](../../../../docs/plugins.md#bundled-plugin-contracts) before taking a dependency.
 
-## Agent Tool
+## Register tools and commands
 
-```python
-from dataclasses import replace
-from XBotv2.agentloop.api.contracts import TOOLS
-from XBotv2.core.api.tools import Tool, ToolOutcome, succeeded_text
+A typed callable passed to `Tool.from_function(handler)` defines the
+provider schema. Inject dependencies into its owner before registration.
+A keyword-only `ToolInvocation` parameter receives the canonical assistant message and Tool call IDs without
+becoming a schema argument. Return `succeeded_text(text)` or
+`failed_text(code, message)` as appropriate. Register through
+`ctx.require(TOOLS).register(tool, owner=ctx)`. The registry checks duplicate
+names and removes fiber-owned registrations on unload. Calling the handler
+directly skips permission, sandbox, timeout, history and event processing. See [Tool contracts](tool-contracts.md) for metadata and output types.
 
-async def greet(name: str) -> ToolOutcome:
-    """Greet one person."""
-    return succeeded_text(f"Hello, {name}.")
+Add `disclosure_group` for capabilities used on demand. Tool selection can
+exclude even registered tools. Discovery only reveals available schemas.
+A child thread needs an opt-in facet and a compatible parent tool
+selection, permission policy and sandbox ceiling. A child request can ask
+the human for approval within that boundary. A readiness listener cannot
+grant those capabilities to itself.
 
-def mount_thread(ctx, config):
-    tool = Tool.from_function(greet)
-    ctx.require(TOOLS).register(replace(tool, disclosure_group="greetings"))
+For a human action register
+`Command(name=…, description=…, handler=…, usage=…)` through `COMMANDS`.
+The default kind is `server`. Its async handler receives the raw argument
+string and returns `CommandResult(message, status, effects)`. Use
+`split_command_args` for quoted tokens and return usage for invalid input.
+A `prompt` command has no handler and enters normal input processing. A
+`client` command runs where the UI lives. Share a domain method when a tool
+and command perform the same business action.
 
-mount_thread.inject = (TOOLS,)
-mount_thread.provide = ()
-mount_thread.supports_subagents = True
-```
+## Publish a fact or intercept a hook
 
-A disclosure group is discovered through the registry when relevant to a
-task. Register the Tool from its owning facet. Bind its dependencies before
-registration, and use the normal permission and dispatch pipeline for
-execution. Declare `supports_subagents` only for a thread facet whose
-capability and effects fit delegated execution. The live parent Tool registry
-also constrains child availability.
-
-## Human commands and clients
-
-Register `Command` through `COMMANDS` for a human action. Server commands
-receive raw arguments and return `CommandResult`. Prompt commands expand
-through the standard message path. Client commands stay in the client.
-The client discovers the active catalog. See [Commands](plugins/commands.md).
-Use the existing interaction owner when a Tool needs a decision or answer.
-
-## Prompt hooks
+Publish a typed key once in the owner's public module and import that
+same object in consumers.
 
 ```python
-from XBotv2.agentloop.api.context import InlinePromptComponent, RequestNote
-from XBotv2.agentloop.api.context_events import CONTEXT_COMPONENTS_BUILT
+from dataclasses import dataclass
+from xcore.api.events import EventKey
 
-def contribute(context):
-    context.components.append(InlinePromptComponent(
-        "system_rules", "ledger", "Use signed amounts when reconciling invoices."
-    ))
+@dataclass(frozen=True, slots=True)
+class NoteSaved:
+    note_id: str
 
-def add_audit_note(context, text: str):
-    context.components.append(RequestNote(source="ledger", text=text))
-
-def mount_thread(ctx, config):
-    ctx.on(CONTEXT_COMPONENTS_BUILT, contribute)
-
-mount_thread.inject = ()
-mount_thread.provide = ()
+NOTE_SAVED = EventKey[NoteSaved]("example.notes/saved")
 ```
 
-Use a stable component for stable instructions. Append a source-attributed
-`RequestNote` for request-specific facts when the owner has them. This
-keeps per-turn content out of the system prefix and avoids writing synthetic
-user input. Register both at the owner's lifecycle boundary. Typed event
-payloads and outcomes belong in the owner's `api/`.
+Commit the change, then `await events.emit(NOTE_SAVED, NoteSaved(note_id))`
+from the owning fiber. Consumers attach `ctx.on(NOTE_SAVED, handler)` in
+the declared scope. `emit` awaits listeners in order and propagates a
+failure. A post-commit listener failure therefore leaves the owner change
+committed. Keep external side effects idempotent. A typed in-memory event
+has no durable replay or delivery guarantee. For a workflow that requires
+retryable delivery, persist its delivery state with the owner.
 
-## Services and lifecycle
+Use an existing hook's declared return type for interception. XCore's
+`serial` stops at the first value other than `None` and `False`. Even 0 and
+an empty list stop dispatch. In an AgentLoop short-circuit hook,
+returning a `Keep…` result stops other interceptors too. Return `None` to
+observe and continue. `CONTEXT_COMPONENTS_BUILT` uses `emit`. It shares
+one build-scoped mutable component list with all listeners.
 
-Define a narrow `Protocol` and `ServiceKey` in the owner's public module.
-Publish the concrete object in the declaring facet. Consumers declare the
-dependency in `inject` and resolve it once. Use `ctx.on` for typed events,
-`ctx.effect` or registration ownership for reversible effects,
-`ctx.pre_stop` to drain active work, and `ctx.dispose` to release resources.
-Use an owner operation for a supported HTTP command and standard client
-transport for delivery. Keep local actions at the client boundary.
+Declare the publisher, payload and visibility when introducing an event.
+Events stay in the publishing scope by default. Ancestors may subscribe
+to descendants explicitly. A sibling requires a deliberate owner-level
+routing contract. For client notices use the existing owner projection,
+such as `RUNTIME_EVENT` with the supported `ClientNotice` model. For a
+question use `INTERACTIONS` and its pending resolution path. For model-visible
+data use the [context or inbox](context-and-cache.md) surface. These choices
+have different reconnect, persistence, model visibility and wake behavior.
 
-## Durable data
+## Bind owner data and release resources
 
-```python
-from XBotv2.persistence.api.contracts import Field, Global, Model, OwnerSchema, PERSISTENCE, ValueType
+Bind an `OwnerSchema` using `PERSISTENCE.bind(schema)` in a process facet.
+Publish its `Domain` under your own key if another facet needs it. A thread
+facet can open `domain.at(ThreadScope(session_id, thread_id), lease)`
+using `THREAD_INFO` and `SESSION_LEASE`. See the
+[release-note implementation](../assets/release-note/src/xbot_release_note/plugin.py)
+for a transaction with exact key deduplication. Use indexed bounded
+`PageRequest(rows, bytes, after)` reads when a collection can grow.
+`run_file_io` moves synchronous store work off the event loop. Transaction
+objects are valid only inside their synchronous callback.
 
-NOTES = Model(
-    "notes", "global",
-    (Field("id", ValueType.TEXT), Field("body", ValueType.TEXT)),
-    ("id",),
-)
-SCHEMA = OwnerSchema("example_notes", 1, (NOTES,))
+A process owner with session or thread rows must handle `COPY_SESSION`.
+Session supplies scope identities and both leases. Clean-copy and intentional
+reset policies both finish by adding the schema owner to `event.completed`.
+Missing owners fail the staged fork with `fork_owner_unavailable`. Use
+`copy_records` for bounded copying of declared queries. Persist logical
+artifact IDs. AgentLoop resolves authorized originals for its working set.
+Keep pending waits, live streams, child handles and provider clients in
+their owning fibers. Use `pre_stop` to stop intake and drain existing work,
+then `dispose` to free resources. Register cleanup immediately after
+acquisition so failed activation unwinds it.
 
-def bind_notes(ctx):
-    return ctx.require(PERSISTENCE).bind(SCHEMA).at(Global())
+## Apply config and choose a scope
 
-def save_note(store, note_id: str, text: str):
-    store.write(lambda tx: tx.insert(NOTES, {"id": note_id, "body": text}))
-```
+Declare a Pydantic model with explicit defaults and constraints and use
+`ConfigDict(extra="forbid")` when unknown keys should fail. Expose a
+supported live update through `SETTINGS` and `PLUGIN_CONFIG_CHANGED`.
+The change payload identifies the tree ID. The consumer reads and validates
+its own effective config under its own scope. An Agent Markdown override
+is a separate typed contribution through `COLLECT_AGENT_PLUGIN_SETTINGS`
+for supported fields. For changes that require remount,
+document the valid entry point for that action.
 
-Bind this schema in the process facet with `PERSISTENCE` declared in
-`inject`. Resolve a scoped service when composing a consumer. Async callers
-use `run_file_io` from `XBotv2.core.api.file_io` for synchronous store work.
-For session or thread data, use the owner's scope and the existing session
-lease. Declare indexes and bounded pages for reads that grow. See
-[Sessions and storage](session-trace.md).
-
-## Configuration and role overrides
-
-Declare a Pydantic `Config` for a facet. Use `SETTINGS` for supported live
-configuration and subscribe to `PLUGIN_CONFIG_CHANGED` when the owner
-supports applying an update. A plugin can register a validator for its
-Agent Markdown entry through `COLLECT_AGENT_PLUGIN_SETTINGS`. Publish
-tool availability and prompt contributions through the same active owner.
-
-Verify composition, the actual user/tool entry point, lifecycle cleanup,
-and packaging with the [development checklist](usage-guidance.md).
+A required service consumer declares `inject`, resolves it once during
+composition, and holds a narrow object or Protocol. A true optional
+service has a defined mode when it is absent. For a dynamic integration
+that should exist only while another service is mounted, use a nested
+`ctx.inject` and let XCore remove its effects when that dependency unloads.
+This is how owners such as Sandbox add commands without turning the
+command registry into a requirement of the enforcement capability.

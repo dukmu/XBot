@@ -78,7 +78,7 @@ different thread is selected. Read the requested operation and scope before
 deciding. An explicit denial still applies. For Sandbox, an approval can
 only grant a path allowed by the parent, and `Allow once` applies to the next
 sandboxed execution. A child's longer Sandbox grant lasts until that runtime
-closes or unloads. [Subagents](plugins/subagents.md) · [Permissions](plugins/permissions.md) · [Sandbox](plugins/sandbox.md)
+closes or unloads. [Subagents](../../../../subagents/doc/design.md) · [Permissions](../../../../permissions/doc/design.md) · [Sandbox](../../../../sandbox/doc/design.md)
 
 ## Choose the Agent capability
 
@@ -92,7 +92,7 @@ a slash prompt. MCP adds tools, resources, and prompts
 through its own integration. Jobs manages background Shell jobs. Subagents
 has its own thread lifecycle. Goal tracks an objective, Todo tracks a
 checklist, and Team manages coordination boards when enabled.
-[Built-in capabilities](plugins_list.md)
+[Built-in capabilities](../../../../docs/plugins.md#bundled-plugin-contracts)
 
 When the model needs less history, use Compact. The working set keeps an
 attributed summary and recent complete turns. The transcript remains

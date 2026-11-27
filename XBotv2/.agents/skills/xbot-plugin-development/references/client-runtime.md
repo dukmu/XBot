@@ -2,8 +2,8 @@
 
 This reference describes the client-facing behavior that plugin authors need to
 preserve. Wire schemas belong to their owning protocol package; consult
-[XBot API](xbot-api.md), [session routes](plugins/server-routes-session.md),
-[interactions](plugins/interactions.md), and [permissions](plugins/permissions.md)
+[XBot API](xbot-api.md), [session routes](../../../../docs/http-api.md),
+[interactions](../../../../interactions/doc/design.md), and [permissions](../../../../permissions/doc/design.md)
 for complete declaration details.
 
 ## Client ownership

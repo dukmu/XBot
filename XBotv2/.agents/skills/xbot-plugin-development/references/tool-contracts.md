@@ -9,19 +9,19 @@ service.
 ## Define a Tool
 
 ```python
-from XBotv2.core.api.tools import Tool, ToolCall, ToolOutcome, succeeded_text
+from XBotv2.core.api.tools import Tool, ToolInvocation, ToolOutcome, succeeded_text
 
-async def lookup(city: str, *, tool_call: ToolCall) -> ToolOutcome:
+async def lookup(city: str, *, invocation: ToolInvocation) -> ToolOutcome:
     """Look up a city."""
-    return succeeded_text(f"Lookup complete for {city} ({tool_call.id}).")
+    return succeeded_text(f"Lookup complete for {city} ({invocation.call_id}).")
 
 tool = Tool.from_function(lookup, name="lookup")
 ```
 
 `Tool.from_function()` derives the provider parameter schema from the callable
 signature, annotations, defaults, and docstring. A Tool may declare at most one
-`ToolCall` parameter, and it must be keyword-only. Core excludes it from the
-model schema and supplies the final call during execution. Bind other service
+`ToolInvocation` parameter, and it must be keyword-only. Core excludes it from the
+model schema and supplies the canonical assistant message and Tool call IDs during execution. Bind other service
 dependencies before registering the Tool.
 
 The handler returns `ToolOutcome`: `ToolSucceeded`, `ToolFailed`, `ToolDenied`,
@@ -75,5 +75,5 @@ owner-produced events, and a `TurnDirective` (`continue` or `complete`). The
 Agent loop projects that result into its internal events and the client wire
 stream. Tool providers should not construct HTTP/SSE DTOs.
 
-For human commands, see [commands](commands.md). For streaming and UI projection,
-see [client runtime](../client-runtime.md).
+For human commands, see [commands](../../../../commands/doc/design.md). For streaming and UI projection,
+see [client runtime](client-runtime.md).

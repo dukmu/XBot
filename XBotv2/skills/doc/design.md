@@ -1,5 +1,31 @@
 # `skills`
 
+## Plugin contract
+
+### Loading and configuration
+
+Tree `skills` has an optional child-compatible thread facet. Discovery loads bundled, data-root and workspace skill files at thread initialization. Commands and Sandbox are attached as scoped integrations.
+
+### Public surfaces and ownership
+
+Each model-invocable skill is a registered no-argument Tool. User-invocable skills register prompt commands. The bundled handbook is exposed as `/xbot-plugin-development` with Skills enabled.
+
+### Events and failure behavior
+
+Listens to `THREAD_INITIALIZED`, `ON_TURN_INPUT`, `BEFORE_MODEL_REQUEST` and `TURN_END`. Prompt expansion returns a typed input replacement. Turn end and unload clear active skill scope.
+
+### Model context and cache
+
+Discovery registers short metadata. Loading a skill contributes its instructions via the Tool result or expanded input. Active skill rules can narrow the request's Tool schemas until turn end, which can affect cache reuse.
+
+### State and lifecycle
+
+Discovered definitions, registrations and active permission narrowing are thread runtime state. Accepted expansions are conversation records. Open the referenced file for additional detail on demand.
+
+### Verification
+
+Use `skills/tests/test_skills.py` for discovery, both invocation paths, scoping and cleanup. Include a wheel check for bundled references and sample assets.
+
 Discovers `SKILL.md` files for the active Agent thread, registers one no-argument
 Tool per model-invocable skill, registers prompt commands for user-invocable
 skills, and applies each activated skill's per-turn Tool scope.

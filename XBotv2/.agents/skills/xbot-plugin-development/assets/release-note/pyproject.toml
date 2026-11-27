@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "xbot-release-note-example"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = ["xbotv2>=0.2,<0.3", "pydantic>=2,<3"]
+
+[project.entry-points."xbot.plugins.v1"]
+"example.release-note" = "xbot_release_note.plugin"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+namespaces = false

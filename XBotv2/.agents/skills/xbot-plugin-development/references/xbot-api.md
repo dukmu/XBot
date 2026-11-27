@@ -16,6 +16,7 @@ the installed package or source checkout.
 | Provider and model selection | `XBotv2.llm.api.contracts` | `LLM`, `MODEL`, `ProviderCatalog`, `ModelPort` |
 | Normalized requests and streams | `XBotv2.core.api.provider`, `.stream` | `ModelRequest`, `ToolSchema`, `ModelStreamEvent` |
 | Commands | `XBotv2.commands.api.contracts` | `COMMANDS`, `Command`, `CommandResult` |
+| Runtime client notifications | `XBotv2.agentloop.api.events`, `XBotv2.interactions.api.models` | `RUNTIME_EVENT`, `RuntimeEvent`, `ClientNotice` |
 | Usage and status | `XBotv2.usage.api.service`, `XBotv2.session.api.events` | `USAGE`, `COLLECT_STATUS_SLOTS` |
 | Permissions and Sandbox | `XBotv2.permissions.api.models`, `.approvals`, `XBotv2.sandbox.api.models` | `PERMISSIONS`, `APPROVAL`, `request_decision`, `SANDBOX` |
 | Typed questions and client notices | `XBotv2.interactions.api.contracts`, `.models`, `.protocol` | `INTERACTIONS`, `CLIENT_EVENTS`, `UserInputRequest`, `PendingSessionInteractions` |
@@ -24,7 +25,7 @@ the installed package or source checkout.
 | Python client and terminal carrier | `XBotv2.client`, `XBotv2.tui.api.service` | `XBotClient`, `TerminalClient`, `TERMINAL_CLIENT` |
 
 `Tool.from_function` derives the provider schema from a typed callable.
-A keyword-only `ToolCall` argument can receive the resolved invocation
+A keyword-only `ToolInvocation` argument can receive the canonical assistant message and call IDs
 without entering the model schema. Return a typed Tool outcome. Register
 through `TOOLS` and use the standard guards and dispatch.
 

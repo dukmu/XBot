@@ -1,5 +1,31 @@
 # Agents
 
+## Plugin contract
+
+### Loading and configuration
+
+Tree `agents` mounts process definition sources and a child-compatible thread catalog and binding in Agent/server profiles. `workspace_instructions` defaults to true. The optional instruction contribution is suppressed by core-only and no-plugins modes.
+
+### Public surfaces and ownership
+
+`AGENT_CATALOG` and `AGENT_RUNTIME` in `api/contracts.py` separate definitions from current selection. `/agent` and HTTP selection use the same binding operations.
+
+### Events and failure behavior
+
+`COLLECT_AGENT_PLUGIN_SETTINGS` gathers validators during role resolution. `AGENT_CONFIGURED` announces the committed effective selection to owner services such as Sandbox and Permissions.
+
+### Model context and cache
+
+Role identity and instructions feed the system message. The workspace root `AGENTS.md` contributes a `FilePromptComponent` through `CONTEXT_COMPONENTS_BUILT`. Edits change the system prefix. Role and model selection can also change Tool schemas and the provider route.
+
+### State and lifecycle
+
+Definition sources watch/reload independently of the thread. Thread metadata stores the selected reference and explicit settings. Reopen resolves them against current definitions.
+
+### Verification
+
+Use `agents/tests/test_agents.py` to test layered definitions and `tests/integration/test_http_transport.py` to verify explicit selection survives resume.
+
 The agents plugin owns Agent definitions, the definition catalog and each thread's selected Agent and resolved runtime configuration. `AGENT_CATALOG` and `AGENT_RUNTIME` in `api/contracts.py` expose those services; `AGENT_CONFIGURED` in `api/events.py` announces resolved selection. `api/protocol.py` defines HTTP transport models.
 
 It depends on configuration, LLM selection, Agent loop and core domain contracts. Catalog construction reads built-in and workspace Agent definitions. Selection is thread scoped and can construct providers and update runtime state. Agentloop constructs the engine. Agents owns definition binding and selection. Built-in definitions are followed by data-root `.agents` definitions and workspace `.agents` overlays at catalog mount. An `AgentDefinition` defaults to subagent mode, inherited model routing and generation, and all tools allowed by the runtime.

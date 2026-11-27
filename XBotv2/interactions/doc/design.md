@@ -1,5 +1,31 @@
 # Interactions
 
+## Plugin contract
+
+### Loading and configuration
+
+Tree `interactions` mounts a child-compatible thread service and carrier integration. Interactive scopes expose `ask_user`. The feature has no independent settings schema.
+
+### Public surfaces and ownership
+
+`INTERACTIONS` and `CLIENT_EVENTS` expose typed questions, request waiters and decision receipts. Clients answer through the requesting thread's interaction route.
+
+### Events and failure behavior
+
+Tracks router boundaries with `TURN_START`, `TURN_END` and `ON_STOP_FAILURE`. `COLLECT_PENDING_INTERACTIONS` supplies the live reconnect snapshot. Close and expiry resolve waits.
+
+### Model context and cache
+
+Pending approvals and questions appear in client views. Model-visible actions reflect their answers through the owning Tool result. UI diagnostics do not mutate model history or warm prefixes.
+
+### State and lifecycle
+
+Futures and pending receipts live in the requesting thread. Replay and reconnect use live projection state. Shutdown drains and cancels waiters.
+
+### Verification
+
+Use `interactions/tests/test_runtime_events.py` and the real TUI questions and approval tests for timeout, reconnect and resolution.
+
 Interactions owns live user-input requests, typed resolutions, and client notices. The thread-scoped service holds pending Futures and cancels them on session close; pending requests are runtime state, not persisted answers. It depends on the tool registry and session launch context, supplies `interactions` and `client_events`, and registers the user-input route with the client event router. It has no plugin configuration or slash commands.
 
 The `notify_user` tool returns a non-blocking progress message in its tool output; it is not the final assistant response. `ask_user` is registered only in interactive sessions and requires at least two options. Permission approval has its own owner. Requests and recorded results are published through the client event path; a timeout resolves the Future, and a request without a live sink and without a timeout returns an unsupported cancellation rather than waiting indefinitely.

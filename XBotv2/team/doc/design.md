@@ -1,5 +1,31 @@
 # Team
 
+## Plugin contract
+
+### Loading and configuration
+
+Tree ID `teams` loads `team` in Agent/server profiles and is optional. It binds a process data domain, session `TEAM` service and child-compatible thread tools.
+
+### Public surfaces and ownership
+
+`TEAM` owns team records and collaboration message operations. `teams.manage`, `teams.list`, `teams.publish` and `teams.read` are the versioned server capability.
+
+### Events and failure behavior
+
+The publish operation commits a message and uses recipient-specific input IDs for retryable delivery. Reusing an ID with different content returns `operation_conflict`. `COPY_SESSION` handles the owner's fork policy.
+
+### Model context and cache
+
+A recipient can receive an attributed inbox notification. The team board is looked up by bounded read rather than rendered into every system message. Disabling team removes its Tool registration and subsequent contributions.
+
+### State and lifecycle
+
+Team state and messages are session-owned. Revision checks and indexed recipient/position reads bound updates and pagination. Live participant thread state stays with Session.
+
+### Verification
+
+Use `team/tests/test_team.py` for repeated operation IDs, authorization and paged reads. Compare exact runtime input IDs on retried publication.
+
 The `teams` plugin owns team membership and message boards within a session. It is loaded by the standard configuration and can be disabled with `disabled: true` on its plugin entry. Agents discover the `team` tool through the `subagents` group. The tool uses the normal permission flow.
 
 | Action | Behavior |

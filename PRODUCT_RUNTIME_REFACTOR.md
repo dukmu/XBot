@@ -211,7 +211,7 @@ Python 应用 wheel 已内置自研 XCore，保留现有 `xcore` 导入名，发
 
 用 Python `a04c248b` 和 C++ `485772d` 生成 Linux 安装候选。Python wheel 从 Git 导出构建，内置 XCore，按 `uv.lock` 离线新装，独立环境中 80 个已安装包通过兼容性检查。C++ 从现有 `build` 安装到新前缀。验收从源码目录外启动两个安装版，Textual 创建会话并写入草稿，Maya 沿用保存的工作区、Agent 和模型，应用补丁并在用户批准后运行检查命令。Textual 重开读到差异与退出码 0，两端离线校验通过。本候选覆盖 Linux CLI 与两套终端，Web 资源为可选构建项。 [共享会话](../.cache/xbot-dev-prod/release-candidate-ciksWeg5/store/sessions/e94f1dc42b0246b99ab8935ef3f80fae/threads/main/rollout.jsonl) · [Python 安装检查](../.cache/xbot-dev-prod/release-candidate-ciksWeg5/python-install.log) · [C++ 安装日志](../.cache/xbot-dev-prod/release-candidate-ciksWeg5/cpp-install.log)
 
-Python 插件可以在自己的 wheel 中声明 `xbot.plugins.v1` 入口与依赖，安装后由用户通过 `pip:<id>` 显式启用。公开的 `PluginFacet` 同时声明配置类型、激活函数和服务依赖。仓外安装的独立插件 wheel 已通过 `pip check`，正式 `xbot` 入口读取了其 Pydantic 配置并执行了插件工具。 [插件入门](XBotv2/docs/getting-start.md)
+Python 插件可以在自己的 wheel 中声明 `xbot.plugins.v1` 入口与依赖，安装后由用户通过 `pip:<id>` 显式启用。插件的挂载函数声明配置模型、服务依赖和导出，线程挂载函数自行声明是否适用于子代理。仓外安装的独立插件 wheel 已通过 `pip check`，正式 `xbot` 入口读取了其 Pydantic 配置并执行了插件工具。 [插件入门](XBotv2/docs/getting-start.md)
 
 Python 基础 wheel 保留 `web_search`、`web_fetch` 和 `xbot-web-tools`。安装 `xbotv2[browser]` 后才注册交互浏览器工具。Python 3.13 的两套独立离线安装分别有 77 项和 80 项包通过依赖检查，并核对了实际工具目录。基础版的 MCP worker 可通过 stdio 启动。两端最新安装候选在仓外共用会话完成草稿、补丁、审批、命令检查和重开审阅，双方离线校验通过。Python 3.11 离线安装缺少已锁定的 lxml 缓存，Chromium 动态操作仍待用当前可选包复验。 [安装版交接](../.cache/xbot-dev-prod/release-browser-extra-x5HyDnTJ/handoff/store/sessions/26bbeca6a5cf4c44b9270d2d849fc08e/threads/main/rollout.jsonl) · [基础版安装](../.cache/xbot-dev-prod/release-browser-extra-x5HyDnTJ/python-install.log) · [浏览器版安装](../.cache/xbot-dev-prod/release-browser-extra-x5HyDnTJ/browser-install.log)
 

@@ -1,5 +1,31 @@
 # `coretools`
 
+## Plugin contract
+
+### Loading and configuration
+
+Tree `coretools` mounts a child-compatible thread facet with Tools and workspace capabilities. The bundled `shell_max_timeout_seconds` is 120. The owning Config validates execution limits.
+
+### Public surfaces and ownership
+
+Registers the shared `read`, `search`, `edit`, `path` and foreground `shell` tools. Jobs owns background shell tools. Tool handlers invoke selected workspace capabilities after authorization.
+
+### Events and failure behavior
+
+CoreTools queries typed executor selection hooks in its API. Sandbox can answer them and enforce limits. Failure yields a normal Tool outcome. Missing optional executors use the composed core capability.
+
+### Model context and cache
+
+Default CoreTools schemas appear in the initial request if the role permits them. Actions append Tool results. Artifact-backed large outputs use the same history shape. There is no per-request CoreTools policy prose injection.
+
+### State and lifecycle
+
+Filesystem contents belong to the workspace. Shell handles live for one invocation and timeout drains termination. Tool output artifacts belong to AgentLoop's archive and artifact owner.
+
+### Verification
+
+Use `coretools/tests/test_builtin_filesystem.py` and `test_shell_timeout.py` for bounded reads and cleanup, and verify correct executor selection with the sandbox enabled.
+
 The Agent-profile `coretools` component registers filesystem and shell Tools
 through the shared Tool registry. Large-text externalization is owned by the
 separate `content_cache` component.

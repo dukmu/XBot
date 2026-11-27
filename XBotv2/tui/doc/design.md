@@ -1,5 +1,31 @@
 # Terminal UI
 
+## Plugin contract
+
+### Loading and configuration
+
+Tree ID `textual-tui` loads package `tui` in the client profile. `TextualTuiConfig` defaults to fullscreen and a 12-row expanded Tool block, and initializes from launcher facts.
+
+### Public surfaces and ownership
+
+`TERMINAL_CLIENT` runs the Textual client against the XBot HTTP backend. Local commands such as `/session` or `/settings` operate on view state and owner APIs.
+
+### Events and failure behavior
+
+The transport consumes typed HTTP/SSE events, reattaches from an event cursor or baseline, and sends approval answers to the original request's thread. Client navigation does not publish XCore model hooks.
+
+### Model context and cache
+
+Rendering archived replies, status and Tool disclosures adds no tokens to the request. The composer submits new input explicitly. Editing a local unsent draft has no model effect.
+
+### State and lifecycle
+
+Viewport widgets, drafts and pending client state live in the client. Fetch archived bodies in bounded pages. The server's session archive owns stored conversation records.
+
+### Verification
+
+Use `tests/tui/test_app_real_server.py` for saved conversation reopen, real terminal settings, approval interaction and cache metrics. `tui/tests/test_app.py` exercises the display boundaries.
+
 The TUI is a client-profile plugin that presents sessions, streams, commands, permission requests and user input through Textual. Its public `TerminalClient` contract and `TERMINAL_CLIENT` service key are declared in `api/service.py`: a client host obtains `ctx.require(TERMINAL_CLIENT)`, awaits `run()`, and can call `request_stop(reason)`.
 
 The implementation depends on the HTTP client capability, command registry, shared wire contracts and Textual. It retains presentation state, current session and stream subscriptions for the client lifetime; it opens network requests through the client, renders to the terminal and registers local commands. The server owns session history, execution and interaction state.
@@ -10,7 +36,7 @@ The TUI uses the full terminal by default and adapts when the terminal is resize
 
 Conversation turns use compact markers, tools and reasoning remain foldable, and the composer stays compact. Markdown code uses ANSI syntax colors without a contrasting background block.
 
-Enter queues a message for the next turn. Ctrl+Enter or Alt+S steers the current turn at its next model step. If the session is disconnected or still opening, submitting preserves the draft in the composer.
+Enter starts a turn when idle and steers an active turn at its next model step. Ctrl+Enter and Alt+S also steer; Tab queues a follow-up while a turn is running. If the session is disconnected or still opening, submitting preserves the draft.
 
 Approvals, questions, and selection lists appear inline in the TUI. Ctrl+Q opens queued inputs: choose an input to edit its text in the composer, remove it, or steer it. While editing, Enter saves and Esc cancels; the prior composer draft is restored. Inputs reporting artifacts cannot be edited because the queue does not expose their original text and file identities. Ctrl+R recalls a loaded, accepted user message into a new draft; history is unchanged and files must be reattached. If the full text is externalized, recall reads it before replacing the draft. A change of thread or draft during that read cancels recall.
 

@@ -13,7 +13,6 @@ from typing import Any
 from xcore.api.plugins import FiberState
 from xcore.api.plugins import resolve_plugin
 from XBotv2.loader.api.contracts import LoadError, PluginEntry, PluginOverlay
-from XBotv2.sdk import PluginFacet
 
 logger = logging.getLogger("xbotv2.loader")
 _PACKAGE_PLUGINS = "xbot.plugins.v1"
@@ -50,8 +49,8 @@ def _module(name: str) -> ModuleType:
 
 def _facet(module: ModuleType, kind: str) -> Any:
     facet = getattr(module, f"mount_{kind}", None)
-    if facet is not None and not (isinstance(facet, PluginFacet) or inspect.isfunction(facet)):
-        raise TypeError(f"{module.__name__}.mount_{kind} must be a PluginFacet or function")
+    if facet is not None and not inspect.isfunction(facet):
+        raise TypeError(f"{module.__name__}.mount_{kind} must be a function")
     return facet
 
 

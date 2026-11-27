@@ -1,0 +1,34 @@
+- id: example-release-note
+  name: pip:example.release-note
+  optional: true
+  profiles: [agent, server]
+  config:
+    max_characters: 400
+
+- id: permissions
+  config:
+    rules:
+      - {tool_pattern: '(?:discover_tools|save_release_note|read_release_note)', decision: allow}
+
+- id: llm
+  config:
+    providers:
+      mock:
+        models:
+          - model: mock
+            max_output_tokens: 4096
+            mock_responses:
+              - tool_calls:
+                  - id: discover-notes
+                    name: discover_tools
+                    args: {group: release-notes, query: save_release_note}
+              - tool_calls:
+                  - id: save-note
+                    name: save_release_note
+                    args: {text: "Fix release notes in the wheel."}
+              - content: "The release note is saved."
+              - tool_calls:
+                  - id: save-same-note
+                    name: save_release_note
+                    args: {text: "Fix release notes in the wheel."}
+              - content: "The release note was already saved."

@@ -1,5 +1,31 @@
 # Goal
 
+## Plugin contract
+
+### Loading and configuration
+
+Tree `goal` is optional and its thread facet supports eligible child roles. Goal level settings such as round limits belong to the requested goal record, independently of the plugin-tree toggle.
+
+### Public surfaces and ownership
+
+`goal` exposes its own service, grouped goal tools and the owner human command. Goal records hold the objective, phase, checkpoint and bounded progress state.
+
+### Events and failure behavior
+
+Listens to `ON_TURN_INPUT`, `TURN_END`, `JOB_COMPLETED` and session lifecycle hooks. Persists the state before publishing `GoalChanged` as a runtime event.
+
+### Model context and cache
+
+While a human goal turn is armed, `CONTEXT_COMPONENTS_BUILT` appends a sourced `RequestNote` after history. Autonomous progress uses explicit inbox delivery and can wake another turn. Evaluator calls have distinct auxiliary usage.
+
+### State and lifecycle
+
+Goal's row is thread-owned, with bounded checkpoint data. Wake tasks are live state. Reopen disarms stale autonomous scheduling. Shutdown cancels pending evaluator work.
+
+### Verification
+
+Use `goal/tests/test_goal.py` for cancellation, retries and checkpoint behavior. Verify automatic turns through the live event stream in `tests/integration/test_http_transport.py`.
+
 An optional objective owned by the current conversation thread. Use `/goal start <objective>` to save and arm it, then send the first work instruction in chat. The shorthand `/goal <objective>` starts an initial turn immediately. Use `/goal status`, `/goal pause [reason]`, `/goal resume`, `/goal complete [reason]`, and `/goal clear` to control it. Reopening a thread restores the objective and checkpoint with continuation disarmed.
 
 Use `/goal start --rounds N <objective>` to cap the total rounds. The goal pauses after round N even when its last turn records a new checkpoint. `/goal resume --rounds N` can authorize a higher total. Without a round limit, continuation still depends on new checkpoints.

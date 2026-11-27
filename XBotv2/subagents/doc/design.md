@@ -1,5 +1,31 @@
 # Subagents
 
+## Plugin contract
+
+### Loading and configuration
+
+Tree `subagents` is optional. A session coordinator and thread control facet are mounted. The bundled timeout is 600 seconds and `max_live_threads: null` leaves that cap unset.
+
+### Public surfaces and ownership
+
+`SUBAGENTS` and `SUBAGENT_CONTROL` provide delegation and lifecycle operations. Tools in the `subagents` group and server operations expose the same owned children.
+
+### Events and failure behavior
+
+Owner lifecycle and child completion facts use the client/runtime event path. Wake and follow-up address an explicit thread. A child approval is routed to the requesting child and is reviewable in the TUI.
+
+### Model context and cache
+
+A child builds a separate model request under the parent's capability ceiling. In the invoking thread, `CONTEXT_COMPONENTS_BUILT` contributes `xbot.subagents` at system stage `context_suffix` only when a launch Tool and a non-hidden eligible role exist. Editing the visible catalog or removing the launch Tool can change the system prefix. Client transcript inspection contributes nothing. Reads, waits and deliveries reach the requesting model through their own results.
+
+### State and lifecycle
+
+Persisted identities and records survive runtime unload. The coordinator opens and wakes children as needed. Live task handles, waits and lease ownership drain on close.
+
+### Verification
+
+Use `subagents/tests/test_subagents.py` for lifecycle and reuse, plus `tests/tui/test_app_real_server.py` for read-only inspection across restart.
+
 The `subagents` tool group exposes `subagent` and `interact`. Use `subagent` to spawn a child with a stable thread ID, list direct children, or browse visible Agent definitions. Use `interact` to send a message, wait for child state, interrupt, close, or resume. `send` accepts `queue` or `steer`, and wait accepts `any` or `all`. Wait, interrupt, close, and resume operate on direct children. Live threads in the same session can exchange messages. Closing a child releases its live slot and preserves its history for resume or `/thread` inspection.
 
 Clients can call `subagent.spawn`, `subagent.list`, and `subagent.interact` through `/operations`. The list request accepts `session_id` and `parent_thread_id`. Spawn and interaction return the scoped thread record with `thread_id`, `agent`, `state`, `session_id`, and `parent_thread_id`. A wait returns `reason` and the selected `threads`. The operations belong to the `subagents` capability, version 8.

@@ -36,9 +36,11 @@ own rows. Physical table names and file layout are backend details.
 - Keep operations of a logical update inside one transaction. Use indexed
   `Query` definitions, an ordered key, and bounded `PageRequest` values
   for large reads. Run synchronous I/O through the runtime file I/O helper.
-- Register a `COPY_SESSION` handler for owner data that should carry across
-  a fork. Session supplies the copy scope and staged target. The public
-  `copy_records` helper copies declared records in bounded pages.
+- Handle `COPY_SESSION` for any owner with stored session/thread rows. The
+  handler must copy or intentionally reset the owner's data and add its
+  schema name to `event.completed`. An unhandled owner prevents publication
+  of the staged fork. The public `copy_records` helper copies declared
+  records in bounded pages.
 - Use the owner archive or artifact contract for history, media, and
   large outputs. Use logical refs in persisted values. The active thread
   resolves them when building the model request.

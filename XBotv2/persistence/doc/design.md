@@ -1,0 +1,29 @@
+# Persistence
+
+## Plugin contract
+
+### Loading and configuration
+
+Tree `persistence` has a process facet in the Agent, server and ACP profiles. It requires `runtime_paths`, opens the configured data root, and provides `PERSISTENCE`.
+
+### Public surfaces and ownership
+
+`api/contracts.py` exposes `Store.bind(OwnerSchema)`, `Domain.at(scope, lease)`, and scoped `read` and `write` callbacks. `api/log.py` exposes append-only JSONL primitives used by the conversation owner.
+
+### Events and failure behavior
+
+The store runs a synchronous transaction callback and commits or rolls back before `ScopedStore.write` returns. Owners publish their own events after commit. An append with uncertain durability is reported as such so owners can reconcile the canonical log.
+
+### Model context and cache
+
+The store is model-agnostic. Reading, writing, backup and paging contribute no prompt or Tool schema. AgentLoop and feature owners decide what retrieved data enters a request.
+
+### State and lifecycle
+
+SQLite stores owner-scoped rows and indexed cursors. Scope writes use the session lease. JSONL indexed paging is bounded by the committed prefix. The process closes the store after dependent scopes release leases.
+
+### Verification
+
+In `persistence/tests/test_storage.py`, exercise rollback, cursor paging, owner isolation, reopen, and a retry against an exact JSONL prefix. Use the public interfaces from an application.
+
+See [storage design and API](../../docs/persistence.md) for transaction, log and migration boundaries.

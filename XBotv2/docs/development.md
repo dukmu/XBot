@@ -115,8 +115,11 @@ command does not assert those behaviors or replace each plugin's own tests.
 When a public contract, route, tree entry, state owner, or security behavior
 changes, update the matching page and run a link/source-reference check. Keep
 the API declarations and HTTP route table derived from the current source.
-The bundled `xbot-plugin-development` skill is maintained separately
-but must point to these documents and use the same ownership vocabulary.
+Use the [plugin design template](plugin-template.md) and update the owning
+[plugin contract](plugins.md#bundled-plugin-contracts) when its loading, events,
+model context, cache, or lifecycle changes. The bundled skill links to these
+owners. Validate its [sample wheel](../.agents/skills/xbot-plugin-development/references/first-plugin.md#verify-a-wheel-outside-its-source-tree)
+from the installed XBot distribution.
 
 ## Before a commit
 

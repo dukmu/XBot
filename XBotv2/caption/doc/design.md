@@ -1,5 +1,31 @@
 # Caption
 
+## Plugin contract
+
+### Loading and configuration
+
+Tree `caption` is optional and does not opt into child threads. `CaptionConfig` defaults to local automatic captions of up to 60 characters and `model_caption: false`.
+
+### Public surfaces and ownership
+
+The tool exposes title get/set when allowed. Session owns the durable caption metadata. The Caption service chooses a local preview or invokes the configured model.
+
+### Events and failure behavior
+
+Listens to `BEFORE_CONTEXT_BUILD` and acts on a provisional title. Provider failures leave it eligible for a later turn. Model captions record an auxiliary usage observation.
+
+### Model context and cache
+
+The title is a UI selection fact. The default path changes no primary request messages. Model captions make one auxiliary request per attempted caption and must be measured separately.
+
+### State and lifecycle
+
+Title changes persist through thread metadata. Per-turn retry bookkeeping stays in the live thread. A delegated child keeps its parent-assigned title.
+
+### Verification
+
+Use `caption/tests/test_caption.py` for local fallback and retry. Real TUI caption tests verify the updated title and separate usage behavior.
+
 Caption assigns a title from the first non-empty human message while the title is provisional. This runs locally by default. `model_caption: true` enables an auxiliary model request and records its usage. If that request returns empty text, the caption uses the same local preview. Provider failures allow a later turn to retry. Subagent threads keep the title assigned by their parent.
 
 The default enables `auto` and `allow_access`, uses a 60-character title, and reserves 96 output tokens when model captions are enabled. Set `auto: false` to keep only manual captioning. The `caption` tool accepts `action: "get"` or `"set"` when access is enabled on the main Agent. Retry bookkeeping is runtime-local.

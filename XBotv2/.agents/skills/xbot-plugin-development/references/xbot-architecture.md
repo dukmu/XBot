@@ -58,5 +58,5 @@ index conversation pages and the active working set is restored on demand.
 Closing stops new work, drains live turns and resources, disposes effects,
 then releases ownership. Child scopes wake on demand and reusing a saved
 child preserves its thread identity. Plugin effects and runtime caches
-follow their owning scope. See [built-in owners](plugins_list.md) for the
+follow their owning scope. See [built-in owners](../../../../docs/plugins.md#bundled-plugin-contracts) for the
 service map.

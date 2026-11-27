@@ -1,5 +1,31 @@
 # Configuration
 
+## Plugin contract
+
+### Loading and configuration
+
+Tree `config` mounts process and thread facets in the Agent and server profiles. The process needs `runtime_paths`. The thread publishes `SETTINGS`. `ConfigPluginConfig` includes `instructions` and `user`. Raw overlay edits apply at the next startup.
+
+### Public surfaces and ownership
+
+`SETTINGS` resolves a plugin by tree ID. `CONFIG_RESOURCES` registers owner configuration resources for the generic HTTP/TUI editor. A revision mismatch returns 409.
+
+### Events and failure behavior
+
+After a structured session settings write, Config emits `PLUGIN_CONFIG_CHANGED(PluginConfigChanged(plugin_id))` in each live thread. Owners decide how to reload. `COPY_SESSION` stages the session overlay and `SESSION_DISCARDING` removes it.
+
+### Model context and cache
+
+Effective user identity and instructions reach the context builder through `SETTINGS`. Changing those values or expanding a different runtime variable can change the system message. Editing an unrelated owner document contributes no model text.
+
+### State and lifecycle
+
+The raw YAML overlay is the persisted source. The write barrier and revision check serialize updates; JSON schema and Runtime variables are projections of the mounted owner and thread.
+
+### Verification
+
+Use `tests/integration/test_http_transport.py` to exercise session configuration revisions and resume. Compare an untouched session's request to one with a changed user name or instruction.
+
 The Config plugin resolves built-in, global, workspace, and session overlays, expands runtime variables, and exposes the thread's settings through `SETTINGS`. Each mounted plugin validates and interprets its own configuration.
 
 A plugin can read its effective settings, raw session overrides, and the revision of the session document. Its structured commands can replace those overrides with a revision check. Config serializes the update with other YAML writes, then emits `PLUGIN_CONFIG_CHANGED` in each live thread of that session. Each subscriber resolves the updated configuration with its own thread variables. Newly opened threads read the saved overlay during loading. Raw YAML editing follows the next-start application boundary.

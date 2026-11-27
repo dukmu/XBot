@@ -1,5 +1,31 @@
 # Session ownership
 
+## Plugin contract
+
+### Loading and configuration
+
+Tree `session` mounts process, session and thread facets. `SessionConfig.replay_process_bytes` defaults to 32 MiB shared by live streams. Workspace and provider defaults apply when opening a scope.
+
+### Public surfaces and ownership
+
+`SESSIONS.open(OpenSession)` and `open_thread(OpenThread)` return owned Contexts. Consumers resolve `THREAD_INFO`, `THREAD_EVENTS` and `SESSION_LEASE` from the appropriate scope.
+
+### Events and failure behavior
+
+Lifecycle events include `THREAD_OPENED`. The process dispatches `COPY_SESSION` with a staged target during fork and `SESSION_DISCARDING` during removal. Changes publish resource events for the catalog projection.
+
+### Model context and cache
+
+Opening a scope selects the saved identity, workspace and working set through their owners. The replay buffer serves clients and does not become model history. A fork or new thread can change system environment values.
+
+### State and lifecycle
+
+One writer lease per session is shared by its child threads. Concurrent opens await one initialization. Idle scopes can unload. The manager drains active owners before releasing the lease.
+
+### Verification
+
+Use `session/tests/test_thread_paging.py` and `loader/tests/test_runtime_scopes.py` to exercise pagination, resumed workspaces, and lease release on failed open.
+
 `session/api` owns identities, opening/closing/locating sessions and threads,
 resource summaries, event records and stable record construction functions.
 `SessionsPort.open` and `open_thread` return actual XCore `Context` objects.

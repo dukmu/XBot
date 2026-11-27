@@ -64,27 +64,33 @@ An entry point identifies the module exposing the plugin's scope facets. The com
 XCore plugin lifecycle, plugin-owned Pydantic config models, test harness, package-data rules, and
 overlay semantics are in the skill's [first-plugin guide](../.agents/skills/xbot-plugin-development/references/first-plugin.md).
 
-Use `XBotv2.sdk` from the application wheel for typed plugin declarations:
+An external plugin declares a thread function and imports its required
+services from their public owners.
 
 ```python
 from pydantic import BaseModel
-from XBotv2.sdk import Context, PluginFacet, TOOLS, Tool, succeeded_text
+from xcore.api.context import Context
+from XBotv2.agentloop.api.contracts import TOOLS
+from XBotv2.core.api.tools import Tool, succeeded_text
 
 class EchoConfig(BaseModel):
     prefix: str = "Echo"
 
-def mount(ctx: Context, config: EchoConfig) -> None:
+def mount_thread(ctx: Context, config: EchoConfig) -> None:
     def echo(text: str):
         """Return the configured prefix with the supplied text."""
         return succeeded_text(f"{config.prefix}: {text}")
 
     ctx.require(TOOLS).register(Tool.from_function(echo))
 
-mount_thread = PluginFacet("example.echo", EchoConfig, mount, inject=(TOOLS,))
+mount_thread.Config = EchoConfig
+mount_thread.inject = (TOOLS,)
+mount_thread.provide = ()
+mount_thread.supports_subagents = False
 ```
 
 The same configuration model supplies the settings schema and validates the
-configuration before `mount`. Resources registered in that facet follow its
+configuration before `mount_thread`. Resources registered in that facet follow its
 XCore lifecycle.
 
 Configuration is one plugin tree, resolved before XCore starts:

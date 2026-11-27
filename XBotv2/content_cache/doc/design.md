@@ -1,6 +1,32 @@
 # Content cache
 
-The optional Agent-profile plugin requires `artifacts`. `PREPARE_INPUT` runs
+## Plugin contract
+
+### Loading and configuration
+
+Tree `content_cache` mounts a child-compatible thread facet with `artifacts` in the bundled composition. Threshold, preview and tail default to 48,000, 12,000 and 2,000 characters respectively.
+
+### Public surfaces and ownership
+
+The plugin transforms input and Tool outcomes through AgentLoop's hooks and produces ArtifactStore references. The artifact service owns authorized original bytes and range reads.
+
+### Events and failure behavior
+
+`PREPARE_INPUT`, `INPUT_ACCEPTED` and `AFTER_TOOL_CALL` are typed interceptors. Input preparation uses the supplied resource scope and distinguishes failed from uncertain commit.
+
+### Model context and cache
+
+Oversized content becomes a bounded preview and original reference at its first canonical appearance. This reduces input size without periodically rewriting historic messages. It is independent of the provider prompt cache.
+
+### State and lifecycle
+
+The durable conversation stores previews and logical references. Immutable originals live in ArtifactStore. Post-tool externalization does not repeat the completed Tool operation.
+
+### Verification
+
+Use `content_cache/tests/test_content_cache.py` for same-ID replay, cancelled publication and exact artifact bytes. Inspect preview length and references in the model request.
+
+The bundled Agent plugin requires `artifacts`. `PREPARE_INPUT` runs
 before durable acceptance and pending-input edits. Oversized human text is
 encoded in bounded UTF-8 chunks and published as an immutable artifact; the
 canonical input record contains its logical reference and a head/tail preview.

@@ -1,5 +1,31 @@
 # LLM
 
+## Plugin contract
+
+### Loading and configuration
+
+Tree `llm` mounts a process directory and thread bindings in Agent/server profiles. `MountLlmConfig` validates each configured provider. The bundled default and model limits are in `xcore.yaml`.
+
+### Public surfaces and ownership
+
+`LLM` resolves provider/model config; `MODEL` streams the active binding. `llm.api.invoke.invoke_llm` handles a completed auxiliary exchange. Agents owns user-facing selection.
+
+### Events and failure behavior
+
+Provider streams yield deltas and terminal outcomes. Adapter errors become normalized `ProviderError` values. Auxiliary callers publish `AUXILIARY_USAGE_OBSERVED` with their source; AgentLoop publishes primary exchange usage.
+
+### Model context and cache
+
+Adapters serialize model messages, schemas, routing headers and generation settings. A different model, route, schema or system prefix can change provider hits. Measure normalized read and creation counters per exchange.
+
+### State and lifecycle
+
+Equal resolved catalogs and compatible bindings share clients. Each live stream holds a use. Replacement acquires the new binding and releases the old one. The last user closes the client.
+
+### Verification
+
+Use `llm/tests/test_llm_client.py` to assert exact request and usage normalization, and `llm/tests/test_provider_runtime.py` for replacement and shutdown.
+
 The LLM plugin owns provider configuration, adapter construction, model binding and provider selection. `LLM` exposes the provider directory and `MODEL` the active model stream via `api/contracts.py`. `api/invoke.py` executes a complete auxiliary request against a `ModelPort`; HTTP models are in `api/protocol.py`.
 
 It depends on core provider and stream contracts and on Agent runtime selection for commands. Provider adapters in `impl/` own vendor request formatting, streaming, errors and SDK connections. Scopes with identical provider catalogs share one directory. A process-wide pool shares clients with matching selected provider and model config, including expanded request headers. Each thread and active model stream holds its own use. The last use closes the client, and root shutdown drains the remaining streams before closing their clients. `LlmConfig` defaults to provider name `default` and an empty provider mapping. Each configured provider needs a default model listed in its models; its protocol defaults to `openai` and transport inactivity timeout to 60 seconds. Each model defaults to a 32,000-token context, no output limit and text input. The tree is resolved before plugin configuration is applied; selecting a provider or model changes the active thread binding.

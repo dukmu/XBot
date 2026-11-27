@@ -37,6 +37,8 @@ Use this progression and stop at the last boundary the feature crosses:
    and credentials/capabilities are available;
 7. wheel build, clean install, import provenance, and bundled asset check.
 
+For model-visible changes, compare same-workload request prefixes, schemas and estimated input size. Identify cold versus warm provider usage separately. See [Context and cache](context-and-cache.md).
+
 For state, construct a second Context on the same data directory and assert
 recovery. For dynamic registration, fail in the middle and assert rollback.
 For resources, assert close/dispose. For permissions and sandboxing, invoke the
@@ -57,10 +59,10 @@ standard pipeline rather than only the handler.
 | State appears in the wrong directory | Bind the plugin schema with the owner and use the intended global, session, or thread scope. |
 | Plugin imports in tests but not XBot | Compare `sys.executable`, `command -v xbot`, package `__file__`, and editable install metadata. |
 | Plugin object retains prior runtime | Construct live services within the owning facet and release them at scope close. |
-| Unknown config keys remain in validated data | Use `.strict()` to discard them; XCore strict strips unknown keys rather than rejecting them. |
+| Unknown config keys remain in validated data | Declare `ConfigDict(extra="forbid")` on the facet's Pydantic schema when unknown keys should fail. |
 | Stop leaves a client/process alive | Register cleanup immediately after acquisition and test partial apply failure. |
 | Consumer needs hand-written reload | Publish a service and declare required `inject`; let XCore roll consumers between running and pending. |
-| State resets after restart | Check `--data-dir`, namespace/key/version, and the fail-loud deserializer. |
+| State resets after restart | Check `--data-dir`, `OwnerSchema.owner`, schema version, session/thread scope, and writer lease. |
 | Model sees Tool but call is denied | Registration worked; inspect permission/sandbox through the standard pipeline. |
 | Wheel works from checkout only | Install it cleanly and verify non-Python package data. |
 
@@ -72,7 +74,7 @@ Search production code for these warning signs and justify every exception:
 - `ctx: Any` on business services rather than only the plugin boundary;
 - `getattr(ctx, ...)`, repeated `ctx.get`, or `if dependency is None` for a
   required service;
-- nested handlers/closures that capture plugin state;
+- handlers with undeclared dependencies or callbacks that outlive their owning fiber;
 - hand-built paths beneath a data directory or `plugin_state`;
 - manual message/history serialization or duplicated persisted facts;
 - sibling implementation imports instead of owner-root contracts;

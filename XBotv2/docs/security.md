@@ -2,8 +2,8 @@
 
 This page records the boundary rules. The executable schemas, guard order,
 approval payloads, regex examples, and test patterns are in the skill's
-[permissions](../.agents/skills/xbot-plugin-development/references/plugins/permissions.md)
-and [sandbox](../.agents/skills/xbot-plugin-development/references/plugins/sandbox.md)
+[permissions](../permissions/doc/design.md)
+and [sandbox](../sandbox/doc/design.md)
 references.
 
 ## Two independent controls
@@ -73,7 +73,7 @@ Permission `path_scope` is a bounded full-match regex over every resolved path
 argument supported by the Tool operation. Config variables use `$${NAME}` and
 are expanded by the shared configuration loader before plugin validation;
 `${...}` remains literal. Variable values are inserted verbatim, including
-regex metacharacters. See the [permission configuration guide](../.agents/skills/xbot-plugin-development/references/plugins/permissions.md#yaml-configuration-and-variable-expansion)
+regex metacharacters. See the [permission configuration guide](../permissions/doc/configuration.md#yaml-configuration-and-variable-expansion)
 for rule fields, matching, examples, and precedence.
 
 ## Limits

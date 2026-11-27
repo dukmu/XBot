@@ -1,5 +1,31 @@
 # Browser
 
+## Plugin contract
+
+### Loading and configuration
+
+Tree `browser` is optional and child-compatible. `BrowserConfig` defaults to a 20-second network timeout and a 5 MB fetch limit. Interactive browsing also requires Playwright.
+
+### Public surfaces and ownership
+
+`web_search` and `web_fetch` and the available `browser_*` actions register through Tools. Screenshots are thread-scoped artifacts. Access depends on the active role and outgoing network policy.
+
+### Events and failure behavior
+
+Search, fetch and browser requests query `CHECK_NETWORK_ACCESS`. Fetch checks each redirect. Denied or failed operations return Tool outcomes. The facet drains its clients in `pre_stop`.
+
+### Model context and cache
+
+The provider receives allowed Tool schemas and outputs, including artifact refs for screenshots. No request-time browser state is added to the system message. Discovery or enabling interactive tools can change the schema set.
+
+### State and lifecycle
+
+Lazy HTTP/Chromium handles and temporary page references are thread runtime state. Disposal closes both. Selected screenshots remain accessible through the artifact owner.
+
+### Verification
+
+Use `browser/tests/test_browser.py` for response bounds, redirect checks and Tool errors. Run real browser checks only for supported interactive behavior.
+
 The browser plugin registers `web_search` and `web_fetch` through the standard
 Tool service. When Playwright is installed, it also registers `browser_open`,
 `browser_snapshot`, `browser_click`, `browser_fill`, `browser_press`,

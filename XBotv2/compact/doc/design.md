@@ -1,5 +1,31 @@
 # Conversation compaction
 
+## Plugin contract
+
+### Loading and configuration
+
+Tree `compact` is optional and thread scoped. `CompactConfig` enables automatic compaction at 0.8, keeps four recent turns, and reserves the selected model's output budget by default.
+
+### Public surfaces and ownership
+
+The `compact` Tool schedules compaction at a build boundary. `/compact` runs the idle operation. The owner reuses the context compiler for summarization.
+
+### Events and failure behavior
+
+`BEFORE_CONTEXT_BUILD` and `MODEL_REQUEST_READY` handle scheduled and threshold work. `PRE_COMPACT` can intercept; `POST_COMPACT` and `HISTORY_CHANGED` follow commit. One provider-classified overflow retry is allowed.
+
+### Model context and cache
+
+Compaction intentionally replaces old working-set content with an attributed summary and keeps recent linked turns. The old request prefix changes. Post-compact requests stabilize on the new working set. The summary call has separate usage.
+
+### State and lifecycle
+
+A revision-checked selection commits a new working set. The append-only transcript remains readable. Temporary requests and selection state release their resources when compacting or stopping.
+
+### Verification
+
+Use `tests/core/test_compact.py` for limit handling, cancellation, bounded overflow retry, and conversation continuity. Measure across the rewrite boundary separately.
+
 Compact replaces a selected history prefix with a summary while retaining recent turns. The transaction and earlier trajectory remain durable; the service holds only transient selection and task state. It depends on the tool and command registries, model, loop state, usage, artifacts, and the injected context compiler. Summary requests reuse that compiler.
 
 The plugin observes context-build, model-request-ready, model-request-error, model-response-observed and turn-end events. It emits before/after compact hooks and started/completed/failed runtime events. The `compact` Agent tool schedules compaction at the next context build; the human `/compact` command runs it immediately while idle. Neither path synthesizes a tool call. A provider-classified context overflow can trigger a bounded retry.

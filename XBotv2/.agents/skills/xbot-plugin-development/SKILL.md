@@ -17,8 +17,10 @@ the `/xbot-plugin-development` prompt command when Skills is enabled.
 | Task | Start here |
 |---|---|
 | Use the terminal, choose a provider, configure roles, delegate work, or recover a session | [Using XBot](references/using-xbot.md) |
-| Explain who owns a capability, why a plugin loads, or where a change belongs | [Runtime architecture](references/xbot-architecture.md) and [owner index](references/plugins/README.md) |
-| Build or review a plugin | [First plugin](references/first-plugin.md), then the relevant [extension pattern](references/extension-patterns.md) |
+| Explain who owns a capability, why a plugin loads, or where a change belongs | [Runtime architecture](references/xbot-architecture.md) and [owner contracts](../../../docs/plugins.md#bundled-plugin-contracts) |
+| Build or review a plugin | [Installed example](references/first-plugin.md), [extension patterns](references/extension-patterns.md), and [design template](../../../docs/plugin-template.md) |
+| Publish or consume an event | [Event publication](references/extension-patterns.md#publish-a-fact-or-intercept-a-hook) and [XCore dispatch](references/xcore-api.md#register-and-dispatch-events) |
+| Add context, bound token use, or evaluate cache changes | [Context and cache](references/context-and-cache.md) |
 | Locate a service, event, or public type | [XBot API](references/xbot-api.md) or [XCore API](references/xcore-api.md) |
 | Inspect conversation history, recovery, artifacts, or plugin data | [Session and storage](references/session-trace.md) |
 | Integrate a client, follow a stream, or answer approval requests | [Client/runtime](references/client-runtime.md) |

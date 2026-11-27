@@ -81,8 +81,8 @@ interaction list and shows the requesting thread for delegated approvals.
 It submits decisions to that thread. Each thread's snapshot and stream
 represent its own interactions. Permission grants leave sandbox policy unchanged,
 and user-input answers supply data. See [Security](security.md)
-and the skill's [interaction](../.agents/skills/xbot-plugin-development/references/plugins/interactions.md)
-and [permission](../.agents/skills/xbot-plugin-development/references/plugins/permissions.md)
+and the [interaction contract](../interactions/doc/design.md)
+and [permission](../permissions/doc/design.md)
 references.
 
 ## Session, thread, resume, and compaction

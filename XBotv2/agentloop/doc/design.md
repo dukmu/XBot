@@ -1,5 +1,31 @@
 # AgentLoop, context, and Tools
 
+## Plugin contract
+
+### Loading and configuration
+
+Tree `agentloop` uses a process archive, session artifact-object scope and child-compatible thread engine in Agent/server profiles. The engine waits for model and scoped dependencies.
+
+### Public surfaces and ownership
+
+`AGENT_LOOP`, `INBOX`, `TOOLS`, `LOOP_STATE`, `CONTEXT_BUILDER` and `ARCHIVE` expose distinct owner capabilities. Clients use scoped operations; Tools pass through the shared registry and guards.
+
+### Events and failure behavior
+
+`agentloop.api.events.Events` defines intercepted and observed stages. Interception returns typed replacements or completion. Observer events such as `MODEL_REQUEST_READY` are awaited on the thread.
+
+### Model context and cache
+
+The compiler orders system components before canonical history and appends attributed notes after it. The engine builds ordered Tool schemas and estimates the transformed request. A changed working-set revision rebuilds the candidate.
+
+### State and lifecycle
+
+The thread owns indexed rollout and inbox records, execution IDs, artifact refs and a saved working set. The session stream is a bounded projection. Shutdown drains accepted work before releasing resources.
+
+### Verification
+
+Use `agentloop/tests/test_history_store.py` and `tests/core/test_agentloop_input_routing.py` for recovery and admission, and the [context guide](../../.agents/skills/xbot-plugin-development/references/context-and-cache.md) for request stability.
+
 AgentLoop owns inbox admission, thread execution, tool registration and
 dispatch, context compilation, the model working set and the conversation
 archive. Its thread facet composes these services and constructs the Engine

@@ -6,11 +6,12 @@ Tree id/import: `sandbox`, Agent profile. Composition lives in
 
 ## Services and ownership
 
-Required injection: `thread_paths`, `session`, `tools`, `data_root`,
-`variables`, `workspace_root`, `commands`, `settings`.
-Provides `sandbox` (SandboxPolicy), registers a monotonic Tool guard and
-the human `/sandbox` command, observes `POLICY_CHANGED`, and contributes
-the sandbox summary on `CONTEXT_BUILD_INPUTS_READY`.
+The thread facet requires paths, artifacts, thread identity, Tools, Settings,
+variables, Sessions, Agent catalog and process-owned sandbox scratch. It
+provides `SANDBOX` and registers a monotonic Tool guard. Commands and the
+interactive approval tool mount through declared optional integrations.
+`PLUGIN_CONFIG_CHANGED` refreshes effective policy and
+`CONTEXT_COMPONENTS_BUILT` contributes the `system_prefix` component.
 
 The sandbox denies access outside its configured ceiling. It never asks for
 permission. Tool permission approval does not mutate it. Trusted plugins may consume its capabilities. Interactive threads can request a resource rule through `request_sandbox_access`, subject to human approval. A child thread can receive access up to its parent's effective policy.
@@ -45,7 +46,7 @@ Human commands:
 - `/sandbox reset [key]`
 
 These call the settings service, persist the explicit session policy, and emit
-`POLICY_CHANGED`. Resource indexes refer only to the current session overlay;
+`PLUGIN_CONFIG_CHANGED` after the write. Resource indexes refer only to the current session overlay;
 inherited resources are displayed separately and cannot be removed by index.
 They affect later Tool invocations; an already running process keeps its
 original mounts.
@@ -100,4 +101,4 @@ Use real bubblewrap to verify mount behavior, denied writes, and explicit escape
 a mocked policy tests only decisions. In a restricted outer sandbox, report
 namespace restrictions and use the approved test environment.
 
-See [permissions configuration](../../permissions/doc/configuration.md) for authorization and approval, and [session reference](../../.agents/skills/xbot-plugin-development/references/plugins/session.md) for path and identity ownership.
+See [permissions configuration](../../permissions/doc/configuration.md) for authorization and approval, and [session reference](../../session/doc/design.md) for path and identity ownership.

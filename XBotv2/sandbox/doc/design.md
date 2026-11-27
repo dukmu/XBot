@@ -1,9 +1,35 @@
 # Sandbox
 
+## Plugin contract
+
+### Loading and configuration
+
+Tree `sandbox` mounts process scratch storage and a thread policy. The facet requires subagent mounting when present on the parent. Session updates use `SandboxConfig`; `/sandbox` can affect later executions.
+
+### Public surfaces and ownership
+
+`SANDBOX` in `api/models.py` supplies filesystem and shell capabilities; `request_sandbox_access` requests a human decision within the live parent ceiling. Command registration is attached when `COMMANDS` is available.
+
+### Events and failure behavior
+
+The thread listens for `PLUGIN_CONFIG_CHANGED` and Agent changes. It answers CoreTools' filesystem, shell and egress hooks. Missing required isolation fails closed.
+
+### Model context and cache
+
+On `CONTEXT_COMPONENTS_BUILT` Sandbox contributes its policy description to `system_prefix`. The text is stable during a fixed policy. Changing the effective policy legitimately changes the early system prefix.
+
+### State and lifecycle
+
+The process owns one private sandbox scratch directory per runtime. The thread owns policy and ephemeral grants. Running processes retain launch mounts. The private scratch is removed at runtime close.
+
+### Verification
+
+Use `sandbox/tests/test_sandbox.py` and `test_sandbox_access_tool.py`. Actual mount behavior and the shared temporary directory need a real bubblewrap or abwrap runtime.
+
 The thread-scoped sandbox registers a monotonic tool guard, provides `SANDBOX`,
 and executes shell and filesystem operations through bubblewrap. It depends on
-thread paths, settings, runtime variables, commands, the tool registry and the
-permissions approval service. Its policy tracks the effective configuration;
+thread paths, settings, runtime variables and the tool registry. Commands
+and interactive approval integrations mount with their respective services. Its policy tracks the effective configuration;
 processes and mounts exist for the duration of execution. Physical filesystem operations and the worker entry point are provided by
 `core.api.filesystem`; tool-to-operation mapping belongs to `coretools.api.filesystem`.
 
