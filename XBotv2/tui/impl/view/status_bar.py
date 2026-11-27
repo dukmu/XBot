@@ -6,8 +6,9 @@ from dataclasses import dataclass, field
 from pathlib import PurePath
 from typing import Mapping
 from rich.cells import cell_len
-from rich.console import Console
+from rich.console import Console, Group
 from rich.style import Style
+from rich.table import Table
 from rich.text import Text
 from textual.events import Resize
 from textual.widgets import Static
@@ -16,7 +17,7 @@ from XBotv2.tui.impl.config import DEFAULT_STATUS_LINE, StatusLineItem
 from XBotv2.tui.impl.state import SUBAGENT_THREAD_KIND, SessionState
 from XBotv2.tui.impl.status import Status, StatusFacts, derive, status_label
 from XBotv2.tui.impl.turn_metrics import TurnMetrics, cache_hit_rate, elapsed_label, input_total
-from XBotv2.tui.impl.view.display import terminal_label
+from XBotv2.tui.impl.view.display import terminal_body, terminal_label
 
 _BADGE_STYLE: dict[Status, str] = {
     Status.CONNECTING: "dim",
@@ -206,22 +207,26 @@ def _item_values(model: StatusLine) -> dict[str, str]:
     }
 
 
-def status_report(model: StatusLine, state: SessionState) -> Text:
+def status_report(model: StatusLine, state: SessionState, *, problem: str = "") -> Group:
     """Describe the attached thread and label the measurement boundaries."""
-    report = Text()
+    sections: list[Text | Table] = []
     values = _item_values(model)
     counters = model.usage.total_counters
     turn = model.last_turn
     stats = state.thread.session_stats if state.thread else None
 
     def group(title: str, rows: tuple[tuple[str, str], ...]) -> None:
-        if report:
-            report.append("\n\n")
-        report.append(title, style="bold")
+        if sections:
+            sections.append(Text(""))
+        sections.append(Text(title, style="bold"))
+        table = Table.grid(padding=(0, 1))
+        table.add_column()
+        table.add_column(width=17, style="dim")
+        table.add_column()
         for name, value in rows:
             if value:
-                report.append(f"\n  {name:<17} ", style="dim")
-                report.append(terminal_label(value))
+                table.add_row("", name, Text(terminal_label(value)))
+        sections.append(table)
 
     group(
         "Runtime",
@@ -241,7 +246,15 @@ def status_report(model: StatusLine, state: SessionState) -> Text:
             ("State", values["run-state"]),
             (
                 "Pending",
-                f"{model.queue_depth} queued · {len(state.pending_interactions)} interactions · {len(state.delegated_approvals)} delegated approvals",
+                " · ".join(
+                    f"{count} {label}"
+                    for count, label in (
+                        (model.queue_depth, "queued"),
+                        (len(state.pending_interactions), "interactions"),
+                        (len(state.delegated_approvals), "delegated approvals"),
+                    )
+                    if count
+                ),
             ),
         ),
     )
@@ -326,7 +339,9 @@ def status_report(model: StatusLine, state: SessionState) -> Text:
                 ),
             ),
         )
-    return report
+    if problem:
+        sections.append(Text(terminal_body(problem), style="yellow"))
+    return Group(*sections)
 
 
 def _compact_count(value: int) -> str:

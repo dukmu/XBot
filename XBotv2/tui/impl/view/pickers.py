@@ -19,14 +19,14 @@ def filter_options(options: Sequence[Option], query: str) -> tuple[Option, ...]:
         return tuple(options)
     kept = []
     for option in options:
-        haystack = f"{option.label} {option.detail}".lower()
+        haystack = f"{option.label} {option.detail} {option.badge}".lower()
         if all(term in haystack for term in terms):
             kept.append(option)
     return tuple(kept)
 
 
 def _detail(*parts: str) -> str:
-    return " ".join(str(part) for part in parts if part)
+    return " · ".join(part for part in parts if part)
 
 
 def session_options(
@@ -36,12 +36,9 @@ def session_options(
     return tuple(
         Option(
             value=item.session_id,
-            label=(
-                f"{item.session_id} · {item.title}"
-                if item.title and item.title != item.session_id
-                else item.session_id
-            ),
+            label=item.title or item.session_id,
             detail=_detail(
+                item.session_id,
                 "current" if item.session_id == current else "",
                 "damaged" if item.unreadable else item.status,
                 "empty" if item.blank else "",
@@ -51,6 +48,12 @@ def session_options(
                     else ""
                 ),
                 item.workspace_root,
+            ),
+            badge=(
+                "Damaged" if item.unreadable
+                else "Current" if item.session_id == current
+                else "Empty" if item.blank
+                else ""
             ),
         )
         for item in items
@@ -66,20 +69,21 @@ def thread_options(
             value=item.thread_id,
             label=(
                 (
-                    f"Main · {item.title} · {item.thread_id}"
+                    f"Main · {item.title}"
                     if item.title and item.title != item.thread_id
                     else f"Main · {item.thread_id}"
                 )
                 if item.kind == "main"
                 else (
-                    f"{item.title} · {item.thread_id}"
+                    item.title
                     if item.title and item.title != item.thread_id
                     else f"{item.agent or 'subagent'} · {item.thread_id}"
                 )
             ),
             detail=_detail(
+                item.thread_id,
                 "current" if item.thread_id == current else "",
-                "subagent" if item.kind == "subagent" else "",
+                "subagent (read-only)" if item.kind == "subagent" else "",
                 (
                     "closed"
                     if item.status == "inactive"
@@ -87,6 +91,12 @@ def thread_options(
                 ),
                 item.agent if item.kind == "subagent" else "",
                 f"{item.message_count} msg" if item.message_count else "",
+            ),
+            badge=(
+                "Current" if item.thread_id == current
+                else "Working" if item.turn_status == "running"
+                else "Closed" if item.status == "inactive"
+                else ""
             ),
         )
         for item in items

@@ -33,6 +33,7 @@ from XBotv2.tui.impl.state import (
 from XBotv2.tui.impl.timeline import AssistantEntry, Entry, ToolEntry
 from XBotv2.tui.impl.config import DEFAULT_EXPANDED_BLOCK_LINES
 from XBotv2.tui.impl.view.entries import (
+    ArchivedMessageBody,
     EntryWidget,
     entry_body_changed,
     entry_widget,
@@ -81,6 +82,7 @@ class TranscriptScroll(VerticalScroll):
         self._tail_follow_generation = 0
         self._reader_restore_generation = 0
         self._anchor_refresh_pending = False
+        self._archive_refresh_pending = False
 
     @property
     def following_tail(self) -> bool:
@@ -91,6 +93,7 @@ class TranscriptScroll(VerticalScroll):
         super().watch_scroll_y(old_value, new_value)
         if old_value == new_value:
             return
+        self.load_visible_archive_after_refresh()
         if not self._navigating and new_value <= 0 and old_value > new_value:
             self.post_message(self.HistoryEdge(older=True))
         elif not self._navigating and self.is_vertical_scroll_end and new_value > old_value:
@@ -107,6 +110,7 @@ class TranscriptScroll(VerticalScroll):
             self._remember_reader_anchor()
 
     def on_resize(self) -> None:
+        self.load_visible_archive_after_refresh()
         anchor = self._reader_anchor
         y = self._reader_anchor_y
         if anchor is not None and anchor.parent is self and y is not None:
@@ -115,6 +119,18 @@ class TranscriptScroll(VerticalScroll):
             ))
         else:
             self.call_after_refresh(self.scroll_to_tail)
+
+    def load_visible_archive_after_refresh(self) -> None:
+        if not self._archive_refresh_pending:
+            self._archive_refresh_pending = True
+            self.call_after_refresh(self._load_visible_archive)
+
+    def _load_visible_archive(self) -> None:
+        self._archive_refresh_pending = False
+        viewport = self.content_region
+        for child in self.query(ArchivedMessageBody):
+            if child.region.overlaps(viewport):
+                child.load_preview()
 
     def _remember_reader_anchor(self) -> None:
         viewport = self.region
@@ -244,6 +260,7 @@ class TranscriptView:
             raise ValueError("transcript window limit must be positive")
         self.container = container
         self.body_reader = body_reader
+        self._body_reads = asyncio.Semaphore(4)
         self._identity = None
         self.limit = limit
         self.expanded_block_lines = expanded_block_lines
@@ -375,6 +392,8 @@ class TranscriptView:
             # laid out. Recompute from the post-layout range: a block collapse
             # may leave the transcript shorter than its viewport.
             self.container.follow_tail_after_refresh()
+        if changed:
+            self.container.load_visible_archive_after_refresh()
         return changed
 
     async def _render_older_notice(self, state: SessionState) -> bool:
@@ -426,6 +445,7 @@ class TranscriptView:
                 assistant_label=self.assistant_label,
                 details=self.details,
                 body_reader=self._display_reader(),
+                before_body_layout=self._before_body_layout,
             )
             self._widgets[entry_id] = widget
             self._rendered[entry_id] = entry
@@ -453,13 +473,21 @@ class TranscriptView:
         if self.body_reader is not None:
             identity = self._identity
 
-            def read(entry_id, field, offset, *, limit=None):
-                if limit is None:
-                    return self.body_reader(*identity, entry_id, field, offset)
-                return self.body_reader(*identity, entry_id, field, offset, limit=limit)
+            async def read(entry_id, field, offset, *, limit=None):
+                async with self._body_reads:
+                    if limit is None:
+                        return await self.body_reader(*identity, entry_id, field, offset)
+                    return await self.body_reader(*identity, entry_id, field, offset, limit=limit)
 
             return read
         return None
+
+    def _before_body_layout(self) -> None:
+        if self.reader_at_end:
+            self.container.follow_tail_after_refresh()
+        else:
+            self.container.preserve_reader_position()
+        self.container.load_visible_archive_after_refresh()
 
     async def _sync_thinking_activity(self, thinking: bool | None) -> bool:
         """Mount the controller's transient activity after the timeline tail."""
@@ -576,6 +604,7 @@ class TranscriptView:
                 details=self.details,
                 previous=self._rendered.get(entry_id),
                 body_reader=self._display_reader(),
+                before_body_layout=self._before_body_layout,
             )
             if not applied:
                 # The widget has not composed yet; leave it un-recorded so the

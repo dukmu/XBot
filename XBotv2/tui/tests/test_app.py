@@ -1196,7 +1196,7 @@ async def test_slash_session_starts_on_the_current_session_in_a_long_catalog() -
         assert app.query_one(SelectionPanel).model.current is not None
         assert app.query_one(SelectionPanel).model.current.value == "s1"
         assert any(
-            row.startswith("▸ s1 · Current work")
+            row.startswith("▸ Current work")
             for row in app.query_one(SelectionPanel).rendered_rows
         )
 
@@ -1217,7 +1217,7 @@ async def test_picking_a_session_from_the_picker_switches_to_it() -> None:
         composer.load_text("/session")
         await pilot.press("enter")
         await settle(pilot)
-        await pilot.press("down", "enter")
+        await pilot.click(app.query(SelectionPanel).first().query(".selection-row")[1])
         await settle(pilot)
         assert app.controller is not None
         assert app.controller.state.session_id == "two"
@@ -1382,12 +1382,13 @@ async def test_thread_lists_what_the_session_holds_and_picks_one() -> None:
         await settle(pilot)
         assert backend.sent == [], "listing threads is local"
         assert bool(app.query(SelectionPanel))
-        assert app.query_one(SelectionPanel).title_text == "Subagents"
-        assert "read-only" in app.query_one(SelectionPanel).description_text
-        assert "child-1" in selection_text(app), (
-            "the picker shows the id the user would type"
-        )
-        await pilot.press("down", "enter")
+        panel = app.query_one(SelectionPanel)
+        assert panel.title_text == "Threads"
+        await pilot.press("down")
+        await settle(pilot)
+        detail = panel.query_one("#selection-metadata", Static).content.plain
+        assert "child-1" in detail and "read-only" in detail
+        await pilot.press("enter")
         await settle(pilot)
         assert app.controller is not None
         assert app.controller.state.thread_id == "child-1"
@@ -1465,7 +1466,7 @@ async def test_agent_thread_picker_switches_read_only_and_escape_returns_to_main
         await pilot.press("ctrl+t")
         await settle(pilot)
         assert bool(app.query(SelectionPanel))
-        assert app.query_one(SelectionPanel).title_text == "Subagents"
+        assert app.query_one(SelectionPanel).title_text == "Threads"
 
         backend.session = snapshot(
             thread_id="child-1",
@@ -2075,7 +2076,9 @@ async def test_status_uses_the_tui_report_with_the_server_catalog_present() -> N
         await pilot.press("enter")
         await settle(pilot)
         panel = app.query_one(SelectionPanel)
-        report = panel.details.content.plain
+        with app.console.capture() as capture:
+            app.console.print(panel.details.content)
+        report = capture.get()
         assert "Context and thread usage" in report
         assert "Cache hit rate" in report
         assert "Input rate" in report and "Output rate" in report
@@ -2305,12 +2308,13 @@ async def test_thread_picker_navigates_pages_and_opens_read_only_subagent() -> N
         assert app.controller.state.thread_id == "child-099"
         assert app.controller.state.read_only
 
-async def test_display_history_loads_body_only_on_expansion_and_releases_it() -> None:
+async def test_display_history_reads_normal_chat_and_pages_very_long_messages() -> None:
     from XBotv2.core.api.history import HistoryPage
     from XBotv2.session.api.records import DisplayBody, DisplayBodyPage, DisplayRecord
     from XBotv2.tui.impl.view.blocks import LazyBodyBlock
+    from XBotv2.tui.impl.view.entries import ArchivedMessageBody, TranscriptBody
 
-    text = "A" * 4096 + "B" * 4096
+    text = "A" * ArchivedMessageBody.PAGE_SIZE + "B" * 4096
     backend = ScriptedBackend()
     calls = []
 
@@ -2326,18 +2330,16 @@ async def test_display_history_loads_body_only_on_expansion_and_releases_it() ->
     app = app_for(backend)
     async with app.run_test(size=(80, 24)) as pilot:
         await settle(pilot)
-        block = app.query_one(LazyBodyBlock)
-        assert not calls and block._text == text[:64]
-        block.toggle()
+        entry = app.query_one(ArchivedMessageBody)
+        assert not app.query(LazyBodyBlock)
+        assert entry.query_one(TranscriptBody).content.plain == "● " + text[:8192]
+        entry.query_one(".archive-continue", Button).press()
         await settle(pilot)
-        assert block.shown_text == text[:4096]
-        assert block.action_next_body_page()
+        assert entry.query_one(TranscriptBody).content.plain == "● " + text[8192:]
+        entry.query_one(".archive-previous", Button).press()
         await settle(pilot)
-        assert block.shown_text == text[4096:]
-        block.toggle()
-        await settle(pilot)
-        assert block._text == text[:64]
-        assert [call[-1] for call in calls] == [0, 4096]
+        assert entry.query_one(TranscriptBody).content.plain == "● " + text[:8192]
+        assert [call[-1] for call in calls] == [0, 8192, 0]
 
 async def test_shell_stdout_artifact_pages_inside_one_disclosure() -> None:
     from XBotv2.core.api.artifacts import ArtifactKind, ArtifactRef

@@ -15,6 +15,7 @@ from textual import on
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.events import Resize
 from textual.widget import Widget
 from textual.widgets import Button, Checkbox, DataTable, Input, OptionList, Select, Static, TextArea
 
@@ -33,14 +34,16 @@ SettingsPanel { width: 100%; height: 1fr; }
 #settings { width: 100%; height: 100%; padding: 0 1; }
 #settings-title { height: 1; text-style: bold; }
 #settings-body { height: 1fr; }
-#settings-resources { width: 25%; min-width: 21; max-width: 28; height: 1fr; }
+#settings-resources { width: 26%; min-width: 16; max-width: 28; height: 1fr; }
 #settings-filter { height: 1; margin: 1 0; border: none; padding: 0 1; }
 #settings-filter:focus { border: none; }
 #settings-list { height: 1fr; }
+#settings-list > .option-list--option { text-wrap: nowrap; text-overflow: ellipsis; }
 #settings-content { width: 1fr; height: 1fr; padding-left: 1; }
 #settings-toolbar { height: 1; margin: 1 0; }
-#settings-heading { width: 1fr; height: 1; text-style: bold; }
+#settings-heading { width: 1fr; height: 1; text-style: bold; text-overflow: ellipsis; }
 #settings-scope { width: 17; height: 1; }
+#settings-scope-label { width: auto; height: 1; color: $text-muted; }
 #settings-description { height: auto; max-height: 2; color: $text-muted; }
 #settings-editor { height: 1fr; }
 #settings-editor TextArea { height: 1fr; min-height: 6; border: none; padding: 0 1; }
@@ -60,6 +63,17 @@ SettingsPanel { width: 100%; height: 1fr; }
 #settings-actions { height: 1; align-horizontal: right; }
 #settings-actions Button { height: 1; min-width: 5; margin-left: 1; border: none !important; }
 #settings-help { height: 1; color: $text-muted; }
+SettingsPanel.narrow #settings-body { layout: vertical; }
+SettingsPanel.narrow #settings-resources { width: 100%; max-width: 100%; height: 4; }
+SettingsPanel.narrow #settings-filter { margin: 0; }
+SettingsPanel.narrow #settings-content { width: 100%; padding-left: 0; }
+SettingsPanel.narrow #settings-actions {
+    layout: grid;
+    grid-size: 3;
+    grid-columns: 1fr;
+    grid-rows: 1;
+    height: auto;
+}
 """
 
 
@@ -128,6 +142,7 @@ class SettingsPanel(Widget):
                 with Vertical(id="settings-content"):
                     with Horizontal(id="settings-toolbar"):
                         yield Static("Select a resource", id="settings-heading", markup=False)
+                        yield Static("", id="settings-scope-label", markup=False)
                         yield Select([], id="settings-scope", allow_blank=True, disabled=True, compact=True)
                     yield Static("", id="settings-description", markup=False)
                     with VerticalScroll(id="settings-editor"):
@@ -154,6 +169,9 @@ class SettingsPanel(Widget):
                 await self._load(self._filtered[0], self._filtered[0].scopes[0])
             else:
                 self._message("This resource has no available scope.")
+
+    def on_resize(self, event: Resize) -> None:
+        self.set_class(event.size.width < 60, "narrow")
 
     def _refresh_list(self) -> None:
         query = self.query_one("#settings-filter", Input).value.casefold().strip()
@@ -220,7 +238,11 @@ class SettingsPanel(Widget):
         selector = self.query_one("#settings-scope", Select)
         selector.set_options([(scope.title(), scope) for scope in resource.scopes])
         selector.disabled = len(resource.scopes) < 2
+        selector.display = not selector.disabled
         selector.value = document.scope
+        scope_label = self.query_one("#settings-scope-label", Static)
+        scope_label.display = selector.disabled and resource.format != "table"
+        scope_label.update(terminal_label(document.scope.title()))
         await self._render_editor()
         self._focus_source()
         self._message("")

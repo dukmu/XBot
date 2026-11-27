@@ -18,7 +18,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from functools import partial
 from typing import Any
 
@@ -29,13 +29,14 @@ from rich.console import Console, ConsoleOptions, RenderResult
 from rich.markdown import Markdown
 from rich.segment import Segment
 from rich.text import Text
-from textual.containers import Vertical
+from textual.app import ComposeResult
+from textual.containers import Horizontal, Vertical
 from textual.css.query import NoMatches
 from textual.geometry import Size
 from textual.selection import Selection
 from textual.strip import Strip
 from textual.widget import Widget
-from textual.widgets import Static
+from textual.widgets import Button, Static
 
 from XBotv2.session.api.records import DisplayBodyPage
 from XBotv2.tui.impl.view.blocks import (
@@ -192,6 +193,107 @@ class TranscriptBody(Static):
         return "\n".join(lines), "\n"
 
 
+class ArchivedMessageBody(Vertical):
+    """Render a bounded page of archived chat using the normal transcript body."""
+
+    PAGE_SIZE = 8192
+    DEFAULT_CSS = """
+    ArchivedMessageBody { height: auto; }
+    ArchivedMessageBody > TranscriptBody { height: auto; }
+    ArchivedMessageBody > Horizontal { height: 1; padding-left: 2; }
+    ArchivedMessageBody Button {
+        height: 1;
+        min-width: 0;
+        margin-right: 2;
+        padding: 0;
+        border: none;
+        background: ansi_default;
+        color: ansi_cyan;
+    }
+    ArchivedMessageBody Button:focus { text-style: underline; }
+    ArchivedMessageBody .archive-error { height: auto; padding-left: 2; color: ansi_yellow; }
+    """
+
+    def __init__(
+        self,
+        entry: AssistantEntry | UserEntry,
+        renderable: Text | Markdown,
+        read: Callable[[int, int], Awaitable[DisplayBodyPage]],
+        before_layout: Callable[[], None] | None,
+    ) -> None:
+        super().__init__(classes="body")
+        self._entry = entry
+        self._read = read
+        self._before_layout = before_layout
+        self._text = TranscriptBody(renderable)
+        self._error = Static("", classes="archive-error", markup=False)
+        self._previous = Button("← Previous", classes="archive-previous", compact=True)
+        self._next = Button("Continue →", classes="archive-continue", compact=True)
+        self._actions = Horizontal(self._previous, self._next)
+        self._error.display = self._actions.display = False
+        self._offset = 0
+        self._next_offset: int | None = None
+        self._retry_offset: int | None = None
+        self._started = False
+
+    def compose(self) -> ComposeResult:
+        yield self._text
+        yield self._error
+        yield self._actions
+
+    def load_preview(self) -> None:
+        if not self._started:
+            self._started = True
+            self._load(0, initial=True)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        offset = (
+            max(0, self._offset - self.PAGE_SIZE)
+            if event.button is self._previous
+            else self._retry_offset if self._retry_offset is not None else self._next_offset
+        )
+        if offset is not None:
+            self._load(offset)
+
+    def _load(self, offset: int, *, initial: bool = False) -> None:
+        self._previous.disabled = self._next.disabled = True
+        self.run_worker(self._load_page(offset, initial=initial), exclusive=True)
+
+    async def _load_page(self, offset: int, *, initial: bool) -> None:
+        try:
+            page = await self._read(offset, self.PAGE_SIZE)
+            end = offset + len(page.content)
+            if (
+                page.offset != offset
+                or not 0 < len(page.content) <= self.PAGE_SIZE
+                or end > page.total
+                or page.next_offset != (end if end < page.total else None)
+            ):
+                raise ValueError("Invalid message page")
+            renderable = await prepare_entry_body(self._entry, self, body=page.content)
+        except Exception as exc:  # noqa: BLE001 — keep the preview readable and offer retry
+            if initial and self._before_layout is not None:
+                self._before_layout()
+            self._error.update(f"Could not load message · {terminal_label(str(exc))}")
+            self._retry_offset = offset
+        else:
+            if initial and self._before_layout is not None:
+                self._before_layout()
+            self._text.update(renderable)
+            self._offset = offset
+            self._next_offset = page.next_offset
+            self._retry_offset = None
+            if not initial:
+                self.call_after_refresh(self._text.scroll_visible, animate=False, top=True)
+        self._error.display = self._retry_offset is not None
+        self._previous.display = self._offset > 0
+        self._next.display = self._retry_offset is not None or self._next_offset is not None
+        self._next.label = "Retry" if self._error.display else "Continue →"
+        self._actions.display = self._previous.display or self._next.display
+        self._previous.disabled = self._next.disabled = False
+
+
 _DELIVERY_NOTES: dict[Delivery, str] = {
     Delivery.PENDING: "sending…",
     Delivery.ACCEPTED: "",
@@ -286,10 +388,6 @@ def block_label(entry: Entry) -> str:
     """What the summary row of this entry's block calls the content."""
     if isinstance(entry, ToolEntry):
         return "Output"
-    if isinstance(entry, AssistantEntry):
-        return "reply"
-    if isinstance(entry, UserEntry):
-        return "message"
     if isinstance(entry, NoticeEntry):
         return entry.notice_kind
     return "output"
@@ -453,6 +551,7 @@ def entry_widget(
     assistant_label: str = "Assistant",
     details: bool = True,
     body_reader=None,
+    before_body_layout: Callable[[], None] | None = None,
 ) -> EntryWidget:
     """Build the widget for one entry.
 
@@ -496,21 +595,20 @@ def entry_widget(
             children.append(LazyBodyBlock(reasoning_ref.preview, length=reasoning_ref.length, reader=lambda offset: body_reader(entry.id, "reasoning", offset), label="Think", classes="reasoning", always_show_label=True))
         else:
             children.append(ClampedBlock(
-            str(reasoning.plain),
-            label="Think",
-            classes="reasoning",
-            always_show_label=True,
-            always_collapsible=True,
-            collapse_after_streaming=True,
-            streaming=isinstance(entry, AssistantEntry) and entry.streaming,
-        ))
+                str(reasoning.plain),
+                label="Think",
+                classes="reasoning",
+                always_show_label=True,
+                always_collapsible=True,
+                collapse_after_streaming=True,
+                streaming=isinstance(entry, AssistantEntry) and entry.streaming,
+            ))
     body = entry_body(entry, details=details)
     if body:
-        body_ref = getattr(entry, "body_ref", None)
-        if body_ref and body_ref.length > len(body_ref.preview) and body_reader:
-            children.append(LazyBodyBlock(body_ref.preview, length=body_ref.length, reader=lambda offset: body_reader(entry.id, getattr(entry, "body_field", "content"), offset), label=block_label(entry), classes="body"))
-        else:
-            children.append(_body_block(entry, body, renderable=body_renderable))
+        children.append(_body_block(
+            entry, body, renderable=body_renderable,
+            body_reader=body_reader, before_body_layout=before_body_layout,
+        ))
     if attachments := _attachments(entry):
         children.append(attachments)
     return EntryWidget(*children, name=entry.id, classes=entry_classes(entry))
@@ -518,11 +616,12 @@ def entry_widget(
 
 async def prepare_entry_body(
     entry: Entry, viewport: Widget,
-    *, details: bool = True,
+    *, details: bool = True, body: str | None = None,
 ) -> Text | Markdown | None:
     if isinstance(entry, ToolEntry):
         return None
-    body = entry_body(entry, details=details)
+    if body is None:
+        body = entry_body(entry, details=details)
     if not body:
         return None
     body = terminal_body(body)
@@ -546,7 +645,24 @@ async def prepare_entry_body(
     return await asyncio.to_thread(prepare)
 
 
-def _body_block(entry: Entry, body: str, *, renderable: Text | Markdown | None) -> Widget:
+def _body_block(
+    entry: Entry, body: str, *, renderable: Text | Markdown | None,
+    body_reader=None, before_body_layout: Callable[[], None] | None = None,
+) -> Widget:
+    body_ref = getattr(entry, "body_ref", None)
+    if body_reader is not None and body_ref and body_ref.length > len(body):
+        if isinstance(entry, (UserEntry, AssistantEntry)):
+            assert renderable is not None
+            return ArchivedMessageBody(
+                entry, renderable,
+                lambda offset, limit: body_reader(entry.id, "content", offset, limit=limit),
+                before_body_layout,
+            )
+        return LazyBodyBlock(
+            body_ref.preview, length=body_ref.length,
+            reader=lambda offset: body_reader(entry.id, getattr(entry, "body_field", "content"), offset),
+            label=block_label(entry), classes="body",
+        )
     if isinstance(entry, NoticeEntry) and entry.notice_kind == "context":
         return ClampedBlock(
             body, label=entry.text, classes="body",
@@ -577,6 +693,7 @@ async def update_entry_widget(
     details: bool = True,
     previous: Entry | None = None,
     body_reader=None,
+    before_body_layout: Callable[[], None] | None = None,
 ) -> bool:
     """Refresh a widget in place from its own entry.
 
@@ -618,7 +735,7 @@ async def update_entry_widget(
     if entry_body_changed(entry, previous, details=details):
         await _sync_body(
             widget, entry, details=details, streaming=streaming,
-            renderable=body_renderable,
+            renderable=body_renderable, body_reader=body_reader, before_body_layout=before_body_layout,
         )
     return True
 
@@ -630,6 +747,7 @@ def entry_body_changed(
         not isinstance(entry, AssistantEntry)
         or not isinstance(previous, AssistantEntry)
         or entry.streaming != previous.streaming
+        or entry.body_ref != previous.body_ref
         or entry_body(previous, details=details) != entry_body(entry, details=details)
     )
 
@@ -672,6 +790,8 @@ async def _sync_body(
     details: bool,
     streaming: bool,
     renderable: Text | Markdown | None,
+    body_reader=None,
+    before_body_layout: Callable[[], None] | None = None,
 ) -> None:
     """Bring the body in line with the entry, updating the block in place.
 
@@ -691,13 +811,23 @@ async def _sync_body(
             body, renderable=renderable, streaming=streaming
         )
         return
-    if isinstance(existing, Static) and not wants_clamped:
+    body_ref = getattr(entry, "body_ref", None)
+    if isinstance(existing, Static) and not wants_clamped and (
+        body_reader is None or not body_ref or body_ref.length <= len(body)
+    ):
         assert renderable is not None
         existing.update(renderable)
         return
     if existing is not None:
         await existing.remove()
-    await widget.mount(_body_block(entry, body, renderable=renderable))
+    attachments = _child(widget, ".attachments")
+    await widget.mount(
+        _body_block(
+            entry, body, renderable=renderable,
+            body_reader=body_reader, before_body_layout=before_body_layout,
+        ),
+        before=attachments,
+    )
 
 
 def looks_like_markdown(text: str) -> bool:

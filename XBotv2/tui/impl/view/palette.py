@@ -45,7 +45,8 @@ class CommandPalette(SelectionPanel):
             title="Commands",
             options=command_options(registry.search("")),
             search=lambda query: command_options(registry.search(query)),
-            placeholder="search commands",
+            placeholder="Search commands",
+            hint="↑↓ move · Enter select · Esc close",
         )
 
 

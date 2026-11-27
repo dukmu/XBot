@@ -57,6 +57,7 @@ SESSION_ID = "tui-e2e"
 THREAD_ID = "main"
 REPLY = "hello from the real server"
 CAPTION = "A title from the caption plugin"
+RESUMED_REPLY_END = "The end of the archived answer is visible."
 _LONG_HISTORY_GATE: asyncio.Event | None = None
 
 
@@ -76,7 +77,7 @@ async def base_url(
     data_dir = tmp_path / "data"
     scenario = getattr(request, "param", "core")
     no_plugins = scenario in {
-        "core", "existing_state", "permission", "permission_deny", "interaction", "thinking_stream",
+        "core", "existing_state", "resume_history", "permission", "permission_deny", "interaction", "thinking_stream",
         "thinking_activity", "queue_stream", "long_history_stream",
         "minimax_thinking", "transcript_product", "catalog_effort",
         "unicode_tool",
@@ -301,7 +302,10 @@ async def base_url(
     }
     model_responses = [answer] * 6
     model_factory = MockLLM
-    if scenario == "caption_retry":
+    if scenario == "resume_history":
+        long_reply = REPLY + "\n" + "Analysis stored with the conversation.\n" * 15 + RESUMED_REPLY_END
+        model_responses = [{**answer, "content": long_reply}] * 6
+    elif scenario == "caption_retry":
         model_responses = [answer, {"content": CAPTION}, answer, *([answer] * 3)]
 
         class FailureOnceMockLLM(MockLLM):
@@ -3005,11 +3009,14 @@ async def test_two_real_turns_in_a_row(real_client: XBotClient) -> None:
         assert contents == ["question 1", REPLY, "question 2", REPLY]
 
 
+@pytest.mark.parametrize("base_url", ["resume_history"], indirect=True)
 async def test_switching_sessions_swaps_the_transcript_and_keeps_chatting(
     real_client: XBotClient,
 ) -> None:
     """The capability the deleted transport test covered: resume another session
     mid-run over a real socket and continue the conversation there."""
+    from XBotv2.tui.impl.view.selection import SelectionPanel
+
     app = tui(real_client)
     async with app.run_test(size=(100, 24)) as pilot:
         await wait_for(pilot, lambda: connected_and_idle(app), description="Ready")
@@ -3033,17 +3040,31 @@ async def test_switching_sessions_swaps_the_transcript_and_keeps_chatting(
         ):
             if frame.kind == "turn_ended":
                 break
+        stored = await real_client.list_display_messages("other-e2e", THREAD_ID)
+        assistant = next(item for item in stored.items if item.kind == "assistant")
+        assert assistant.fields["content"].length > len(assistant.fields["content"].preview)
+        assert RESUMED_REPLY_END not in assistant.fields["content"].preview
 
         # Switch from the TUI.
-        composer.load_text("/session other-e2e")
+        composer.load_text("/session")
+        await pilot.press("enter")
+        await wait_for(pilot, lambda: bool(app.query(SelectionPanel)), description="the session chooser")
+        await pilot.press(*"other")
+        assert app.query_one(SelectionPanel).model.current.value == "other-e2e"
         await pilot.press("enter")
         await wait_for(
             pilot,
-            lambda: "hello B" in transcript_text(app),
-            description="the other session's history",
+            lambda: app.controller.state.session_id == "other-e2e",
+            description="the selected session to attach",
+        )
+        await wait_for(
+            pilot,
+            lambda: RESUMED_REPLY_END in transcript_text(app),
+            description="the other session's full archived answer beyond preview length",
         )
         assert app.controller is not None
         assert app.controller.state.session_id == "other-e2e"
+        assert "hello B" in transcript_text(app)
         assert "hello A" not in transcript_text(app), "the transcript was replaced"
         assert "Switched to other-e2e" in transcript_text(app)
 
@@ -3201,7 +3222,6 @@ async def test_real_subagent_can_be_inspected_read_only_and_returns_to_main(
             lambda: bool(app.query(SelectionPanel)),
             description="the agent thread picker",
         )
-        assert child_id in await screen_text(app)
         child_index = next(
             index
             for index, option in enumerate(app.query_one(SelectionPanel).model.options)
@@ -3209,6 +3229,7 @@ async def test_real_subagent_can_be_inspected_read_only_and_returns_to_main(
         )
         for _ in range(child_index):
             await pilot.press("down")
+        assert child_id in await screen_text(app)
         await pilot.press("enter")
         await wait_for(
             pilot,
@@ -3388,11 +3409,15 @@ async def test_real_cli_subagent_thread_is_read_only_and_survives_process_resume
         _tmux("send-keys", "-t", name, "C-t")
         await _wait_for_tmux_screen(
             name,
-            lambda screen: "Subagents" in screen and child_id in screen,
+            lambda screen: "Threads" in screen,
             description="the real agent thread picker",
         )
         for _ in range(child_index):
             _tmux("send-keys", "-t", name, "Down")
+        await _wait_for_tmux_screen(
+            name, lambda screen: child_id in screen,
+            description="the selected thread identity",
+        )
         _tmux("send-keys", "-t", name, "Enter")
         return await _wait_for_tmux_screen(
             name,
@@ -3574,7 +3599,9 @@ async def test_status_panel_reports_the_attached_thread_over_http(real_client: X
         app.query_one("#composer", Composer).load_text("/status")
         await pilot.press("enter")
         await wait_for(pilot, lambda: bool(app.query(SelectionPanel)), description="TUI status panel")
-        report = app.query_one(SelectionPanel).details.content.plain
+        with app.console.capture() as capture:
+            app.console.print(app.query_one(SelectionPanel).details.content)
+        report = capture.get()
         assert SESSION_ID in report
         assert f"{THREAD_ID} · main" in report
         assert "Context and thread usage" in report

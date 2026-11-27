@@ -9,10 +9,11 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import Callable, Sequence
 
+from rich.cells import cell_len
 from rich.text import Text
 from textual.app import ComposeResult
 from textual.containers import VerticalScroll
-from textual.events import Key, Resize
+from textual.events import Click, Key, MouseScrollDown, MouseScrollUp, Resize
 from textual.widget import Widget
 from textual.widgets import Input, Static
 from XBotv2.tui.impl.view.display import clip_cells, terminal_body, terminal_label
@@ -25,6 +26,8 @@ SelectionPanel {
     height: auto;
     max-height: 100%;
 }
+SelectionPanel.report { height: 1fr; padding: 0 1; }
+SelectionPanel.report #selection { height: 1fr; padding: 0; }
 #selection {
     width: 100%;
     height: auto;
@@ -37,8 +40,16 @@ SelectionPanel {
 }
 #selection-description {
     height: auto;
-    color: ansi_default;
+    color: $text-muted;
     margin-bottom: 1;
+}
+#selection-input, #selection-input:focus {
+    height: 1;
+    margin: 0 0 1 0;
+    border: none !important;
+    padding: 0 2;
+    background: ansi_default;
+    color: ansi_default;
 }
 #selection-list {
     height: auto;
@@ -52,6 +63,15 @@ SelectionPanel {
     color: ansi_default;
     text-style: bold;
 }
+.selection-row:hover { text-style: underline; }
+#selection-metadata {
+    height: auto;
+    max-height: 2;
+    color: $text-muted;
+    padding-left: 2;
+    margin-top: 1;
+}
+#selection-empty { height: 1; padding-left: 2; color: $text-muted; }
 #selection-hint {
     height: 1;
     color: ansi_default;
@@ -69,6 +89,7 @@ class Option:
     value: str
     label: str
     detail: str = ""
+    badge: str = ""
 
 
 @dataclass(frozen=True)
@@ -138,11 +159,13 @@ class SelectionPanel(Widget):
         compact: bool = False,
         cancel_value: str | None = None,
         initial_value: str | None = None,
+        show_selected_detail: bool = False,
     ) -> None:
         super().__init__()
         self.on_result: Callable[[str | None], None] | None = None
         self.title_text = title
         choices = tuple(options)
+        self.set_class(details is not None and not choices and search is None, "report")
         initial_index = next(
             (
                 index
@@ -159,11 +182,19 @@ class SelectionPanel(Widget):
         self.hint_text = hint
         self.compact = compact
         self.cancel_value = cancel_value
+        self.show_selected_detail = show_selected_detail
         self._rows: list[Static] = []
         self._window_start = 0
         self._query = ""
 
     def compose(self) -> ComposeResult:
+        if self.has_class("report"):
+            yield Static(Text(terminal_label(self.title_text)), id="selection-title")
+            with VerticalScroll(id="selection", can_focus=False):
+                yield self.details
+            if self.hint_text:
+                yield Static(Text(terminal_label(self.hint_text)), id="selection-hint")
+            return
         with VerticalScroll(id="selection", classes="compact" if self.compact else ""):
             yield Static(Text(terminal_label(self.title_text)), id="selection-title")
             if self.description_text:
@@ -178,6 +209,10 @@ class SelectionPanel(Widget):
             with VerticalScroll(id="selection-list"):
                 for _ in range(min(len(self.model.options), MAX_ROWS)):
                     yield Static("", classes="selection-row")
+            if self.search is not None:
+                yield Static("No matches", id="selection-empty")
+            if self.show_selected_detail:
+                yield Static("", id="selection-metadata")
             if self.hint_text:
                 yield Static(Text(terminal_label(self.hint_text)), id="selection-hint")
 
@@ -225,8 +260,31 @@ class SelectionPanel(Widget):
         self._render_options()
 
     def on_input_submitted(self, _event: Input.Submitted) -> None:
-        if self.search is not None:
+        if self.search is not None and self.model.current is not None:
             self._choose()
+
+    def on_click(self, event: Click) -> None:
+        if event.widget in self._rows:
+            position = self._rows.index(event.widget) + self._window_start
+            if position < len(self.model.options):
+                event.stop()
+                self.model = replace(self.model, index=position)
+                self._choose()
+
+    def on_mouse_scroll_down(self, event: MouseScrollDown) -> None:
+        self._scroll_options(event, 1)
+
+    def on_mouse_scroll_up(self, event: MouseScrollUp) -> None:
+        self._scroll_options(event, -1)
+
+    def _scroll_options(self, event: MouseScrollDown | MouseScrollUp, delta: int) -> None:
+        if event.widget not in self._rows or not self.model.options:
+            return
+        event.stop()
+        event.prevent_default()
+        index = max(0, min(self.model.index + delta, len(self.model.options) - 1))
+        self.model = replace(self.model, index=index)
+        self._render_options()
 
     def action_cancel(self) -> None:
         self._finish(self.cancel_value)
@@ -248,7 +306,7 @@ class SelectionPanel(Widget):
             self._window_start = self.model.index - MAX_ROWS + 1
         maximum_start = max(0, len(self.model.options) - MAX_ROWS)
         self._window_start = min(self._window_start, maximum_start)
-        visible = self.model.rows[
+        visible = self.model.options[
             self._window_start : self._window_start + MAX_ROWS
         ]
         for position, row in enumerate(self._rows):
@@ -256,16 +314,40 @@ class SelectionPanel(Widget):
                 row.display = False
                 continue
             row.display = True
-            row.set_class(
-                self._window_start + position == self.model.index,
-                "selected",
-            )
-            label = terminal_label(visible[position])
-            width = row.content_size.width
-            row.update(Text(clip_cells(label, width) if width else label))
+            option = visible[position]
+            selected = self._window_start + position == self.model.index
+            row.set_class(selected, "selected")
+            row.update(self._option_text(option, selected, row.content_size.width))
+            row.tooltip = Text(" · ".join(
+                terminal_label(part) for part in (option.label, option.detail) if part
+            ))
+        if self.search is not None:
+            self.query_one("#selection-empty").display = not visible
+        if self.show_selected_detail:
+            metadata = self.query_one("#selection-metadata", Static)
+            detail = self.model.current.detail if self.model.current else ""
+            metadata.display = bool(detail)
+            metadata.update(Text(terminal_label(detail), overflow="ellipsis"))
         if visible:
             selected = self._rows[self.model.index - self._window_start]
             self.call_after_refresh(selected.scroll_visible, animate=False)
+
+    def _option_text(self, option: Option, selected: bool, width: int) -> Text:
+        marker = Text("▸ " if selected else "  ", style="cyan" if selected else "")
+        label = terminal_label(option.label)
+        detail = terminal_label(option.badge if self.show_selected_detail else option.detail)
+        if width:
+            budget = max(0, width - 2)
+            if self.show_selected_detail and detail:
+                budget = max(0, budget - cell_len(detail) - 2)
+            label = clip_cells(label, budget)
+        marker.append(label)
+        if detail:
+            if width and not self.show_selected_detail:
+                detail = clip_cells(detail, max(0, width - cell_len(marker.plain) - 2))
+            if detail:
+                marker.append(f"  {detail}", style="dim")
+        return marker
 
     @property
     def rendered_rows(self) -> tuple[str, ...]:

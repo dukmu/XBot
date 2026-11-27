@@ -18,18 +18,18 @@ from XBotv2.tui.impl.view.status_bar import StatusLine, render_status_line
 class StatusLineSetup(Widget):
     DEFAULT_CSS = """
     StatusLineSetup { height: auto; max-height: 100%; padding: 0 1; }
-    StatusLineSetup > Label { text-style: bold; }
-    StatusLineSetup > OptionList {
+    StatusLineSetup > Label { text-style: bold; margin-bottom: 1; }
+    #status-line-options {
         height: 7;
-        max-height: 50%;
-        border: none;
-        padding: 0;
+        max-height: 65%;
+        border: none !important;
+        padding: 0 1;
         background: ansi_default;
         color: ansi_default;
     }
     StatusLineSetup > Static { height: auto; max-height: 4; }
-    #status-line-preview { color: ansi_default; text-style: dim; }
-    #status-line-controls { color: ansi_default; text-style: dim; }
+    #status-line-preview { color: ansi_default; margin-top: 1; }
+    #status-line-controls { color: $text-muted; }
     """
     BINDINGS = [
         Binding("space", "toggle", "Toggle"),
@@ -47,7 +47,7 @@ class StatusLineSetup(Widget):
 
     def compose(self) -> ComposeResult:
         yield Label("Status line")
-        yield OptionList(*self._options(), id="status-line-options")
+        yield OptionList(*self._options(), id="status-line-options", compact=True)
         yield Static("", id="status-line-preview")
         yield Static(
             "Space toggle · ←/→ reorder · Enter save · Esc cancel",
@@ -75,6 +75,7 @@ class StatusLineSetup(Widget):
         options = self.query_one(OptionList)
         options.highlighted = 0
         options.focus()
+        self._preview()
 
     def on_resize(self, event: Resize) -> None:
         self._preview()

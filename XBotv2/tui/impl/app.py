@@ -54,7 +54,6 @@ from XBotv2.tui.impl.status import Connection, ServerTurn, derive, status_label
 from XBotv2.tui.api.service import LocalSessionNavigation, TerminalDraft, resolve_local_workspace
 from XBotv2.tui.impl.view.composer import Composer, ComposerModel, composer_can_submit
 from XBotv2.tui.impl.view.blocks import ClampedBlock, count_lines
-from XBotv2.tui.impl.view.display import terminal_body
 from XBotv2.tui.impl.view.entries import block_choice, format_payload
 from XBotv2.tui.impl.view.jobs import JobPanel
 from XBotv2.tui.impl.view.interaction import InteractionInputPanel
@@ -521,18 +520,21 @@ class TuiApp(App[None]):
         compact: bool = False,
         cancel_value: str | None = None,
         initial_value: str | None = None,
+        placeholder: str = "Filter",
+        show_selected_detail: bool = False,
     ) -> SelectionPanel:
         choices = tuple(options)
         return SelectionPanel(
             title,
             choices,
             search=(lambda query: filter_options(choices, query)) if searchable else None,
-            placeholder="filter" if searchable else "",
+            placeholder=placeholder,
             description=description,
             hint=hint,
             compact=compact,
             cancel_value=cancel_value,
             initial_value=initial_value,
+            show_selected_detail=show_selected_detail,
         )
 
     async def _close_panel(self, panel) -> None:
@@ -540,7 +542,9 @@ class TuiApp(App[None]):
             self._active_panel = None
             panel.on_result = None
             await panel.remove()
-            self.query_one("#inline-panel", Vertical).display = False
+            container = self.query_one("#inline-panel", Vertical)
+            container.display = False
+            container.remove_class("report-open")
             self.screen.remove_class("editing-configuration")
             self.query_one("#composer", Composer).focus()
 
@@ -557,6 +561,7 @@ class TuiApp(App[None]):
         container = self.query_one("#inline-panel", Vertical)
         self._active_panel = panel
         self.screen.set_class(isinstance(panel, SettingsPanel), "editing-configuration")
+        container.set_class(panel.has_class("report"), "report-open")
         container.display = True
 
         def finish(value) -> None:
@@ -780,6 +785,8 @@ class TuiApp(App[None]):
         apply,
         description: str = "",
         initial_value: str | None = None,
+        placeholder: str = "Filter",
+        show_selected_detail: bool = False,
     ) -> None:
         """Offer a selection and apply the chosen row.
 
@@ -803,6 +810,9 @@ class TuiApp(App[None]):
                 options,
                 description=description,
                 initial_value=initial_value,
+                placeholder=placeholder,
+                show_selected_detail=show_selected_detail,
+                hint="↑↓ move · Enter select · Esc close",
             ),
             callback=lambda value: self._chosen(value, apply),
         )
@@ -826,9 +836,12 @@ class TuiApp(App[None]):
                 return session_options(items, current=self._config.session_id)
 
             await self._choose(
-                title="Sessions",
+                title="Resume a session",
                 load=load,
                 apply=self._apply_session,
+                initial_value=self._config.session_id,
+                placeholder="Filter by title, ID or workspace",
+                show_selected_detail=True,
             )
             return
 
@@ -857,9 +870,14 @@ class TuiApp(App[None]):
                     await self._apply_session(value)
 
             await self._choose(
-                title="Sessions", load=load, apply=apply,
-                description="Filter this page; choose a page row to navigate.",
+                title="Resume a session", load=load, apply=apply,
+                placeholder=(
+                    "Filter this page by title, ID or workspace"
+                    if page.previous_cursor or page.next_cursor
+                    else "Filter by title, ID or workspace"
+                ),
                 initial_value=self.controller.state.session_id,
+                show_selected_detail=True,
             )
 
         await show_page()
@@ -980,7 +998,7 @@ class TuiApp(App[None]):
             try:
                 summary = await self._backend.get_thread(*identity)
             except (OSError, ValueError, XBotClientError) as exc:
-                problem = f"\n\nCould not refresh thread timing · {exc}"
+                problem = f"Could not refresh thread timing · {exc}"
             else:
                 if identity != (state.session_id, state.thread_id):
                     return
@@ -988,11 +1006,11 @@ class TuiApp(App[None]):
         model = await self._status_with_branch()
         if identity != (state.session_id, state.thread_id):
             return
-        report = status_report(model, state)
-        if problem:
-            report.append(terminal_body(problem), style="yellow")
         await self._show_panel(
-            SelectionPanel("Status", (), details=Static(report), hint="Esc close"),
+            SelectionPanel(
+                "Status", (), details=Static(status_report(model, state, problem=problem)),
+                hint="↑↓ scroll · Esc close",
+            ),
             callback=lambda _: None,
         )
 
@@ -1152,9 +1170,10 @@ class TuiApp(App[None]):
                 await self._apply_thread(value)
 
         await self._choose(
-            title="Subagents", load=load, apply=apply,
-            description="Filter this page; navigate with page rows. Subagent threads are read-only.",
+            title="Threads", load=load, apply=apply,
+            placeholder="Filter this page" if page.previous_cursor or page.next_cursor else "Filter threads",
             initial_value=self.controller.state.thread_id,
+            show_selected_detail=True,
         )
 
     async def _switch_thread(self, thread_id: str) -> None:

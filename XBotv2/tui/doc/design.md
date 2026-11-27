@@ -26,7 +26,12 @@ generic client contract; adding a server command requires no TUI handler. The
 TUI registers only its local view and terminal actions. Model, provider and
 Agent selection use commands published by their respective owners.
 
-Scrolling to either end loads adjacent history as needed while retaining the visible boundary; Ctrl+End returns to live output. The mounted window and archive residency are bounded, and older entries remain available through the archive. An estimated 8 MiB text budget applies to retained entries, with room for the boundary and an adjacent entry when either is unusually large. Archived fields use bounded previews; expanding a field reads its full content on demand and collapsing or removing it releases that content. Live assistant text and reasoning are retained in full. Expanded blocks scroll with the transcript.
+Open `/session` to resume a saved conversation. Filter by title, ID, or workspace.
+The highlighted row shows its full identity and workspace below the list.
+`/thread` uses the same keyboard and mouse controls to inspect the main and
+read-only subagent threads.
+
+Scrolling to either end loads adjacent history as needed while retaining the visible boundary; Ctrl+End returns to live output. The mounted window and archive residency are bounded, and older entries remain available through the archive. An estimated 8 MiB text budget applies to retained entries, with room for the boundary and an adjacent entry when either is unusually large. Archived user and assistant messages display as normal chat. The TUI fetches the first body page when a message reaches the viewport and keeps at most one 8,192-character page per mounted message. Longer messages offer Previous and Continue controls. Archived reasoning, tool fields, and text artifacts load on expansion and release their pages on collapse. Live assistant text and reasoning are retained in full.
 
 One tool disclosure opens its input and output in a single scroll area.
 Foreground shell output labels the combined stdout and stderr and reads directly
