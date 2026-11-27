@@ -94,7 +94,7 @@ def test_status_line_fits_terminal_cells(width: int) -> None:
         provider="供应商", model="模型-🧠", thread_kind="subagent", thread_id="线程-🙂",
     )
     shown = plain(model, width)
-    assert cell_len(shown) <= width
+    assert all(cell_len(row) <= width for row in shown.splitlines())
     assert not shown.endswith("\u200d")
 
 

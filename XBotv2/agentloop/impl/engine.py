@@ -478,6 +478,9 @@ class Engine:
                     turn_started = True
                 elif event.kind == "turn_ended":
                     turn_ended = True
+                    event = event.model_copy(update={
+                        "duration_ms": round((time.perf_counter() - turn_started_at) * 1000, 3),
+                    })
                 yield event
         except asyncio.CancelledError:
             outcome = "cancelled"
@@ -501,6 +504,7 @@ class Engine:
                 yield LoopTurnEnded(
                     turn=self.turn_count,
                     outcome=TurnCancelled(reason="client_interrupt"),
+                    duration_ms=round((time.perf_counter() - turn_started_at) * 1000, 3),
                 )
             raise
         except BaseException as exc:
@@ -524,6 +528,7 @@ class Engine:
                 yield LoopTurnEnded(
                     turn=self.turn_count,
                     outcome=TurnFinished(stop_reason="error"),
+                    duration_ms=round((time.perf_counter() - turn_started_at) * 1000, 3),
                 )
         finally:
             try:
@@ -839,7 +844,8 @@ class Engine:
             )
             await self.messages.append(response_msg)
             yield AssistantCompleted(message=response_msg)
-            if response.usage.counters.output or response.usage.counters.input:
+            counters = response.usage.counters
+            if any((counters.input, counters.output, counters.cache_read, counters.cache_create, counters.prompt_cache_write)):
                 yield UsageObserved(usage=response.usage)
 
             if tool_calls:

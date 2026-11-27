@@ -697,7 +697,7 @@ async def test_merged_archive_respects_text_budget_and_retains_boundary(backend:
     entries = list(control._history_state.timeline)
     assert entries[-1].id == "live"
     assert any(entry.id.startswith("old-") for entry in entries)
-    assert sum(controller_module._entry_bytes(entry) for entry in entries) <= 4000
+    assert sum(controller_module.estimate_text_bytes(vars(entry)) for entry in entries) <= 4000
     assert control._history_before_id == entries[0].id
 
 

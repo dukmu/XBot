@@ -92,6 +92,7 @@ class LoopTurnEnded(_LoopEventModel):
     kind: Literal["turn_ended"] = "turn_ended"
     turn: int = Field(ge=1)
     outcome: TurnOutcome
+    duration_ms: float | None = Field(default=None, ge=0)
 
 
 class LoopError(_LoopEventModel):

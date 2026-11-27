@@ -396,7 +396,7 @@ async def test_tool_multiline_arguments_wrap_and_remain_scrollable(width: int) -
     app = EntryHarness(tool(args={"command": command}, result={"output": "one\ntwo"}))
     async with app.run_test(size=(width, 24)) as pilot:
         await pilot.pause()
-        call, result = blocks_of(app.query_one(EntryWidget))
+        (call,) = blocks_of(app.query_one(EntryWidget))
         call.toggle()
         await pilot.pause()
         assert "echo first\n" in call.shown_text
@@ -409,9 +409,8 @@ async def test_tool_multiline_arguments_wrap_and_remain_scrollable(width: int) -
         call.scroll_end(animate=False)
         await pilot.pause()
         assert "FINAL" in html.unescape(re.sub("<[^>]+>", "", app.export_screenshot()))
-        result.toggle()
-        await pilot.pause()
-        assert "one\n" in result.shown_text and "two" in result.shown_text
+        assert "OUTPUT" in call.shown_text
+        assert "one\n" in call.shown_text and "two" in call.shown_text
 
 
 def blocks_of(entry_widget) -> list:
@@ -427,13 +426,11 @@ async def test_a_long_tool_result_is_hidden_until_expanded_inside_a_block(height
     async with app.run_test(size=(80, 24)) as pilot:
         await pilot.pause()
         blocks = blocks_of(app.query_one(EntryWidget))
-        assert len(blocks) == 2, "arguments and result expand independently"
-        call_block, block = blocks
-        assert call_block.label.startswith("● bash")
-        assert block.label == "  ⎿ output 0"
+        (block,) = blocks
+        assert block.label.startswith("● bash")
         assert block.collapsible is True
         assert block.region.height <= height, "the preview must stay inside the height cap"
-        assert block.shown_text == "", "only the first line appears in the collapsed label"
+        assert block.shown_text == "  ⎿ output 0"
         block.toggle()
         await pilot.pause()
         assert block.region.height == height
@@ -521,16 +518,13 @@ async def test_short_tool_output_remains_collapsible() -> None:
     app = EntryHarness(tool(args={"cmd": "pwd"}, result="/repo"))
     async with app.run_test(size=(80, 24)) as pilot:
         await pilot.pause()
-        call_block, result_block = blocks_of(app.query_one(EntryWidget))
-        assert call_block.collapsible is True
-        assert result_block.collapsible is True
-        assert call_block.shown_text == ""
-        assert result_block.shown_text == ""
-        call_block.toggle()
-        result_block.toggle()
+        (block,) = blocks_of(app.query_one(EntryWidget))
+        assert block.collapsible
+        assert block.shown_text == "  ⎿ /repo"
+        block.toggle()
         await pilot.pause()
-        assert 'cmd: pwd' in call_block.shown_text
-        assert "/repo" in result_block.shown_text
+        assert "IN\ncmd: pwd" in block.shown_text
+        assert "OUTPUT\n/repo" in block.shown_text
 
 
 async def test_an_error_is_never_folded_away() -> None:

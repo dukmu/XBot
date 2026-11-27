@@ -19,14 +19,13 @@ from textual.widget import Widget
 from textual.widgets import Button, Checkbox, DataTable, Input, OptionList, Select, Static, TextArea
 
 from XBotv2.config.api.outline import OutlineNode, document_outline, edit_outline_value
-from XBotv2.config.api.protocol import ListEditRequest, MappingEditRequest, ProviderSetupRequest
+from XBotv2.config.api.protocol import ListEditRequest, MappingEditRequest
 from XBotv2.config.api.collection_edit import edit_outline_list, edit_outline_mapping
-from XBotv2.config.api.provider_setup import provider_setup
 from XBotv2.tui.impl.view.display import terminal_body, terminal_label
 from XBotv2.tui.impl.view.plugin_config import SchemaField, schema_fields
 
 if TYPE_CHECKING:
-    from XBotv2.config.api.resources import ConfigurationCatalog, ConfigurationDocument, ConfigurationResource
+    from XBotv2.config.api.resources import ConfigurationCatalog, ConfigurationDocument
 
 
 SETTINGS_CSS = """
@@ -94,22 +93,14 @@ class SettingsPanel(Widget):
         save: Callable[[ConfigurationDocument], Awaitable[ConfigurationDocument]],
         read_only: bool = False,
         reload_runtime: bool = False,
-        setup: tuple[str, str | None] | None = None,
-        new_document: tuple[ConfigurationResource, str] | None = None,
     ) -> None:
         super().__init__()
         self.on_result: Callable[[None], None] | None = None
         self._resources = list(catalog.resources)
-        if setup is not None:
-            self._resources.sort(key=lambda item: item.id != "config:overlay")
-        if new_document is not None:
-            self._resources.insert(0, new_document[0])
-        self.new_document = new_document
         self.read = read
         self.save = save
         self._read_only = read_only
         self.reload_runtime = reload_runtime
-        self.setup = setup
         self.resource: Any = None
         self.document: Any = None
         self.content: Any = None
@@ -160,8 +151,7 @@ class SettingsPanel(Widget):
         self.query_one("#settings-list", OptionList).focus()
         if self._filtered:
             if self._filtered[0].scopes:
-                await self._load(self._filtered[0], self._filtered[0].scopes[0], setup=self.setup,
-                                 initial_text=self.new_document[1] if self.new_document else None)
+                await self._load(self._filtered[0], self._filtered[0].scopes[0])
             else:
                 self._message("This resource has no available scope.")
 
@@ -207,8 +197,7 @@ class SettingsPanel(Widget):
             return
         await self._load(self.resource, event.value)
 
-    async def _load(self, resource, scope: str, *, setup: tuple[str, str | None] | None = None,
-                    initial_text: str | None = None) -> None:
+    async def _load(self, resource, scope: str) -> None:
         self._busy = True
         try:
             document = await self.read(resource.id, scope=scope)
@@ -228,34 +217,13 @@ class SettingsPanel(Widget):
         self._pending_edit = "value"
         self._conflict = False
         self._preview_focus = None
-        notice = ""
-        if initial_text is not None:
-            if document.revision == "missing":
-                self.content = initial_text
-                notice = "New Agent draft. Edit the Markdown, then press Ctrl+S to create it."
-            else:
-                notice = "This workspace Agent already exists. Its current definition is open."
-        if setup and document.id == "config:overlay" and scope == "global" and not self.read_only:
-            provider, env = setup
-            prepared = provider_setup(ProviderSetupRequest(
-                content=document.content, provider=provider, api_key_env=env,
-            ))
-            if prepared.error:
-                notice = prepared.error.message
-            else:
-                self.content = prepared.content
-                notice = (
-                    "Provider is already configured in this file."
-                    if self.content == document.content
-                    else "Provider draft ready. Review the YAML, then press Ctrl+S to save."
-                )
         selector = self.query_one("#settings-scope", Select)
         selector.set_options([(scope.title(), scope) for scope in resource.scopes])
         selector.disabled = len(resource.scopes) < 2
         selector.value = document.scope
         await self._render_editor()
         self._focus_source()
-        self._message(notice)
+        self._message("")
         self._busy = False
         self._refresh_actions()
 

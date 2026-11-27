@@ -648,7 +648,7 @@ async def test_a_scripted_turn_lands_in_the_transcript(backend: ScriptedBackend)
     transport = await connected(backend, recorder)
     stop_on(recorder, transport, TurnFinished)
     await transport.run()
-    assert [getattr(entry, "content", "") for entry in state.timeline] == [
+    assert [entry.content for entry in state.timeline if hasattr(entry, "content")] == [
         "looking",
         "steer",
         "done",

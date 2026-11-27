@@ -208,20 +208,20 @@ async def test_window_replacement_batches_dom_mutations_without_intermediate_rep
         await app.view.render(state)
         batch_depths: list[int] = []
         original_mount = Widget.mount
-        original_remove = Widget.remove
+        original_remove = Widget.remove_children
 
         def tracked_mount(widget, *children, **kwargs):
             if widget is app.view.container:
                 batch_depths.append(app._batch_count)
             return original_mount(widget, *children, **kwargs)
 
-        def tracked_remove(widget):
-            if widget in app.view.container.children:
+        def tracked_remove(widget, *args, **kwargs):
+            if widget is app.view.container:
                 batch_depths.append(app._batch_count)
-            return original_remove(widget)
+            return original_remove(widget, *args, **kwargs)
 
         monkeypatch.setattr(Widget, "mount", tracked_mount)
-        monkeypatch.setattr(Widget, "remove", tracked_remove)
+        monkeypatch.setattr(Widget, "remove_children", tracked_remove)
         reduce(
             state,
             FrameTranslator(session_id=SESSION, thread_id=THREAD).translate(
@@ -576,8 +576,8 @@ async def test_a_tool_result_adopts_its_record_id_without_touching_other_rows() 
         assert widget is running, "completion updates the mounted tool row in place"
         from XBotv2.tui.impl.view.blocks import ClampedBlock
 
-        details = widget.query_one(".tool-result", ClampedBlock)
-        assert details.shown_text == "", "tool result is folded by default"
+        details = widget.query_one(".tool-call", ClampedBlock)
+        assert details.shown_text == "  ⎿ listing", "tool details are folded by default"
         details.toggle()
         await _pilot.pause()
         assert "listing" in details.shown_text

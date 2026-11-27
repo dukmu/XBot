@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
+from textual._xterm_parser import XTermParser
 from textual.app import App, ComposeResult
 from textual.widgets import Static
 
@@ -18,6 +20,7 @@ from XBotv2.loader.api.tree import OverlayYamlError
 from XBotv2.tui.impl.app import TuiApp
 from XBotv2.tui.api.service import LocalSessionNavigation
 from XBotv2.tui.impl.config import TextualTuiConfig
+from XBotv2.tui.impl.preferences import read_status_line
 from XBotv2.tui.impl.transport import (
     SessionBackend,
     TransportConfig,
@@ -33,6 +36,7 @@ class TextualTerminalClient:
         commands: CommandsPort,
         config: TextualTuiConfig,
         local_navigation: LocalSessionNavigation | None = None,
+        status_line_path: Path | None = None,
     ) -> None:
         session_id = config.session_id
         self.app = TuiApp(
@@ -53,7 +57,8 @@ class TextualTerminalClient:
             workspace=config.workspace or "",
             startup_notice=config.startup_notice,
             model_warning=config.model_warning,
-            status_line=config.status_line,
+            status_line=read_status_line(status_line_path, config.status_line) if status_line_path else config.status_line,
+            status_line_path=status_line_path,
             transcript_limit=config.transcript_limit,
             expanded_block_lines=config.expanded_block_lines,
             render_interval=config.render_interval,
@@ -117,9 +122,21 @@ class OverlayRepairApp(App[None]):
 async def _run_app(app: App, **options) -> None:
     loop = asyncio.get_running_loop()
     task_factory = loop.get_task_factory()
+    parse_mouse_code = XTermParser.parse_mouse_code
+
+    def parse_mouse(parser: XTermParser, code: str):
+        # A tmux resize can report zero pixels. Textual 8.2.8 divides by
+        # that size on the input thread. Use cell coordinates until a valid report.
+        pixel_size = getattr(parser, "terminal_pixel_size", None)
+        if pixel_size is not None and min(pixel_size) <= 0:
+            parser.terminal_pixel_size = None
+        return parse_mouse_code(parser, code)
+
+    XTermParser.parse_mouse_code = parse_mouse
     try:
         await app.run_async(**options)
     finally:
+        XTermParser.parse_mouse_code = parse_mouse_code
         # Textual changes the task factory while it owns the event loop.
         loop.set_task_factory(task_factory)
 

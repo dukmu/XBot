@@ -16,7 +16,6 @@ scroll container, which is the only thing that actually knows.
 from __future__ import annotations
 
 import asyncio
-from typing import Sequence
 
 from rich.markdown import Markdown
 from rich.text import Text
@@ -40,7 +39,7 @@ from XBotv2.tui.impl.view.entries import (
     prepare_entry_body,
     update_entry_widget,
 )
-from XBotv2.tui.impl.view.plan import ViewPlan, newer_anchor, older_anchor, plan_window
+from XBotv2.tui.impl.view.plan import ViewPlan, newer_anchor, older_anchor, plan_entries
 
 
 class TranscriptScroll(VerticalScroll):
@@ -60,11 +59,15 @@ class TranscriptScroll(VerticalScroll):
             self.older = older
 
     def on_mouse_scroll_up(self, event: MouseScrollUp) -> None:
-        if self.scroll_y <= 0:
+        if event.ctrl or event.shift:
+            return
+        self.cancel_tail_follow()
+        self.cancel_reader_restore()
+        if self.scroll_y <= 0 and not self._navigating:
             self.post_message(self.HistoryEdge(older=True))
 
     def on_mouse_scroll_down(self, event: MouseScrollDown) -> None:
-        if self.is_vertical_scroll_end:
+        if not (event.ctrl or event.shift or self._navigating) and self.is_vertical_scroll_end:
             self.post_message(self.HistoryEdge(older=False))
 
     def __init__(self, *args, **kwargs) -> None:
@@ -77,6 +80,7 @@ class TranscriptScroll(VerticalScroll):
         self._tail_follow_remaining = 0
         self._tail_follow_generation = 0
         self._reader_restore_generation = 0
+        self._anchor_refresh_pending = False
 
     @property
     def following_tail(self) -> bool:
@@ -93,8 +97,14 @@ class TranscriptScroll(VerticalScroll):
             self.post_message(self.HistoryEdge(older=False))
         if self.is_vertical_scroll_end:
             self._reader_anchor = None
-        else:
-            self.call_after_refresh(self._remember_reader_anchor)
+        elif not self._anchor_refresh_pending:
+            self._anchor_refresh_pending = True
+            self.call_after_refresh(self._refresh_reader_anchor)
+
+    def _refresh_reader_anchor(self) -> None:
+        self._anchor_refresh_pending = False
+        if not self.is_vertical_scroll_end:
+            self._remember_reader_anchor()
 
     def on_resize(self) -> None:
         anchor = self._reader_anchor
@@ -293,11 +303,11 @@ class TranscriptView:
 
     def window(self, state: SessionState) -> ViewPlan:
         """The plan this view would apply for ``state`` right now."""
-        return plan_window(
-            state.timeline.ids(),
+        window = state.timeline.window(size=self.limit, end=self._anchor)
+        return plan_entries(
+            window.ids,
             self._mounted,
-            anchor=self._anchor,
-            limit=self.limit,
+            at_tail=window.at_tail,
         )
 
     # --- rendering ----------------------------------------------------
@@ -320,22 +330,22 @@ class TranscriptView:
             self._mounted = ()
             self._anchor = None
             self._identity = identity
-        ids = state.timeline.ids()
-        if self._anchor is not None and self._anchor not in ids:
+        if self._anchor is not None and self._anchor not in state.timeline:
             # The anchored entry left the timeline (history rewritten, or the
             # state window moved past it). Fall back to the tail, because the
             # only alternative is inventing a position.
             self._anchor = None
         plan = self._reuse_transition_widget(state, self.window(state))
         prepared: dict[str, tuple[Entry, Text | Markdown | None]] = {}
+        to_mount = set(plan.mount)
         for entry_id in plan.mounted:
             entry = state.timeline.get(entry_id)
             previous = self._rendered.get(entry_id)
-            if entry is None or (entry == previous and entry_id not in plan.mount):
+            if entry is None or (entry is previous and entry_id not in to_mount):
                 continue
             body = (
                 await prepare_entry_body(entry, self.container, details=self.details)
-                if entry_id in plan.mount or entry_body_changed(entry, previous, details=self.details)
+                if entry_id in to_mount or entry_body_changed(entry, previous, details=self.details)
                 else None
             )
             prepared[entry_id] = (entry, body)
@@ -344,7 +354,7 @@ class TranscriptView:
         # taller than the viewport, "is at the end" is false by definition, and
         # asking afterwards would silently stop following the tail.
         following = self.reader_at_end
-        if not following:
+        if not following and (prepared or plan.remove):
             self.container.preserve_reader_position()
         # A page or bounded-tail transition can remove and mount many widgets.
         # Every individual DOM operation is awaited; without one Textual repaint
@@ -392,40 +402,64 @@ class TranscriptView:
         return True
 
     async def _apply(
-        self, plan: ViewPlan, prepared: dict[str, tuple[Entry, Text | Markdown | None]],
+        self,
+        plan: ViewPlan,
+        prepared: dict[str, tuple[Entry, Text | Markdown | None]],
     ) -> bool:
-        changed = False
+        removals = []
         for entry_id in plan.remove:
             widget = self._widgets.pop(entry_id, None)
             self._rendered.pop(entry_id, None)
             if widget is not None and widget.parent is not None:
-                await widget.remove()
-                changed = True
+                removals.append(widget)
+        if removals:
+            await self.container.remove_children(removals)
+        mounted = {}
         for entry_id in plan.mount:
             if entry_id not in prepared:
                 continue
             entry, body = prepared[entry_id]
             widget = entry_widget(
-                entry, body_renderable=body,
+                entry,
+                body_renderable=body,
                 expanded_block_lines=self.expanded_block_lines,
-                assistant_label=self.assistant_label, details=self.details,
-                body_reader=(lambda entry_id, field, offset, identity=self._identity: self.body_reader(*identity, entry_id, field, offset)) if self.body_reader else None,
+                assistant_label=self.assistant_label,
+                details=self.details,
+                body_reader=self._display_reader(),
             )
             self._widgets[entry_id] = widget
             self._rendered[entry_id] = entry
-            reference = self._reference_widget(plan.mounted, entry_id)
-            if reference is not None:
-                await self.container.mount(widget, before=reference)
-            elif (
-                self._thinking_activity is not None
-                and self._thinking_activity.parent is not None
-            ):
-                await self.container.mount(widget, before=self._thinking_activity)
-            else:
-                await self.container.mount(widget)
-            changed = True
+            mounted[entry_id] = widget
+        if mounted:
+            group = []
+            for entry_id in plan.mounted:
+                if entry_id in mounted:
+                    group.append(mounted[entry_id])
+                elif group and (reference := self._widgets.get(entry_id)) is not None:
+                    await self.container.mount(*group, before=reference)
+                    group.clear()
+            if group:
+                reference = self._thinking_activity
+                await self.container.mount(
+                    *group,
+                    before=reference
+                    if reference is not None and reference.parent is not None
+                    else None,
+                )
         self._mounted = plan.mounted
-        return changed
+        return bool(removals or mounted)
+
+    def _display_reader(self):
+        if self.body_reader is not None:
+            identity = self._identity
+
+            def read(entry_id, field, offset, *, limit=None):
+                if limit is None:
+                    return self.body_reader(*identity, entry_id, field, offset)
+                return self.body_reader(*identity, entry_id, field, offset, limit=limit)
+
+            return read
+        return None
 
     async def _sync_thinking_activity(self, thinking: bool | None) -> bool:
         """Mount the controller's transient activity after the timeline tail."""
@@ -528,7 +562,7 @@ class TranscriptView:
             if entry_id not in prepared:
                 continue
             entry, body = prepared[entry_id]
-            if self._rendered.get(entry_id) == entry:
+            if self._rendered.get(entry_id) is entry:
                 continue
             widget = self._widgets.get(entry_id)
             if widget is None:
@@ -541,6 +575,7 @@ class TranscriptView:
                 assistant_label=self.assistant_label,
                 details=self.details,
                 previous=self._rendered.get(entry_id),
+                body_reader=self._display_reader(),
             )
             if not applied:
                 # The widget has not composed yet; leave it un-recorded so the
@@ -549,20 +584,6 @@ class TranscriptView:
             self._rendered[entry_id] = entry
             changed = True
         return changed
-
-    def _reference_widget(self, mounted: Sequence[str], entry_id: str) -> Widget | None:
-        """The next mounted widget, so an entry can be inserted in order."""
-        seen = False
-        for candidate in mounted:
-            if candidate == entry_id:
-                seen = True
-                continue
-            if not seen:
-                continue
-            widget = self._widgets.get(candidate)
-            if widget is not None and widget.parent is not None:
-                return widget
-        return None
 
     # --- paging -------------------------------------------------------
 

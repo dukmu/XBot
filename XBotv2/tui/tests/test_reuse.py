@@ -17,6 +17,7 @@ import pytest
 
 from XBotv2.agentloop.api.outputs import (
     LoopTurnStarted,
+    UsageObserved,
     AssistantTextDelta,
     AssistantReasoningDelta,
     LoopError,
@@ -86,6 +87,7 @@ SERVER_SHAPED = {
     ClientNotice,
     JobCompletedEvent,
     UsageUpdated,
+    UsageObserved,
     CompactionStarted,
     CompactionCompleted,
     CompactionFailed,

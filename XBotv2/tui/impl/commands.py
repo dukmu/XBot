@@ -51,13 +51,8 @@ def register_client_commands(commands: CommandsPort, app) -> None:
             app._cmd_help,
         ),
         _client_command("settings", "Open this TUI's settings", "/settings", app._cmd_settings),
-        _client_command(
-            "agent-new", "Draft a new workspace Agent", "/agent-new <name>", app._cmd_agent_new,
-        ),
-        _client_command(
-            "setup", "Prepare a provider configuration in Settings",
-            "/setup <provider> [API_KEY_ENV]", app._cmd_setup,
-        ),
+        _client_command("status", "Inspect the current session, usage and speed", "/status", app._cmd_status),
+        _client_command("statusline", "Choose and arrange status line items", "/statusline", app._cmd_statusline),
         _client_command("debug", "Show client diagnostics", "/debug", app._cmd_debug),
         _client_command(
             "session",
@@ -92,7 +87,6 @@ def register_client_commands(commands: CommandsPort, app) -> None:
         _client_command(
             "clear-screen", "Clear the visible transcript", "/clear-screen", app._cmd_clear_screen
         ),
-        _client_command("copy", "Copy the latest reply", "/copy", app._cmd_copy),
         _client_command(
             "recover", "Recall a queued input after an interruption", "/recover", app._cmd_recover
         ),

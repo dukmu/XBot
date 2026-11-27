@@ -27,7 +27,7 @@ class MountLlmConfig(contracts.LlmConfig):
     """Keep each declaration available to the owner even if a provider is invalid."""
 
     providers: SkipValidation[dict[str, contracts.ProviderConfig]] = Field(
-        default_factory=dict, description="Provider overrides by name. For provider setup, use /setup <provider>.",
+        default_factory=dict, description="Provider overrides by name. Use /settings to edit provider configuration.",
     )
 
     @cached_property

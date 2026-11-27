@@ -633,7 +633,7 @@ async def test_enter_in_the_composer_sends_a_message() -> None:
         await settle(pilot)
         assert backend.sent, "the message must reach the server"
         assert backend.sent[0]["content"] == "please look at this"
-        assert backend.sent[0]["delivery"] == "queue"
+        assert backend.sent[0]["delivery"] == "steer"
         assert composer.text == ""
 
 
@@ -646,7 +646,7 @@ async def test_ctrl_enter_steers_through_the_production_app_path() -> None:
     async with app.run_test(size=(100, 24)) as pilot:
         await settle(pilot)
         composer = app.query_one("#composer", Composer)
-        assert composer.input.placeholder == "Queue a follow-up"
+        assert composer.input.placeholder == "Steer the current turn"
         composer.load_text("change direction")
         await pilot.press("ctrl+enter")
         await settle(pilot)
@@ -1101,18 +1101,6 @@ async def test_clear_screen_forgets_the_rendered_conversation() -> None:
         assert app.view.transcript.mounted_ids == ()
         assert app.controller.state.timeline.get("m1") is None
         assert backend.sent == []
-
-
-async def test_copy_without_a_reply_says_so() -> None:
-    backend = ScriptedBackend()
-    app = app_for(backend)
-    async with app.run_test(size=(100, 24)) as pilot:
-        await settle(pilot)
-        composer = app.query_one("#composer", Composer)
-        composer.load_text("/copy")
-        await pilot.press("enter")
-        await settle(pilot)
-        assert "no completed reply" in transcript_text(app).lower()
 
 
 async def test_exit_quits_the_app() -> None:
@@ -1915,17 +1903,17 @@ async def test_a_server_command_is_run_on_the_server_and_its_answer_shown() -> N
     from XBotv2.tui.tests.factories import execution
 
     backend = ScriptedBackend(
-        commands=(command("status"),),
+        commands=(command("model"),),
         command_result=execution(message="session s1 · thread agent · idle"),
     )
     app = app_for(backend)
     async with app.run_test(size=(100, 24)) as pilot:
         await settle(pilot)
         composer = app.query_one("#composer", Composer)
-        composer.load_text("/status verbose")
+        composer.load_text("/model list")
         await pilot.press("enter")
         await settle(pilot)
-        assert backend.command_calls[-1]["raw"] == "/status verbose"
+        assert backend.command_calls[-1]["raw"] == "/model list"
         assert "session s1 · thread agent · idle" in transcript_text(app)
         assert backend.sent == [], "a server command is not a chat message"
 
@@ -2062,13 +2050,15 @@ async def test_the_session_picker_goes_through_the_shared_chooser() -> None:
 
 
 async def test_arguments_still_go_to_the_server_command() -> None:
-    """Server command arguments go to the server unchanged."""
+    """A late popup from the previous keystroke leaves command arguments intact."""
     backend = ScriptedBackend(commands=(command("model"),), command_result=execution(message="ok"))
     app = app_for(backend)
     async with app.run_test(size=(100, 24)) as pilot:
         await settle(pilot)
         composer = app.query_one("#composer", Composer)
         composer.load_text("/model use m9")
+        await settle(pilot)
+        app.completion.refresh("/s")
         await pilot.press("enter")
         await settle(pilot)
         assert backend.command_calls[-1]["raw"] == "/model use m9"
@@ -2076,16 +2066,20 @@ async def test_arguments_still_go_to_the_server_command() -> None:
         assert app.screen is not None and not bool(app.query(SelectionPanel))
 
 
-async def test_status_is_dispatched_from_the_server_catalog() -> None:
-    backend = ScriptedBackend(commands=(command("status"),), command_result=execution(message="SERVER TEXT"))
+async def test_status_uses_the_tui_report_with_the_server_catalog_present() -> None:
+    backend = ScriptedBackend(commands=(command("status"),))
     app = app_for(backend)
     async with app.run_test(size=(100, 24)) as pilot:
         await settle(pilot)
         app.query_one("#composer", Composer).load_text("/status")
         await pilot.press("enter")
         await settle(pilot)
-        assert backend.command_calls[-1]["raw"] == "/status"
-        assert "SERVER TEXT" in transcript_text(app)
+        panel = app.query_one(SelectionPanel)
+        report = panel.details.content.plain
+        assert "Context and thread usage" in report
+        assert "Cache hit rate" in report
+        assert "Input rate" in report and "Output rate" in report
+        assert backend.command_calls == []
 
 
 async def test_settings_uses_server_resources_through_the_client() -> None:
@@ -2251,16 +2245,16 @@ async def test_a_server_command_is_posted_as_one_line() -> None:
     from XBotv2.tui.tests.factories import execution
 
     backend = ScriptedBackend(
-        commands=(command("status"),), command_result=execution(message="ok")
+        commands=(command("model"),), command_result=execution(message="ok")
     )
     app = app_for(backend)
     async with app.run_test(size=(100, 24)) as pilot:
         await settle(pilot)
         composer = app.query_one("#composer", Composer)
-        composer.load_text("/status verbose")
+        composer.load_text("/model list")
         await pilot.press("enter")
         await settle(pilot)
-        assert backend.command_calls[-1]["raw"] == "/status verbose"
+        assert backend.command_calls[-1]["raw"] == "/model list"
         assert "kind" not in backend.command_calls[-1], (
             "the server resolves the line; the client does not label it"
         )
@@ -2345,7 +2339,7 @@ async def test_display_history_loads_body_only_on_expansion_and_releases_it() ->
         assert block._text == text[:64]
         assert [call[-1] for call in calls] == [0, 4096]
 
-async def test_tool_result_text_artifact_expands_on_demand() -> None:
+async def test_shell_stdout_artifact_pages_inside_one_disclosure() -> None:
     from XBotv2.core.api.artifacts import ArtifactKind, ArtifactRef
     from XBotv2.core.api.history import HistoryPage
     from XBotv2.session.api.records import DisplayBody, DisplayBodyPage, DisplayRecord
@@ -2361,22 +2355,27 @@ async def test_tool_result_text_artifact_expands_on_demand() -> None:
 
     async def body_page(session_id, thread_id, message_id, *, field, offset=0, limit=4096):
         calls.append((message_id, field, offset))
-        return DisplayBodyPage(content="shell body", offset=offset, total=10, next_offset=None)
+        end = min(offset + limit, ref.size)
+        return DisplayBodyPage(content=("shell body " * 900)[offset:end], offset=offset, total=ref.size, next_offset=end if end < ref.size else None)
 
     backend.list_display_messages = display_page
     backend.read_display_body = body_page
     app = app_for(backend)
     async with app.run_test(size=(80, 24)) as pilot:
         await settle(pilot)
-        block = app.query_one(".tool-artifact", LazyBodyBlock)
+        block = app.query_one(".tool-call", LazyBodyBlock)
+        assert not app.query(".tool-artifact")
         assert not calls
         block.toggle()
         await settle(pilot)
         assert calls == [("tool-output", "artifact:tool_results/output", 0)]
-        assert block.shown_text == "shell body"
+        assert block.shown_text.startswith("IN\n{}\n\nSTDOUT / STDERR\nshell body")
+        assert block.action_next_body_page()
+        await settle(pilot)
+        assert len(calls) == 2 and calls[1][2] > 0
         block.toggle()
         await settle(pilot)
-        assert block._text == ""
+        assert block.shown_text == "  ⎿ preview"
 
 async def test_media_only_history_and_nontext_tool_artifacts_are_visible() -> None:
     from XBotv2.core.api.artifacts import ArtifactKind, ArtifactRef
@@ -2400,34 +2399,6 @@ async def test_media_only_history_and_nontext_tool_artifacts_are_visible() -> No
         assert "media/image" not in rendered
         assert "media/image" in str(app.query_one(".user .attachments", Static).tooltip)
         assert "data.bin" in rendered and "application/octet-stream" in rendered
-
-
-async def test_copy_reads_complete_reply_instead_of_preview() -> None:
-    from XBotv2.agentloop.api.outputs import AssistantTextDelta
-    from XBotv2.core.api.history import HistoryPage
-    from XBotv2.session.api.records import DisplayBody, DisplayBodyPage, DisplayRecord
-
-    text = "完整内容" * 1200
-    backend = ScriptedBackend()
-    offsets = []
-    async def display_page(session_id, thread_id, **kwargs):
-        return HistoryPage((DisplayRecord(kind="assistant", id="reply", fields={"content": DisplayBody(preview=text[:512], length=len(text)), "reasoning": DisplayBody(preview="", length=0)}),), None)
-    async def body_page(session_id, thread_id, message_id, *, field, offset=0, limit=4096):
-        offsets.append(offset)
-        end = min(offset + limit, len(text))
-        return DisplayBodyPage(content=text[offset:end], offset=offset, total=len(text), next_offset=end if end < len(text) else None)
-    backend.list_display_messages = display_page
-    backend.read_display_body = body_page
-    app = app_for(backend)
-    copied = []
-    app.copy_to_clipboard = copied.append
-    async with app.run_test(size=(80, 24)) as pilot:
-        await settle(pilot)
-        app.controller.dispatch(AssistantTextDelta(text="unfinished reply"))
-        await settle(pilot)
-        await app._cmd_copy("")
-        assert copied == [text]
-        assert offsets == [0, 4096]
 
 
 @pytest.mark.parametrize("opening", ["permission", "question", "settings", "picker"])
@@ -2497,3 +2468,25 @@ async def test_narrow_picker_keeps_keyboard_selection_visible() -> None:
         assert selected.region.bottom <= viewport.region.bottom
         assert app.query_one("#transcript").region.height > 0
         assert app.query_one("#composer").region.bottom <= 16
+
+
+async def test_statusline_changes_order_previews_and_persists(tmp_path) -> None:
+    from XBotv2.tui.impl.preferences import read_status_line
+    from XBotv2.tui.impl.view.status_setup import StatusLineSetup
+
+    path = tmp_path / "textual-statusline.json"
+    app = tui_app(ScriptedBackend(), status_line_path=path, status_line=("model", "session-id"))
+    async with app.run_test(size=(50, 24)) as pilot:
+        await settle(pilot)
+        app.query_one(Composer).load_text("/statusline")
+        await pilot.press("enter")
+        await settle(pilot)
+        panel = app.query_one(StatusLineSetup)
+        assert panel.query_one("#status-line-preview", Static).content.plain.startswith("p/m")
+        await pilot.press("right")
+        await settle(pilot)
+        assert panel.query_one("#status-line-preview", Static).content.plain.startswith(SESSION)
+        await pilot.press("enter")
+        await settle(pilot)
+        assert read_status_line(path, ()) == ("session-id", "model")
+        assert status_text(app).startswith(SESSION)

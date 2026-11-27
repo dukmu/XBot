@@ -37,6 +37,7 @@ from textual.strip import Strip
 from textual.widget import Widget
 from textual.widgets import Static
 
+from XBotv2.session.api.records import DisplayBodyPage
 from XBotv2.tui.impl.view.blocks import (
     BLOCK_MAX_LINES,
     BLOCK_PREVIEW_LINES,
@@ -83,11 +84,13 @@ EntryWidget ClampedBlock:focus {
     border-left: none;
     text-style: bold;
 }
-EntryWidget > .reasoning, EntryWidget > .tool-result > .block-head {
+EntryWidget > .reasoning {
     color: ansi_default;
     text-style: dim;
 }
 EntryWidget > .tool-call > .block-head { color: ansi_default; }
+EntryWidget > .tool-call > .block-body { text-style: dim; }
+EntryWidget > .tool-call.expanded > .block-body { text-style: none; }
 """
 
 
@@ -222,7 +225,7 @@ def entry_header(entry: Entry, *, assistant_label: str = "Assistant") -> str:
     if isinstance(entry, NoticeEntry):
         if entry.notice_kind in _NOTICE_HEADERS:
             return _interaction_summary(entry)
-        if entry.notice_kind == "completion_notice":
+        if entry.notice_kind in {"completion_notice", "turn_summary"}:
             return entry.text
         if entry.level in {"warning", "error", "debug"}:
             return f"{entry.level}({entry.source or entry.notice_kind})"
@@ -249,7 +252,7 @@ def entry_body(entry: Entry, *, details: bool = True) -> str:
             parts.append(f"result: {format_payload(entry.result)}")
         return "\n".join(parts)
     if isinstance(entry, NoticeEntry):
-        if entry.notice_kind in _NOTICE_HEADERS or entry.notice_kind == "completion_notice":
+        if entry.notice_kind in _NOTICE_HEADERS or entry.notice_kind in {"completion_notice", "turn_summary"}:
             return ""
         if entry.notice_kind == "context":
             return entry.detail
@@ -459,12 +462,13 @@ def entry_widget(
     """
     children: list[Widget] = []
     if isinstance(entry, ToolEntry):
-        children.extend(_tool_blocks(
+        children.append(_tool_block(
             entry, details=details, body_reader=body_reader, expanded_block_lines=expanded_block_lines,
         ))
         if body_reader and details:
+            shell_output = _shell_output_artifact(entry)
             for artifact in entry.artifacts:
-                if artifact.media_type.lower().startswith("text/"):
+                if artifact != shell_output and artifact.media_type.lower().startswith("text/"):
                     children.append(LazyBodyBlock(
                         "", length=artifact.size,
                         reader=lambda offset, identity=artifact.id: body_reader(entry.id, f"artifact:{identity}", offset),
@@ -572,6 +576,7 @@ async def update_entry_widget(
     assistant_label: str = "Assistant",
     details: bool = True,
     previous: Entry | None = None,
+    body_reader=None,
 ) -> bool:
     """Refresh a widget in place from its own entry.
 
@@ -592,7 +597,7 @@ async def update_entry_widget(
     elif attachments is not None:
         await attachments.remove()
     if isinstance(entry, ToolEntry):
-        await _sync_tool_blocks(widget, entry, details=details, expanded_block_lines=expanded_block_lines)
+        await _sync_tool_block(widget, entry, details=details, expanded_block_lines=expanded_block_lines, body_reader=body_reader)
         return True
     meta = _child(widget, ".meta")
     if meta is not None and (
@@ -711,6 +716,8 @@ def looks_like_markdown(text: str) -> bool:
 
 
 def _header(entry: Entry, assistant_label: str) -> Text:
+    if isinstance(entry, NoticeEntry) and entry.notice_kind == "turn_summary":
+        return Text(f"─ {terminal_label(entry.text)}", style="dim not bold")
     if isinstance(entry, NoticeEntry) and entry.notice_kind == "completion_notice":
         return Text(terminal_label(entry.text), style="dim not bold", no_wrap=True, overflow="ellipsis")
     colors = {"debug": "dim", "warning": "yellow", "error": "red"}
@@ -719,7 +726,7 @@ def _header(entry: Entry, assistant_label: str) -> Text:
 
 
 def _tool_call_label(entry: ToolEntry) -> str:
-    command = entry.args.get("command")
+    command = entry.args.get("command") or _archived_command(entry)
     if entry.name in {"shell", "start_shell"} and isinstance(command, str) and command.strip():
         if entry.status in _UNFINISHED_TOOL_STATUSES:
             verb = "Running" if entry.status == "running" else "Preparing"
@@ -735,6 +742,19 @@ def _tool_call_label(entry: ToolEntry) -> str:
     elif entry.status in _UNFINISHED_TOOL_STATUSES:
         call = f"{call}(*)"
     return f"● {call}"
+
+
+def _archived_command(entry: ToolEntry) -> str:
+    if entry.name not in {"shell", "start_shell"} or entry.args_ref is None:
+        return ""
+    preview = entry.args_ref.preview
+    matched = re.search(r'"command"\s*:\s*"((?:[^"\\]|\\.)*)', preview)
+    if matched is None:
+        return ""
+    try:
+        return json.loads(f'"{matched[1]}"')
+    except ValueError:
+        return matched[1]
 
 
 def _tool_outcome_label(entry: ToolEntry, result: str) -> str:
@@ -763,60 +783,145 @@ def _tool_arguments(args: Mapping[str, Any]) -> str:
     return clip_cells(terminal_label(summary), 34)
 
 
-def _tool_blocks(
-    entry: ToolEntry, *, details: bool, expanded_block_lines: int, body_reader=None
-) -> tuple[ClampedBlock, ClampedBlock]:
-    args = format_payload(entry.args) if details and entry.args else ""
-    result = format_payload(entry.result) if details and entry.result not in ("", None) else ""
-    marker_style = _tool_marker_style(entry)
+_BODY_PAGE_SIZE = 4096
 
-    def block(ref, text, field, label, classes):
-        options = dict(
-            label=label, classes=classes, always_show_label=True, preview_lines=0, inline_label=True,
-            max_lines=expanded_block_lines, limit_expanded=True, marker_style=marker_style,
-        )
-        if details and ref and ref.length > len(ref.preview) and body_reader and entry.status not in _UNFINISHED_TOOL_STATUSES:
-            return LazyBodyBlock(ref.preview, length=ref.length, reader=lambda offset: body_reader(entry.id, field, offset), **options)
+
+def _shell_output_artifact(entry: ToolEntry):
+    if entry.name == "shell" and len(entry.artifacts) == 1:
+        artifact = entry.artifacts[0]
+        if artifact.media_type.lower().startswith("text/"):
+            return artifact
+    return None
+
+
+def _tool_block(
+    entry: ToolEntry,
+    *,
+    details: bool,
+    expanded_block_lines: int,
+    body_reader=None,
+    existing: Widget | None = None,
+) -> ClampedBlock:
+    args = (
+        entry.args_ref.preview
+        if entry.args_ref
+        else format_payload(entry.args)
+        if entry.args
+        else ""
+    )
+    result = (
+        entry.result_ref.preview
+        if entry.result_ref
+        else format_payload(entry.result)
+        if entry.result not in ("", None)
+        else ""
+    )
+    shell = entry.name == "shell"
+    artifact = _shell_output_artifact(entry) if body_reader else None
+    sections = []
+    if details:
+        if args:
+            sections.append(("IN\n", None, 3))
+            sections.append(
+                (
+                    args,
+                    "args" if entry.args_ref else None,
+                    entry.args_ref.length if entry.args_ref else len(args),
+                )
+            )
+        if result or artifact:
+            label = ("\n\n" if sections else "") + ("STDOUT / STDERR\n" if shell else "OUTPUT\n")
+            sections.append((label, None, len(label)))
+            if artifact is not None:
+                sections.append(("", f"artifact:{artifact.id}", artifact.size))
+            else:
+                sections.append(
+                    (
+                        result,
+                        "result" if entry.result_ref else None,
+                        entry.result_ref.length if entry.result_ref else len(result),
+                    )
+                )
+
+    options = dict(
+        label=_tool_call_label(entry),
+        classes="tool-call",
+        always_show_label=True,
+        collapsed_preview=_tool_outcome_label(entry, result),
+        preview_lines=0,
+        inline_label=True,
+        max_lines=expanded_block_lines,
+        limit_expanded=True,
+        marker_style=_tool_marker_style(entry),
+    )
+    text = "".join(value for value, _, _ in sections)
+    if not body_reader or not any(
+        field and length > len(value) for value, field, length in sections
+    ):
+        if type(existing) is ClampedBlock:
+            existing.label = options["label"]
+            existing.always_collapsible = bool(text)
+            existing.collapsed_preview = options["collapsed_preview"]
+            existing.show(text, marker_style=options["marker_style"])
+            return existing
         return ClampedBlock(text, always_collapsible=bool(text), **options)
 
-    return (
-        block(entry.args_ref, entry.args_ref.preview if entry.args_ref else args, "args", _tool_call_label(entry), "tool-call"),
-        block(entry.result_ref, result, "result", _tool_outcome_label(entry, result), "tool-result"),
+    total = sum(length for _, _, length in sections)
+
+    async def read(offset: int) -> DisplayBodyPage:
+        end = min(offset + _BODY_PAGE_SIZE, total)
+        position = 0
+        pieces = []
+        for value, field, length in sections:
+            start = max(offset - position, 0)
+            stop = min(length, end - position)
+            position += length
+            if start >= stop:
+                continue
+            if stop <= len(value):
+                pieces.append(value[start:stop])
+            else:
+                page = await body_reader(entry.id, field, start, limit=stop - start)
+                if page.offset != start or (page.next_offset or page.total) != stop:
+                    raise ValueError("Tool body range is no longer available")
+                pieces.append(page.content)
+        return DisplayBodyPage(
+            content="".join(pieces),
+            offset=offset,
+            total=total,
+            next_offset=end if end < total else None,
+        )
+
+    return LazyBodyBlock(
+        text, length=total, reader=read, unit="" if artifact else "chars", **options
     )
 
 
-async def _sync_tool_blocks(
+async def _sync_tool_block(
     widget: EntryWidget,
     entry: ToolEntry,
     *,
     details: bool,
     expanded_block_lines: int,
+    body_reader=None,
 ) -> None:
-    marker_style = _tool_marker_style(entry)
-    texts = (
-        entry.args_ref.preview if details and entry.args_ref else format_payload(entry.args) if details and entry.args else "",
-        format_payload(entry.result)
-        if details and entry.result not in ("", None)
-        else "",
+    existing = _child(widget, ".tool-call")
+    updated = _tool_block(
+        entry,
+        details=details,
+        expanded_block_lines=expanded_block_lines,
+        body_reader=body_reader,
+        existing=existing,
     )
-    for index, (selector, label, text) in enumerate(
-        zip(
-            (".tool-call", ".tool-result"),
-            (_tool_call_label(entry), _tool_outcome_label(entry, texts[1])),
-            texts,
-        )
-    ):
-        existing = _child(widget, selector)
-        if isinstance(existing, ClampedBlock):
-            existing.label = label
-            existing.always_collapsible = bool(text)
-            existing.show(text, marker_style=marker_style)
-        else:  # pragma: no cover - the classes are owned by this module
-            if existing is not None:
-                await existing.remove()
-            await widget.mount(_tool_blocks(
-                entry, details=details, expanded_block_lines=expanded_block_lines,
-            )[index])
+    if existing is updated:
+        return
+    if existing is None:
+        await widget.mount(updated, before=0)
+    else:
+        await widget.mount(updated, before=existing)
+        if isinstance(existing, ClampedBlock) and existing.expanded:
+            updated.toggle()
+        await existing.remove()
 
 
 def _child(widget: EntryWidget, selector: str) -> Widget | None:

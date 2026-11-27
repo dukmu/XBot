@@ -75,6 +75,7 @@ def plan_block(
     max_lines: int = BLOCK_MAX_LINES,
     preview_lines: int = BLOCK_PREVIEW_LINES,
     inline_label: bool = False,
+    collapsed_preview: str | None = None,
 ) -> BlockPlan:
     """Decide the summary row and the body for one piece of content.
 
@@ -86,9 +87,10 @@ def plan_block(
     text = terminal_body(text)
     label = terminal_label(label)
     lines = count_lines(text)
-    if lines <= max_lines and not always_collapsible:
-        return BlockPlan(head="", body=text, lines=lines, collapsible=False)
     show_all = streaming if expanded is None else expanded
+    if lines <= max_lines and not always_collapsible:
+        body = terminal_body(collapsed_preview) if collapsed_preview is not None and not show_all else text
+        return BlockPlan(head="", body=body, lines=lines, collapsible=False)
     if show_all:
         return BlockPlan(
             head=_head(
@@ -100,7 +102,10 @@ def plan_block(
             collapsible=True,
             streaming=streaming,
         )
-    preview = "\n".join(text.rstrip("\n").splitlines()[:preview_lines])
+    preview = (
+        terminal_body(collapsed_preview) if collapsed_preview is not None
+        else "\n".join(text.rstrip("\n").split("\n", preview_lines)[:preview_lines])
+    )
     return BlockPlan(
         head=_head(
             label, lines, expanded=False, streaming=streaming,
@@ -156,6 +161,7 @@ class ClampedBlock(VerticalScroll):
         marker_style: str = "",
         preview_lines: int = BLOCK_PREVIEW_LINES,
         inline_label: bool = False,
+        collapsed_preview: str | None = None,
         **kwargs,
     ) -> None:
         super().__init__(**kwargs)
@@ -169,6 +175,7 @@ class ClampedBlock(VerticalScroll):
         self.marker_style = marker_style
         self.preview_lines = preview_lines
         self.inline_label = inline_label
+        self.collapsed_preview = collapsed_preview
         self._expanded = expanded or streaming
         self._manual_expanded: bool | None = True if expanded else None
         self._plan = plan_block(
@@ -180,6 +187,7 @@ class ClampedBlock(VerticalScroll):
             max_lines=max_lines,
             preview_lines=preview_lines,
             inline_label=inline_label,
+            collapsed_preview=collapsed_preview,
         )
         self._renderable = renderable
         self.head_widget: Static | None = None
@@ -289,6 +297,7 @@ class ClampedBlock(VerticalScroll):
             max_lines=self.max_lines,
             preview_lines=self.preview_lines,
             inline_label=self.inline_label,
+            collapsed_preview=self.collapsed_preview,
         )
 
     def _apply(self) -> None:
@@ -441,9 +450,11 @@ class LazyBodyBlock(ClampedBlock):
     def _head_text(self):
         text = super()._head_text()
         if self.expanded and self._page_span:
+            if not self.unit:
+                return f"{text} · page {self._offset // self._page_span + 1}"
             end = self._next_offset if self._next_offset is not None else self.length
             return f"{text} · {self._offset + 1}–{end}/{self.length} {self.unit}"
-        return f"{text} · {self.length} {self.unit}"
+        return f"{text} · {self.length} {self.unit}" if self.unit else text
 
     def on_unmount(self):
         self._load_generation += 1

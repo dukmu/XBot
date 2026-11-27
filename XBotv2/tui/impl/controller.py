@@ -14,9 +14,9 @@ from __future__ import annotations
 from XBotv2.config.api.resources import ConfigurationCatalog, ConfigurationDocument
 
 import asyncio
+from collections import deque
 import time
 from dataclasses import replace
-from pydantic import BaseModel
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Literal, Protocol, Sequence
 
 from XBotv2.jobs.api.contracts import JobView
@@ -42,7 +42,7 @@ from XBotv2.tui.impl.state import (
     _older_from_cursor,
 )
 from XBotv2.tui.impl.status import ServerTurn, Status, derive
-from XBotv2.tui.impl.timeline import AssistantEntry, Delivery, ToolEntry, UserEntry
+from XBotv2.tui.impl.timeline import AssistantEntry, Delivery, ToolEntry, UserEntry, estimate_text_bytes
 from XBotv2.tui.impl.transport import TransportConfig, TransportSession
 from XBotv2.tui.impl.view.composer import ComposerModel
 from XBotv2.tui.impl.view.status_bar import StatusLine, status_line_for
@@ -176,22 +176,18 @@ class TuiController:
 
     def _trim_live_timeline(self) -> None:
         """Release completed live entries outside the recent count and byte budget."""
-        entries = list(self.state.timeline)
-        total = sum(_entry_bytes(entry) for entry in entries)
-        for entry in entries:
-            if len(self.state.timeline) <= 1:
-                break
-            if len(self.state.timeline) <= self._config.history_retention and total <= _HISTORY_TEXT_BUDGET:
-                break
-            if entry.id == self.state.stream_entry_id:
-                continue
-            if isinstance(entry, UserEntry) and entry.delivery is Delivery.PENDING:
-                continue
-            if isinstance(entry, ToolEntry) and entry.status in {"pending", "running"}:
-                continue
-            self.state.timeline.remove(entry.id)
-            total -= _entry_bytes(entry)
-            self._live_trimmed = True
+        stream_id = self.state.stream_entry_id
+
+        def protected(entry) -> bool:
+            return (
+                entry.id == stream_id
+                or (isinstance(entry, UserEntry) and entry.delivery is Delivery.PENDING)
+                or (isinstance(entry, ToolEntry) and entry.status in {"pending", "running"})
+            )
+
+        self._live_trimmed |= self.state.timeline.trim(
+            limit=self._config.history_retention, budget=_HISTORY_TEXT_BUDGET, protected=protected,
+        )
 
     async def flush_loop(self, interval: float = 0.1) -> None:
         """Redraw on a fixed cadence while events keep arriving.
@@ -445,7 +441,7 @@ class TuiController:
         kept = []
         size = 0
         for item in (page.items if newer else reversed(page.items)):
-            item_size = _value_bytes(item)
+            item_size = estimate_text_bytes(item)
             if kept and size + item_size > _HISTORY_TEXT_BUDGET:
                 break
             kept.append(item)
@@ -461,18 +457,18 @@ class TuiController:
         from XBotv2.tui.impl.timeline import Timeline
         view.timeline = Timeline()
         ordered = previous_entries + incoming if newer else incoming + previous_entries
-        unique = list({entry.id: entry for entry in ordered}.values())
+        unique = deque({entry.id: entry for entry in ordered}.values())
         capacity = max(self._config.history_retention, 2 * self._config.history_window)
         boundary_id = (previous_entries[-1 if newer else 0].id if previous_entries else None)
-        total = sum(_entry_bytes(entry) for entry in unique)
+        total = sum(estimate_text_bytes(vars(entry)) for entry in unique)
         removed_before = removed_after = False
         while len(unique) > 2 and (len(unique) > capacity or total > _HISTORY_TEXT_BUDGET):
             # Retain the visible boundary and at least one adjacent new entry.
             from_start = newer
             if unique[0 if from_start else -1].id == boundary_id:
                 from_start = not from_start
-            removed = unique.pop(0 if from_start else -1)
-            total -= _entry_bytes(removed)
+            removed = unique.popleft() if from_start else unique.pop()
+            total -= estimate_text_bytes(vars(removed))
             removed_before |= from_start
             removed_after |= not from_start
         for entry in unique:
@@ -554,22 +550,6 @@ class TuiController:
         """Forget the rendered conversation; the next snapshot restores it."""
         self.dispatch(TranscriptCleared())
         await self.flush()
-
-
-def _value_bytes(value: Any) -> int:
-    if isinstance(value, str):
-        return len(value) * 4
-    if isinstance(value, dict):
-        return sum(_value_bytes(key) + _value_bytes(item) for key, item in value.items())
-    if isinstance(value, (list, tuple)):
-        return sum(_value_bytes(item) for item in value)
-    if isinstance(value, BaseModel):
-        return sum(_value_bytes(getattr(value, name)) for name in type(value).model_fields)
-    return 0
-
-
-def _entry_bytes(entry: Any) -> int:
-    return sum(_value_bytes(value) for value in vars(entry).values())
 
 
 __all__ = ["TuiController", "ViewPort"]

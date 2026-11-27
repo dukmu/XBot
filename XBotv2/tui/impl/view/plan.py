@@ -57,16 +57,22 @@ def plan_window(
     end = len(ordered) if anchor is None else _index_of(ordered, anchor) + 1
     start = max(0, end - limit)
     window = ordered[start:end]
-    at_tail = end == len(ordered)
+    return plan_entries(window, current, at_tail=end == len(ordered))
 
-    inside = tuple(entry_id for entry_id in current if entry_id in window)
-    if inside and not _is_contiguous(window, inside):
+
+def plan_entries(window: tuple[str, ...], current: tuple[str, ...], *, at_tail: bool) -> ViewPlan:
+    if window == current:
+        return ViewPlan(mounted=window, mount=(), remove=(), at_tail=at_tail)
+    positions = {entry_id: index for index, entry_id in enumerate(window)}
+    inside = [positions[entry_id] for entry_id in current if entry_id in positions]
+    if inside and any(index != inside[0] + offset for offset, index in enumerate(inside)):
         return ViewPlan(mounted=window, mount=window, remove=current, at_tail=at_tail)
 
+    mounted = set(current)
     return ViewPlan(
         mounted=window,
-        mount=tuple(entry_id for entry_id in window if entry_id not in current),
-        remove=tuple(entry_id for entry_id in current if entry_id not in window),
+        mount=tuple(entry_id for entry_id in window if entry_id not in mounted),
+        remove=tuple(entry_id for entry_id in current if entry_id not in positions),
         at_tail=at_tail,
     )
 
@@ -117,12 +123,4 @@ def _index_of(ids: Sequence[str], entry_id: str, missing: type[Exception] | None
         raise UnknownAnchor(entry_id) from None
 
 
-def _is_contiguous(window: Sequence[str], inside: Sequence[str]) -> bool:
-    """Whether ``inside`` is a run of consecutive ids from ``window``."""
-    if len(set(inside)) != len(inside):
-        return False
-    positions = [window.index(entry_id) for entry_id in inside]
-    return positions == list(range(positions[0], positions[0] + len(positions)))
-
-
-__all__ = ["UnknownAnchor", "ViewPlan", "newer_anchor", "older_anchor", "plan_window"]
+__all__ = ["UnknownAnchor", "ViewPlan", "newer_anchor", "older_anchor", "plan_entries", "plan_window"]

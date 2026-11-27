@@ -28,31 +28,50 @@ Agent selection use commands published by their respective owners.
 
 Scrolling to either end loads adjacent history as needed while retaining the visible boundary; Ctrl+End returns to live output. The mounted window and archive residency are bounded, and older entries remain available through the archive. An estimated 8 MiB text budget applies to retained entries, with room for the boundary and an adjacent entry when either is unusually large. Archived fields use bounded previews; expanding a field reads its full content on demand and collapsing or removing it releases that content. Live assistant text and reasoning are retained in full. Expanded blocks scroll with the transcript.
 
-Text tool-result artifacts appear as separate expandable blocks. Their pages use byte offsets, while conversation text fields use character offsets. Text artifacts decode as UTF-8 with replacement for invalid bytes; the original artifact remains available unchanged for download. Non-text artifacts remain metadata.
+One tool disclosure opens its input and output in a single scroll area.
+Foreground shell output labels the combined stdout and stderr and reads directly
+from its text artifact when the tool spills output to disk. Other text artifacts
+can be opened separately. Archive fields page by character offset and artifact
+pages read UTF-8 by byte offset. Ctrl+O toggles disclosures. The bundled
+`textual-tui.config.expanded_block_lines` limit is 12 rows including the heading.
 
-The transcript identifies image and non-text artifact references even when an input has no text. In-flight submissions are tracked by input ID; once accepted, queued or steered inputs are shown by the server-owned queue until consumed. `/copy` reads a completed reply's full canonical content on demand when the timeline holds only its preview.
+Enter steers a running turn and starts a new turn when idle. Tab queues a
+follow-up while the turn is running. In slash completion, Tab fills the selected
+command and Enter runs it. Up and Down move within the visible list.
+Multiline paste edits the composer or the active queue editor. Ctrl+C copies the
+terminal selection through OSC 52.
 
-Multiline paste edits the composer or the active queue editor. Enter submits the draft or saves the queue edit. Ctrl+C sends the active selection to the terminal clipboard. `/copy` sends the latest completed text reply using OSC 52, which requires support from the terminal and multiplexer. The status line prioritizes approval requests, connection failures and plugin warnings. It then shows the model, reasoning effort, remaining context and workspace as space permits. Estimated context usage carries a `~` marker. The background job panel shows queued and running jobs. Use `/jobs history` to review completed jobs and their output.
+Use `/statusline` to select and order footer items. Space toggles, Left and Right
+reorder, Enter saves, and Escape cancels. The footer wraps selected items across
+rows. Local preferences live in `config/textual-statusline.json` and override
+the bundled defaults. `/status` reports thread identity, context, usage, cache
+hits and timing. Turn summaries display the live turn's wall time and provider
+token counters. Input rate uses time to first delta, including request latency.
+Output rate uses decode time. These rates use measured samples from the current
+client, and unavailable measurements are labeled accordingly.
 
-The background disclosure reports running and queued counts above the
-composer. It disappears when the active list becomes empty. Tool headings
-carry an arrow for their expanded or collapsed state. Click the heading or
-use Ctrl+O. `textual-tui.config.expanded_block_lines` limits expanded tool
-arguments, results and text artifacts to a scrollable area. The bundled limit
-is 12 rows including the heading. Set it through `/settings` under Tui, or
-override it in `plugins.yaml` and run `/reload`.
+The background disclosure reports running and queued counts above the composer.
+It disappears when the active list becomes empty. `/jobs history` shows results
+and output for completed jobs.
 
-If the session cannot load its provider or model, `warning(model)` explains the failure and the status line points to `/settings`. Use `/reload` to apply a repaired local configuration.
+If the session cannot load its provider or model, `warning(model)` explains the
+failure. Open `/settings` to edit the plugin configuration and run `/reload` to
+apply the change. Fill in the endpoint, protocol and model when configuring a
+custom provider.
 
-Use `/setup <provider> [API_KEY_ENV]` to prepare the global provider selection in Settings. The optional argument is the name of an environment variable. A built-in provider supplies its existing endpoint and models. For a custom provider, fill in the endpoint, protocol, and model. Press Ctrl+S to save, then close Settings and run `/reload` to apply the change.
-
-Open `/settings` from the composer or click it in the idle footer. The sidebar lists plugin forms, a read-only Runtime variables page, and the YAML overlay. Each form shows inherited values for the selected scope. Override opens a control ready for input and Reset returns the field to inheritance. Source locations are available by hovering over the document name. Click Review or press Ctrl+G to see changes. Ctrl+S saves. Close keeps any draft for the next `/settings`. A save conflict preserves the draft. Choose Discard or press Ctrl+D to start again from the current saved version.
+The Settings sidebar lists plugin forms, a read-only Runtime variables page,
+and the YAML overlay. Each form shows inherited values for the selected scope.
+Override opens a control ready for input and Reset returns the field to
+inheritance. Source locations appear when hovering over the document name.
+Click Review or press Ctrl+G to see changes. Ctrl+S saves. Close keeps a draft
+for the next `/settings`. A save conflict preserves the draft. Choose Discard or
+press Ctrl+D to load the current saved version.
 
 In a source editor or the YAML repair screen, press Ctrl+F to find literal text in the current draft. Enter moves to the next match and Up or Shift+Enter moves to the previous one. Matches wrap around the document and show their line and column. Esc returns to the source at the match.
 
 An explicit session permission or sandbox override shows an Inherit button. Choose Inherit to draft `null`, optionally review, and save to restore the inherited policy. The change applies to the live session. The session YAML keeps unrelated entries and comments.
 
-In a workspace session, use `/agent-new <name>` to open a Markdown draft. Ctrl+S saves it under `.agents/<name>.md` in the workspace. Use `/agent list` to see available roles and `/agent use <name>` to select one for the current thread.
+Workspace agent definitions live under `.agents/<name>.md`. Use `/agent list` to see available roles and `/agent use <name>` to select one for the current thread.
 
 Use `/debug` to inspect the current session and thread, activity, event cursor, queue, and pending interactions. The `debug(client)` entry is available while a turn runs or when the client cannot attach. The command reads client state and leaves the conversation history unchanged.
 

@@ -8,7 +8,7 @@ from pathlib import Path
 _INITIAL_PLUGINS_YAML = """\
 # Global plugin overrides. Workspace and session
 # settings take precedence. Omitted fields inherit.
-# Use /setup to configure a provider or add an entry:
+# Use /settings to edit provider entries:
 # - id: llm
 #   config:
 #     default_provider: minimax

@@ -32,6 +32,7 @@ from XBotv2.agentloop.api.outputs import (
     LoopError,
     LoopTurnEnded,
     LoopTurnStarted,
+    UsageObserved,
     ToolCallsStarted as LoopToolCallsStarted,
 )
 from XBotv2.compact.api.protocol import CompactionCompleted, CompactionFailed, CompactionStarted
@@ -186,6 +187,7 @@ UiEvent = Union[
     InterruptSettled,
     AssistantTextDelta | AssistantReasoningDelta,
     AssistantRecord,
+    UsageObserved,
     HistoryUpdatedEvent,
     LoopToolCallsStarted,
     ToolRecord,

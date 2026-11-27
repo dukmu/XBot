@@ -130,7 +130,7 @@ def composer_placeholder(model: ComposerModel) -> str:
     if facts.compaction:
         return "compacting conversation"
     if running:
-        return "Queue a follow-up"
+        return "Steer the current turn"
     return "Ask XBot anything"
 
 
@@ -151,17 +151,25 @@ class ComposerInput(TextArea):
         # An image-only message is legitimate; the model decides.
         self.may_submit_empty = False
         self.completion = completion
+        self.turn_running = False
+
+    def choose_completion(self, index: int | None = None, *, submit: bool = False) -> None:
+        if not self.completion.matches_text(self.text):
+            return
+        accepted = self.completion.accept(index, submit=submit)
+        if accepted is not None:
+            self.load_text(accepted)
+            self.cursor_location = (0, len(accepted))
 
     async def _on_key(self, event: Key) -> None:
         completion = self.completion
-        if completion is not None and completion.visible:
-            if event.key == "tab":
+        if completion is not None and completion.matches_text(self.text):
+            if event.key in {"tab", "enter"}:
                 event.stop()
                 event.prevent_default()
-                accepted = completion.accept()
-                if accepted is not None:
-                    self.load_text(accepted)
-                    self.cursor_location = (0, len(accepted))
+                self.choose_completion(submit=event.key == "enter")
+                if event.key == "enter":
+                    await self.submit(delivery="steer")
                 return
             if event.key in {"up", "down"}:
                 event.stop()
@@ -173,12 +181,12 @@ class ComposerInput(TextArea):
                 event.prevent_default()
                 completion.dismiss()
                 return
-        if event.key in {"ctrl+enter", "alt+s"}:
+        if event.key in {"enter", "ctrl+enter", "alt+s"}:
             event.stop()
             event.prevent_default()
             await self.submit(delivery="steer")
             return
-        if event.key == "enter":
+        if event.key == "tab" and self.turn_running and (self.text.strip() or self.may_submit_empty):
             event.stop()
             event.prevent_default()
             await self.submit(delivery="queue")
@@ -269,6 +277,9 @@ class Composer(Vertical):
         self._hint.display = bool(self._hint_text)
         self._input.placeholder = composer_placeholder(model)
         self._input.may_submit_empty = model.pending_images > 0 and not model.queue_editing
+        self._input.turn_running = not model.queue_editing and (
+            model.facts.server_turn is ServerTurn.RUNNING or model.facts.turn_open
+        )
 
 
 __all__ = [

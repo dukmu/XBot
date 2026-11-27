@@ -89,7 +89,8 @@ Screen.editing-configuration #bottom-bar {
     display: none;
 }
 #bottom-bar {
-    height: 1;
+    height: auto;
+    min-height: 1;
     width: 1fr;
     padding: 0 1 0 3;
     background: ansi_default;

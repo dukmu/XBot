@@ -80,7 +80,7 @@ async def base_url(
         "thinking_activity", "queue_stream", "long_history_stream",
         "minimax_thinking", "transcript_product", "catalog_effort",
         "unicode_tool",
-        "unicode_compact",
+        "unicode_compact", "turn_metrics",
         "partial_failure",
         "tool_failure",
     }
@@ -493,6 +493,16 @@ async def base_url(
                 "reasoning": "Checking cell widths before the final reply.",
             },
         ]
+    elif scenario == "turn_metrics":
+        model_responses = [{
+            "content": "A measured answer",
+            "chunks": [{"content": "A measured "}, {"content": "answer"}],
+            "chunk_delay_ms": 200,
+            "usage_metadata": {
+                "input_tokens": 60, "output_tokens": 24,
+                "cache_read_input_tokens": 30, "cache_creation_input_tokens": 10,
+            },
+        }]
     elif scenario == "queue_stream":
         model_responses = [
             {
@@ -1365,13 +1375,8 @@ async def test_real_cli_keeps_long_unicode_tool_payload_operable_at_80x24(
             lambda screen: (
                 "▾" in screen
                 and "漢字" in screen
-                and (
-                    not same_frame
-                    or (
-                        "⎿ " in screen
-                        and '"command"' in screen
-                    )
-                )
+                and "IN" in screen
+                and (not same_frame or "STDOUT / STDERR" in screen)
             ),
             description="the Unicode tool disclosure to expand",
         )
@@ -1379,6 +1384,17 @@ async def test_real_cli_keeps_long_unicode_tool_payload_operable_at_80x24(
         (captures / "unicode-tool-expanded-80x24.txt").write_text(
             expanded, encoding="utf-8"
         )
+        if not same_frame:
+            for _ in range(10):
+                _tmux("send-keys", "-t", session_name, "-H", *map("{:02x}".format, b"\x1b[<65;22;7M"))
+                await asyncio.sleep(0.04)
+                if "STDOUT / STDERR" in _capture_tmux_screen(session_name):
+                    break
+            stdout = await _wait_for_tmux_screen(
+                session_name, lambda screen: "STDOUT / STDERR" in screen and "漢字" in screen,
+                description="mouse-wheel access to stdout in the same tool disclosure",
+            )
+            (captures / "unicode-stdout-80x24.txt").write_text(stdout, encoding="utf-8")
         if same_frame:
             # The expanded payload is taller than the transcript viewport. The
             # tool header is visible again after the reader folds the payload.
@@ -1705,7 +1721,7 @@ async def test_real_cli_settings_command_edits_reviews_and_saves_an_overlay(
                 pass
 
 @pytest.mark.parametrize("base_url", ["queue_stream"], indirect=True)
-async def test_real_cli_enter_queues_and_alt_s_steers_during_a_running_turn(
+async def test_real_cli_tab_queues_and_enter_steers_during_a_running_turn(
     real_client: XBotClient,
     base_url: str,
 ) -> None:
@@ -1758,7 +1774,7 @@ async def test_real_cli_enter_queues_and_alt_s_steers_during_a_running_turn(
         )
 
         _tmux("send-keys", "-t", session_name, "-l", "queued follow-up")
-        _tmux("send-keys", "-t", session_name, "Enter")
+        _tmux("send-keys", "-t", session_name, "Tab")
         strip = await _wait_for_tmux_screen(
             session_name,
             lambda screen: (
@@ -1773,7 +1789,7 @@ async def test_real_cli_enter_queues_and_alt_s_steers_during_a_running_turn(
         assert "queued follow-up" in strip
 
         _tmux("send-keys", "-t", session_name, "-l", "steer request")
-        _tmux("send-keys", "-t", session_name, "M-s")
+        _tmux("send-keys", "-t", session_name, "Enter")
         deadline = asyncio.get_running_loop().time() + 5.0
         while True:
             pending = await real_client.list_pending_inputs(SESSION_ID, THREAD_ID)
@@ -1781,7 +1797,7 @@ async def test_real_cli_enter_queues_and_alt_s_steers_during_a_running_turn(
                 break
             if asyncio.get_running_loop().time() >= deadline:
                 raise AssertionError(
-                    "Alt+S did not add a next-step input; "
+                    "Enter did not add a next-step input; "
                     f"pending={pending.items!r}\nscreen:\n{_capture_tmux_screen(session_name)}"
                 )
             await asyncio.sleep(0.05)
@@ -1797,9 +1813,9 @@ async def test_real_cli_enter_queues_and_alt_s_steers_during_a_running_turn(
                 and "next-step" in screen
                 and "next-turn" in screen
             ),
-            description="the accepted Alt+S steer alongside the queued input",
+            description="the accepted Enter steer alongside the queued input",
         )
-        assert steered.splitlines()[-1].rstrip().endswith("Ctrl+O details")
+        assert "Ctrl+O details" in steered
     finally:
         try:
             await _stop_tmux_tui(session_name)
@@ -1871,6 +1887,15 @@ async def test_real_cli_pages_long_history_without_tail_stream_or_resize_jumps(
             description="the long-history TUI to attach at its tail",
         )
         (captures / "tail.txt").write_text(tail, encoding="utf-8")
+
+        for _ in range(4):
+            _tmux("send-keys", "-t", session_name, "-H", *map("{:02x}".format, b"\x1b[<64;25;9M"))
+            await asyncio.sleep(0.035)
+        await _wait_for_tmux_screen(
+            session_name,
+            lambda screen: "history turn" in screen and "history turn 29" not in screen,
+            description="wheel scrolling away from the live tail",
+        )
 
         for _ in range(10):
             _tmux("send-keys", "-t", session_name, "PageUp")
@@ -3499,7 +3524,7 @@ async def test_the_real_catalogue_is_discovered_not_hardcoded(
         assert app.controller is not None
         server_catalog = await app.controller.commands()
         assert any(spec.name == "status" for spec in server_catalog)
-        assert app.commands.client_command("status") is None
+        assert app.commands.client_command("status") is not None
         assert app.commands.get("status") is not None
         composer = app.query_one("#composer", Composer)
         composer.load_text("/help")
@@ -3540,20 +3565,82 @@ async def test_a_real_server_command_runs_and_answers(real_client: XBotClient) -
 # --- the client-side report and the pickers, over real HTTP ---------------
 
 
-async def test_status_is_rendered_from_server_command(real_client: XBotClient) -> None:
+async def test_status_panel_reports_the_attached_thread_over_http(real_client: XBotClient) -> None:
+    from XBotv2.tui.impl.view.selection import SelectionPanel
+
     app = tui(real_client)
     async with app.run_test(size=(100, 24)) as pilot:
         await wait_for(pilot, lambda: connected_and_idle(app), description="connected")
         app.query_one("#composer", Composer).load_text("/status")
         await pilot.press("enter")
-        await wait_for(
-            pilot,
-            lambda: f"ID: {SESSION_ID}" in transcript_text(app),
-            description="server status report",
+        await wait_for(pilot, lambda: bool(app.query(SelectionPanel)), description="TUI status panel")
+        report = app.query_one(SelectionPanel).details.content.plain
+        assert SESSION_ID in report
+        assert f"{THREAD_ID} · main" in report
+        assert "Context and thread usage" in report
+        assert "Last turn" in report
+
+
+@pytest.mark.parametrize("base_url", ["turn_metrics"], indirect=True)
+async def test_real_cli_reports_turn_usage_and_rates_at_narrow_width(
+    base_url: str, tmp_path: Path,
+) -> None:
+    if shutil.which("tmux") is None:
+        pytest.skip("tmux is required for the real TTY interaction smoke")
+    name = f"xbot-metrics-{uuid.uuid4().hex[:8]}"
+    run = shlex.join([sys.executable, "-m", "XBotv2.main", "tui", "--server", base_url, "--no-plugins"])
+    try:
+        _tmux("new-session", "-d", "-s", name, "-x", "64", "-y", "26", run)
+        _resize_tmux_window(name, 64, 26)
+        await _wait_for_tmux_screen(name, pty_connected, description="the narrow terminal to attach")
+        _tmux("send-keys", "-t", name, "-l", "show a measured answer")
+        _tmux("send-keys", "-t", name, "Enter")
+        completed = await _wait_for_tmux_screen(
+            name, lambda screen: "100 in / 24 out" in screen and "30% cache hit" in screen,
+            description="the completed live turn summary",
         )
-        rendered = transcript_text(app)
-        assert f"Thread: {THREAD_ID}" in rendered
-        assert "State:" in rendered
+        assert completed.count("Worked for") == 1
+        assert "A measured answer" in completed
+        (tmp_path / "turn-summary.txt").write_text(completed, encoding="utf-8")
+
+        _tmux("send-keys", "-t", name, "-l", "/sta")
+        await _wait_for_tmux_screen(
+            name, lambda screen: "/statusline" in screen and "/status " in screen,
+            description="the two aligned slash matches",
+        )
+        _tmux("send-keys", "-t", name, "Enter")
+        await _wait_for_tmux_screen(name, lambda screen: "Context and thread usage" in screen, description="the complete status panel")
+        _tmux("send-keys", "-t", name, "PageDown", "PageDown")
+        report = await _wait_for_tmux_screen(
+            name, lambda screen: "Input rate" in screen and "Output rate" in screen and "out t/s" in screen,
+            description="the measured input and output rates",
+        )
+        assert "in t/s" in report
+        (tmp_path / "status-rates.txt").write_text(report, encoding="utf-8")
+        _tmux("send-keys", "-t", name, "Escape")
+        await _wait_for_tmux_screen(
+            name, lambda screen: "Elapsed" not in screen and "Esc close" not in screen,
+            description="the status report to close before opening its preferences",
+        )
+        _tmux("send-keys", "-t", name, "-l", "/statusline")
+        await _wait_for_tmux_screen(
+            name, lambda screen: "❯ /statusline" in screen,
+            description="the composer to receive the statusline command",
+        )
+        _tmux("send-keys", "-t", name, "Enter")
+        picker = await _wait_for_tmux_screen(
+            name, lambda screen: "Status line" in screen and "Space toggle" in screen,
+            description="the status line item picker and preview on the real terminal",
+        )
+        assert "Model with reasoning" in picker and "Workspace" in picker
+        (tmp_path / "statusline-picker.txt").write_text(picker, encoding="utf-8")
+        _tmux("send-keys", "-t", name, "Escape")
+        await _stop_tmux_tui(name)
+    finally:
+        try:
+            _tmux("kill-session", "-t", name)
+        except AssertionError:
+            pass
 
 
 async def test_provider_commands_use_the_real_catalogue(real_client: XBotClient) -> None:

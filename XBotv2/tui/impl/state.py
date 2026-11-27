@@ -32,6 +32,7 @@ from XBotv2.agentloop.api.outputs import (
     AssistantTextDelta,
     LoopError,
     LoopTurnStarted,
+    UsageObserved,
     ToolCallsStarted,
     TurnCancelled as CancelledOutcome,
 )
@@ -88,6 +89,7 @@ from XBotv2.tui.impl.events import (
     UserInputSubmitted,
     UserInputAccepted,
 )
+from XBotv2.tui.impl.turn_metrics import TurnMetrics
 from XBotv2.tui.impl.status import Interaction, Interrupt, ServerTurn, StatusFacts
 from XBotv2.tui.impl.timeline import (
     AssistantEntry,
@@ -155,6 +157,8 @@ class SessionState:
     status_slots: dict[str, str] = field(default_factory=dict)
     runtime_selection: ResolvedRuntimeSelection | None = None
     usage: UsageSnapshot = field(default_factory=UsageSnapshot)
+    active_turn_metrics: TurnMetrics | None = None
+    last_turn_metrics: TurnMetrics | None = None
     # The client has handed input to the server and is waiting for the message
     # frame that confirms it. It is not a belief about the turn: a queued input
     # stays in flight while the thread is idle.
@@ -390,6 +394,7 @@ def reduce(state: SessionState, event: UiEvent, *, now: float | None = None) -> 
 
     elif isinstance(event, LoopTurnStarted):
         state.turn = event.turn
+        state.active_turn_metrics = TurnMetrics(started_at=clock)
         state.facts = replace(
             state.facts,
             server_turn=ServerTurn.RUNNING,
@@ -398,7 +403,7 @@ def reduce(state: SessionState, event: UiEvent, *, now: float | None = None) -> 
             last_error=None,
         )
 
-    elif isinstance(event, TurnFinished):
+    elif isinstance(event, (TurnFinished, TurnCancelled)):
         state.turn = event.payload.turn
         _close_stream(state)
         _finalize_open_tools(state, "cancelled", clock)
@@ -410,27 +415,30 @@ def reduce(state: SessionState, event: UiEvent, *, now: float | None = None) -> 
             compaction=False,
         )
 
-    elif isinstance(event, TurnCancelled):
-        state.turn = event.payload.turn
-        _close_stream(state)
-        _finalize_open_tools(state, "cancelled", clock)
-        state.facts = replace(
-            state.facts,
-            server_turn=ServerTurn.IDLE,
-            turn_open=False,
-            interrupt=Interrupt.NONE,
-            compaction=False,
-        )
-        _append(state, NoticeEntry(
-            id=state.next_local_id("cancelled"),
-            notice_kind="turn_cancelled",
-            text=(
-                "Turn interrupted "
-                f"({event.payload.outcome.reason})."
-                if isinstance(event.payload.outcome, CancelledOutcome)
-                else "Turn interrupted."
-            ),
-        ))
+        metrics, state.active_turn_metrics = state.active_turn_metrics, None
+        duration = event.payload.duration_ms
+        if metrics is None and duration is not None:
+            metrics = TurnMetrics(started_at=clock)
+        if metrics is not None:
+            metrics.elapsed = duration / 1000 if duration is not None else max(0, clock - metrics.started_at)
+            state.last_turn_metrics = metrics
+            outcome = event.payload.outcome
+            verb = "Turn interrupted after" if isinstance(event, TurnCancelled) else "Worked for"
+            text = metrics.summary(verb=verb)
+            if isinstance(outcome, CancelledOutcome):
+                text = f"{text} · {outcome.reason}"
+            _append(state, NoticeEntry(
+                id=f"local:turn-summary:{state.turn}",
+                notice_kind="turn_summary",
+                text=text,
+            ))
+        elif isinstance(event, TurnCancelled):
+            outcome = event.payload.outcome
+            _append(state, NoticeEntry(
+                id=state.next_local_id("cancelled"),
+                notice_kind="turn_cancelled",
+                text=f"Turn interrupted ({outcome.reason})." if isinstance(outcome, CancelledOutcome) else "Turn interrupted.",
+            ))
 
     elif isinstance(event, InterruptAsked):
         state.facts = replace(state.facts, interrupt=Interrupt.REQUESTED)
@@ -468,6 +476,12 @@ def reduce(state: SessionState, event: UiEvent, *, now: float | None = None) -> 
 
     elif isinstance(event, AssistantRecord):
         _complete_assistant(state, event)
+        if state.active_turn_metrics is not None:
+            state.active_turn_metrics.last_timing = event.timing
+
+    elif isinstance(event, UsageObserved):
+        if state.active_turn_metrics is not None:
+            state.active_turn_metrics.add_usage(event.usage.counters)
 
     elif isinstance(event, HistoryUpdatedEvent):
         mutation = event.mutation
@@ -798,6 +812,8 @@ def _reset_thread(state: SessionState, session_id: str, thread_id: str) -> None:
     state.facts = replace(state.facts, interaction=Interaction.NONE)
     if changed:
         state.jobs.clear()
+        state.active_turn_metrics = None
+        state.last_turn_metrics = None
         state.facts = replace(
             state.facts, compaction=False, interrupt=Interrupt.NONE,
             jobs_running=0, last_error=None,

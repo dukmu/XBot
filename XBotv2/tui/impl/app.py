@@ -11,7 +11,7 @@ models it is handed and owns the transcript's scroll position; it derives nothin
 from __future__ import annotations
 
 import asyncio
-import shlex
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from typing import Awaitable, Callable, Literal, Sequence
@@ -19,8 +19,6 @@ from typing import Awaitable, Callable, Literal, Sequence
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.widget import Widget
-from XBotv2.agents.api.protocol import WORKSPACE_AGENT_RESOURCE, WORKSPACE_AGENT_TEMPLATE
-from XBotv2.config.api.resources import ConfigurationResource
 from textual.containers import Horizontal, Vertical
 from textual import on
 from textual.widgets import Collapsible, Input, Static, TextArea
@@ -34,6 +32,8 @@ from XBotv2.commands.api.contracts import CommandDescription, CommandsPort, spli
 from XBotv2.tui.impl.attachments import load_image
 from XBotv2.tui.impl.commands import CommandRegistry, format_command_help
 from XBotv2.tui.impl.controller import TuiController
+from XBotv2.core.api.file_io import run_file_io
+from XBotv2.tui.impl.preferences import save_status_line
 from XBotv2.tui.impl.events import ConnectionChanged, InteractionRequest, LocalNotice
 from XBotv2.tui.impl.theme import TUI_CSS
 from XBotv2.tui.impl.state import SessionState
@@ -54,11 +54,13 @@ from XBotv2.tui.impl.status import Connection, ServerTurn, derive, status_label
 from XBotv2.tui.api.service import LocalSessionNavigation, TerminalDraft, resolve_local_workspace
 from XBotv2.tui.impl.view.composer import Composer, ComposerModel, composer_can_submit
 from XBotv2.tui.impl.view.blocks import ClampedBlock, count_lines
+from XBotv2.tui.impl.view.display import terminal_body
 from XBotv2.tui.impl.view.entries import block_choice, format_payload
 from XBotv2.tui.impl.view.jobs import JobPanel
 from XBotv2.tui.impl.view.interaction import InteractionInputPanel
 from XBotv2.tui.impl.view.queue import QueuePanel
-from XBotv2.tui.impl.view.status_bar import StatusBar, StatusLine, expand_hint
+from XBotv2.tui.impl.view.status_bar import StatusBar, StatusLine, expand_hint, status_report
+from XBotv2.tui.impl.view.status_setup import StatusLineSetup
 from XBotv2.tui.impl.config import DEFAULT_EXPANDED_BLOCK_LINES, DEFAULT_STATUS_LINE, StatusLineItem
 from XBotv2.tui.impl.view.transcript import TranscriptScroll, TranscriptView
 
@@ -85,6 +87,8 @@ class TextualViewAdapter:
         self.panels = panels
         self.composer = composer
         self.present_interaction = present_interaction
+        self.git_workspace = ""
+        self.git_branch = ""
 
     async def render_transcript(
         self, state: SessionState, *, thinking: bool
@@ -96,7 +100,7 @@ class TextualViewAdapter:
         return self.transcript.reader_at_end
 
     def render_status(self, model: StatusLine) -> None:
-        self.status.show(model)
+        self.status.show(replace(model, git_branch=self.git_branch) if model.workspace == self.git_workspace else model)
 
     def render_jobs(self, jobs: Sequence[JobView]) -> None:
         self.jobs.show(jobs, width=self.jobs.size.width or 80)
@@ -178,6 +182,7 @@ class TuiApp(App[None]):
         startup_notice: str = "",
         model_warning: str = "",
         status_line: tuple[StatusLineItem, ...] = DEFAULT_STATUS_LINE,
+        status_line_path: Path | None = None,
         assistant_label: str = "Assistant",
         transcript_limit: int = 100,
         expanded_block_lines: int = DEFAULT_EXPANDED_BLOCK_LINES,
@@ -193,6 +198,7 @@ class TuiApp(App[None]):
         self._startup_notice = startup_notice
         self._model_warning = model_warning
         self._status_line = status_line
+        self._status_line_path = status_line_path
         self.assistant_label = assistant_label
         self.transcript_limit = transcript_limit
         self.expanded_block_lines = expanded_block_lines
@@ -264,7 +270,7 @@ class TuiApp(App[None]):
                 limit=self.transcript_limit,
                 expanded_block_lines=self.expanded_block_lines,
                 assistant_label=self.assistant_label,
-                body_reader=lambda session, thread, message, field, offset: self._backend.read_display_body(session, thread, message, field=field, offset=offset),
+                body_reader=lambda session, thread, message, field, offset, limit=4096: self._backend.read_display_body(session, thread, message, field=field, offset=offset, limit=limit),
             ),
             status=self.query_one("#status", StatusBar),
             jobs=self.query_one("#jobs", JobPanel),
@@ -281,7 +287,9 @@ class TuiApp(App[None]):
             workspace=self._workspace,
             new_input_id=self._new_input_id,
         )
-        self.completion.attach(self.query_one("#completion", CompletionPopup))
+        completion = self.query_one("#completion", CompletionPopup)
+        self.completion.attach(completion)
+        completion.on_choose = self._choose_completion
         self.query_one("#composer", Composer).focus()
         await self._boot()
         if self.local_session_navigation is not None:
@@ -315,7 +323,7 @@ class TuiApp(App[None]):
             self.controller.dispatch(
                 LocalNotice(
                     notice_kind="model",
-                    text=f"{self._model_warning} Use /settings or /setup <provider>, then {self._reload_instruction()}.",
+                    text=f"{self._model_warning} Use /settings, then {self._reload_instruction()}.",
                     level="warning",
                 )
             )
@@ -382,6 +390,8 @@ class TuiApp(App[None]):
             return
         if identity == (state.session_id, state.thread_id):
             self.merge_commands(catalog)
+            if "git-branch" in self._status_line:
+                await self._status_with_branch()
 
     @on(TextArea.Changed)
     def _composer_changed(self, event: TextArea.Changed) -> None:
@@ -393,6 +403,12 @@ class TuiApp(App[None]):
                 self.completion.dismiss()
             else:
                 self.completion.refresh(text)
+
+    def _choose_completion(self, index: int) -> None:
+        assert self.view is not None
+        composer = self.view.composer.input
+        composer.choose_completion(index)
+        composer.focus()
 
     # --- actions ------------------------------------------------------
 
@@ -791,7 +807,7 @@ class TuiApp(App[None]):
             callback=lambda value: self._chosen(value, apply),
         )
 
-    def _chosen(self, value: str | None, apply) -> None:
+    def _chosen(self, value, apply) -> None:
         if value is not None:
             self.run_worker(apply(value), exclusive=False, name="tui-choose")
 
@@ -952,27 +968,77 @@ class TuiApp(App[None]):
             return
         await self._open_settings()
 
-    async def _cmd_setup(self, args: str) -> None:
-        try:
-            parts = shlex.split(args)
-        except ValueError as error:
-            self._notify("settings", str(error))
+    async def _cmd_status(self, args: str) -> None:
+        if args.strip():
+            self._notify("status", "Usage: /status")
             return
-        if len(parts) not in (1, 2):
-            self._notify("settings", "Usage: /setup <provider> [API_KEY_ENV]")
+        assert self.controller is not None
+        state = self.controller.state
+        identity = state.session_id, state.thread_id
+        problem = ""
+        if all(identity) and state.facts.connection is Connection.CONNECTED:
+            try:
+                summary = await self._backend.get_thread(*identity)
+            except (OSError, ValueError, XBotClientError) as exc:
+                problem = f"\n\nCould not refresh thread timing · {exc}"
+            else:
+                if identity != (state.session_id, state.thread_id):
+                    return
+                state.thread = summary
+        model = await self._status_with_branch()
+        if identity != (state.session_id, state.thread_id):
             return
-        await self._open_settings((parts[0], parts[1] if len(parts) == 2 else None))
+        report = status_report(model, state)
+        if problem:
+            report.append(terminal_body(problem), style="yellow")
+        await self._show_panel(
+            SelectionPanel("Status", (), details=Static(report), hint="Esc close"),
+            callback=lambda _: None,
+        )
 
-    async def _cmd_agent_new(self, args: str) -> None:
-        names = args.split()
-        if len(names) != 1:
-            self._notify("settings", "Usage: /agent-new <name>")
+    async def _status_with_branch(self) -> StatusLine:
+        assert self.controller is not None
+        model = self.controller.status_model()
+        if self.local_session_navigation is None or not model.workspace or self.view is None:
+            return model
+        try:
+            process = await asyncio.create_subprocess_exec(
+                "git",
+                "-C",
+                model.workspace,
+                "branch",
+                "--show-current",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            stdout, _ = await process.communicate()
+        except OSError:
+            stdout = b""
+        self.view.git_workspace = model.workspace
+        self.view.git_branch = stdout.decode(errors="replace").strip()
+        self.view.render_status(model)
+        return replace(model, git_branch=self.view.git_branch)
+
+    async def _cmd_statusline(self, args: str) -> None:
+        if args.strip():
+            self._notify("statusline", "Usage: /statusline")
             return
-        name = names[0]
-        resource = ConfigurationResource(id=WORKSPACE_AGENT_RESOURCE + name,
-                                         title=f"Workspace Agent: {name}", scopes=("workspace",),
-                                         format="markdown", description="Reopen the runtime after saving.")
-        await self._open_settings(new_document=(resource, WORKSPACE_AGENT_TEMPLATE))
+        model = await self._status_with_branch()
+        await self._show_panel(
+            StatusLineSetup(model, self._status_line),
+            callback=lambda items: self._chosen(items, self._apply_status_line),
+        )
+
+    async def _apply_status_line(self, items: tuple[StatusLineItem, ...]) -> None:
+        if self._status_line_path is not None:
+            try:
+                await run_file_io(save_status_line, self._status_line_path, items)
+            except OSError as exc:
+                self._notify("statusline", f"Could not save status line: {exc}", level="error")
+                return
+        self._status_line = items
+        if self.view is not None:
+            self.view.status.set_items(items)
 
     async def _cmd_debug(self, args: str) -> None:
         if args.strip():
@@ -994,26 +1060,15 @@ class TuiApp(App[None]):
         )
         await self.action_live()
 
-    async def _open_settings(self, setup: tuple[str, str | None] | None = None, *,
-                             new_document: tuple[ConfigurationResource, str] | None = None) -> None:
+    async def _open_settings(self) -> None:
         if self.controller is None:
             return
         active = self._active_panel
         if active is not None and active is self._active_interaction_screen:
             self._notify("interaction", "Respond to the current request first.")
             return
-        open_resource = setup is not None or new_document is not None
-        if new_document is not None and (self.controller.state.read_only or
-                                        self.controller.state.facts.connection is not Connection.CONNECTED):
-            self._notify("settings", "Open a writable workspace session before creating an Agent.")
+        if isinstance(active, SettingsPanel) or await self._resume_settings() is not None:
             return
-        settings = active if isinstance(active, SettingsPanel) else await self._resume_settings()
-        if settings is not None:
-            if not open_resource or settings.has_draft:
-                if open_resource:
-                    settings.warn_unsaved()
-                return
-            await self._close_panel(settings)
         try:
             transport = self.controller.transport
             target = (transport.session_id, transport.thread_id)
@@ -1034,8 +1089,6 @@ class TuiApp(App[None]):
                 save=save,
                 read_only=self.controller.state.read_only,
                 reload_runtime=self._can_reload_runtime(),
-                setup=setup,
-                new_document=new_document,
             ),
             callback=lambda _: self._restore_composer_focus(),
         )
@@ -1240,48 +1293,6 @@ class TuiApp(App[None]):
         assert self.controller is not None
         await self.controller.clear_transcript()
 
-    async def _cmd_copy(self, _args: str) -> None:
-        from XBotv2.tui.impl.timeline import AssistantEntry
-
-        assert self.controller is not None
-        reply = next((
-            entry
-            for entry in reversed(self.controller.state.timeline)
-            if isinstance(entry, AssistantEntry) and entry.completed and entry.content
-        ), None)
-        if reply is None:
-            self._notify("copy", "There is no completed reply to copy yet.")
-            return
-        identity = (self.controller.state.session_id, self.controller.state.thread_id)
-        text = reply.content
-        if reply.body_ref is not None and reply.body_ref.length > len(text):
-            length = reply.body_ref.length
-            pieces = []
-            offset = 0
-            try:
-                while offset < length:
-                    page = await self._backend.read_display_body(
-                        *identity, reply.id, field="content", offset=offset,
-                    )
-                    end = offset + len(page.content)
-                    if (
-                        page.offset != offset or page.total != length
-                        or not offset < end <= length
-                        or page.next_offset != (end if end < length else None)
-                    ):
-                        raise ValueError("The server returned an incomplete reply.")
-                    pieces.append(page.content)
-                    offset = end
-                text = "".join(pieces)
-            except Exception as exc:  # noqa: BLE001 — clipboard failures must be visible
-                self._notify("copy", f"Could not read complete reply: {exc}")
-                return
-        if identity != (self.controller.state.session_id, self.controller.state.thread_id):
-            self._notify("copy", "The session changed before the reply was copied.")
-            return
-        if self._send_terminal_clipboard(text):
-            self._notify("copy", f"Sent {len(text)} characters to the terminal clipboard.")
-
     def _send_terminal_clipboard(self, text: str) -> bool:
         try:
             self.copy_to_clipboard(text)
@@ -1374,7 +1385,7 @@ class TuiApp(App[None]):
                     await self._backend.update_pending_input(*identity, message_id, action=action)
                 except Exception as exc:
                     self._notify("queue", f"Could not update queued input: {exc}")
-            await self._show_panel(SelectionPanel("Queued input", [Option("edit", "Edit"), Option("remove", "Remove"), Option("steer", "Steer")]), callback=lambda value: self._chosen(value, apply))
+            await self._show_panel(SelectionPanel("Queued input", [Option("steer", "Steer"), Option("edit", "Edit"), Option("remove", "Remove")]), callback=lambda value: self._chosen(value, apply))
         await self._show_panel(SelectionPanel("Queued inputs", options, hint="Up/Down select · Enter actions · Esc cancel"), callback=lambda value: self._chosen(value, selected))
 
     async def _cmd_recover(self, args: str) -> None:
@@ -1543,12 +1554,22 @@ class TuiApp(App[None]):
         transcript = self.view.transcript if self.view is not None else None
         following = transcript.reader_at_end if transcript is not None else False
         opening = not any(item.expanded for item in blocks)
+        tool = None
+        if opening and following and transcript is not None:
+            viewport = transcript.container.scrollable_content_region
+            tool = next((block for block in reversed(blocks)
+                         if block.has_class("tool-call") and block.region.overlaps(viewport)), None)
         for item in blocks:
             if item.expanded != opening:
                 item.toggle()
         if following and transcript is not None:
             container = transcript.container
-            self.call_after_refresh(container.scroll_to_tail)
+            if tool is None:
+                self.call_after_refresh(container.scroll_to_tail)
+            else:
+                container.cancel_tail_follow()
+                container.suppress_navigation_edges()
+                self.call_after_refresh(lambda: container.scroll_to_widget(tool, top=True, animate=False))
 
     async def action_palette(self) -> None:
         await self._show_panel(CommandPalette(self.commands), callback=self._command_chosen)

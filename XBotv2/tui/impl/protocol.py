@@ -33,10 +33,12 @@ from XBotv2.agentloop.api.outputs import (
     LoopError,
     LoopTurnEnded,
     LoopTurnStarted,
+    UsageObserved,
     ToolCallsStarted as LoopToolCallsStarted,
     TurnCancelled as CancelledOutcome,
 )
 from XBotv2.compact.api.protocol import CompactionCompleted, CompactionFailed, CompactionStarted
+from XBotv2.core.api.domain import UsageDelta
 from XBotv2.usage.api.events import UsageUpdated
 from XBotv2.interactions.api.models import ClientNotice, UserInputRequest, UserInputRecorded
 from XBotv2.interactions.api.protocol import PendingSessionInteractions
@@ -90,7 +92,6 @@ IGNORED_FRAMES: Mapping[str, str] = {
     "tool_call_delta": (
         "a tool is shown once tool_calls_started delivers its final arguments"
     ),
-    "usage": "usage_updated carries the authoritative cumulative snapshot",
 }
 
 Payload = Mapping[str, Any]
@@ -163,10 +164,15 @@ def _turn_ended(payload: LoopTurnEnded) -> tuple[UiEvent, ...]:
     return (TurnFinished(payload=payload),)
 
 
+def _turn_usage(payload: UsageDelta) -> tuple[UiEvent, ...]:
+    return (UsageObserved(usage=payload),)
+
+
 _SPECIAL: Mapping[str, tuple[type[BaseModel], Builder]] = {
     "turn_started": (LoopTurnStarted, _direct),
     "turn_ended": (LoopTurnEnded, _turn_ended),
     "assistant_completed": (AssistantRecord, _direct),
+    "usage": (UsageDelta, _turn_usage),
     "permission_response_recorded": (
         PermissionResponseRecorded,
         _carries(InteractionResolved),

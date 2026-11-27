@@ -26,7 +26,7 @@ async def test_queue_edit_saves_and_cancel_restores_draft():
         composer.load_text("draft")
         await pilot.press("ctrl+q", "enter")
         await pause(pilot)
-        await pilot.press("enter")
+        await pilot.press("down", "enter")
         await pause(pilot)
         assert composer.text == "original"
         composer.load_text("changed")
@@ -35,7 +35,7 @@ async def test_queue_edit_saves_and_cancel_restores_draft():
         assert not calls
         await pilot.press("ctrl+q", "enter")
         await pause(pilot)
-        await pilot.press("enter")
+        await pilot.press("down", "enter")
         await pause(pilot)
         composer.load_text("updated")
         await pilot.press("enter")
@@ -75,7 +75,7 @@ async def test_failed_queue_edit_preserves_text_and_original_draft():
         composer.load_text("draft")
         await pilot.press("ctrl+q", "enter")
         await pause(pilot)
-        await pilot.press("enter")
+        await pilot.press("down", "enter")
         await pause(pilot)
         composer.load_text("my edit")
         await pilot.press("enter")
@@ -95,7 +95,7 @@ async def test_queue_with_unidentified_artifacts_cannot_be_edited():
         composer.load_text("draft")
         await pilot.press("ctrl+q", "enter")
         await pause(pilot)
-        await pilot.press("enter")
+        await pilot.press("down", "enter")
         await pause(pilot)
         assert composer.text == "draft"
         assert app._queue_edit is None
@@ -139,7 +139,7 @@ async def test_editing_hint_is_persistent_and_preserves_attached_draft_image():
         composer.load_text("draft")
         await pilot.press("ctrl+q", "enter")
         await pause(pilot)
-        await pilot.press("enter")
+        await pilot.press("down", "enter")
         await pause(pilot)
         assert "Editing queued input" in composer.hint_text
         assert not composer.input.may_submit_empty

@@ -9,14 +9,18 @@ state and owns no rules.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from typing import Sequence
+from typing import Callable
+
+from rich.cells import cell_len
+from rich.text import Text
+from textual.events import Click
 
 from textual.containers import Vertical
 from textual.widgets import Static
 
 from XBotv2.commands.api.contracts import CommandDescription
 from XBotv2.tui.impl.commands import CommandRegistry
-from XBotv2.tui.impl.view.display import terminal_label
+from XBotv2.tui.impl.view.display import clip_cells, terminal_label
 
 _MAX_ROWS = 8
 
@@ -38,7 +42,7 @@ CompletionPopup > .completion-row {
     text-overflow: ellipsis;
 }
 CompletionPopup > .completion-row.selected {
-    text-style: reverse;
+    color: ansi_default;
 }
 """
 
@@ -142,6 +146,9 @@ class CompletionPresenter:
     def visible(self) -> bool:
         return self.state.visible
 
+    def matches_text(self, text: str) -> bool:
+        return self.state.visible and self.state.query == text
+
     @property
     def current(self) -> CommandDescription | None:
         return self.state.current
@@ -163,7 +170,12 @@ class CompletionPresenter:
         self.state = move(self.state, delta)
         self._render()
 
-    def accept(self) -> str | None:
+    def accept(self, index: int | None = None, *, submit: bool = False) -> str | None:
+        if submit and self.state.index == 0 and self.registry.resolve(self.state.query):
+            self.dismiss()
+            return None
+        if index is not None and self.state.visible:
+            self.state = replace(self.state, index=index)
         text = accepted_text(self.state)
         if text is not None:
             self._accepted = text
@@ -190,14 +202,24 @@ class CompletionPopup(Vertical):
         self.registry = registry
         self.state = CompletionState()
         self._rows: list[Static] = []
+        self._start = 0
+        self._column = 0
+        self.on_choose: Callable[[int], None] | None = None
 
     @property
     def visible(self) -> bool:
         return self.state.visible
 
     def show(self, state: CompletionState) -> None:
+        if state.query != self.state.query or state.matches != self.state.matches:
+            self._start = 0
+            self._column = min(26, max((cell_len(f"/{match.name}") for match in state.matches), default=0))
         self.state = state
-        wanted = state.matches[state.index : state.index + _MAX_ROWS] or state.matches[:_MAX_ROWS]
+        if state.index < self._start:
+            self._start = state.index
+        elif state.index >= self._start + _MAX_ROWS:
+            self._start = state.index - _MAX_ROWS + 1
+        wanted = state.matches[self._start : self._start + _MAX_ROWS] if state.visible else ()
         while len(self._rows) < len(wanted):
             row = Static("", classes="completion-row", markup=False)
             self._rows.append(row)
@@ -209,10 +231,23 @@ class CompletionPopup(Vertical):
             row.display = True
             highlighted = wanted[position] is state.current
             row.set_class(highlighted, "selected")
-            row.update(
-                terminal_label(f"{wanted[position].name}  {wanted[position].description}")
-            )
+            match = wanted[position]
+            name = clip_cells(f"/{match.name}", self._column)
+            text = Text("› " if highlighted else "  ", style="cyan")
+            text.append(name, style="bold cyan" if highlighted else "")
+            text.append(" " * (self._column - cell_len(name) + 2))
+            text.append(terminal_label(match.description), style="dim")
+            row.update(text)
         self.set_class(state.visible, "visible")
+
+    def on_click(self, event: Click) -> None:
+        if not self.state.visible or self.on_choose is None:
+            return
+        for index, row in enumerate(self._rows):
+            if row.display and row.region.contains(event.screen_x, event.screen_y):
+                event.stop()
+                self.on_choose(self._start + index)
+                break
 
 
 __all__ = [

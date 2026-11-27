@@ -14,12 +14,13 @@ Nothing here imports Textual; the whole model is a plain data structure.
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum
 from itertools import islice
 from typing import Any, ClassVar, Iterable, Iterator, Literal, Mapping
 
-from pydantic import JsonValue
+from pydantic import BaseModel, JsonValue
 from XBotv2.session.api.records import DisplayBody
 from XBotv2.core.api.artifacts import ArtifactRef
 
@@ -166,6 +167,9 @@ class Timeline:
 
     def __init__(self) -> None:
         self._entries: OrderedDict[str, Entry] = OrderedDict()
+        self._sizes: dict[str, int] = {}
+        self._pending_sizes: set[str] = set()
+        self._text_bytes = 0
 
     # --- identity -----------------------------------------------------
     def upsert(self, entry: Entry) -> None:
@@ -175,6 +179,7 @@ class Timeline:
         in place while a user interjection stays where it was inserted.
         """
         self._entries[entry.id] = entry
+        self._pending_sizes.add(entry.id)
 
     def prepend(self, entries: Iterable[Entry]) -> tuple[str, ...]:
         """Insert older entries ahead of everything held; return the new ids.
@@ -185,23 +190,18 @@ class Timeline:
         at it must not see it jump. Ids already present are therefore left out of
         the returned tuple: what comes back is exactly what the timeline gained.
         """
-        page = [entry for entry in entries if entry.id not in self._entries]
+        gained = []
         for entry in entries:
+            if entry.id not in self._entries:
+                gained.append(entry.id)
             self.upsert(entry)
-        if not page:
-            return ()
-        gained = {entry.id for entry in page}
-        self._entries = OrderedDict(
-            [(entry.id, entry) for entry in page]
-            + [
-                (entry_id, entry)
-                for entry_id, entry in self._entries.items()
-                if entry_id not in gained
-            ]
-        )
-        return tuple(entry.id for entry in page)
+        for entry_id in reversed(gained):
+            self._entries.move_to_end(entry_id, last=False)
+        return tuple(gained)
 
     def remove(self, entry_id: str) -> bool:
+        self._pending_sizes.discard(entry_id)
+        self._text_bytes -= self._sizes.pop(entry_id, 0)
         return self._entries.pop(entry_id, None) is not None
 
     def replace_identity(self, previous_id: str, entry: Entry) -> None:
@@ -217,6 +217,35 @@ class Timeline:
             (entry.id, entry) if entry_id == previous_id else (entry_id, value)
             for entry_id, value in self._entries.items()
         )
+        self._pending_sizes.discard(previous_id)
+        self._text_bytes -= self._sizes.pop(previous_id, 0)
+        self._pending_sizes.add(entry.id)
+
+    def text_bytes(self) -> int:
+        """Refresh the retention estimate for entries changed since the last frame."""
+        for entry_id in self._pending_sizes:
+            size = sum(estimate_text_bytes(value) for value in vars(self._entries[entry_id]).values())
+            self._text_bytes += size - self._sizes.get(entry_id, 0)
+            self._sizes[entry_id] = size
+        self._pending_sizes.clear()
+        return self._text_bytes
+
+    def trim(self, *, limit: int, budget: int, protected: Callable[[Entry], bool]) -> bool:
+        """Drop the oldest eligible entries until both retention limits fit."""
+        remaining = len(self)
+        size = self.text_bytes()
+        evict = []
+        for entry_id, entry in self._entries.items():
+            if remaining <= 1 or (remaining <= limit and size <= budget):
+                break
+            if protected(entry):
+                continue
+            evict.append(entry_id)
+            remaining -= 1
+            size -= self._sizes[entry_id]
+        for entry_id in evict:
+            self.remove(entry_id)
+        return bool(evict)
 
     def get(self, entry_id: str) -> Entry | None:
         return self._entries.get(entry_id)
@@ -256,7 +285,10 @@ class Timeline:
         total = len(self._entries)
         end_index = total if end is None else self.index_of(end) + 1
         start_index = max(0, end_index - max(0, size))
-        ids = tuple(islice(self._entries, start_index, end_index))
+        if end is None:
+            ids = tuple(reversed(tuple(islice(reversed(self._entries), end_index - start_index))))
+        else:
+            ids = tuple(islice(self._entries, start_index, end_index))
         return TimelineWindow(
             ids=ids,
             start_index=start_index,
@@ -264,6 +296,18 @@ class Timeline:
             newer_count=total - end_index,
             total=total,
         )
+
+def estimate_text_bytes(value: Any) -> int:
+    if isinstance(value, str):
+        return len(value) * 4
+    if isinstance(value, dict):
+        return sum(estimate_text_bytes(key) + estimate_text_bytes(item) for key, item in value.items())
+    if isinstance(value, (list, tuple)):
+        return sum(estimate_text_bytes(item) for item in value)
+    if isinstance(value, BaseModel):
+        return sum(estimate_text_bytes(getattr(value, name)) for name in type(value).model_fields)
+    return 0
+
 
 
 __all__ = [

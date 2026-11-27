@@ -196,6 +196,13 @@ class SelectionPanel(Widget):
     # --- input --------------------------------------------------------
 
     def on_key(self, event: Key) -> None:
+        if not self.model.options and self.details is not None and event.key in {"up", "down", "pageup", "pagedown"}:
+            event.stop()
+            scroll = self.query_one("#selection", VerticalScroll)
+            direction = -1 if event.key in {"up", "pageup"} else 1
+            step = scroll.size.height if event.key in {"pageup", "pagedown"} else 1
+            scroll.scroll_relative(y=direction * step, animate=False, immediate=True)
+            return
         if event.key == "up":
             event.stop()
             self.model = self.model.move(-1)

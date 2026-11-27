@@ -107,7 +107,7 @@ def test_a_pending_approval_outranks_the_running_hint() -> None:
 def test_the_placeholder_tracks_the_same_state() -> None:
     assert composer_placeholder(
         model(facts=StatusFacts(connection=Connection.CONNECTED, server_turn=ServerTurn.RUNNING))
-    ) == "Queue a follow-up"
+    ) == "Steer the current turn"
     permission = composer_placeholder(
         model(facts=StatusFacts(connection=Connection.CONNECTED, interaction=Interaction.PERMISSION))
     ).lower()
@@ -147,7 +147,7 @@ async def test_enter_submits_and_clears_the_composer() -> None:
         await pilot.press("enter")
         await pilot.pause()
         assert app.submitted == ["hello"]
-        assert app.deliveries == ["queue"]
+        assert app.deliveries == ["steer"]
         assert app.composer.text == ""
 
 
@@ -285,7 +285,7 @@ async def test_enter_sends_an_image_with_no_text() -> None:
         await pilot.press("enter")
         await pilot.pause()
         assert app.submitted == [""], "an attached image is a message on its own"
-        assert app.deliveries == ["queue"]
+        assert app.deliveries == ["steer"]
 
 
 async def test_enter_still_refuses_an_empty_composer_with_no_image() -> None:
