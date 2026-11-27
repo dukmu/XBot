@@ -15,7 +15,7 @@ from XBotv2.agentloop.impl.artifacts import ArtifactStore, CHUNK_BYTES
 from XBotv2.core.api.artifacts import ArtifactRef
 from XBotv2.core.api.history import MessageAppended, SurfaceReplaced, DurableEventRecorded
 from XBotv2.core.api.messages import ConversationMessage, message_artifacts
-from XBotv2.core.api.file_io import run_file_io
+from XBotv2.core.api.file_io import publish_new_file, run_file_io
 from XBotv2.session.api.storage import ThreadFacts
 
 _MANIFEST = "manifest.json"
@@ -37,12 +37,7 @@ class Manifest(BaseModel):
 def _publish(source: Path, destination: Path) -> None:
     with source.open("rb") as stream:
         os.fsync(stream.fileno())
-    os.link(source, destination)
-    fd = os.open(destination.parent, os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+    publish_new_file(source, destination)
 
 
 def _object_key(ref: ArtifactRef) -> str:

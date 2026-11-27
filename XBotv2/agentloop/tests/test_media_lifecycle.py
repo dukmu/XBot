@@ -1,6 +1,10 @@
 """Media references remain complete across authorization, fork, and exchange."""
 
 from contextlib import aclosing
+import errno
+import os
+
+import pytest
 
 from XBotv2.agentloop.api.state import LOOP_STATE
 from XBotv2.agentloop.api.storage import ARCHIVE
@@ -15,7 +19,13 @@ from XBotv2.session.api.contracts import SESSIONS
 from XBotv2.tests.runtime import thread_scope
 
 
-async def test_tool_media_authorization_fork_resume_and_exchange(tmp_path):
+@pytest.mark.parametrize("hardlinks", [True, False])
+async def test_tool_media_authorization_fork_resume_and_exchange(tmp_path, monkeypatch, hardlinks):
+    if not hardlinks:
+        def unsupported_link(*args):
+            raise OSError(errno.EOPNOTSUPP, "hard links unavailable")
+
+        monkeypatch.setattr(os, "link", unsupported_link)
     paths = RuntimePaths.from_data_dir(tmp_path / "data")
 
     async def opened(mode):
@@ -51,6 +61,11 @@ async def test_tool_media_authorization_fork_resume_and_exchange(tmp_path):
         fork = await scope.root.require(SESSIONS).fork_session("media")
         package = tmp_path / "media.jsonl"
         await archive.export_rollout("media", "main", package)
+        with pytest.raises(FileExistsError):
+            await archive.export_rollout("media", "main", package)
+        standalone = tmp_path / "attachment.png"
+        await scope.artifacts.export_file(ref, standalone)
+        assert standalone.read_bytes() == b"media bytes"
         imported = await archive.import_rollout(package)
         for session in (fork, imported):
             await assert_artifact(archive, session, ref)

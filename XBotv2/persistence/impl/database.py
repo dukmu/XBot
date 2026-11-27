@@ -7,6 +7,7 @@ import sqlite3
 from tempfile import TemporaryDirectory
 
 from XBotv2.core.api.errors import OperationError
+from XBotv2.core.api.file_io import lock_file, sync_directory
 from XBotv2.persistence.impl.schema import APPLICATION_ID, CATALOG, FORMAT_VERSION
 
 
@@ -40,15 +41,14 @@ def verify_format(connection: sqlite3.Connection) -> None:
         raise OperationError("unsupported_format", "Unsupported storage database format.")
 
 
-def sync_directory(directory: Path) -> None:
-    descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
-
-
 def initialize(root: Path, path: Path) -> None:
+    with lock_file(path.with_name(f".{path.name}.lock")):
+        if path.exists() or path.is_symlink():
+            return
+        _initialize(root, path)
+
+
+def _initialize(root: Path, path: Path) -> None:
     sessions = root / "sessions"
     if any((root / entry).exists() for entry in ("store.json", "plugin-state.sqlite3")) or (
         sessions.is_dir()
@@ -59,7 +59,6 @@ def initialize(root: Path, path: Path) -> None:
     ):
         raise OperationError("unsupported_format", "Choose a new data root for this storage format.")
 
-    path.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".initialize-", dir=path.parent) as staging:
         staged = Path(staging) / path.name
         with closing(connect(staged, "rwc")) as connection:
@@ -71,11 +70,7 @@ def initialize(root: Path, path: Path) -> None:
                 + CATALOG
                 + "COMMIT;\n"
             )
-        try:
-            os.link(staged, path)
-        except FileExistsError:
-            # Another opener already published a database.
-            pass
+        os.replace(staged, path)
         sync_directory(path.parent)
         sync_directory(root)
 

@@ -14,6 +14,7 @@ from threading import Condition, Lock, local
 from typing import Literal
 
 from XBotv2.core.api.errors import OperationError
+from XBotv2.core.api.file_io import publish_new_file
 from XBotv2.persistence.api.contracts import (
     BackupInfo,
     Global,
@@ -308,8 +309,7 @@ class Store:
                 ):
                     source.backup(target, pages=128)
                 size = staged.stat().st_size
-                os.link(staged, destination)
-                database.sync_directory(destination.parent)
+                publish_new_file(staged, destination)
                 return BackupInfo(size)
         except FileExistsError as error:
             raise OperationError("destination_conflict", "Backup destination already exists.") from error

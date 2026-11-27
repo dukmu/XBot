@@ -1,4 +1,9 @@
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+import errno
+import os
 from pathlib import Path
+import sqlite3
 
 import pytest
 
@@ -16,6 +21,31 @@ MODEL = Model('items', 'session', (ID, TEXT), ('id',))
 QUERY = Query('items', 'session', 'SELECT id, text FROM items', (ID, TEXT), ('id',))
 DELETE = Mutation('delete_text', 'items', ('text',))
 OWNER = OwnerSchema('owner', 1, (MODEL,), (QUERY,), (DELETE,))
+
+
+def test_concurrent_initialization_and_backup_without_hardlinks(tmp_path, monkeypatch):
+    def unsupported_link(*args):
+        raise OSError(errno.EOPNOTSUPP, "hard links unavailable")
+
+    monkeypatch.setattr(os, "link", unsupported_link)
+    root = tmp_path / "data"
+
+    def initialize(_):
+        with Store.open(root) as store:
+            store.bind(OWNER)
+            return store.check().issues
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        assert list(pool.map(initialize, range(4))) == [()] * 4
+
+    target = tmp_path / "backup.sqlite3"
+    with Store.open(root) as store:
+        assert store.backup(target).database_bytes == target.stat().st_size
+        with pytest.raises(OperationError) as error:
+            store.backup(target)
+        assert error.value.code == "destination_conflict"
+    with closing(sqlite3.connect(target)) as backup:
+        assert backup.execute("PRAGMA integrity_check").fetchone() == ("ok",)
 
 
 def test_transactions_scopes_and_reopen(tmp_path: Path):

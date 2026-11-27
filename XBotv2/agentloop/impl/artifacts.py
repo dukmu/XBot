@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 from collections.abc import AsyncIterable
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
+from functools import partial
 from hashlib import sha256
 from pathlib import Path
 from tempfile import mkstemp
@@ -13,7 +15,7 @@ import os
 
 from XBotv2.core.api.artifacts import ArtifactKind, ArtifactRef
 from XBotv2.core.api.paths import ThreadPaths
-from XBotv2.core.api.file_io import run_file_io
+from XBotv2.core.api.file_io import copy_file_contents, publish_new_file, run_file_io, sync_directory, try_hardlink
 from XBotv2.persistence.api.contracts import (
     Field,
     Model,
@@ -68,14 +70,6 @@ async def _file_chunks(path: Path, *, offset=0, limit=None, chunk_size=CHUNK_BYT
             yield chunk
 
 
-def _sync_dir(path: Path) -> None:
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
 def _make_directory(path: Path) -> None:
     absent = []
     while not path.exists():
@@ -83,15 +77,12 @@ def _make_directory(path: Path) -> None:
         path = path.parent
     for directory in reversed(absent):
         directory.mkdir(exist_ok=True)
-        _sync_dir(directory.parent)
+        sync_directory(directory.parent)
 
 
-def _publish(source: Path, target: Path) -> bool:
-    """Publish once without changing an object already visible to another thread."""
-    _make_directory(target.parent)
-    try:
-        os.link(source, target)
-    except FileExistsError:
+def _publish(source: Path, target: Path, *, preserve_source: bool = False) -> bool:
+    """Publish under the session writer or the live object publication lock."""
+    if target.exists() or target.is_symlink():
         if (
             target.is_symlink()
             or not target.is_file()
@@ -99,12 +90,34 @@ def _publish(source: Path, target: Path) -> bool:
         ):
             raise ValueError("Existing artifact object is invalid")
         return False
+    _make_directory(target.parent)
+    if preserve_source:
+        if not try_hardlink(source, target):
+            _copy_into_place(source, target)
+    else:
+        try:
+            os.replace(source, target)
+        except OSError as exc:
+            if exc.errno != errno.EXDEV:
+                raise
+            _copy_into_place(source, target)
     try:
-        _sync_dir(target.parent)
+        sync_directory(target.parent)
     except OSError:
         target.unlink(missing_ok=True)
         raise
     return True
+
+
+def _copy_into_place(source: Path, target: Path) -> None:
+    descriptor, name = mkstemp(dir=target.parent, prefix=".object-")
+    temporary = Path(name)
+    try:
+        with os.fdopen(descriptor, "wb") as output:
+            copy_file_contents(source, output)
+        os.replace(temporary, target)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def _make_spool(directory: Path) -> Path:
@@ -126,7 +139,8 @@ async def copy_objects(source: ScopedStore, origin: ThreadPaths, destination: Th
             source_path = origin.artifact_file(identity)
             if source_path.is_symlink():
                 raise ValueError("Cannot copy an artifact backed by a symlink")
-            await run_file_io(_publish, source_path, destination.artifact_file(identity))
+            target_path = destination.artifact_file(identity)
+            await run_file_io(partial(_publish, preserve_source=True), source_path, target_path)
         if page.next is None:
             return
         cursor = page.next
@@ -152,12 +166,12 @@ class ArtifactObjects:
             if publication is None:
                 created = False
 
-                def link():
+                def publish_spool():
                     nonlocal created
                     created = _publish(source, target)
 
                 try:
-                    await run_file_io(link)
+                    await run_file_io(publish_spool)
                 except asyncio.CancelledError:
                     if created:
                         await run_file_io(target.unlink, True)
@@ -377,7 +391,6 @@ class ArtifactStore:
             digest, size = await self._spool(temporary, self.read_chunks(artifact))
             if digest != artifact.sha256 or size != artifact.size:
                 raise ValueError("Artifact hash or size mismatch.")
-            await run_file_io(os.link, temporary, path)
-            await run_file_io(_sync_dir, path.parent)
+            await run_file_io(publish_new_file, temporary, path)
         finally:
             await run_file_io(temporary.unlink, True)

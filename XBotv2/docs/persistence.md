@@ -11,6 +11,13 @@ its schema, then opens a handle at global, session or thread scope. Plugins
 declare queries and indexes for their own models. Opening a blank thread
 keeps it in memory until it has state to persist.
 
+Database initialization is serialized by a local file lock. The initialized
+database and new session-owned objects are published from staged files.
+Artifact forks can use hard links or stream a copy in bounded chunks. For a
+user-selected backup or export path, exclusive creation preserves any existing
+file. On a filesystem without hard links, a new export can be visible during
+its copy. Use the file after the command completes.
+
 Session owns identity, the session directory, and fork coordination.
 AgentLoop owns message bodies, transcripts, working sets, inbox and
 execution records. Long tool output and media can live in immutable
