@@ -55,6 +55,7 @@ async def mount_state(ctx: Context) -> None:
         key=SessionKey(launch.session_id, launch.thread_id),
         variables=ctx.variables,
     )
+    await store.journal.recover()
     state.set_history(ConversationHistory(sink=store.history))
     await state.history.synchronize()
     state.restore_turn_count(await store.history.count_turns())
@@ -118,6 +119,9 @@ async def mount_engine(ctx):
     state = ctx.require(LOOP_STATE)
     settings = ctx.require(SETTINGS)
     selection = state.metadata.value.runtime_selection
+    store = ctx.require(ARCHIVE)._store(
+        ctx.thread_info.session_id, ctx.thread_info.thread_id, lease=ctx.require(SESSION_LEASE),
+    )
     engine = Engine(
         model_client=ctx.require(MODEL),
         tools=ctx.require(TOOLS),
@@ -130,6 +134,7 @@ async def mount_engine(ctx):
         runtime_log=ctx.runtime_log,
         inbox=ctx.require(INBOX),
         artifacts=ctx.artifacts,
+        record_step=store.journal.commit,
     )
     runner = AgentLoop(_context=ctx, _engine=engine, interactive=ctx.interactive)
     ctx.provide(AGENT_LOOP, runner)
@@ -185,6 +190,7 @@ async def mount_thread(ctx, config):
             TOOLS,
             SETTINGS,
             MODEL,
+            SESSION_LEASE,
             THREAD_EVENTS,
             "interactive",
         ],

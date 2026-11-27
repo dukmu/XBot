@@ -8,7 +8,7 @@ from XBotv2.persistence.api.contracts import Field, Model, OwnerSchema, ValueTyp
 
 
 APPLICATION_ID = 0x58424442
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2
 
 CATALOG = """
 CREATE TABLE storage_domains (

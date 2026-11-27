@@ -35,10 +35,6 @@ class InputRecord(BaseModel):
 
 class ConversationArchive(Protocol):
     async def session_has_messages(self, session_id: str) -> bool: ...
-    async def export_workset(self, session_id: str, thread_id: str, destination: Path) -> None: ...
-    async def import_workset(
-        self, source: Path, workspace: Path, provider: str | None = None
-    ) -> str: ...
     async def execution_for_turn(
         self, session_id: str, thread_id: str, turn_id: str
     ) -> ExecutionRecord | None: ...
@@ -132,6 +128,7 @@ class ConversationArchive(Protocol):
         source: Path,
         *,
         workspace_root: Path | None = None,
+        provider: str | None = None,
     ) -> str: ...
 
 

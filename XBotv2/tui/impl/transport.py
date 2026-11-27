@@ -42,6 +42,8 @@ from XBotv2.llm.api.protocol import EffortSelectionResponse, ProviderSelectionRe
 from XBotv2.llm.api.contracts import MODEL_SELECTION_ERROR_CODES, ProviderCatalog
 from XBotv2.protocol.api.models import ServerEvent, HelloResponse
 from XBotv2.agentloop.api.models import AttachmentInput, MediaInput
+from XBotv2.agentloop.api.protocol import ImportedConversation
+from pathlib import Path
 from XBotv2.session.api.contracts import SessionMode, SessionSummary, ThreadSummary
 from XBotv2.session.api.protocol import (
     OpenSessionResponse,
@@ -87,6 +89,9 @@ class SessionBackend(Protocol):
     """
 
     async def list_recovery_drafts(self, session_id: str, thread_id: str) -> RecoveryDraftList: ...
+
+    async def export_conversation(self, session_id: str, thread_id: str, destination: Path) -> None: ...
+    async def import_conversation(self, source: Path, *, workspace_root: str | None) -> ImportedConversation: ...
 
     async def read_recovery_draft(
         self, session_id: str, thread_id: str, message_id: str

@@ -125,6 +125,20 @@ class SessionManager(SessionsPort):
     def bind_thread_repository(self, session_id, thread_id):
         return self._repository.bind_thread(session_id, thread_id)
 
+    @asynccontextmanager
+    async def storage_lease(self, session_id: str):
+        async with self._session_operation(session_id):
+            self._require_session(session_id)
+            lease = self._repository.lease(session_id)
+            if lease is not None:
+                yield lease
+                return
+            lease = self._repository.claim(session_id)
+            try:
+                yield lease
+            finally:
+                self._repository.release(session_id, lease)
+
     async def _session_owner(self, session_id, workspace, tree):
         row = await self._repository.row(session_id)
         if (row is not None and not row["published"]) or (
@@ -1088,7 +1102,8 @@ class SessionManager(SessionsPort):
                 await locks.enter_async_context(scope.require(AGENT_LOOP).idle("fork the session"))
             for scope in runtimes:
                 await scope.emit(PREPARE_FORK, PrepareFork(session_id, scope.require(THREAD_INFO).thread_id))
-            if repository.lease(session_id) is None:
+            source_lease = repository.lease(session_id)
+            if source_lease is None:
                 source_lease = repository.claim(session_id)
                 locks.callback(repository.release, session_id, source_lease)
             async with self._staged_session(target_id) as target_lease:
@@ -1100,7 +1115,8 @@ class SessionManager(SessionsPort):
                     after = rows[-1][0]
                 owners = await run_file_io(backend.owners, SessionScope(session_id))
                 request = CopySession(
-                    session_id, target_id, tuple(thread_ids), target_lease, owners - {"session"}
+                    session_id, target_id, tuple(thread_ids), target_lease, source_lease,
+                    owners - {"session"},
                 )
                 await self._events.emit(COPY_SESSION, request)
                 if missing := request.owners - request.completed:

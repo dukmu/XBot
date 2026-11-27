@@ -34,7 +34,6 @@ from XBotv2.tui.impl.state import (
 from XBotv2.tui.impl.timeline import AssistantEntry, Entry, ToolEntry
 from XBotv2.tui.impl.config import DEFAULT_EXPANDED_BLOCK_LINES
 from XBotv2.tui.impl.view.entries import (
-    BlockVisibility,
     EntryWidget,
     entry_body_changed,
     entry_widget,
@@ -229,7 +228,6 @@ class TranscriptView:
         limit: int = 100,
         expanded_block_lines: int = DEFAULT_EXPANDED_BLOCK_LINES,
         assistant_label: str = "Assistant",
-        visibility: BlockVisibility | None = None,
         body_reader=None,
     ) -> None:
         if limit < 1:
@@ -240,7 +238,7 @@ class TranscriptView:
         self.limit = limit
         self.expanded_block_lines = expanded_block_lines
         self.assistant_label = assistant_label
-        self.visibility = visibility or BlockVisibility()
+        self.details = True
         self._widgets: dict[str, Widget] = {}
         self._mounted: tuple[str, ...] = ()
         # The reader's only view of what the client does not hold. It is mounted
@@ -273,15 +271,15 @@ class TranscriptView:
     def widget_count(self) -> int:
         return len(self._widgets)
 
-    def set_visibility(self, visibility: BlockVisibility) -> bool:
-        """Change what the optional blocks show; report whether anything did.
+    def set_details(self, details: bool) -> bool:
+        """Change whether tool details are visible; report whether anything changed.
 
         Every mounted entry is rendered again, because the preference is not part
         of an entry's value: it only changes how that value is shown.
         """
-        if visibility == self.visibility:
+        if details == self.details:
             return False
-        self.visibility = visibility
+        self.details = details
         self._rendered.clear()
         return True
 
@@ -336,8 +334,8 @@ class TranscriptView:
             if entry is None or (entry == previous and entry_id not in plan.mount):
                 continue
             body = (
-                await prepare_entry_body(entry, self.container, visibility=self.visibility)
-                if entry_id in plan.mount or entry_body_changed(entry, previous, visibility=self.visibility)
+                await prepare_entry_body(entry, self.container, details=self.details)
+                if entry_id in plan.mount or entry_body_changed(entry, previous, details=self.details)
                 else None
             )
             prepared[entry_id] = (entry, body)
@@ -357,7 +355,7 @@ class TranscriptView:
             changed = await self._render_older_notice(state)
             changed = await self._apply(plan, prepared) or changed
             changed = await self._refresh_changed(plan, prepared) or changed
-            if thinking and self.visibility.reasoning:
+            if thinking:
                 stream = state.timeline.get(state.stream_entry_id)
                 if isinstance(stream, AssistantEntry) and stream.reasoning:
                     thinking = False
@@ -410,7 +408,7 @@ class TranscriptView:
             widget = entry_widget(
                 entry, body_renderable=body,
                 expanded_block_lines=self.expanded_block_lines,
-                assistant_label=self.assistant_label, visibility=self.visibility,
+                assistant_label=self.assistant_label, details=self.details,
                 body_reader=(lambda entry_id, field, offset, identity=self._identity: self.body_reader(*identity, entry_id, field, offset)) if self.body_reader else None,
             )
             self._widgets[entry_id] = widget
@@ -541,7 +539,7 @@ class TranscriptView:
                 body_renderable=body,
                 expanded_block_lines=self.expanded_block_lines,
                 assistant_label=self.assistant_label,
-                visibility=self.visibility,
+                details=self.details,
                 previous=self._rendered.get(entry_id),
             )
             if not applied:

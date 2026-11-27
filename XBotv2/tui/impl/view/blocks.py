@@ -16,7 +16,7 @@ from rich.text import Text
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import VerticalScroll
-from textual.events import Click
+from textual.events import Click, MouseScrollDown, MouseScrollUp
 from textual.widgets import Static
 from XBotv2.tui.impl.config import DEFAULT_EXPANDED_BLOCK_LINES as BLOCK_MAX_LINES
 from XBotv2.tui.impl.view.display import terminal_body, terminal_label
@@ -353,11 +353,13 @@ __all__ = [
 
 
 class LazyBodyBlock(ClampedBlock):
-    """Load a complete archive field on expansion and release it on collapse."""
+    """Keep one page of an archived field while its block is open."""
 
     BINDINGS = [
         Binding("enter", "toggle", "Expand or collapse", show=False),
         Binding("space", "toggle", "Expand or collapse", show=False),
+        Binding("alt+left", "previous_body_page", "Previous body page", show=False),
+        Binding("alt+right", "next_body_page", "Next body page", show=False),
     ]
 
     def __init__(self, preview, *, length, reader, unit="chars", **kwargs):
@@ -367,6 +369,10 @@ class LazyBodyBlock(ClampedBlock):
         self.unit = unit
         self.reader = reader
         self._load_generation = 0
+        self._offset = 0
+        self._page_span = 0
+        self._next_offset = None
+        self._loading = False
 
     def toggle(self):
         super().toggle()
@@ -374,36 +380,69 @@ class LazyBodyBlock(ClampedBlock):
         if self.expanded:
             self._load(0)
         else:
+            self._offset = self._page_span = 0
+            self._next_offset = None
+            self._loading = False
             self.show(self.preview)
 
     def _load(self, offset):
         self._load_generation += 1
         generation = self._load_generation
+        self._loading = True
         self.run_worker(self._read(offset, generation), exclusive=True, group="body-page")
 
     async def _read(self, offset, generation):
         try:
-            parts = []
-            while True:
-                page = await self.reader(offset)
-                if generation != self._load_generation or not self.is_mounted or not self.expanded:
-                    return
-                parts.append(page.content)
-                if page.next_offset is None:
-                    break
-                if page.next_offset <= offset:
-                    raise ValueError("Body reader returned an invalid next offset")
-                offset = page.next_offset
+            page = await self.reader(offset)
+            if page.offset != offset or (page.next_offset is not None and page.next_offset <= offset):
+                raise ValueError("Body reader returned an invalid page boundary")
         except Exception as exc:  # noqa: BLE001 — show the failure at the block
             if generation == self._load_generation and self.is_mounted and self.expanded:
+                self._loading = False
                 self.show(f"Could not load body: {exc}")
             return
         if generation != self._load_generation or not self.is_mounted or not self.expanded:
             return
-        self.show("".join(parts))
+        self._loading = False
+        self._offset = offset
+        self._next_offset = page.next_offset
+        if offset == 0 and page.next_offset is not None:
+            self._page_span = page.next_offset
+        self.show(page.content)
+        self.scroll_home(animate=False, immediate=True)
+        if self.head_widget is not None and self._page_span:
+            header = self._render_head(self._head_text())
+            if self.head_widget.content != header:
+                self.head_widget.update(header)
+            self.head_widget.tooltip = "Click to fold · Scroll or use Alt+←/→ to change page"
+
+    def action_next_body_page(self) -> bool:
+        if self.expanded and not self._loading and self._next_offset is not None:
+            self._load(self._next_offset)
+            return True
+        return False
+
+    def action_previous_body_page(self) -> bool:
+        if self.expanded and not self._loading and self._offset and self._page_span:
+            self._load(max(0, self._offset - self._page_span))
+            return True
+        return False
+
+    def on_mouse_scroll_down(self, event: MouseScrollDown) -> None:
+        if self.is_vertical_scroll_end and self.action_next_body_page():
+            event.stop()
+            event.prevent_default()
+
+    def on_mouse_scroll_up(self, event: MouseScrollUp) -> None:
+        if self.scroll_y == 0 and self.action_previous_body_page():
+            event.stop()
+            event.prevent_default()
 
     def _head_text(self):
         text = super()._head_text()
+        if self.expanded and self._page_span:
+            end = self._next_offset if self._next_offset is not None else self.length
+            return f"{text} · {self._offset + 1}–{end}/{self.length} {self.unit}"
         return f"{text} · {self.length} {self.unit}"
 
     def on_unmount(self):

@@ -26,7 +26,6 @@ from XBotv2.tui.impl.events import ConnectionChanged
 from XBotv2.tui.impl.protocol import FrameTranslator
 from XBotv2.tui.impl.state import SessionState, reduce
 from XBotv2.tui.impl.status import Connection
-from XBotv2.tui.impl.view.entries import BlockVisibility
 from XBotv2.tui.impl.view.transcript import ThinkingActivity, TranscriptScroll, TranscriptView
 from XBotv2.tui.tests.factories import (
     assistant_record,
@@ -776,35 +775,11 @@ async def test_thinking_activity_is_transient_and_not_a_timeline_entry() -> None
         assert state.timeline.ids() == ("u1",)
 
 
-async def test_hiding_reasoning_takes_it_out_of_the_mounted_window() -> None:
-    state = build_state(*reply("a1", "thinking hard"))
-    async with harness(limit=5) as (app, _pilot):
-        await app.view.render(state)
-        widget = first_assistant(app.view)
-        app.view.set_visibility(BlockVisibility(reasoning=False))
-        await app.view.render(state)
-        assert first_assistant(app.view) is widget, "the entry is updated, not rebuilt"
-        assert part_of(widget, ".reasoning") == ""
-        assert "the answer" in part_of(widget, ".body")
-
-
-async def test_showing_reasoning_again_restores_it() -> None:
-    state = build_state(*reply("a1", "thinking hard"))
-    async with harness(limit=5) as (app, _pilot):
-        app.view.set_visibility(BlockVisibility(reasoning=False))
-        await app.view.render(state)
-        widget = first_assistant(app.view)
-        assert part_of(widget, ".reasoning") == ""
-        app.view.set_visibility(BlockVisibility(reasoning=True))
-        await app.view.render(state)
-        assert "thinking hard" in part_of(widget, ".reasoning")
-
-
 async def test_the_same_visibility_is_not_a_change() -> None:
     state = build_state(*reply("a1", "thinking hard"))
     async with harness(limit=5) as (app, _pilot):
         await app.view.render(state)
-        assert app.view.set_visibility(BlockVisibility()) is False
+        assert app.view.set_details(True) is False
         assert await app.view.render(state) is False, "nothing was invalidated"
 
 

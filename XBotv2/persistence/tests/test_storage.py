@@ -13,6 +13,7 @@ from XBotv2.persistence.api.contracts import (
     SessionScope, ThreadScope, ValueType,
 )
 from XBotv2.persistence.impl.store import Store
+from XBotv2.persistence.api.log import open_jsonl
 
 
 ID = Field('id', ValueType.INT)
@@ -21,6 +22,25 @@ MODEL = Model('items', 'session', (ID, TEXT), ('id',))
 QUERY = Query('items', 'session', 'SELECT id, text FROM items', (ID, TEXT), ('id',))
 DELETE = Mutation('delete_text', 'items', ('text',))
 OWNER = OwnerSchema('owner', 1, (MODEL,), (QUERY,), (DELETE,))
+
+
+def test_jsonl_retry_and_fixed_prefix_reads(tmp_path):
+    log = open_jsonl(tmp_path / "thread" / "rollout.jsonl")
+    first, second = b'{"sequence":1}', b'{"sequence":2}'
+    prefix = log.append_batch(0, first)
+    end = log.append_batch(prefix, second)
+    assert log.append_batch(0, first) == prefix
+    assert log.head() == end
+    with pytest.raises(OperationError, match="conflicts at byte 0"):
+        log.append_batch(0, second)
+
+    page = log.read_page(0, end, limit=3, budget=prefix)
+    assert [item.body for item in page.batches] == [first]
+    assert page.through == prefix
+    assert not page.torn_tail
+    remaining = log.read_page(page.through, end, limit=3, budget=prefix)
+    assert [item.body for item in remaining.batches] == [second]
+    assert remaining.through == end
 
 
 def test_concurrent_initialization_and_backup_without_hardlinks(tmp_path, monkeypatch):

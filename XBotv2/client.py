@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 from collections.abc import AsyncGenerator, Mapping
+import os
+from pathlib import Path
+from tempfile import mkstemp
 from typing import Any, AsyncIterator, Literal, TypeVar
 from urllib.parse import quote
 import httpx
 from pydantic import JsonValue, TypeAdapter
 from XBotv2.agents.api.protocol import AgentListResponse, AgentSelectionRequest, AgentSelectionResponse, WORKSPACE_AGENT_RESOURCE
 from XBotv2.agentloop.api.protocol import (
+    ImportedConversation,
     ReadRecoveryDraft,
     RecoveryDraft,
     RecoveryDraftList,
@@ -36,6 +40,7 @@ from XBotv2.protocol.api.sse import SseDecoder, decode_server_event
 from XBotv2.protocol.api.version import PROTOCOL_VERSION
 from XBotv2.core.api.domain import Cursor
 from XBotv2.core.api.history import HistoryPage, TrajectoryRead
+from XBotv2.core.api.file_io import publish_new_file, run_file_io
 from XBotv2.session.api.records import ConversationRecord, DisplayRecord, DisplayBodyPage
 
 ResponseModel = TypeVar("ResponseModel")
@@ -116,6 +121,44 @@ class XBotClient:
 
     async def health(self) -> HealthResponse:
         return await self._request("GET", "/health", HealthResponse)
+
+    async def export_conversation(
+        self, session_id: str, thread_id: str, destination: Path,
+    ) -> None:
+        descriptor, name = mkstemp(dir=destination.parent, prefix=f".{destination.name}.")
+        spool = Path(name)
+        try:
+            with os.fdopen(descriptor, "wb") as output:
+                async with self._http.stream(
+                    "GET", f"{thread_path(session_id, thread_id)}/archive",
+                    timeout=httpx.Timeout(self._timeout, read=None),
+                ) as response:
+                    await _raise_for_status(response)
+                    async for chunk in response.aiter_bytes(128 * 1024):
+                        await run_file_io(output.write, chunk)
+                await run_file_io(output.flush)
+                await run_file_io(os.fsync, output.fileno())
+            await run_file_io(publish_new_file, spool, destination)
+        finally:
+            await run_file_io(spool.unlink, True)
+
+    async def import_conversation(
+        self, source: Path, *, workspace_root: str | None,
+    ) -> ImportedConversation:
+        async def chunks():
+            with source.open("rb") as stream:
+                while chunk := await run_file_io(stream.read, 128 * 1024):
+                    yield chunk
+
+        response = await self._http.post(
+            "/sessions/import",
+            content=chunks(),
+            params={"workspace_root": workspace_root} if workspace_root else None,
+            headers={"Content-Type": "application/zip"},
+            timeout=httpx.Timeout(self._timeout, read=None),
+        )
+        await _raise_for_status(response)
+        return ImportedConversation.model_validate(response.json())
 
     async def hello(
         self,

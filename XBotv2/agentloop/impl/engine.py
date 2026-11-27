@@ -21,11 +21,13 @@ from contextlib import AsyncExitStack
 import time
 import uuid
 from collections import Counter
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 from XBotv2.agentloop.impl.inbox import AgentInbox
+from XBotv2.agentloop.api.rollout import ModelRequested, ModelRequestFailed
+from XBotv2.agentloop.impl.request_trace import request_context
 from XBotv2.agentloop.api.outputs import (
     AssistantCompleted,
     AssistantReasoningDelta,
@@ -251,6 +253,7 @@ class Engine:
         runtime_log: RuntimeLog = DEFAULT_RUNTIME_LOG,
         inbox: AgentInbox,
         artifacts=None,
+        record_step: Callable[[ModelRequested | ModelRequestFailed], Awaitable[object]] | None = None,
     ) -> None:
         self.model_client = model_client
         self.tools = tools
@@ -263,6 +266,7 @@ class Engine:
         self._log = runtime_log.bind("agent_loop")
         self.inbox = inbox
         self.artifacts = artifacts
+        self._record_step = record_step
         self.latest_context: RequestContext | None = None
         self._request_id: ContextVar[str] = ContextVar(
             f"xbotv2_request_id_{id(self)}",
@@ -668,6 +672,19 @@ class Engine:
                 request_provenance.compaction_summaries if request_provenance is not None else None,
             )
             response_id = MessageId(f"assistant-{self.turn_count}-{iteration}-{uuid.uuid4().hex}")
+            if self._record_step is not None:
+                await self._record_step(ModelRequested(
+                    turn=self.turn_count,
+                    step=max(1, iteration),
+                    response_id=response_id,
+                    turn_id=self._request_id.get(),
+                    selection=model_request.selection,
+                    context=request_context(
+                        model_request, request_provenance, self.messages.committed_version,
+                    ),
+                    tools=model_request.tools,
+                    estimated_input_tokens=estimated_input_tokens,
+                ))
             try:
                 response = None
                 response_timing = ModelTiming(total_ms=0.0)
@@ -683,6 +700,7 @@ class Engine:
                 if response is None:
                     raise RuntimeError("LLM stream completed without a response")
             except asyncio.TimeoutError as exc:
+                await self._record_failed_step(response_id, exc)
                 self._log.error("llm.request.timeout", turn=self.turn_count)
                 failure_revision = self.state.history.surface_revision
                 recovery = await self._dispatch(
@@ -711,6 +729,7 @@ class Engine:
                     )
                 raise asyncio.TimeoutError("LLM call timed out") from None
             except Exception as exc:
+                await self._record_failed_step(response_id, exc)
                 self._log.exception(
                     "llm.request.error",
                     provider=model_request.selection.route.provider,
@@ -1007,8 +1026,9 @@ class Engine:
 
     async def _build_turn_context(self, resources) -> _ContextBuildResult:
         await self.messages.synchronize()
+        history = self.messages.snapshot()
         build_request = ContextBuildRequest(
-            history=tuple(self.messages),
+            history=history,
             runtime_selection=self.state.metadata.value.runtime_selection,
             user_identity=self.user_identity,
             memory=self.memory,
@@ -1043,6 +1063,8 @@ class Engine:
             raise RuntimeError(f"No context builder handled {BUILD_CONTEXT}")
         if not isinstance(compiled, CompiledContext):
             raise TypeError(f"{BUILD_CONTEXT} must return CompiledContext")
+        if build_request.history is not history:
+            compiled = replace(compiled, canonical_history_count=0)
         context_messages = compiled.messages
 
         after_result = await self._dispatch(
@@ -1097,6 +1119,12 @@ class Engine:
         if finalizing:
             model_request = model_request.model_copy(update={"tools": ()})
         return await self._observe_model_request(model_request)
+
+    async def _record_failed_step(self, response_id: MessageId, error: Exception) -> None:
+        if self._record_step is not None:
+            await self._record_step(ModelRequestFailed(
+                response_id=response_id, error_type=type(error).__name__,
+            ))
 
     async def _observe_model_request(
         self, model_request: ModelRequest,

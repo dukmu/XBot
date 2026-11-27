@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from XBotv2.agentloop.api.rollout import InboxUpdated
+from XBotv2.agentloop.impl.journal import ThreadJournal
 from XBotv2.agentloop.api.contracts import (
     Consumed,
     Discarded,
@@ -19,6 +21,7 @@ from XBotv2.agentloop.impl.inbox import content_digest, input_fingerprint
 from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.file_io import run_file_io
 from XBotv2.persistence.api.contracts import (
+    Change,
     Field,
     Index,
     Model,
@@ -27,7 +30,6 @@ from XBotv2.persistence.api.contracts import (
     ScopedStore,
     ValueType,
 )
-from XBotv2.session.api.storage import ThreadRepository
 
 
 _ITEM = Field("item", ValueType.TEXT)
@@ -77,6 +79,10 @@ PENDING_WAKE = Query(
     (_FACTS[0], _ORDER),
     order=("ordinal",),
 )
+PENDING_IDS = Query(
+    "pending_ids", "thread", "SELECT id, ordinal FROM inputs WHERE status = 'pending'",
+    (_FACTS[0], _ORDER), order=("ordinal",),
+)
 NEXT_ORDINAL = Query(
     "next_input_ordinal",
     "thread",
@@ -95,7 +101,7 @@ _LATEST = {
     )
     for fields in _FILTERS
 }
-INPUT_QUERIES = (PENDING, PENDING_WAKE, NEXT_ORDINAL, *_LATEST.values())
+INPUT_QUERIES = (PENDING, PENDING_WAKE, PENDING_IDS, NEXT_ORDINAL, *_LATEST.values())
 
 
 def _record(row) -> InputRecord:
@@ -117,9 +123,9 @@ def _accepted(row, fingerprint: str) -> bool:
 
 
 class InputRepository:
-    def __init__(self, data: ScopedStore, thread: ThreadRepository) -> None:
+    def __init__(self, data: ScopedStore, journal: ThreadJournal) -> None:
         self._data = data
-        self._thread = thread
+        self._journal = journal
 
     async def load(self) -> list[InboxItem]:
         def read(transaction):
@@ -176,71 +182,74 @@ class InputRepository:
         return _record(row) if row is not None else None
 
     async def append(self, change: InboxMutation) -> bool:
-        await self._thread.ensure()
-        return await run_file_io(self._data.write, lambda tx: self._mutate(tx, change))
+        return await self._journal.commit(InboxUpdated(change=change))
 
-    def _mutate(self, transaction, change: InboxMutation) -> bool:
-        if isinstance(change, Inserted):
-            item = change.item
-            fingerprint = change.request_fingerprint or input_fingerprint(item.input)
-            if _accepted(transaction.get(INPUT, (str(item.id),)), fingerprint):
-                return False
-            ordinal = transaction.one(NEXT_ORDINAL, {})["ordinal"]
-            transaction.insert(
-                INPUT,
-                {
-                    "id": str(item.id),
-                    "item": item.model_dump_json(),
-                    "fingerprint": fingerprint,
-                    "digest": change.content_sha256 or content_digest(item.input.content),
-                    "wake": change.wake or isinstance(item.input, HumanInput),
-                    "status": "pending",
-                    "source": getattr(item.input, "source", None),
-                    "event": getattr(item.input, "event", None),
-                    "target": item.target.value,
-                    "ordinal": ordinal,
-                    "accepted_ordinal": ordinal,
+
+def project_input(transaction, change: InboxMutation) -> bool:
+    if isinstance(change, Inserted):
+        item = change.item
+        fingerprint = change.request_fingerprint or input_fingerprint(item.input)
+        if _accepted(transaction.get(INPUT, (str(item.id),)), fingerprint):
+            return False
+        ordinal = transaction.one(NEXT_ORDINAL, {})["ordinal"]
+        transaction.insert(
+            INPUT,
+            {
+                "id": str(item.id),
+                "item": item.model_dump_json(),
+                "fingerprint": fingerprint,
+                "digest": change.content_sha256 or content_digest(item.input.content),
+                "wake": change.wake or isinstance(item.input, HumanInput),
+                "status": "pending",
+                "source": getattr(item.input, "source", None),
+                "event": getattr(item.input, "event", None),
+                "target": item.target.value,
+                "ordinal": ordinal,
+                "accepted_ordinal": ordinal,
+            },
+        )
+        for artifact in (*item.input.artifacts, *item.input.media):
+            remember_artifact(transaction, artifact)
+    elif isinstance(change, (Edited, Retargeted)):
+        key = (str(change.id),)
+        row = transaction.get(INPUT, key)
+        if row is None or row["status"] != "pending":
+            raise KeyError(change.id)
+        item = InboxItem.model_validate_json(row["item"])
+        target = item.target if change.target is None else change.target
+        updates = {}
+        if isinstance(change, Edited):
+            updates["digest"] = change.content_sha256 or content_digest(change.content)
+            payload = item.input.model_copy(
+                update={
+                    "content": change.content,
+                    "artifacts": change.artifacts,
+                    "media": item.input.media if change.media is None else change.media,
                 },
             )
+            item = item.model_copy(update={"input": payload})
+        if target != item.target:
+            updates["ordinal"] = transaction.one(NEXT_ORDINAL, {})["ordinal"]
+            updates["target"] = target.value
+            item = item.model_copy(update={"target": target})
+        transaction.update(INPUT, key, {"item": item.model_dump_json(), **updates})
+        if isinstance(change, Edited):
             for artifact in (*item.input.artifacts, *item.input.media):
                 remember_artifact(transaction, artifact)
-        elif isinstance(change, (Edited, Retargeted)):
-            key = (str(change.id),)
-            row = transaction.get(INPUT, key)
-            if row is None or row["status"] != "pending":
-                raise KeyError(change.id)
-            item = InboxItem.model_validate_json(row["item"])
-            target = item.target if change.target is None else change.target
-            updates = {}
-            if isinstance(change, Edited):
-                updates["digest"] = change.content_sha256 or content_digest(change.content)
-                payload = item.input.model_copy(
-                    update={
-                        "content": change.content,
-                        "artifacts": change.artifacts,
-                        "media": item.input.media if change.media is None else change.media,
-                    },
-                )
-                item = item.model_copy(update={"input": payload})
-            if target != item.target:
-                updates["ordinal"] = transaction.one(NEXT_ORDINAL, {})["ordinal"]
-                updates["target"] = target.value
-                item = item.model_copy(update={"target": target})
-            transaction.update(INPUT, key, {"item": item.model_dump_json(), **updates})
-            if isinstance(change, Edited):
-                for artifact in (*item.input.artifacts, *item.input.media):
-                    remember_artifact(transaction, artifact)
+    else:
+        if isinstance(change, Removed):
+            identities, status = (change.id,), "removed"
+        elif isinstance(change, Discarded):
+            identities, status = change.ids, "discarded"
+        elif isinstance(change, Consumed):
+            identities, status = change.ids, "consumed"
         else:
-            if isinstance(change, Removed):
-                identities, status = (change.id,), "removed"
-            elif isinstance(change, Discarded):
-                identities, status = change.ids, "discarded"
-            elif isinstance(change, Consumed):
-                identities, status = change.ids, "consumed"
-            else:
-                raise TypeError("Unsupported inbox mutation")
-            for identity in identities:
-                transaction.update(
-                    INPUT, (str(identity),), {"status": status}, {"status": "pending"}
-                )
-        return True
+            raise TypeError("Unsupported inbox mutation")
+        changed = False
+        for identity in identities:
+            result = transaction.update(
+                INPUT, (str(identity),), {"status": status}, {"status": "pending"}
+            )
+            changed |= result is Change.CHANGED
+        return changed
+    return True

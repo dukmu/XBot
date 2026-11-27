@@ -64,9 +64,12 @@ async def test_client_profile_provides_one_api_client_and_textual_terminal(
             "help",
             "session",
             "thread",
-            "thinking",
+            "export",
+            "import",
         }
-        assert local_commands.isdisjoint({"status", "provider", "model", "agent"})
+        assert local_commands.isdisjoint(
+            {"status", "provider", "model", "agent", "thinking", "approve", "deny", "answer"}
+        )
         assert api.base_url == "http://127.0.0.1:4196"
         assert api.uds_path == str(tmp_path / "client.sock")
         assert terminal.app.transport_config.history_window == 17

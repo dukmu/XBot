@@ -60,6 +60,7 @@ class CompiledContext:
     messages: tuple[ProviderMessage, ...]
     prompt_sources: tuple[str, ...]
     compaction_summaries: int
+    canonical_history_count: int = 0
 
 
 class ContextCompiler(Protocol):

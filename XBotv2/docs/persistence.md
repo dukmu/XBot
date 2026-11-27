@@ -6,6 +6,10 @@ The public types and store factory live in
 [persistence.api.contracts](../persistence/api/contracts.py).
 
 The Python backend uses `<data-root>/storage/state.sqlite3` in WAL mode.
+Each thread's `sessions/<id>/threads/<id>/rollout.jsonl` is the source of
+committed conversation facts. The SQLite history, inbox and execution tables
+are projections with a byte checkpoint per thread. See the
+[rollout contract](../../SESSION_ROLLOUT.md).
 Session and thread writes use an exclusive session lease. Each plugin binds
 its schema, then opens a handle at global, session or thread scope. Plugins
 declare queries and indexes for their own models. Opening a blank thread
@@ -28,6 +32,11 @@ data before Session publishes the new entry.
 
 Transcript pages seek by persistent position with a row and byte budget.
 Compaction replaces the model working set while preserving the transcript.
-Reopening a thread loads the current working set. Workspace membership follows
+Reopening a thread catches up its unprojected log suffix and loads the current
+working set. Workspace membership follows
 the session directory's durable revision cursor. Artifact bodies and saved
 Shell output support range reads.
+
+`xbot session export/import` and the TUI's `/export` and `/import` use the
+same conversation archive. The package preserves a fixed JSONL prefix and the
+objects it references. Imports publish a new session after replay and validation.

@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 from XBotv2.agentloop.api.storage import ExecutionRecord
-from XBotv2.agentloop.impl.history_store import HISTORY_MODELS, HISTORY_QUERIES, HistoryRepository
-from XBotv2.agentloop.impl.input_store import INPUT, INPUT_QUERIES, InputRepository
+from XBotv2.agentloop.api.rollout import ExecutionInterrupted, ExecutionUpdated, ForkProjected, InboxUpdated, ModelRequestFailed
+from XBotv2.agentloop.impl.journal import CHECKPOINT, ThreadJournal
+from XBotv2.agentloop.impl.history_store import HISTORY_MODELS, HISTORY_QUERIES, HistoryRepository, project_history
+from XBotv2.agentloop.impl.input_store import INPUT, INPUT_QUERIES, PENDING_IDS, InputRepository, project_input
 from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.file_io import run_file_io
 from XBotv2.persistence.api.contracts import (
@@ -20,10 +23,12 @@ from XBotv2.persistence.api.contracts import (
     Reference,
     ScopedStore,
     ThreadScope,
+    WriteTx,
     ValueType,
     WriteLease,
 )
 from XBotv2.persistence.api.copy import select_records
+from XBotv2.persistence.api.log import open_jsonl
 from XBotv2.session.api.storage import ThreadRepository
 
 _TURN_ID = Field("turn_id", ValueType.TEXT)
@@ -92,38 +97,12 @@ _RECOVERABLE = Query(
     order=("ordinal", "input_id"),
     descending=True,
 )
-_COPY_INPUT = Query(
-    "copy_inputs",
-    "thread",
-    f"SELECT {', '.join(field.name for field in INPUT.fields)} FROM inputs WHERE status <> 'pending'",
-    INPUT.fields,
-    order=INPUT.primary_key,
-)
-_COPY_EXECUTION = Query(
-    "copy_executions",
-    "thread",
-    f"SELECT {', '.join(field.name for field in _EXECUTION.fields)} FROM executions WHERE status <> 'running'",
-    _EXECUTION.fields,
-    order=_EXECUTION.primary_key,
-)
-_COPY_EXECUTION_INPUT = Query(
-    "copy_execution_inputs",
-    "thread",
-    "SELECT i.input_id, i.turn_id, i.ordinal FROM execution_inputs i "
-    "JOIN executions e ON e.turn_id=i.turn_id WHERE e.status <> 'running'",
-    _EXECUTION_INPUT.fields,
-    order=_EXECUTION_INPUT.primary_key,
-)
-FORK_RECORDS = (
-    (INPUT, _COPY_INPUT),
-    *((model, select_records(model)) for model in HISTORY_MODELS),
-    (_EXECUTION, _COPY_EXECUTION),
-    (_EXECUTION_INPUT, _COPY_EXECUTION_INPUT),
-)
+_MODELS = (INPUT, *HISTORY_MODELS, _EXECUTION, _EXECUTION_INPUT, CHECKPOINT)
+FORK_RECORDS = tuple((model, select_records(model)) for model in _MODELS)
 SCHEMA = OwnerSchema(
     "agentloop",
     1,
-    (INPUT, *HISTORY_MODELS, _EXECUTION, _EXECUTION_INPUT),
+    _MODELS,
     (
         *INPUT_QUERIES,
         *HISTORY_QUERIES,
@@ -149,9 +128,9 @@ def _record(row) -> ExecutionRecord | None:
 
 
 class ExecutionRepository:
-    def __init__(self, data: ScopedStore, thread: ThreadRepository) -> None:
+    def __init__(self, data: ScopedStore, journal: ThreadJournal) -> None:
         self._data = data
-        self._thread = thread
+        self._journal = journal
 
     async def by_turn(self, turn_id: str) -> ExecutionRecord | None:
         return _record(
@@ -167,21 +146,17 @@ class ExecutionRepository:
     async def interrupt_abandoned(self) -> None:
         """Only called by the new thread owner before an execution can start."""
 
-        def interrupt():
-            while True:
-                page = self._data.read(lambda tx: tx.page(_RUNNING, {}, PageRequest(32, 8192)))
-                if not page.rows:
-                    return
-
-                def write(tx):
-                    for row in page.rows:
-                        tx.update(_EXECUTION, (row["turn_id"],), {"status": "interrupted"})
-
-                self._data.write(write)
-                if page.next is None:
-                    return
-
-        await run_file_io(interrupt)
+        while True:
+            page = await run_file_io(
+                self._data.read, lambda tx: tx.page(_RUNNING, {}, PageRequest(32, 8192)),
+            )
+            if not page.rows:
+                return
+            await self._journal.commit(ExecutionInterrupted(
+                turn_ids=tuple(row["turn_id"] for row in page.rows),
+            ))
+            if page.next is None:
+                return
 
     async def recovery_previews(self) -> tuple[tuple[str, str], ...]:
         page = await run_file_io(
@@ -193,45 +168,54 @@ class ExecutionRepository:
         return _record(await run_file_io(self._data.read, lambda tx: tx.one(query, params)))
 
     async def write(self, record: ExecutionRecord) -> None:
-        def write(tx):
-            key = (record.turn_id,)
-            previous = tx.get(_EXECUTION, key)
-            attributes = {
-                "input_ids": json.dumps(record.input_ids),
-                "status": record.status,
-                "final_message_id": record.final_message_id,
-            }
-            if previous is None:
-                if record.status != "running":
-                    raise OperationError("execution_missing", "Execution has no durable start.")
-                ordinal = tx.one(_NEXT_EXECUTION, {})["ordinal"]
-                tx.insert(_EXECUTION, {"turn_id": record.turn_id, "ordinal": ordinal, **attributes})
-                known = set()
-            else:
-                if _record(previous) == record:
-                    return
-                if previous["status"] != "running":
-                    raise OperationError(
-                        "execution_conflict", "Execution already has a durable record."
-                    )
-                known = set(json.loads(previous["input_ids"]))
-                if not known.issubset(record.input_ids):
-                    raise OperationError("execution_conflict", "Execution lost accepted input IDs.")
-                ordinal = previous["ordinal"]
-                tx.update(_EXECUTION, key, attributes)
-            for input_id in dict.fromkeys(record.input_ids):
-                if input_id not in known:
-                    tx.insert(
-                        _EXECUTION_INPUT,
-                        {
-                            "input_id": input_id,
-                            "turn_id": record.turn_id,
-                            "ordinal": ordinal,
-                        },
-                    )
+        await self._journal.commit(ExecutionUpdated(execution=record))
 
-        await self._thread.ensure()
-        await run_file_io(self._data.write, write)
+
+def project_execution(tx: WriteTx, record: ExecutionRecord) -> bool:
+    key = (record.turn_id,)
+    previous = tx.get(_EXECUTION, key)
+    attributes = {
+        "input_ids": json.dumps(record.input_ids),
+        "status": record.status,
+        "final_message_id": record.final_message_id,
+    }
+    if previous is None:
+        if record.status != "running":
+            raise OperationError("execution_missing", "Execution has no durable start.")
+        ordinal = tx.one(_NEXT_EXECUTION, {})["ordinal"]
+        tx.insert(_EXECUTION, {"turn_id": record.turn_id, "ordinal": ordinal, **attributes})
+        known = set()
+    else:
+        if _record(previous) == record:
+            return False
+        if previous["status"] != "running":
+            raise OperationError(
+                "execution_conflict", "Execution already has a durable record."
+            )
+        known = set(json.loads(previous["input_ids"]))
+        if not known.issubset(record.input_ids):
+            raise OperationError("execution_conflict", "Execution lost accepted input IDs.")
+        ordinal = previous["ordinal"]
+        tx.update(_EXECUTION, key, attributes)
+    for input_id in dict.fromkeys(record.input_ids):
+        if input_id not in known:
+            tx.insert(
+                _EXECUTION_INPUT,
+                {
+                    "input_id": input_id,
+                    "turn_id": record.turn_id,
+                    "ordinal": ordinal,
+                },
+            )
+
+    return True
+
+
+def _prepare_fork(tx: WriteTx) -> None:
+    for model, query, key in ((INPUT, PENDING_IDS, "id"), (_EXECUTION, _RUNNING, "turn_id")):
+        while rows := tx.page(query, {}, PageRequest(128, 32 * 1024)).rows:
+            for row in rows:
+                tx.delete(model, (row[key],))
 
 
 class ConversationStore:
@@ -240,9 +224,28 @@ class ConversationStore:
         domain: Domain,
         scope: ThreadScope,
         thread: ThreadRepository,
+        log_path: Path,
         lease: WriteLease | None = None,
     ) -> None:
         self.data = domain.at(scope, lease)
-        self.history = HistoryRepository(self.data, scope, thread)
-        self.inbox = InputRepository(self.data, thread)
-        self.executions = ExecutionRepository(self.data, thread)
+
+        def project(tx, event):
+            match event:
+                case InboxUpdated(change=change):
+                    return project_input(tx, change)
+                case ExecutionUpdated(execution=execution):
+                    return project_execution(tx, execution)
+                case ExecutionInterrupted(turn_ids=turn_ids):
+                    for identity in turn_ids:
+                        tx.update(_EXECUTION, (identity,), {"status": "interrupted"}, {"status": "running"})
+                case ForkProjected():
+                    _prepare_fork(tx)
+                case ModelRequestFailed():
+                    pass
+                case _:
+                    return project_history(tx, scope.session_id, event)
+
+        self.journal = ThreadJournal(self.data, thread, open_jsonl(log_path), project)
+        self.history = HistoryRepository(self.data, scope, self.journal)
+        self.inbox = InputRepository(self.data, self.journal)
+        self.executions = ExecutionRepository(self.data, self.journal)

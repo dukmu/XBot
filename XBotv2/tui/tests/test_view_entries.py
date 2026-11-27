@@ -34,7 +34,6 @@ from XBotv2.tui.impl.timeline import (
     UserEntry,
 )
 from XBotv2.tui.impl.view.entries import (
-    BlockVisibility,
     EntryWidget,
     block_choice,
     entry_body,
@@ -316,28 +315,15 @@ async def test_conversation_entries_use_inline_claude_style_markers(
 # --- what the reader asked to see -----------------------------------------
 
 
-def test_both_blocks_are_shown_by_default() -> None:
-    visibility = BlockVisibility()
-    assert visibility.reasoning is True
-    assert visibility.details is True
-
-
-def test_hidden_reasoning_is_not_rendered() -> None:
-    entry = assistant(reasoning="I thought about it")
-    assert entry_reasoning(entry) is not None
-    assert entry_reasoning(entry, visibility=BlockVisibility(reasoning=False)) is None
-
-
 def test_hidden_tool_details_leave_the_header() -> None:
     entry = tool(args={"cmd": "ls"}, result="ok")
     assert "cmd" in entry_body(entry)
-    assert entry_body(entry, visibility=BlockVisibility(details=False)) == ""
+    assert entry_body(entry, details=False) == ""
     assert "bash" in entry_header(entry), "the call itself is still visible"
 
 
 def test_hiding_details_does_not_hide_an_answer() -> None:
-    hidden = BlockVisibility(details=False)
-    assert entry_body(assistant("the answer"), visibility=hidden) == "the answer"
+    assert entry_body(assistant("the answer"), details=False) == "the answer"
 
 
 def test_block_choice_reads_on_off_toggle() -> None:

@@ -45,12 +45,10 @@ def test_the_builtins_are_declared_in_their_search_order() -> None:
         "debug",
         "session",
         "thread",
-        "thinking",
         "details",
         "attach",
-        "approve",
-        "deny",
-        "answer",
+        "export",
+        "import",
         "clear-screen",
         "copy",
         "recover",
@@ -73,11 +71,8 @@ def test_runtime_commands_come_from_the_server_catalog() -> None:
     assert all(reg.get(name).kind == "server" for name in ("provider", "model", "effort", "agent", "jobs"))
 
 
-def test_thinking_documents_how_it_is_used() -> None:
-    spec = registry().get("thinking")
-    assert spec is not None
-    assert "on|off|toggle" in spec.usage
-    assert "reasoning" in spec.description
+def test_automatic_folding_and_interaction_panels_have_no_slash_commands() -> None:
+    assert set(registry().names()).isdisjoint({"thinking", "approve", "deny", "answer"})
 
 
 def test_details_documents_how_it_is_used() -> None:

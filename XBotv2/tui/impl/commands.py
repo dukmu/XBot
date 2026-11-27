@@ -72,12 +72,6 @@ def register_client_commands(commands: CommandsPort, app) -> None:
             app._cmd_thread,
         ),
         _client_command(
-            "thinking",
-            "Show or hide the model's reasoning blocks",
-            "/thinking [on|off|toggle]",
-            app._cmd_thinking,
-        ),
-        _client_command(
             "details",
             "Show or hide tool call payloads",
             "/details [on|off|toggle]",
@@ -90,19 +84,10 @@ def register_client_commands(commands: CommandsPort, app) -> None:
             app._cmd_attach,
         ),
         _client_command(
-            "approve",
-            "Approve a pending permission request",
-            "/approve <interaction-id> [once|session]",
-            app._cmd_approve,
+            "export", "Save this thread's conversation archive", "/export <path>", app._cmd_export,
         ),
         _client_command(
-            "deny", "Deny a pending permission request", "/deny <interaction-id>", app._cmd_deny
-        ),
-        _client_command(
-            "answer",
-            "Answer a pending user-input request",
-            "/answer <interaction-id> <text>",
-            app._cmd_answer,
+            "import", "Import a conversation archive", "/import <path>", app._cmd_import,
         ),
         _client_command(
             "clear-screen", "Clear the visible transcript", "/clear-screen", app._cmd_clear_screen

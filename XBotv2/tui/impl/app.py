@@ -13,7 +13,6 @@ from __future__ import annotations
 import asyncio
 import shlex
 from functools import partial
-from dataclasses import replace
 from pathlib import Path
 from typing import Awaitable, Callable, Literal, Sequence
 
@@ -25,6 +24,7 @@ from XBotv2.config.api.resources import ConfigurationResource
 from textual.containers import Horizontal, Vertical
 from textual import on
 from textual.widgets import Collapsible, Input, Static, TextArea
+from XBotv2.client import XBotClientError
 
 from XBotv2.jobs.api.contracts import JobView
 from XBotv2.interactions.api.models import UserInputRequest
@@ -54,7 +54,7 @@ from XBotv2.tui.impl.status import Connection, ServerTurn, derive, status_label
 from XBotv2.tui.api.service import LocalSessionNavigation, TerminalDraft, resolve_local_workspace
 from XBotv2.tui.impl.view.composer import Composer, ComposerModel, composer_can_submit
 from XBotv2.tui.impl.view.blocks import ClampedBlock, count_lines
-from XBotv2.tui.impl.view.entries import BlockVisibility, block_choice, format_payload
+from XBotv2.tui.impl.view.entries import block_choice, format_payload
 from XBotv2.tui.impl.view.jobs import JobPanel
 from XBotv2.tui.impl.view.interaction import InteractionInputPanel
 from XBotv2.tui.impl.view.queue import QueuePanel
@@ -145,14 +145,6 @@ class TextualViewAdapter:
         await self.transcript.go_to_tail(state)
 
 
-# Which optional block each display command controls: model field, and the noun
-# used when telling the user what changed.
-_BLOCKS: dict[str, tuple[str, str]] = {
-    "thinking": ("reasoning", "Reasoning"),
-    "details": ("details", "Tool details"),
-}
-
-
 class TuiApp(App[None]):
     """The XBotv2 terminal UI."""
 
@@ -169,6 +161,7 @@ class TuiApp(App[None]):
         Binding("pagedown", "newer", "Newer", show=False, priority=True),
         Binding("ctrl+end", "live", "Return to live", show=False, priority=True),
         Binding("ctrl+p", "palette", "Commands"),
+        Binding("alt+p", "pending_interaction", "Pending interaction", show=False),
         Binding("ctrl+t", "agents", "Agent threads"),
         Binding("ctrl+q", "queue_editor", "Edit queue", priority=True),
         Binding("ctrl+r", "recall_input", "Recall message", priority=True),
@@ -599,9 +592,8 @@ class TuiApp(App[None]):
         """Focus the first new blocking request in a typed chooser.
 
         The request already belongs to the reducer's pending-interaction state;
-        this method adds no lifecycle or response semantics. Dismissing with
-        Escape leaves the transcript card and slash-command fallback available,
-        while a later request gets its own chooser.
+        this method adds no lifecycle or response semantics. A dismissed
+        question can be reopened through the pending status.
         """
         if request is None:
             self._presented_interaction_id = None
@@ -618,6 +610,14 @@ class TuiApp(App[None]):
         self._presented_interaction_id = request.interaction_id
         self._active_interaction_screen = screen
         await self._show_panel(screen, lambda value: self._interaction_chosen(request, value))
+
+    async def action_pending_interaction(self) -> None:
+        if self.controller is None or self._active_interaction_screen is not None:
+            return
+        request = self.controller.pending_interaction()
+        if request is not None:
+            self._presented_interaction_id = None
+            await self._present_interaction(request)
 
     def _interaction_chosen(
         self, request: InteractionRequest, value: str | None
@@ -650,7 +650,9 @@ class TuiApp(App[None]):
                 await self.controller.respond_user_input(
                     request.interaction_id, value
                 )
-        except Exception as exc:  # noqa: BLE001 — failed interaction stays visible
+        except Exception as exc:  # noqa: BLE001 — retry stays in the panel
+            if self._presented_interaction_id == request.interaction_id:
+                self._presented_interaction_id = None
             self._notify(
                 "interaction",
                 f"Could not respond to {request.interaction_id}: {exc}",
@@ -1170,30 +1172,16 @@ class TuiApp(App[None]):
         else:
             self._notify("session", f"Switched to {session_id}")
 
-    async def _cmd_thinking(self, args: str) -> None:
-        await self._toggle_block("thinking", args)
-
     async def _cmd_details(self, args: str) -> None:
-        await self._toggle_block("details", args)
-
-    async def _toggle_block(self, name: str, args: str) -> None:
-        """Show or hide one optional block; the choice is local to this reader.
-
-        The argument is not guessed at: anything but on/off/toggle answers with
-        the usage line, so a typo cannot silently flip what is on screen.
-        """
         if self.view is None:
             return
-        field, noun = _BLOCKS[name]
-        visibility = self.view.transcript.visibility
-        value = block_choice(args, current=getattr(visibility, field))
+        transcript = self.view.transcript
+        value = block_choice(args, current=transcript.details)
         if value is None:
-            self._notify(name, f"Usage: /{name} [on|off|toggle]")
+            self._notify("details", "Usage: /details [on|off|toggle]")
             return
-        # The change is applied to the window; the render loop picks it up, the
-        # same way every other state change reaches the screen.
-        self.view.transcript.set_visibility(replace(visibility, **{field: value}))
-        self._notify(name, f"{noun} {'shown' if value else 'hidden'}")
+        transcript.set_details(value)
+        self._notify("details", f"Tool details {'shown' if value else 'hidden'}")
 
     async def _cmd_attach(self, args: str) -> None:
         """Hold a local image until the next message is sent.
@@ -1224,47 +1212,29 @@ class TuiApp(App[None]):
         self.controller.attach(image)
         self._notify("attach", f"Attached {path.name}")
 
-    async def _cmd_approve(self, args: str) -> None:
-        parts = args.split()
-        if len(parts) not in {1, 2} or (
-            len(parts) == 2 and parts[1] not in {"once", "session"}
-        ):
-            self._notify(
-                "permission",
-                "Usage: /approve <interaction-id> [once|session]",
-            )
-            return
-        if self.controller is None:
-            return
-        scope = parts[1] if len(parts) == 2 else "once"
-        try:
-            await self.controller.respond_permission(parts[0], "allow", scope)
-        except Exception as exc:  # noqa: BLE001 — an invalid/stale id must be visible
-            self._notify("permission", f"Could not approve request: {exc}")
+    async def _cmd_export(self, args: str) -> None:
+        await self._exchange_archive("export", args)
 
-    async def _cmd_deny(self, args: str) -> None:
-        request_id = args.strip()
-        if not request_id or any(char.isspace() for char in request_id):
-            self._notify("permission", "Usage: /deny <interaction-id>")
-            return
-        if self.controller is None:
-            return
-        try:
-            await self.controller.respond_permission(request_id, "deny")
-        except Exception as exc:  # noqa: BLE001 — an invalid/stale id must be visible
-            self._notify("permission", f"Could not deny request: {exc}")
+    async def _cmd_import(self, args: str) -> None:
+        await self._exchange_archive("import", args)
 
-    async def _cmd_answer(self, args: str) -> None:
-        parts = args.split(maxsplit=1)
-        if len(parts) != 2 or not parts[1].strip():
-            self._notify("interaction", "Usage: /answer <interaction-id> <text>")
-            return
-        if self.controller is None:
-            return
+    async def _exchange_archive(self, command: Literal["export", "import"], args: str) -> None:
         try:
-            await self.controller.respond_user_input(parts[0], parts[1])
-        except Exception as exc:  # noqa: BLE001 — an invalid/stale id must be visible
-            self._notify("interaction", f"Could not answer request: {exc}")
+            paths = split_command_args(args)
+            if len(paths) != 1:
+                raise ValueError(f"Usage: /{command} <path>")
+            path = Path(paths[0]).expanduser().absolute()
+            if self.controller is None:
+                return
+            state = self.controller.state
+            if command == "export":
+                await self._backend.export_conversation(state.session_id, state.thread_id, path)
+                self._notify(command, f"Exported conversation to {path}")
+            else:
+                imported = await self._backend.import_conversation(path, workspace_root=self.workspace or None)
+                self._notify(command, f"Imported {imported.session_id} · /session {imported.session_id}")
+        except (OSError, ValueError, XBotClientError) as error:
+            self._notify(command, str(error), level="error")
 
     async def _cmd_clear_screen(self, _args: str) -> None:
         assert self.controller is not None

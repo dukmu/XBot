@@ -19,7 +19,6 @@ import asyncio
 import json
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
 from functools import partial
 from typing import Any
 
@@ -90,19 +89,6 @@ EntryWidget > .reasoning, EntryWidget > .tool-result > .block-head {
 }
 EntryWidget > .tool-call > .block-head { color: ansi_default; }
 """
-
-
-@dataclass(frozen=True)
-class BlockVisibility:
-    """Which optional blocks the reader asked to see.
-
-    A rendering preference, not session state: it belongs to the person at the
-    terminal, not to the conversation, so nothing about it travels to the server
-    or reaches the reducer.
-    """
-
-    reasoning: bool = True
-    details: bool = True
 
 
 def block_choice(argument: str, *, current: bool) -> bool | None:
@@ -248,12 +234,12 @@ def entry_header(entry: Entry, *, assistant_label: str = "Assistant") -> str:
     raise TypeError(f"Unsupported entry: {entry!r}")
 
 
-def entry_body(entry: Entry, *, visibility: BlockVisibility | None = None) -> str:
+def entry_body(entry: Entry, *, details: bool = True) -> str:
     """The entry's body text, with structured payloads rendered readably."""
     if isinstance(entry, (UserEntry, AssistantEntry)):
         return entry.content
     if isinstance(entry, ToolEntry):
-        if visibility is not None and not visibility.details:
+        if not details:
             # The call itself stays visible in the header; only the payload goes.
             return ""
         parts: list[str] = []
@@ -325,12 +311,8 @@ def entry_classes(entry: Entry) -> str:
     return f"entry {entry.kind.value}"
 
 
-def entry_reasoning(
-    entry: Entry, *, visibility: BlockVisibility | None = None
-) -> Text | None:
+def entry_reasoning(entry: Entry) -> Text | None:
     """Model reasoning, rendered distinctly from the answer."""
-    if visibility is not None and not visibility.reasoning:
-        return None
     if isinstance(entry, AssistantEntry) and entry.reasoning:
         return Text(terminal_body(entry.reasoning), style="dim italic")
     return None
@@ -466,7 +448,7 @@ def entry_widget(
     body_renderable: Text | Markdown | None,
     expanded_block_lines: int = BLOCK_MAX_LINES,
     assistant_label: str = "Assistant",
-    visibility: BlockVisibility | None = None,
+    details: bool = True,
     body_reader=None,
 ) -> EntryWidget:
     """Build the widget for one entry.
@@ -478,9 +460,9 @@ def entry_widget(
     children: list[Widget] = []
     if isinstance(entry, ToolEntry):
         children.extend(_tool_blocks(
-            entry, visibility=visibility, body_reader=body_reader, expanded_block_lines=expanded_block_lines,
+            entry, details=details, body_reader=body_reader, expanded_block_lines=expanded_block_lines,
         ))
-        if body_reader and (visibility is None or visibility.details):
+        if body_reader and details:
             for artifact in entry.artifacts:
                 if artifact.media_type.lower().startswith("text/"):
                     children.append(LazyBodyBlock(
@@ -503,7 +485,7 @@ def entry_widget(
         return EntryWidget(*children, name=entry.id, classes=entry_classes(entry))
     if not isinstance(entry, (UserEntry, AssistantEntry)):
         children.append(Static(_header(entry, assistant_label), classes="meta"))
-    reasoning = entry_reasoning(entry, visibility=visibility)
+    reasoning = entry_reasoning(entry)
     if reasoning is not None:
         reasoning_ref = entry.reasoning_ref if isinstance(entry, AssistantEntry) else None
         if reasoning_ref and reasoning_ref.length > len(reasoning_ref.preview) and body_reader:
@@ -518,7 +500,7 @@ def entry_widget(
             collapse_after_streaming=True,
             streaming=isinstance(entry, AssistantEntry) and entry.streaming,
         ))
-    body = entry_body(entry, visibility=visibility)
+    body = entry_body(entry, details=details)
     if body:
         body_ref = getattr(entry, "body_ref", None)
         if body_ref and body_ref.length > len(body_ref.preview) and body_reader:
@@ -532,11 +514,11 @@ def entry_widget(
 
 async def prepare_entry_body(
     entry: Entry, viewport: Widget,
-    *, visibility: BlockVisibility | None = None,
+    *, details: bool = True,
 ) -> Text | Markdown | None:
     if isinstance(entry, ToolEntry):
         return None
-    body = entry_body(entry, visibility=visibility)
+    body = entry_body(entry, details=details)
     if not body:
         return None
     body = terminal_body(body)
@@ -588,7 +570,7 @@ async def update_entry_widget(
     body_renderable: Text | Markdown | None,
     expanded_block_lines: int = BLOCK_MAX_LINES,
     assistant_label: str = "Assistant",
-    visibility: BlockVisibility | None = None,
+    details: bool = True,
     previous: Entry | None = None,
 ) -> bool:
     """Refresh a widget in place from its own entry.
@@ -610,7 +592,7 @@ async def update_entry_widget(
     elif attachments is not None:
         await attachments.remove()
     if isinstance(entry, ToolEntry):
-        await _sync_tool_blocks(widget, entry, visibility=visibility, expanded_block_lines=expanded_block_lines)
+        await _sync_tool_blocks(widget, entry, details=details, expanded_block_lines=expanded_block_lines)
         return True
     meta = _child(widget, ".meta")
     if meta is not None and (
@@ -624,26 +606,26 @@ async def update_entry_widget(
     if (
         previous is None
         or streaming != previous_streaming
-        or entry_reasoning(previous, visibility=visibility)
-        != entry_reasoning(entry, visibility=visibility)
+        or entry_reasoning(previous)
+        != entry_reasoning(entry)
     ):
-        await _sync_reasoning(widget, entry, visibility=visibility, streaming=streaming)
-    if entry_body_changed(entry, previous, visibility=visibility):
+        await _sync_reasoning(widget, entry, streaming=streaming)
+    if entry_body_changed(entry, previous, details=details):
         await _sync_body(
-            widget, entry, visibility=visibility, streaming=streaming,
+            widget, entry, details=details, streaming=streaming,
             renderable=body_renderable,
         )
     return True
 
 
 def entry_body_changed(
-    entry: Entry, previous: Entry | None, *, visibility: BlockVisibility | None = None,
+    entry: Entry, previous: Entry | None, *, details: bool = True,
 ) -> bool:
     return (
         not isinstance(entry, AssistantEntry)
         or not isinstance(previous, AssistantEntry)
         or entry.streaming != previous.streaming
-        or entry_body(previous, visibility=visibility) != entry_body(entry, visibility=visibility)
+        or entry_body(previous, details=details) != entry_body(entry, details=details)
     )
 
 
@@ -651,11 +633,10 @@ async def _sync_reasoning(
     widget: EntryWidget,
     entry: Entry,
     *,
-    visibility: BlockVisibility | None,
     streaming: bool,
 ) -> None:
     existing = _child(widget, ".reasoning")
-    reasoning = entry_reasoning(entry, visibility=visibility)
+    reasoning = entry_reasoning(entry)
     if reasoning is None:
         if existing is not None:
             await existing.remove()
@@ -683,7 +664,7 @@ async def _sync_body(
     widget: EntryWidget,
     entry: Entry,
     *,
-    visibility: BlockVisibility | None,
+    details: bool,
     streaming: bool,
     renderable: Text | Markdown | None,
 ) -> None:
@@ -694,7 +675,7 @@ async def _sync_body(
     clamped block) on every delta.
     """
     existing = _child(widget, ".body")
-    body = entry_body(entry, visibility=visibility)
+    body = entry_body(entry, details=details)
     if not body:
         if existing is not None:
             await existing.remove()
@@ -783,9 +764,8 @@ def _tool_arguments(args: Mapping[str, Any]) -> str:
 
 
 def _tool_blocks(
-    entry: ToolEntry, *, visibility: BlockVisibility | None, expanded_block_lines: int, body_reader=None
+    entry: ToolEntry, *, details: bool, expanded_block_lines: int, body_reader=None
 ) -> tuple[ClampedBlock, ClampedBlock]:
-    details = visibility is None or visibility.details
     args = format_payload(entry.args) if details and entry.args else ""
     result = format_payload(entry.result) if details and entry.result not in ("", None) else ""
     marker_style = _tool_marker_style(entry)
@@ -809,10 +789,9 @@ async def _sync_tool_blocks(
     widget: EntryWidget,
     entry: ToolEntry,
     *,
-    visibility: BlockVisibility | None,
+    details: bool,
     expanded_block_lines: int,
 ) -> None:
-    details = visibility is None or visibility.details
     marker_style = _tool_marker_style(entry)
     texts = (
         entry.args_ref.preview if details and entry.args_ref else format_payload(entry.args) if details and entry.args else "",
@@ -836,7 +815,7 @@ async def _sync_tool_blocks(
             if existing is not None:
                 await existing.remove()
             await widget.mount(_tool_blocks(
-                entry, visibility=visibility, expanded_block_lines=expanded_block_lines,
+                entry, details=details, expanded_block_lines=expanded_block_lines,
             )[index])
 
 

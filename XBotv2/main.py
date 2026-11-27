@@ -623,9 +623,11 @@ async def _run_session_exchange(args) -> int:
     try:
         archive = host.require(ARCHIVE)
         if args.action == "export":
-            await archive.export_workset(args.session, args.thread, args.archive)
+            await archive.export_rollout(args.session, args.thread, args.archive)
         else:
-            recovered = await archive.import_workset(args.archive, _workspace_root(args), args.provider)
+            recovered = await archive.import_rollout(
+                args.archive, workspace_root=_workspace_root(args), provider=args.provider,
+            )
             print(recovered)
     except (BadZipFile, KeyError, OSError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)

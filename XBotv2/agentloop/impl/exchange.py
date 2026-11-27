@@ -4,32 +4,33 @@ from __future__ import annotations
 
 import hashlib
 import os
+import shutil
 from pathlib import Path
 from tempfile import mkstemp
 from typing import Literal
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
+from pydantic import BaseModel, ConfigDict, Field
 
-from XBotv2.agentloop.impl.artifacts import ArtifactStore, CHUNK_BYTES
+from XBotv2.agentloop.api.rollout import ForkProjected
+from XBotv2.agentloop.impl.artifacts import ARTIFACT_REFS, ArtifactStore, CHUNK_BYTES
 from XBotv2.core.api.artifacts import ArtifactRef
-from XBotv2.core.api.history import MessageAppended, SurfaceReplaced, DurableEventRecorded
-from XBotv2.core.api.messages import ConversationMessage, message_artifacts
-from XBotv2.core.api.file_io import publish_new_file, run_file_io
+from XBotv2.core.api.file_io import publish_new_file, run_file_io, sync_directory
+from XBotv2.persistence.api.contracts import PageRequest
+from XBotv2.persistence.api.copy import select_records
+from XBotv2.persistence.api.log import MAX_BATCH_BYTES
 from XBotv2.session.api.storage import ThreadFacts
 
 _MANIFEST = "manifest.json"
-_RECORDS = "records.jsonl"
-_MAX_RECORD_BYTES = 32 * 1024 * 1024
-_MESSAGE = TypeAdapter(ConversationMessage)
-_TRAJECTORY = TypeAdapter(MessageAppended | SurfaceReplaced | DurableEventRecorded)
+_ROLLOUT = "rollout.jsonl"
+_REFS = select_records(ARTIFACT_REFS)
 
 
 class Manifest(BaseModel):
-    format: Literal["xbot-python-conversation-v1"] = "xbot-python-conversation-v1"
-    kind: Literal["workset", "trajectory"]
+    format: Literal["xbot-python-rollout-v1"] = "xbot-python-rollout-v1"
     thread: ThreadFacts
-    turns: int = Field(ge=0)
+    through: int = Field(ge=0)
+    sequence: int = Field(ge=0)
     artifacts: tuple[ArtifactRef, ...]
     model_config = ConfigDict(extra="forbid")
 
@@ -65,7 +66,7 @@ def _object_suffix(ref: ArtifactRef) -> str:
 
 
 async def export_package(
-    archive, session_id: str, thread_id: str, destination: Path, *, trajectory: bool
+    archive, session_id: str, thread_id: str, destination: Path
 ) -> Path:
     facts = await archive.sessions.thread_repository(session_id, thread_id).load()
     if (
@@ -73,7 +74,7 @@ async def export_package(
         or not await archive.sessions.thread_repository(session_id, thread_id).persisted()
     ):
         raise FileNotFoundError(f"Unknown thread {session_id}/{thread_id}")
-    history = archive._store(session_id, thread_id).history
+    store = await archive._read_store(session_id, thread_id)
     artifacts = archive._artifacts(session_id, thread_id)
     destination = Path(destination).expanduser().absolute()
     descriptor, temporary_name = mkstemp(prefix=f".{destination.name}.", dir=destination.parent)
@@ -81,14 +82,10 @@ async def export_package(
     temporary = Path(temporary_name)
     try:
         with ZipFile(temporary, "w", compression=ZIP_DEFLATED, compresslevel=1) as package:
-            with package.open(_RECORDS, "w", force_zip64=True) as records:
-                turns, refs = await history.export_snapshot(records, trajectory=trajectory)
-            manifest = Manifest(
-                kind="trajectory" if trajectory else "workset",
-                thread=facts,
-                turns=turns,
-                artifacts=refs,
-            )
+            through, sequence, refs = await run_file_io(store.data.read, _snapshot)
+            with package.open(_ROLLOUT, "w", force_zip64=True) as output:
+                await run_file_io(store.journal.log.copy_prefix, output, through)
+            manifest = Manifest(thread=facts, through=through, sequence=sequence, artifacts=refs)
             package.writestr(_MANIFEST, manifest.model_dump_json())
             sent = set()
             for ref in refs:
@@ -131,73 +128,50 @@ async def _import_objects(
                 raise ValueError(f"Artifact content does not match {ref.id}")
 
 
-async def _import_records(package: ZipFile, manifest: Manifest, history) -> None:
-    refs = {ref.id: (ref.sha256, ref.size) for ref in manifest.artifacts}
-    records = []
-    pending_bytes = 0
-    trajectory = manifest.kind == "trajectory"
+def _snapshot(tx):
+    from XBotv2.agentloop.impl.journal import ThreadJournal
 
-    def checked(message):
-        for ref in message_artifacts(message):
-            if refs.get(ref.id) != (ref.sha256, ref.size):
-                raise ValueError(f"Record refers to an unavailable artifact: {ref.id}")
-        return message
+    through, sequence = ThreadJournal.checkpoint(tx)
+    return through, sequence, tuple(_refs(tx))
 
-    async def flush():
-        nonlocal pending_bytes
-        if records:
-            await history.append(tuple(records))
-            records.clear()
-            pending_bytes = 0
 
-    with package.open(_RECORDS, "r") as stream:
-        position = 0
-        while line := await run_file_io(stream.readline, _MAX_RECORD_BYTES + 1):
-            position += 1
-            if len(line) > _MAX_RECORD_BYTES or not line.endswith(b"\n"):
-                raise ValueError(f"Invalid conversation record at line {position}")
-            if pending_bytes + len(line) > _MAX_RECORD_BYTES:
-                await flush()
-            if not trajectory:
-                records.append(checked(_MESSAGE.validate_json(line)))
-                pending_bytes += len(line)
-            else:
-                entry = _TRAJECTORY.validate_json(line)
-                if entry.position != position:
-                    raise ValueError(f"Invalid trajectory position at line {position}")
-                if isinstance(entry, MessageAppended):
-                    records.append(checked(entry.message))
-                    pending_bytes += len(line)
-                else:
-                    await flush()
-                    if isinstance(entry, SurfaceReplaced):
-                        await history.replace_surface(
-                            entry.source_ids,
-                            tuple(checked(message) for message in entry.replacements),
-                            operation=entry.operation,
-                            preserve_transcript=entry.transcript_policy == "preserve",
-                        )
-                    else:
-                        await history.record(entry.event, timestamp=entry.timestamp)
-            if len(records) == 64:
-                await flush()
-        await flush()
-    await history.restore_turns(manifest.turns)
+def _refs(tx):
+    cursor = None
+    while True:
+        page = tx.page(_REFS, {}, PageRequest(128, 1024 * 1024, cursor))
+        for row in page.rows:
+            yield ArtifactRef.model_validate_json(row["body"])
+        if page.next is None:
+            return
+        cursor = page.next
+
+
+def _restore_prefix(package, manifest, destination):
+    if package.getinfo(_ROLLOUT).file_size != manifest.through:
+        raise ValueError("The log length does not match the export manifest")
+    if not manifest.through:
+        return
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with package.open(_ROLLOUT) as source, destination.open("x+b") as output:
+        shutil.copyfileobj(source, output, length=CHUNK_BYTES)
+        output.seek(-1, os.SEEK_END)
+        if output.read(1) != b"\n":
+            raise ValueError("The imported log ends in an incomplete batch")
+        os.fsync(output.fileno())
+    for directory in (destination.parent, destination.parent.parent, destination.parent.parent.parent):
+        sync_directory(directory)
 
 
 async def import_package(
-    archive, source: Path, workspace: Path | None, provider: str | None, *, trajectory: bool
+    archive, source: Path, workspace: Path | None, provider: str | None
 ) -> str:
     with ZipFile(source, "r") as package:
         paths = package.namelist()
         if len(paths) != len(set(paths)):
             raise ValueError("The conversation package contains duplicate paths")
-        if package.getinfo(_MANIFEST).file_size > _MAX_RECORD_BYTES:
+        if package.getinfo(_MANIFEST).file_size > MAX_BATCH_BYTES:
             raise ValueError("The conversation package manifest is too large")
         manifest = Manifest.model_validate_json(await run_file_io(package.read, _MANIFEST))
-        expected = "trajectory" if trajectory else "workset"
-        if manifest.kind != expected:
-            raise ValueError(f"Expected a {expected} package")
         if len({ref.id for ref in manifest.artifacts}) != len(manifest.artifacts):
             raise ValueError("The package has duplicate artifact references")
         updates = {"parent_thread_id": ""}
@@ -212,5 +186,19 @@ async def import_package(
             store_paths = archive.paths.session(stage.session_id).thread(stage.thread_id)
             artifacts = ArtifactStore(store_paths, store.data, thread)
             await _import_objects(package, manifest.artifacts, artifacts)
-            await _import_records(package, manifest, store.history)
+            await run_file_io(_restore_prefix, package, manifest, store_paths.rollout_file)
+            await store.journal.recover()
+            if await store.journal.committed_position() != (manifest.through, manifest.sequence):
+                raise ValueError("The log sequence does not match the export manifest")
+            declared = {ref.id: (ref.sha256, ref.size) for ref in manifest.artifacts}
+
+            def check_refs(tx):
+                for ref in _refs(tx):
+                    if declared.get(ref.id) != (ref.sha256, ref.size):
+                        raise ValueError(f"Record refers to an unavailable artifact: {ref.id}")
+
+            await run_file_io(store.data.read, check_refs)
+            if manifest.through:
+                await store.executions.interrupt_abandoned()
+                await store.journal.commit(ForkProjected())
         return stage.session_id

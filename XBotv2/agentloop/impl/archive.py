@@ -1,8 +1,10 @@
 """Read the AgentLoop archive without activating a thread."""
 
 from contextlib import aclosing
+import os
 
 from XBotv2.agentloop.api.contracts import HumanInput
+from XBotv2.agentloop.api.rollout import ForkProjected
 from XBotv2.agentloop.impl.artifacts import ArtifactStore, copy_objects
 from XBotv2.agentloop.impl.display import display_record
 from XBotv2.agentloop.impl.exchange import export_package, import_package
@@ -11,6 +13,7 @@ from XBotv2.agentloop.impl.inbox import content_digest
 from XBotv2.agentloop.impl.storage import FORK_RECORDS, SCHEMA, ConversationStore
 from XBotv2.core.api.artifacts import ArtifactKind, ArtifactPayload
 from XBotv2.core.api.errors import OperationError
+from XBotv2.core.api.file_io import run_file_io, sync_directory
 from XBotv2.core.api.history import HistoryCursorInvalid
 from XBotv2.core.api.messages import ToolMessage
 from XBotv2.persistence.api.contracts import ThreadScope
@@ -29,8 +32,16 @@ class ArchiveService:
             self.domain,
             ThreadScope(session_id, thread_id),
             self.sessions.thread_repository(session_id, thread_id),
+            self.paths.session(session_id).thread(thread_id).rollout_file,
             lease,
         )
+
+    async def _read_store(self, session_id, thread_id):
+        store = self._store(session_id, thread_id)
+        if await store.journal.needs_replay():
+            async with self.sessions.storage_lease(session_id) as lease:
+                await self._store(session_id, thread_id, lease=lease).journal.recover()
+        return store
 
     async def copy_session(self, event: CopySession) -> None:
         if SCHEMA.owner not in event.owners:
@@ -38,15 +49,21 @@ class ArchiveService:
         source_paths = self.paths.session(event.source_session_id)
         target_paths = self.paths.session(event.target_session_id)
         for thread_id in event.thread_ids:
-            source = self.domain.at(ThreadScope(event.source_session_id, thread_id))
-            target = self.domain.at(
-                ThreadScope(event.target_session_id, thread_id), event.target_lease
-            )
-            await copy_records(source, target, FORK_RECORDS)
-            await reassign_copied_head(target, event.target_session_id)
+            source = self._store(event.source_session_id, thread_id, lease=event.source_lease)
+            target = self._store(event.target_session_id, thread_id, lease=event.target_lease)
+            await source.journal.recover()
+            through, _ = await source.journal.committed_position()
+            if through:
+                await run_file_io(
+                    _copy_rollout, source.journal.log, target_paths.thread(thread_id).rollout_file, through,
+                )
+            await copy_records(source.data, target.data, FORK_RECORDS)
+            await reassign_copied_head(target.data, event.target_session_id)
             await copy_objects(
-                source, source_paths.thread(thread_id), target_paths.thread(thread_id)
+                source.data, source_paths.thread(thread_id), target_paths.thread(thread_id)
             )
+            if through:
+                await target.journal.commit(ForkProjected())
         event.completed.add(SCHEMA.owner)
 
     async def _record_execution(self, session_id, thread_id, record, *, lease):
@@ -116,7 +133,7 @@ class ArchiveService:
     async def message_page(
         self, session_id, thread_id, *, cursor=None, limit=160, before_id=None, after_id=None
     ):
-        history = self._store(session_id, thread_id).history
+        history = (await self._read_store(session_id, thread_id)).history
         try:
             return await history.page_transcript(
                 limit=limit or 160, cursor=cursor, before_id=before_id, after_id=after_id
@@ -127,7 +144,7 @@ class ArchiveService:
     async def display_page(
         self, session_id, thread_id, *, cursor=None, limit=160, before_id=None, after_id=None
     ):
-        history = self._store(session_id, thread_id).history
+        history = (await self._read_store(session_id, thread_id)).history
         try:
             return await history.display_page(
                 display_record,
@@ -140,7 +157,7 @@ class ArchiveService:
             raise OperationError("invalid_cursor", str(error)) from error
 
     async def display_body(self, session_id, thread_id, message_id, *, field, offset=0, limit=4096):
-        history = self._store(session_id, thread_id).history
+        history = (await self._read_store(session_id, thread_id)).history
         message = await history.message(message_id)
         args = (
             await history.tool_arguments(message)
@@ -208,7 +225,7 @@ class ArchiveService:
         )
 
     async def trajectory_page(self, session_id, thread_id, *, cursor=None, limit=160, before=None):
-        history = self._store(session_id, thread_id).history
+        history = (await self._read_store(session_id, thread_id)).history
         try:
             return await history.page_trajectory(limit=limit, cursor=cursor, before=before)
         except HistoryCursorInvalid as error:
@@ -268,14 +285,18 @@ class ArchiveService:
             available if limit is None else min(available, limit),
         )
 
-    async def export_workset(self, session_id, thread_id, destination):
-        await export_package(self, session_id, thread_id, destination, trajectory=False)
-
-    async def import_workset(self, source, workspace, provider=None):
-        return await import_package(self, source, workspace, provider, trajectory=False)
-
     async def export_rollout(self, session_id, thread_id, destination):
-        return await export_package(self, session_id, thread_id, destination, trajectory=True)
+        return await export_package(self, session_id, thread_id, destination)
 
-    async def import_rollout(self, source, *, workspace_root=None):
-        return await import_package(self, source, workspace_root, None, trajectory=True)
+    async def import_rollout(self, source, *, workspace_root=None, provider=None):
+        return await import_package(self, source, workspace_root, provider)
+
+
+def _copy_rollout(log, destination, through):
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with destination.open("xb") as output:
+        log.copy_prefix(output, through)
+        output.flush()
+        os.fsync(output.fileno())
+    for directory in (destination.parent, destination.parent.parent, destination.parent.parent.parent):
+        sync_directory(directory)

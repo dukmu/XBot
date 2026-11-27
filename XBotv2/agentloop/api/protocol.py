@@ -26,6 +26,10 @@ class RecoveryDraftList(WireModel):
     items: tuple[RecoveryDraftSummary, ...] = ()
 
 
+class ImportedConversation(WireModel):
+    session_id: str
+
+
 class ReadRecoveryDraft(WireModel):
     scope: OperationThreadScope
     message_id: str

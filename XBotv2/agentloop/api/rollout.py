@@ -1,0 +1,108 @@
+"""Committed mutations and execution facts in the Python thread rollout."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Annotated, Literal, TypeAlias
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from XBotv2.agentloop.api.contracts import InboxMutation
+from XBotv2.agentloop.api.storage import ExecutionRecord
+from XBotv2.core.api.domain import ResolvedModelSelection
+from XBotv2.core.api.history import DurableEvent
+from XBotv2.core.api.messages import ConversationMessage
+from XBotv2.core.api.provider import ProviderMessage, ToolSchema
+
+
+class _Event(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class MessagesCommitted(_Event):
+    kind: Literal["messages_committed"] = "messages_committed"
+    messages: tuple[ConversationMessage, ...] = Field(min_length=1)
+    starts_turn: bool = False
+
+
+class HistoryEdited(_Event):
+    kind: Literal["history_edited"] = "history_edited"
+    source_ids: tuple[str, ...] = Field(min_length=1)
+    messages: tuple[ConversationMessage, ...]
+    operation: str
+    preserve_transcript: bool
+
+
+class TransactionRecorded(_Event):
+    kind: Literal["transaction_recorded"] = "transaction_recorded"
+    event: DurableEvent
+    timestamp: datetime
+
+
+class InboxUpdated(_Event):
+    kind: Literal["inbox_updated"] = "inbox_updated"
+    change: Annotated[InboxMutation, Field(discriminator="kind")]
+
+
+class ExecutionUpdated(_Event):
+    kind: Literal["execution_updated"] = "execution_updated"
+    execution: ExecutionRecord
+
+
+class ExecutionInterrupted(_Event):
+    kind: Literal["execution_interrupted"] = "execution_interrupted"
+    turn_ids: tuple[str, ...] = Field(min_length=1)
+
+
+class ForkProjected(_Event):
+    kind: Literal["fork_projected"] = "fork_projected"
+
+
+class HistoryContext(_Event):
+    kind: Literal["history"] = "history"
+    revision: int = Field(ge=0)
+    count: int = Field(gt=0)
+
+
+class LiteralContext(_Event):
+    kind: Literal["literal"] = "literal"
+    message: ProviderMessage
+
+
+class ModelRequested(_Event):
+    kind: Literal["model_requested"] = "model_requested"
+    turn: int = Field(ge=1)
+    step: int = Field(ge=1)
+    response_id: str
+    turn_id: str
+    selection: ResolvedModelSelection
+    context: tuple[Annotated[HistoryContext | LiteralContext, Field(discriminator="kind")], ...]
+    tools: tuple[ToolSchema, ...]
+    estimated_input_tokens: int = Field(ge=0)
+
+
+class ModelRequestFailed(_Event):
+    kind: Literal["model_request_failed"] = "model_request_failed"
+    response_id: str
+    error_type: str
+
+
+RolloutEvent: TypeAlias = Annotated[
+    MessagesCommitted
+    | HistoryEdited
+    | TransactionRecorded
+    | InboxUpdated
+    | ExecutionUpdated
+    | ExecutionInterrupted
+    | ForkProjected
+    | ModelRequested
+    | ModelRequestFailed,
+    Field(discriminator="kind"),
+]
+
+
+class RolloutBatch(_Event):
+    version: Literal[1] = 1
+    sequence: int = Field(gt=0)
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    events: tuple[RolloutEvent, ...] = Field(min_length=1)

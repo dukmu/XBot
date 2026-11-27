@@ -27,6 +27,7 @@ _BADGE_STYLE: dict[Status, str] = {
     Status.INTERRUPTING: "dim",
     Status.ERROR: "red",
 }
+_PENDING_STATUSES = {Status.APPROVAL_REQUIRED, Status.WAITING_USER}
 
 STATUS_BAR_CSS = """
 StatusBar {
@@ -97,9 +98,12 @@ def render_status_line(
     width = max(1, width)
     status = derive(model.facts)
     label = status_label(status, model.facts, include_jobs=False)
-    segments: list[tuple[str, str, str]] = []
+    segments: list[tuple[str, str | Style, str]] = []
     if status not in {Status.READY, Status.RUNNING}:
-        segments.append((label, _BADGE_STYLE[status], ""))
+        style = Style.parse(_BADGE_STYLE[status])
+        if status in _PENDING_STATUSES:
+            style += Style(meta={"@click": "app.pending_interaction"})
+        segments.append((label, style, ""))
     if model.thread_kind == SUBAGENT_THREAD_KIND:
         segments.append((f"subagent:{model.thread_id}", "bold", ""))
     if model.queue_depth:
@@ -202,6 +206,7 @@ class StatusBar(Static):
 
     def show(self, model: StatusLine) -> None:
         self._model = model
+        self.tooltip = "Click pending status or press Alt+P to reopen" if derive(model.facts) in _PENDING_STATUSES else None
         self._show_at_width(self.size.width)
 
     def on_resize(self, event: Resize) -> None:

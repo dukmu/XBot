@@ -328,7 +328,7 @@ async def test_a_scripted_turn_reaches_the_screen() -> None:
         await settle(pilot)
         rendered = transcript_text(app)
         assert "working on it" in rendered
-        assert "Thinking" in str(app.query_one("#thinking-activity", Static).content)
+        assert not app.query("#thinking-activity")
 
 
 async def test_open_ended_user_input_uses_a_focused_typed_response_screen() -> None:
@@ -346,6 +346,12 @@ async def test_open_ended_user_input_uses_a_focused_typed_response_screen() -> N
         await pilot.pause()
 
         assert bool(app.query(InteractionInputPanel))
+        await pilot.press("escape")
+        await settle(pilot)
+        assert not app.query(InteractionInputPanel)
+        await pilot.click("#status", offset=(2, 0))
+        await settle(pilot)
+        assert app.query_one(InteractionInputPanel)
         await pilot.press("s", "h", "i", "p", "enter")
         await settle(pilot)
 
@@ -1538,7 +1544,7 @@ async def test_a_failed_thread_read_is_reported_and_changes_nothing() -> None:
         assert app.controller.state.thread_id == THREAD
 
 
-# --- /thinking and /details: what the reader asked to see -----------------
+# --- auto-folded reasoning and optional tool details ----------------------
 
 
 def reasoning_turn(text: str = "deliberating") -> tuple:
@@ -1552,21 +1558,6 @@ def reasoning_turn(text: str = "deliberating") -> tuple:
             ("assistant_completed", assistant_record("a1", "the answer", reasoning=text)),
         )[1],
     )
-
-
-async def test_thinking_off_hides_reasoning_and_says_so() -> None:
-    backend = ScriptedBackend(streams=[stream(*reasoning_turn(), hold=True)])
-    app = app_for(backend)
-    async with app.run_test(size=(100, 24)) as pilot:
-        await settle(pilot)
-        assert "deliberating" in transcript_text(app)
-        composer = app.query_one("#composer", Composer)
-        composer.load_text("/thinking off")
-        await pilot.press("enter")
-        await settle(pilot)
-        assert "deliberating" not in transcript_text(app)
-        assert "the answer" in transcript_text(app)
-        assert "reasoning hidden" in transcript_text(app).lower()
 
 
 async def test_streamed_reasoning_renders_as_a_think_block_through_completion() -> None:
@@ -1642,22 +1633,6 @@ async def test_expanding_think_keeps_the_final_reply_at_the_following_tail() -> 
         )
 
 
-async def test_thinking_toggles_back_on() -> None:
-    backend = ScriptedBackend(streams=[stream(*reasoning_turn(), hold=True)])
-    app = app_for(backend)
-    async with app.run_test(size=(100, 24)) as pilot:
-        await settle(pilot)
-        composer = app.query_one("#composer", Composer)
-        composer.load_text("/thinking off")
-        await pilot.press("enter")
-        await settle(pilot)
-        composer.load_text("/thinking")
-        await pilot.press("enter")
-        await settle(pilot)
-        assert "deliberating" in transcript_text(app)
-        assert "reasoning shown" in transcript_text(app).lower()
-
-
 async def test_details_off_hides_a_tool_payload() -> None:
     backend = ScriptedBackend(
         streams=[
@@ -1693,10 +1668,10 @@ async def test_a_nonsense_block_argument_reports_usage_and_changes_nothing() -> 
     async with app.run_test(size=(100, 24)) as pilot:
         await settle(pilot)
         composer = app.query_one("#composer", Composer)
-        composer.load_text("/thinking maybe")
+        composer.load_text("/details maybe")
         await pilot.press("enter")
         await settle(pilot)
-        assert "Usage: /thinking [on|off|toggle]" in transcript_text(app)
+        assert "Usage: /details [on|off|toggle]" in transcript_text(app)
         assert "deliberating" in transcript_text(app), "nothing was hidden"
 
 
@@ -2361,7 +2336,10 @@ async def test_display_history_loads_body_only_on_expansion_and_releases_it() ->
         assert not calls and block._text == text[:64]
         block.toggle()
         await settle(pilot)
-        assert block.shown_text == text
+        assert block.shown_text == text[:4096]
+        assert block.action_next_body_page()
+        await settle(pilot)
+        assert block.shown_text == text[4096:]
         block.toggle()
         await settle(pilot)
         assert block._text == text[:64]

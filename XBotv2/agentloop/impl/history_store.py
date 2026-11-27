@@ -10,6 +10,10 @@ from pydantic import TypeAdapter
 
 from XBotv2.agentloop.impl.artifacts import ARTIFACT_REFS, remember_artifact
 from XBotv2.agentloop.impl.input_store import INPUT
+from XBotv2.agentloop.api.rollout import (
+    HistoryContext, HistoryEdited, MessagesCommitted, ModelRequested, TransactionRecorded,
+)
+from XBotv2.agentloop.impl.journal import ThreadJournal
 from XBotv2.core.api.domain import HistoryRevision, TransactionStarted
 from XBotv2.core.api.history import (
     DurableEvent,
@@ -33,6 +37,7 @@ from XBotv2.core.api.messages import (
 )
 from XBotv2.core.api.timing import SessionStats, message_stats
 from XBotv2.core.api.tools import ToolCall
+from XBotv2.core.api.provider import ResolvedMediaPart
 from XBotv2.core.api.file_io import run_file_io
 from XBotv2.persistence.api.contracts import (
     Domain,
@@ -48,7 +53,6 @@ from XBotv2.persistence.api.contracts import (
     ValueType,
     WriteTx,
 )
-from XBotv2.session.api.storage import ThreadRepository
 
 _MESSAGE = TypeAdapter(ConversationMessage)
 _POSITION = Field("position", ValueType.INT)
@@ -96,12 +100,10 @@ _SURFACE = Model(
 _TRANSCRIPT = Model(
     "transcript", "thread", (_ID, _POSITION), ("id",), indexes=(Index(("position",), unique=True),)
 )
-_SOURCE = Field("source", ValueType.TEXT)
 _LINEAGE = Model(
-    "lineage",
-    "thread",
-    (Field("summary", ValueType.TEXT), _POSITION, _SOURCE),
-    ("summary", "position"),
+    "lineage", "thread",
+    (_ID, Field("first_message", ValueType.TEXT), Field("last_message", ValueType.TEXT)),
+    ("id",),
 )
 _TRAJECTORY_ROWS = Model("trajectory", "thread", (_POSITION, _KIND, _BODY), ("position",))
 _TRANSACTION = Model(
@@ -207,12 +209,10 @@ _SESSION_CONTENT = Query(
     (_ID,),
     all_scopes=True,
 )
-_LINEAGE_SOURCES = Query(
-    "lineage_sources",
-    "thread",
-    "SELECT position, source FROM lineage WHERE summary = :summary",
-    (_POSITION, _SOURCE),
-    order=("position",),
+_TRANSCRIPT_RANGE = Query(
+    "transcript_span", "thread",
+    "SELECT id, position FROM transcript WHERE position BETWEEN :first AND :last",
+    (_ID, _POSITION), order=("position",),
 )
 _OPEN = Query(
     "open_by_kind",
@@ -253,7 +253,7 @@ HISTORY_QUERIES = (
     *_TRANSCRIPT_MESSAGES,
     _SURFACE_SPAN_STATS,
     _SESSION_CONTENT,
-    _LINEAGE_SOURCES,
+    _TRANSCRIPT_RANGE,
     _OPEN,
     _TRAJECTORY_PAGE,
     _TRAJECTORY_RANGE,
@@ -379,15 +379,23 @@ def _tool_arguments(tx: ReadTx, message: ToolMessage) -> dict | None:
     return None
 
 
-def _leaf_sources(tx: ReadTx, source_ids: Sequence[str]) -> Iterator[str]:
-    pending = list(reversed(source_ids))
-    while pending:
-        identity = pending.pop()
-        if tx.get(_LINEAGE, (identity, 0)) is None:
-            yield identity
-            continue
-        children = [row["source"] for row in _rows(tx, _LINEAGE_SOURCES, {"summary": identity})]
-        pending.extend(reversed(children))
+def _transcript_bound(tx: ReadTx, identity: str, edge: str) -> str:
+    lineage = tx.get(_LINEAGE, (identity,))
+    return lineage[edge] if lineage is not None else identity
+
+
+def _edit_transcript(tx: WriteTx, first_id: str, last_id: str, replacement: Sequence[str]) -> int:
+    first = tx.get(_TRANSCRIPT, (first_id,))["position"]
+    last = tx.get(_TRANSCRIPT, (last_id,))["position"]
+    positions = []
+    count = 0
+    for row in _rows(tx, _TRANSCRIPT_RANGE, {"first": first, "last": last}):
+        count += 1
+        if len(positions) < len(replacement):
+            positions.append(row["position"])
+        tx.delete(_TRANSCRIPT, (row["id"],))
+    _fill_span(tx, _TRANSCRIPT, first, last, count, positions, replacement)
+    return count
 
 
 def _replace_span(
@@ -404,18 +412,23 @@ def _replace_span(
     stats = tx.one(
         _SURFACE_SPAN_STATS if model == _SURFACE else count, {"first": first, "last": last}
     )
-    if positions != sorted(set(positions)) or stats["count"] != len(positions):
+    if any(left >= right for left, right in zip(positions, positions[1:])) or stats["count"] != len(positions):
         raise HistoryRevisionConflict("History replacement source is not contiguous")
     for identity in source_ids:
         tx.delete(model, (identity,))
-    if len(replacement) > len(positions):
+    _fill_span(tx, model, first, last, len(positions), positions, replacement)
+    return stats
+
+
+def _fill_span(tx, model, first, last, old_count, positions, replacement):
+    _, _, older, newer, _ = _ORDER[model]
+    if len(replacement) > old_count:
         following = tx.page(newer, {"bound": last}, PageRequest(1, 1024)).rows
         bound = following[0]["position"] if following else _MAX_POSITION
         if first + len(replacement) > bound:
             # An expansion larger than the reserved gap moves the suffix
             # backwards through its index so each new position is free.
             shift = first + len(replacement) - bound + _SPACING
-            _, _, older, _, _ = _ORDER[model]
             for row in _rows(tx, older, {"bound": _MAX_POSITION}):
                 if row["position"] <= last:
                     break
@@ -423,25 +436,140 @@ def _replace_span(
         positions = range(first, first + len(replacement))
     for identity, position in zip(replacement, positions):
         _append_position(tx, model, identity, position)
-    return stats
+
+
+def _append_messages(tx, session_id, messages, starts_turn):
+    head = _head(tx)
+    sequence = head[_SEQUENCE]
+    surface = _edge(tx, _SURFACE, last=True)
+    transcript = _edge(tx, _TRANSCRIPT, last=True)
+    added = SessionStats()
+    for message in messages:
+        sequence += 1
+        surface += _SPACING
+        transcript += _SPACING
+        added = added.add(_insert_message(tx, message))
+        _append_position(tx, _SURFACE, message.id, surface)
+        _append_position(tx, _TRANSCRIPT, message.id, transcript)
+        if isinstance(message, (HumanInputMessage, RuntimeNoticeMessage)):
+            tx.update(INPUT, (message.id,), {"status": "consumed"}, {"status": "pending"})
+        _record(tx, sequence, "message_appended", {"id": message.id})
+    version = head[_VERSION] + len(messages)
+    turns = head[_TURNS] + int(starts_turn)
+    _set_head(
+        tx,
+        session_id,
+        version=version,
+        sequence=sequence,
+        turns=turns,
+        surface_count=head[_SURFACE_COUNT] + len(messages),
+        transcript_count=head[_TRANSCRIPT_COUNT] + len(messages),
+        **_summed_stats(head, added),
+    )
+    return version, turns
+
+
+def _edit_history(tx, session_id, source_ids, messages, operation, preserve_transcript):
+    if preserve_transcript and len(messages) != 1:
+        raise ValueError("Invalid history replacement")
+    head = _head(tx)
+    replacement = tuple(message.id for message in messages)
+    added = SessionStats()
+    for message in messages:
+        added = added.add(_insert_message(tx, message))
+    removed = _replace_span(tx, _SURFACE, source_ids, replacement)
+    generation = head[_TRANSCRIPT_VERSION]
+    transcript_count = head[_TRANSCRIPT_COUNT]
+    first = _transcript_bound(tx, source_ids[0], "first_message")
+    last = _transcript_bound(tx, source_ids[-1], "last_message")
+    if preserve_transcript:
+        tx.insert(_LINEAGE, {"id": replacement[0], "first_message": first, "last_message": last})
+    else:
+        count = _edit_transcript(tx, first, last, replacement)
+        transcript_count += len(replacement) - count
+        generation += 1
+    sequence = head[_SEQUENCE] + 1
+    _record(
+        tx,
+        sequence,
+        "surface_replaced",
+        {
+            "operation": operation,
+            "transcript_policy": "preserve" if preserve_transcript else "replace",
+            "source_ids": tuple(source_ids),
+            "replacements": replacement,
+        },
+    )
+    version = head[_VERSION] + 1
+    _set_head(
+        tx,
+        session_id,
+        version=version,
+        sequence=sequence,
+        transcript_version=generation,
+        surface_count=head[_SURFACE_COUNT] + len(replacement) - len(source_ids),
+        transcript_count=transcript_count,
+        **_summed_stats(head, added, removed),
+    )
+    return version
+
+
+def _record_transaction(tx, session_id, event, timestamp):
+    sequence = _head(tx)[_SEQUENCE] + 1
+    _record(
+        tx,
+        sequence,
+        "durable_event_recorded",
+        {
+            "timestamp": timestamp.isoformat(),
+            "event": event.model_dump(mode="json"),
+        },
+    )
+    key = (event.transaction.kind, event.transaction.id)
+    if isinstance(event, TransactionStarted):
+        if tx.get(_TRANSACTION, key) is None:
+            tx.insert(_TRANSACTION, {"kind": key[0], "id": key[1]})
+    else:
+        tx.delete(_TRANSACTION, key)
+    _set_head(tx, session_id, sequence=sequence)
+
+
+def project_history(tx: WriteTx, session_id: str, event):
+    match event:
+        case MessagesCommitted():
+            return _append_messages(tx, session_id, event.messages, event.starts_turn)
+        case HistoryEdited():
+            return _edit_history(
+                tx, session_id, event.source_ids, event.messages, event.operation, event.preserve_transcript,
+            )
+        case TransactionRecorded():
+            _record_transaction(tx, session_id, event.event, event.timestamp)
+        case ModelRequested():
+            head = _head(tx)
+            for component in event.context:
+                if isinstance(component, HistoryContext):
+                    if component.revision != head[_VERSION] or component.count != head[_SURFACE_COUNT]:
+                        raise HistoryRevisionConflict("Recorded model context does not match the working set.")
+                else:
+                    for part in component.message.parts:
+                        if isinstance(part, ResolvedMediaPart):
+                            remember_artifact(tx, part.artifact)
+        case _:
+            raise TypeError(f"Unsupported history event: {event.kind}")
 
 
 class HistoryRepository:
     """An indexed working set with immutable message bodies and history records."""
 
-    def __init__(self, data: ScopedStore, scope: ThreadScope, thread: ThreadRepository) -> None:
+    def __init__(self, data: ScopedStore, scope: ThreadScope, journal: ThreadJournal) -> None:
         self._data = data
-        self._thread = thread
+        self._journal = journal
         self._scope = scope
 
     def _revision(self, name: str, generation: int = 0) -> HistoryRevision:
         return HistoryRevision(
             json.dumps((self._scope.session_id, self._scope.thread_id, name, generation))
         )
-
-    async def _write(self, callback):
-        await self._thread.ensure()
-        return await run_file_io(self._data.write, callback)
 
     async def surface_state(self, after_version: int | None = None):
         def read(tx):
@@ -468,38 +596,6 @@ class HistoryRepository:
 
     async def sequence(self) -> int:
         return await run_file_io(self._data.read, lambda tx: _head(tx)[_SEQUENCE])
-
-    async def export_snapshot(self, output, *, trajectory: bool):
-        def write_snapshot(tx):
-            head = _head(tx)
-            refs = {}
-            if trajectory:
-                rows = _rows(tx, _TRAJECTORY_RANGE, {"after": 0, "through": head[_SEQUENCE]}, 32)
-            else:
-                rows = _rows(tx, _WORKSET, {}, 32)
-            for row in rows:
-                if trajectory:
-                    entry = _read_record(tx, row)
-                    data = entry.model_dump_json().encode()
-                    if isinstance(entry, MessageAppended):
-                        messages = (entry.message,)
-                    elif isinstance(entry, SurfaceReplaced):
-                        messages = entry.replacements
-                    else:
-                        messages = ()
-                else:
-                    data = row["body"]
-                    messages = (_MESSAGE.validate_json(data),)
-                output.write(data + b"\n")
-                for message in messages:
-                    for ref in message_artifacts(message):
-                        refs[ref.id] = ref
-            return head[_TURNS], tuple(refs.values())
-
-        return await run_file_io(self._data.read, write_snapshot)
-
-    async def restore_turns(self, turns: int) -> None:
-        await self._write(lambda tx: _set_head(tx, self._scope.session_id, turns=turns))
 
     async def records(self, *, after=0, through=None, positions=None):
         newest = await self.sequence()
@@ -550,119 +646,34 @@ class HistoryRepository:
     async def append(
         self, messages: Sequence[ConversationMessage], *, expected_version=None, starts_turn=False
     ) -> tuple[int, int]:
-        if starts_turn and not messages:
-            raise ValueError("A turn requires an opening message")
-
-        def write(tx):
-            head = _head(tx)
-            _check_version(head, expected_version)
-            sequence = head[_SEQUENCE]
-            surface = _edge(tx, _SURFACE, last=True)
-            transcript = _edge(tx, _TRANSCRIPT, last=True)
-            added = SessionStats()
-            for message in messages:
-                sequence += 1
-                surface += _SPACING
-                transcript += _SPACING
-                added = added.add(_insert_message(tx, message))
-                _append_position(tx, _SURFACE, message.id, surface)
-                _append_position(tx, _TRANSCRIPT, message.id, transcript)
-                if isinstance(message, (HumanInputMessage, RuntimeNoticeMessage)):
-                    tx.update(INPUT, (message.id,), {"status": "consumed"}, {"status": "pending"})
-                _record(tx, sequence, "message_appended", {"id": message.id})
-            version = head[_VERSION] + len(messages)
-            turns = head[_TURNS] + int(starts_turn)
-            _set_head(
-                tx,
-                self._scope.session_id,
-                version=version,
-                sequence=sequence,
-                turns=turns,
-                surface_count=head[_SURFACE_COUNT] + len(messages),
-                transcript_count=head[_TRANSCRIPT_COUNT] + len(messages),
-                **_summed_stats(head, added),
+        if not messages:
+            if starts_turn:
+                raise ValueError("A turn requires an opening message")
+            return await run_file_io(
+                self._data.read, lambda tx: (_head(tx)[_VERSION], _head(tx)[_TURNS])
             )
-            return version, turns
-
-        return await self._write(write)
+        return await self._journal.commit(
+            MessagesCommitted(messages=tuple(messages), starts_turn=starts_turn),
+            validate=lambda tx: _check_version(_head(tx), expected_version),
+        )
 
     async def replace_surface(
         self, source_ids, messages, *, operation, preserve_transcript, expected_version=None
     ) -> int:
-        if not source_ids or (preserve_transcript and len(messages) != 1):
-            raise ValueError("Invalid history replacement")
-
-        def write(tx):
-            head = _head(tx)
-            _check_version(head, expected_version)
-            replacement = tuple(message.id for message in messages)
-            added = SessionStats()
-            for message in messages:
-                added = added.add(_insert_message(tx, message))
-            removed = _replace_span(tx, _SURFACE, source_ids, replacement)
-            generation = head[_TRANSCRIPT_VERSION]
-            transcript_count = head[_TRANSCRIPT_COUNT]
-            if preserve_transcript:
-                for position, identity in enumerate(source_ids):
-                    tx.insert(
-                        _LINEAGE,
-                        {"summary": replacement[0], "position": position, "source": identity},
-                    )
-            else:
-                ancestry = tuple(_leaf_sources(tx, source_ids))
-                _replace_span(tx, _TRANSCRIPT, ancestry, replacement)
-                transcript_count += len(replacement) - len(ancestry)
-                generation += 1
-            sequence = head[_SEQUENCE] + 1
-            _record(
-                tx,
-                sequence,
-                "surface_replaced",
-                {
-                    "operation": operation,
-                    "transcript_policy": "preserve" if preserve_transcript else "replace",
-                    "source_ids": tuple(source_ids),
-                    "replacements": replacement,
-                },
-            )
-            version = head[_VERSION] + 1
-            _set_head(
-                tx,
-                self._scope.session_id,
-                version=version,
-                sequence=sequence,
-                transcript_version=generation,
-                surface_count=head[_SURFACE_COUNT] + len(replacement) - len(source_ids),
-                transcript_count=transcript_count,
-                **_summed_stats(head, added, removed),
-            )
-            return version
-
-        return await self._write(write)
+        return await self._journal.commit(
+            HistoryEdited(
+                source_ids=tuple(source_ids), messages=tuple(messages),
+                operation=operation, preserve_transcript=preserve_transcript,
+            ),
+            validate=lambda tx: _check_version(_head(tx), expected_version),
+        )
 
     async def record(
         self, event: DurableEvent, *, durable: bool = False, timestamp: datetime | None = None
     ) -> None:
-        def write(tx):
-            sequence = _head(tx)[_SEQUENCE] + 1
-            _record(
-                tx,
-                sequence,
-                "durable_event_recorded",
-                {
-                    "timestamp": (timestamp or datetime.now(timezone.utc)).isoformat(),
-                    "event": event.model_dump(mode="json"),
-                },
-            )
-            key = (event.transaction.kind, event.transaction.id)
-            if isinstance(event, TransactionStarted):
-                if tx.get(_TRANSACTION, key) is None:
-                    tx.insert(_TRANSACTION, {"kind": key[0], "id": key[1]})
-            else:
-                tx.delete(_TRANSACTION, key)
-            _set_head(tx, self._scope.session_id, sequence=sequence)
-
-        await self._write(write)
+        await self._journal.commit(TransactionRecorded(
+            event=event, timestamp=timestamp or datetime.now(timezone.utc),
+        ))
 
     async def open_transactions(self, transaction_kind: str) -> frozenset[str]:
         return await run_file_io(

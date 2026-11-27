@@ -1669,6 +1669,10 @@ async def test_real_cli_settings_command_edits_reviews_and_saves_an_overlay(
         assert original.source not in opened
         _tmux("set-buffer", "-b", name, "--", comment)
         _tmux("paste-buffer", "-p", "-r", "-d", "-b", name, "-t", name)
+        await _wait_for_tmux_screen(
+            name, lambda screen: "# Edited from the terminal" in screen,
+            description="the bracketed paste applied to the editor",
+        )
         _tmux("send-keys", "-t", name, "C-g")
         reviewed = await _wait_for_tmux_screen(
             name, lambda screen: "+# Edited from the terminal" in screen,

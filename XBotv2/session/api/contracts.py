@@ -21,6 +21,7 @@ from XBotv2.session.api.records import ConversationRecord
 
 if TYPE_CHECKING:
     from XBotv2.core.api.providers import Provider
+    from XBotv2.persistence.api.contracts import WriteLease
     from XBotv2.session.api.storage import StagedThread, ThreadFacts, ThreadRepository
 
 
@@ -251,6 +252,7 @@ class ThreadInfo:
 class SessionsPort(Protocol):
     def stage_import(self, facts: ThreadFacts) -> AbstractAsyncContextManager[StagedThread]: ...
     def thread_repository(self, session_id: str, thread_id: str): ...
+    def storage_lease(self, session_id: str) -> AbstractAsyncContextManager[WriteLease]: ...
     def bind_thread_repository(self, session_id: str, thread_id: str):
         """Bind a new repository to the current storage lease."""
         ...

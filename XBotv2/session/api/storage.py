@@ -56,6 +56,7 @@ class CopySession:
     target_session_id: str
     thread_ids: tuple[str, ...]
     target_lease: WriteLease
+    source_lease: WriteLease
     owners: frozenset[str]
     completed: set[str] = field(default_factory=set)
 

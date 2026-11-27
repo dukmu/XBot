@@ -50,6 +50,10 @@ class ConversationHistory(Sequence[ConversationMessage]):
         return HistoryRevision(self._surface_revision)
 
     @property
+    def committed_version(self) -> int | None:
+        return self._storage_version
+
+    @property
     def transcript_revision(self) -> HistoryRevision:
         return HistoryRevision(self._transcript_revision)
 

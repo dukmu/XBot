@@ -311,6 +311,9 @@ async def test_lazy_body_pages_collapse_and_discard_late_response():
     async with app.run_test() as pilot:
         block = app.query_one("#lazy", LazyBodyBlock)
         block.toggle()
+        await pilot.pause()
+        assert block.shown_text == "A" * 4096
+        assert block.action_next_body_page()
         await asyncio.wait_for(requested.wait(), 5)
         block.toggle()
         release.set()
@@ -320,5 +323,11 @@ async def test_lazy_body_pages_collapse_and_discard_late_response():
         assert "B" * 100 not in block.shown_text
         block.toggle()
         await pilot.pause()
+        assert block.shown_text == "A" * 4096
+        assert block.action_next_body_page()
+        await pilot.pause()
         assert calls == [0, 4096, 0, 4096]
-        assert block.shown_text == "A" * 4096 + "B" * 4096
+        assert block.shown_text == "B" * 4096
+        assert block.action_previous_body_page()
+        await pilot.pause()
+        assert block.shown_text == "A" * 4096

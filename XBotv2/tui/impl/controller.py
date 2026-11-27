@@ -165,11 +165,14 @@ class TuiController:
         self._view.render_jobs(tuple(self.state.jobs.values()))
         self._view.render_queue(self.state.human_queue)
         self._view.render_composer(self.composer_model())
+        await self._view.render_interaction(self.pending_interaction())
+        return True
+
+    def pending_interaction(self) -> InteractionRequest | None:
         request = next(iter(self.state.pending_interactions.values()), None)
         if request is None and self.state.delegated_approvals:
             _, request = next(iter(self.state.delegated_approvals.values()))
-        await self._view.render_interaction(request)
-        return True
+        return request
 
     def _trim_live_timeline(self) -> None:
         """Release completed live entries outside the recent count and byte budget."""
@@ -236,6 +239,8 @@ class TuiController:
         if isinstance(stream, AssistantEntry) and stream.content:
             return False
         latest = self.state.timeline.get(self.state.timeline.tail_id())
+        if isinstance(latest, AssistantEntry) and latest.completed:
+            return False
         return not (isinstance(latest, ToolEntry) and latest.status in {"pending", "running"})
 
     # --- actions ------------------------------------------------------
