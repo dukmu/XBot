@@ -984,6 +984,7 @@ async def test_real_cli_tui_pty_completes_permission_and_user_input_round_trip(
                 and "Tool: ask_user" in screen
                 and "Allow for this session" in screen
                 and "Enter confirm · Esc deny" in screen
+                and "Ctrl+O details" in screen
             ),
             description="the permission card after an 80x24 resize",
         )
@@ -1367,7 +1368,7 @@ async def test_real_cli_keeps_long_unicode_tool_payload_operable_at_80x24(
                 and (
                     not same_frame
                     or (
-                        "⎿ Done" in screen
+                        "⎿ " in screen
                         and '"command"' in screen
                     )
                 )
@@ -1789,11 +1790,12 @@ async def test_real_cli_enter_queues_and_alt_s_steers_during_a_running_turn(
             lambda screen: (
                 "steer request" in screen
                 and "queued follow-up" in screen
-                and "Ctrl+Enter/Alt+S steer" in screen
+                and "next-step" in screen
+                and "next-turn" in screen
             ),
             description="the accepted Alt+S steer alongside the queued input",
         )
-        assert "Enter queue" in steered
+        assert steered.splitlines()[-1].rstrip().endswith("Ctrl+O details")
     finally:
         try:
             await _stop_tmux_tui(session_name)
@@ -3744,8 +3746,8 @@ async def test_a_real_regenerate_leaves_one_prompt_and_one_answer(
 
 
 @pytest.mark.parametrize("base_url", ["transcript_product"], indirect=True)
-async def test_real_cli_fullscreen_transcript_stream_and_tool_clock(base_url, tmp_path):
-    """The production CLI fills its PTY, keeps reasoning, and ticks during tools."""
+async def test_real_cli_fullscreen_transcript_stream_and_tool_progress(base_url, tmp_path):
+    """The terminal shows a tool's own progress through a streamed turn."""
     if shutil.which("tmux") is None:
         pytest.skip("tmux is required for the real TTY interaction smoke")
     name = f"xbot-transcript-{uuid.uuid4().hex[:10]}"
@@ -3769,25 +3771,20 @@ async def test_real_cli_fullscreen_transcript_stream_and_tool_clock(base_url, tm
         _tmux("send-keys", "-t", name, "-l", "check the complete transcript")
         _tmux("send-keys", "-t", name, "Enter")
         thinking = await _wait_for_tmux_screen(
-            name, lambda screen: "REASONING-TAIL" in screen and "Tool · turn:" not in screen,
+            name, lambda screen: "REASONING-TAIL" in screen,
             description="reasoning beyond the old preview limit, while still streaming",
         )
         assert "Live preview" not in thinking
         (captures / "thinking.txt").write_text(thinking, encoding="utf-8")
         tool = await _wait_for_tmux_screen(
-            name, lambda screen: re.search(r"Tool · turn:1 [\d.]+s", screen) is not None,
-            description="the running tool and elapsed time",
+            name, lambda screen: "Running sleep 3" in screen,
+            description="the running shell command",
         )
-        first_clock = re.search(r"Tool · turn:1 ([\d.]+)s", tool).group(1)
-        ticking = await _wait_for_tmux_screen(
-            name,
-            lambda screen: (match := re.search(r"Tool · turn:1 ([\d.]+)s", screen))
-            is not None and float(match.group(1)) >= float(first_clock) + .4,
-            description="the clock advancing without new tool events",
-        )
-        (captures / "tool-ticking.txt").write_text(ticking, encoding="utf-8")
+        assert "turn:1" not in tool
+        assert "✳ Thinking" not in tool
+        (captures / "tool-running.txt").write_text(tool, encoding="utf-8")
         complete = await _wait_for_tmux_screen(
-            name, lambda screen: REPLY in screen and "Tool · turn:" not in screen,
+            name, lambda screen: REPLY in screen and "Ran sleep 3" in screen,
             description="the completed turn",
         )
         assert "shell-output.txt" not in complete
@@ -3799,6 +3796,8 @@ async def test_real_cli_fullscreen_transcript_stream_and_tool_clock(base_url, tm
             description="the composer at the bottom of the resized fullscreen PTY",
         )
         assert len(resized.splitlines()) == 45
+        assert "default/test" in resized.splitlines()[-1]
+        assert resized.splitlines()[-1].rstrip().endswith("Ctrl+O details")
         (captures / "resized.txt").write_text(resized, encoding="utf-8")
     finally:
         try:

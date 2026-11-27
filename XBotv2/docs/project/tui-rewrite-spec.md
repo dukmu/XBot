@@ -345,8 +345,7 @@ UiEvent = Union[...]
   N 个事件 → 1 次渲染,这是"渲染不得反压传输"的落点。
 - **视图只被告知,不被询问**:`status_line_for` / `ComposerModel` 由 controller 构造,
   视图不重新推导任何事实(`ViewPort` 协议只有 7 个方法)。
-- **进度不进 transcript**:`turn_started_at` 存在 state 里,`activity()` 用注入的时钟算时长,
-  由状态行显示。
+- **进度不写入历史**。等待首段输出时显示临时提示。流式正文或工具状态出现后，由对应内容显示进度。
 - **`app.py` 只回答"屏幕上是什么、按键做什么"**;`TextualViewAdapter` 是唯一同时了解两边的类,
   它不推导任何东西。`pageup/pagedown` 是 `priority=True` 绑定——否则焦点在 composer(TextArea) 时失效。
 - **生命周期**:`on_unmount` 取消 read/render/watch 三个任务;`background_tasks` 是可观测的公开属性,

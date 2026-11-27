@@ -39,7 +39,7 @@ def test_an_idle_thread_does_not_spend_a_transcript_row_on_key_help() -> None:
     assert composer_hint(model()) == ""
 
 
-def test_a_running_turn_keeps_delivery_help_in_the_footer() -> None:
+def test_a_running_turn_has_no_extra_hint_row() -> None:
     hint = composer_hint(model(facts=StatusFacts(connection=Connection.CONNECTED, server_turn=ServerTurn.RUNNING)))
     assert hint == ""
 
@@ -51,19 +51,18 @@ def test_a_running_turn_is_recognised_from_the_server_answer_alone() -> None:
     assert hint == ""
 
 
-def test_a_pending_approval_asks_for_a_decision() -> None:
+def test_a_pending_approval_uses_the_inline_panel_for_instructions() -> None:
     hint = composer_hint(
         model(facts=StatusFacts(connection=Connection.CONNECTED, interaction=Interaction.PERMISSION))
     )
-    assert "choose above" in hint.lower()
-    assert "/approve" not in hint.lower()
+    assert hint == ""
 
 
-def test_a_pending_question_asks_for_an_answer() -> None:
+def test_a_pending_question_uses_the_inline_panel_for_instructions() -> None:
     hint = composer_hint(
         model(facts=StatusFacts(connection=Connection.CONNECTED, interaction=Interaction.USER_INPUT))
     )
-    assert "answer" in hint.lower()
+    assert hint == ""
 
 
 def test_an_in_flight_submission_says_it_is_sending() -> None:
@@ -108,7 +107,7 @@ def test_a_pending_approval_outranks_the_running_hint() -> None:
 def test_the_placeholder_tracks_the_same_state() -> None:
     assert composer_placeholder(
         model(facts=StatusFacts(connection=Connection.CONNECTED, server_turn=ServerTurn.RUNNING))
-    ) == ""
+    ) == "Queue a follow-up"
     permission = composer_placeholder(
         model(facts=StatusFacts(connection=Connection.CONNECTED, interaction=Interaction.PERMISSION))
     ).lower()
@@ -254,19 +253,18 @@ def test_the_hint_reports_pending_attachments() -> None:
     assert "1 image" in hint
 
 
-def test_a_running_turn_keeps_delivery_keys_visible_with_an_attachment() -> None:
+def test_a_running_turn_reports_attachments_without_a_second_shortcuts_row() -> None:
     hint = composer_hint(
         model(
             pending_images=1,
             facts=StatusFacts(connection=Connection.CONNECTED, server_turn=ServerTurn.RUNNING),
         )
     )
-    assert "Enter queue · Ctrl+Enter/Alt+S steer" in hint
+    assert hint == "1 image attached"
 
 
-def test_the_placeholder_reports_pending_attachments() -> None:
-    assert composer_placeholder(model(pending_images=1)) == ""
-    assert composer_placeholder(model(pending_images=2)) == ""
+def test_the_idle_placeholder_is_consistent_with_pending_attachments() -> None:
+    assert composer_placeholder(model(pending_images=1)) == composer_placeholder(model())
 
 
 def test_an_empty_composer_may_still_submit_an_attachment() -> None:

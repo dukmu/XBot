@@ -126,11 +126,11 @@ async def test_thinking_activity_requires_running_turn_before_output(
     control.dispatch(human_record("u1", "hello"))
     control.dispatch(_turn(1))
     await control.flush()
-    assert "Thinking" in view.thinking_activity[-1]
+    assert view.thinking_activity[-1] is True
 
     control.dispatch(AssistantTextDelta(text="partial"))
     await control.flush()
-    assert "Thinking" in view.thinking_activity[-1]
+    assert view.thinking_activity[-1] is False
 
 
 async def test_thinking_activity_tracks_active_tool_then_returns_after_result(
@@ -148,19 +148,19 @@ async def test_thinking_activity_tracks_active_tool_then_returns_after_result(
     control.dispatch(human_record("u1", "hello"))
     control.dispatch(_turn(1))
     await control.flush()
-    assert "Thinking" in view.thinking_activity[-1]
+    assert view.thinking_activity[-1] is True
 
     call = ToolCall(id="c1", name="lookup", args={})
     control.dispatch(LoopToolCallsStarted(calls=(StartedToolCall(call=call, category="execute"),)))
     await control.flush()
-    assert "Tool" in view.thinking_activity[-1]
+    assert view.thinking_activity[-1] is False
 
     control.dispatch(ToolRecord.model_validate(tool_record("c1", "lookup", "found it")))
     await control.flush()
-    assert "Thinking" in view.thinking_activity[-1]
+    assert view.thinking_activity[-1] is True
 
 
-async def test_activity_clock_advances_without_new_events(backend: ScriptedBackend) -> None:
+async def test_open_turn_does_not_redraw_without_new_events(backend: ScriptedBackend) -> None:
     clock = FakeClock()
     sleep = FakeSleep()
     control, view = controller(backend, clock=clock, sleep=sleep)
@@ -176,8 +176,7 @@ async def test_activity_clock_advances_without_new_events(backend: ScriptedBacke
 
     sleep.on_tick = tick
     await control.flush_loop()
-    assert "1.0s" in view.thinking_activity[-2]
-    assert "2.0s" in view.thinking_activity[-1]
+    assert view.thinking_activity == [True]
     assert tuple(map(len, (view.transcripts, view.statuses, view.job_lists, view.queues, view.composers))) == counts
 
 
@@ -225,7 +224,7 @@ async def test_connecting_reads_the_thread_so_a_running_turn_is_visible(
     control, view = controller(backend)
     await control.connect()
     assert derive(control.state.facts) is Status.RUNNING
-    assert "Thinking" in view.thinking_activity[-1]
+    assert view.thinking_activity[-1] is True
 
 
 async def test_idle_watchdog_does_not_issue_periodic_http_reads(
@@ -340,20 +339,6 @@ async def test_the_status_model_reflects_a_running_turn(backend: ScriptedBackend
     control.dispatch(_turn(3))
     model = control.status_model()
     assert derive(model.facts) is Status.RUNNING
-
-
-def test_the_activity_text_reports_the_turn_duration(backend: ScriptedBackend) -> None:
-    """Progress lives in the status line, from the turn's recorded start time."""
-    clock = FakeClock(100.0)
-    control, _view = controller(backend, clock=clock)
-    control.dispatch(_turn(2))
-    clock.advance(4.25)
-    assert control.activity() == "turn:2 4.2s"
-
-
-def test_there_is_no_activity_before_a_turn(backend: ScriptedBackend) -> None:
-    control, _view = controller(backend)
-    assert control.activity() == ""
 
 
 def test_running_delivery_help_is_not_duplicated_inside_the_composer(backend: ScriptedBackend) -> None:

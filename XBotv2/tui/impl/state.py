@@ -145,9 +145,6 @@ class SessionState:
     facts: StatusFacts = field(default_factory=StatusFacts)
     timeline: Timeline = field(default_factory=Timeline)
     turn: int = 0
-    # When the open turn started, so a renderer can show its duration without
-    # keeping a clock of its own.
-    turn_started_at: float = 0.0
     stream_entry_id: str | None = None
     queue: tuple[PendingInputData, ...] = ()
     jobs: dict[str, JobView] = field(default_factory=dict)
@@ -232,6 +229,10 @@ class SessionState:
         self._local_counter += 1
         return f"local:{prefix}:{self._local_counter}"
 
+    @property
+    def human_queue(self) -> tuple[PendingInputData, ...]:
+        return tuple(item for item in self.queue if item.kind == "human")
+
     def window(self, *, size: int, end: str | None = None):
         return self.timeline.window(size=size, end=end)
 
@@ -278,10 +279,7 @@ def reduce(state: SessionState, event: UiEvent, *, now: float | None = None) -> 
             state.status_slots = dict(event.status_slots)
         elif event.status_slots:
             state.status_slots = dict(event.status_slots)
-        # A fresh client has not seen the historical turn frames.  The thread
-        # read already carries the count derived from the canonical persisted
-        # conversation, so it is also the authority for the displayed turn
-        # number after attach, resume, undo, or compaction.
+        # Use the canonical turn count on attach, resume, undo, and compaction.
         state.turn = event.session_stats.turns
         state.facts = replace(
             state.facts,
@@ -336,13 +334,11 @@ def reduce(state: SessionState, event: UiEvent, *, now: float | None = None) -> 
     elif isinstance(event, JobCompletedEvent):
         view = event.view
         _update_job(state, view)
-        text = f"{view.id}: {view.state}"
-        if view.label:
-            text = f"{text} — {view.label}"
+        outcome = view.state.partition("_")[0]
         _append(state, NoticeEntry(
             id=f"job:completed:{view.id}",
             notice_kind="completion_notice",
-            text=text,
+            text=f"Background task {outcome} · {view.label or view.id}",
         ))
 
     elif isinstance(event, TaskChanged):
@@ -394,7 +390,6 @@ def reduce(state: SessionState, event: UiEvent, *, now: float | None = None) -> 
 
     elif isinstance(event, LoopTurnStarted):
         state.turn = event.turn
-        state.turn_started_at = clock
         state.facts = replace(
             state.facts,
             server_turn=ServerTurn.RUNNING,
@@ -803,7 +798,6 @@ def _reset_thread(state: SessionState, session_id: str, thread_id: str) -> None:
     state.facts = replace(state.facts, interaction=Interaction.NONE)
     if changed:
         state.jobs.clear()
-        state.turn_started_at = 0
         state.facts = replace(
             state.facts, compaction=False, interrupt=Interrupt.NONE,
             jobs_running=0, last_error=None,

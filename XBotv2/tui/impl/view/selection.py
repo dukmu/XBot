@@ -37,7 +37,7 @@ SelectionPanel {
 }
 #selection-description {
     height: auto;
-    color: $text-muted;
+    color: ansi_default;
     margin-bottom: 1;
 }
 #selection-list {
@@ -49,14 +49,16 @@ SelectionPanel {
     width: 1fr;
 }
 .selection-row.selected {
-    color: $accent;
+    color: ansi_default;
     text-style: bold;
 }
 #selection-hint {
     height: 1;
-    color: $text-muted;
+    color: ansi_default;
+    text-style: dim;
     margin-top: 1;
 }
+#selection > ClampedBlock { margin-bottom: 1; }
 """
 
 
@@ -131,6 +133,7 @@ class SelectionPanel(Widget):
         search: Callable[[str], Sequence[Option]] | None = None,
         placeholder: str = "",
         description: str = "",
+        details: Widget | None = None,
         hint: str = "",
         compact: bool = False,
         cancel_value: str | None = None,
@@ -152,6 +155,7 @@ class SelectionPanel(Widget):
         self.search = search
         self.placeholder = placeholder
         self.description_text = description
+        self.details = details
         self.hint_text = hint
         self.compact = compact
         self.cancel_value = cancel_value
@@ -164,6 +168,8 @@ class SelectionPanel(Widget):
             yield Static(Text(terminal_label(self.title_text)), id="selection-title")
             if self.description_text:
                 yield Static(Text(terminal_body(self.description_text)), id="selection-description")
+            if self.details is not None:
+                yield self.details
             if self.search is not None:
                 yield Input(
                     placeholder=self.placeholder or "type to filter",

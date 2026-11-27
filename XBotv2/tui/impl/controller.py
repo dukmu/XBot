@@ -62,10 +62,8 @@ class ViewPort(Protocol):
     """
 
     async def render_transcript(
-        self, state: SessionState, *, thinking: str | bool
+        self, state: SessionState, *, thinking: bool
     ) -> bool: ...
-
-    async def render_activity(self, text: str | bool) -> None: ...
 
     @property
     def reader_at_end(self) -> bool: ...
@@ -162,10 +160,10 @@ class TuiController:
         self._view.render_status(self.status_model())
         await self._view.render_transcript(
             self._history_state or self.state,
-            thinking=self._activity_text() if self._history_state is None else False
+            thinking=self._history_state is None and self.thinking_activity_visible(),
         )
         self._view.render_jobs(tuple(self.state.jobs.values()))
-        self._view.render_queue(self.state.queue)
+        self._view.render_queue(self.state.human_queue)
         self._view.render_composer(self.composer_model())
         request = next(iter(self.state.pending_interactions.values()), None)
         if request is None and self.state.delegated_approvals:
@@ -202,17 +200,12 @@ class TuiController:
             await self._sleep(interval)
             if self._stopped:
                 return
-            if not await self.flush() and self._history_state is None and self.thinking_activity_visible():
-                await self._view.render_activity(self._activity_text())
+            await self.flush()
 
     # --- models -------------------------------------------------------
 
     def status_model(self) -> StatusLine:
-        return status_line_for(
-            self.state,
-            workspace=self._workspace,
-            activity=self.activity(),
-        )
+        return status_line_for(self.state, workspace=self._workspace)
 
     def composer_model(self) -> ComposerModel:
         return ComposerModel(
@@ -235,29 +228,15 @@ class TuiController:
         self._attachments.clear()
         self._dirty = True
 
-    def activity(self) -> str:
-        """The live progress of the open turn, from its recorded start time."""
-        facts = self.state.facts
-        running = facts.turn_open or facts.server_turn is ServerTurn.RUNNING
-        if not running or self.state.turn_started_at <= 0:
-            return f"turn:{self.state.turn}" if self.state.turn else ""
-        elapsed = max(0.0, self._clock() - self.state.turn_started_at)
-        return f"turn:{self.state.turn} {elapsed:.1f}s"
-
     def thinking_activity_visible(self) -> bool:
-        """Whether the transcript should show its transient work indicator.
-
-        This is only a projection of the authoritative turn status and latest
-        timeline phase. It is not provider reasoning and never enters history.
-        """
-        return derive(self.state.facts) is Status.RUNNING
-
-    def _activity_text(self) -> str | bool:
-        if not self.thinking_activity_visible():
+        """Fill the gap before a stream or tool has its own visible activity."""
+        if derive(self.state.facts) is not Status.RUNNING:
+            return False
+        stream = self.state.timeline.get(self.state.stream_entry_id)
+        if isinstance(stream, AssistantEntry) and stream.content:
             return False
         latest = self.state.timeline.get(self.state.timeline.tail_id())
-        label = "Tool" if isinstance(latest, ToolEntry) and latest.status in {"pending", "running"} else "Thinking"
-        return f"✳ {label} · {self.activity()}"
+        return not (isinstance(latest, ToolEntry) and latest.status in {"pending", "running"})
 
     # --- actions ------------------------------------------------------
 

@@ -70,6 +70,14 @@ remain distinct. Tool windows wrap to their width and retain their height cap.
 Ctrl+O folds/unfolds blocks; Ctrl+E retains the editor's line-end operation.
 Shift+Enter replaces selected input with a newline and leaves the caret after it.
 
+The input and the single status row use the terminal's foreground and background.
+The status row retains the configured session fields and a Ctrl+O disclosure hint.
+The waiting indicator is transient and appears until output or a tool shows
+progress. It does not count elapsed turn time. A folded tool result shows a
+single output preview and keeps its configured expansion height. Only human
+follow-ups appear in the editable queue. Runtime notices continue through the
+conversation, and active background tasks have their own disclosure.
+
 The implementation review consulted
 [Codex streaming](https://github.com/openai/codex/blob/main/codex-rs/tui/src/streaming/controller.rs),
 [OpenTUI Markdown](https://github.com/anomalyco/opentui/blob/main/packages/core/src/renderables/Markdown.ts),

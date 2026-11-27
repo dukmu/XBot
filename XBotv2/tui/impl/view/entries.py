@@ -84,8 +84,11 @@ EntryWidget ClampedBlock:focus {
     border-left: none;
     text-style: bold;
 }
-EntryWidget > .reasoning, EntryWidget > .tool-result { color: $text-muted; }
-EntryWidget > .tool-call > .block-head { color: $foreground; }
+EntryWidget > .reasoning, EntryWidget > .tool-result > .block-head {
+    color: ansi_default;
+    text-style: dim;
+}
+EntryWidget > .tool-call > .block-head { color: ansi_default; }
 """
 
 
@@ -233,6 +236,8 @@ def entry_header(entry: Entry, *, assistant_label: str = "Assistant") -> str:
     if isinstance(entry, NoticeEntry):
         if entry.notice_kind in _NOTICE_HEADERS:
             return _interaction_summary(entry)
+        if entry.notice_kind == "completion_notice":
+            return entry.text
         if entry.level in {"warning", "error", "debug"}:
             return f"{entry.level}({entry.source or entry.notice_kind})"
         if entry.notice_kind == "client_message":
@@ -258,7 +263,7 @@ def entry_body(entry: Entry, *, visibility: BlockVisibility | None = None) -> st
             parts.append(f"result: {format_payload(entry.result)}")
         return "\n".join(parts)
     if isinstance(entry, NoticeEntry):
-        if entry.notice_kind in _NOTICE_HEADERS:
+        if entry.notice_kind in _NOTICE_HEADERS or entry.notice_kind == "completion_notice":
             return ""
         if entry.notice_kind == "context":
             return entry.detail
@@ -725,6 +730,8 @@ def looks_like_markdown(text: str) -> bool:
 
 
 def _header(entry: Entry, assistant_label: str) -> Text:
+    if isinstance(entry, NoticeEntry) and entry.notice_kind == "completion_notice":
+        return Text(terminal_label(entry.text), style="dim not bold", no_wrap=True, overflow="ellipsis")
     colors = {"debug": "dim", "warning": "yellow", "error": "red"}
     style = colors.get(entry.level, "") if isinstance(entry, NoticeEntry) else "red" if isinstance(entry, ErrorEntry) else ""
     return Text(terminal_label(entry_header(entry, assistant_label=assistant_label)), style=style)
@@ -749,12 +756,15 @@ def _tool_call_label(entry: ToolEntry) -> str:
     return f"● {call}"
 
 
-def _tool_outcome_label(entry: ToolEntry) -> str:
+def _tool_outcome_label(entry: ToolEntry, result: str) -> str:
     if entry.status in _UNFINISHED_TOOL_STATUSES:
-        return f"  ⎿ {entry.status.title()}…"
-    elapsed = max(0.0, entry.finished_at - entry.started_at)
-    outcome = "Done" if entry.status == "success" else entry.status.title()
-    return f"  ⎿ {outcome} · {elapsed:.1f}s"
+        return ""
+    preview = clip_cells(terminal_label(result.lstrip().partition("\n")[0]), 36)
+    if entry.status == "success":
+        summary = preview or "Done"
+    else:
+        summary = f"{entry.status.title()} · {preview}" if preview else entry.status.title()
+    return f"  ⎿ {summary}"
 
 
 def _tool_marker_style(entry: ToolEntry) -> str:
@@ -791,7 +801,7 @@ def _tool_blocks(
 
     return (
         block(entry.args_ref, entry.args_ref.preview if entry.args_ref else args, "args", _tool_call_label(entry), "tool-call"),
-        block(entry.result_ref, result, "result", _tool_outcome_label(entry), "tool-result"),
+        block(entry.result_ref, result, "result", _tool_outcome_label(entry, result), "tool-result"),
     )
 
 
@@ -813,7 +823,7 @@ async def _sync_tool_blocks(
     for index, (selector, label, text) in enumerate(
         zip(
             (".tool-call", ".tool-result"),
-            (_tool_call_label(entry), _tool_outcome_label(entry)),
+            (_tool_call_label(entry), _tool_outcome_label(entry, texts[1])),
             texts,
         )
     ):

@@ -2,11 +2,8 @@ import pytest
 from textual.app import App, ComposeResult
 from textual.widgets import Static
 
-from XBotv2.tui.impl.status import Connection, ServerTurn, StatusFacts
 from XBotv2.tui.impl.timeline import NoticeEntry
-from XBotv2.tui.impl.view.composer import ComposerModel
 from XBotv2.tui.impl.view.entries import entry_widget, update_entry_widget
-from XBotv2.tui.impl.view.footer import render_footer_hints
 
 
 @pytest.mark.parametrize("kind,prompt,pending,resolved", [
@@ -32,12 +29,3 @@ async def test_interaction_transcript_stays_compact_and_keeps_outcome(kind, prom
         assert resolved in shown
         assert "ID: 123" not in shown
         assert "1. main" not in shown
-
-
-def test_footer_hints_follow_the_turn_state():
-    for turn, hint in (
-        (ServerTurn.IDLE, "/settings"),
-        (ServerTurn.RUNNING, "Esc interrupt"),
-    ):
-        model = ComposerModel(facts=StatusFacts(connection=Connection.CONNECTED, server_turn=turn))
-        assert hint in render_footer_hints(model, width=60).plain

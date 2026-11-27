@@ -738,7 +738,7 @@ class RecordingView:
     queues: list[Any] = field(default_factory=list)
     composers: list[Any] = field(default_factory=list)
     interactions: list[Any] = field(default_factory=list)
-    thinking_activity: list[str | bool] = field(default_factory=list)
+    thinking_activity: list[bool] = field(default_factory=list)
     pages: list[str] = field(default_factory=list)
     tail_calls: int = 0
     #: Whether the reader is following the tail; tests flip it to stand in for a
@@ -753,13 +753,10 @@ class RecordingView:
     def reader_at_end(self) -> bool:
         return self.at_end
 
-    async def render_transcript(self, state: Any, *, thinking: str | bool) -> bool:
+    async def render_transcript(self, state: Any, *, thinking: bool) -> bool:
         self.transcripts.append(state)
         self.thinking_activity.append(thinking)
         return True
-
-    async def render_activity(self, text: str | bool) -> None:
-        self.thinking_activity.append(text)
 
     def render_status(self, model: Any) -> None:
         self.statuses.append(model)

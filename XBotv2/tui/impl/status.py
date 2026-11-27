@@ -126,7 +126,7 @@ def status_label(status: Status, facts: StatusFacts, *, include_jobs: bool = Tru
     """
     label = _LABELS[status]
     if status is Status.DISCONNECTED and facts.model_unavailable:
-        label = "Model unavailable · /settings"
+        label = "Model unavailable"
     if not include_jobs or facts.jobs_running <= 0:
         return label
     noun = "task" if facts.jobs_running == 1 else "tasks"

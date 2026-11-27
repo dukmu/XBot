@@ -30,8 +30,9 @@ Composer {
 Composer > .composer-hint {
     height: auto;
     width: 1fr;
-    padding: 0 1;
-    color: $text-muted;
+    padding-left: 2;
+    color: ansi_default;
+    text-style: dim;
 }
 Composer > .composer-row {
     height: auto;
@@ -40,7 +41,7 @@ Composer > .composer-row {
 Composer .composer-prompt {
     height: 1;
     width: 2;
-    color: ansi_magenta;
+    color: ansi_default;
     text-style: bold;
 }
 Composer #composer-input {
@@ -50,12 +51,22 @@ Composer #composer-input {
     width: 1fr;
     border: none;
     padding: 0;
-    background: $background;
+    background: ansi_default;
+    color: ansi_default;
 }
 Composer #composer-input:focus { border: none; }
+Composer #composer-input .text-area--cursor-line { background: transparent; }
+Composer #composer-input .text-area--placeholder {
+    color: ansi_default;
+    text-style: dim;
+}
+Composer #composer-input:ansi .text-area--cursor {
+    color: ansi_default;
+    background: transparent;
+    text-style: reverse;
+}
 """
 
-_DEFAULT_HINT = ""
 _READ_ONLY_HINT = "viewing another thread — read-only"
 
 
@@ -90,31 +101,21 @@ def _attachment_note(count: int) -> str:
 
 def composer_hint(model: ComposerModel) -> str:
     facts = model.facts
-    running = facts.server_turn is ServerTurn.RUNNING or facts.turn_open
     if model.queue_editing:
         return "Editing queued input · Enter save · Esc cancel · Shift+Enter newline"
     if model.read_only:
         return _READ_ONLY_HINT
-    if facts.interaction is Interaction.PERMISSION:
-        return "Approval required — choose above"
-    if facts.interaction is Interaction.USER_INPUT:
-        return "Answer required — respond above"
+    if facts.interaction is not Interaction.NONE:
+        return ""
     if facts.interrupt is Interrupt.REQUESTED:
         return "Interrupting…"
     if model.submission_in_flight:
         return "Sending…"
     if facts.compaction:
         return "Compacting conversation…"
-    if model.pending_images > 0 and running:
-        return (
-            f"{_attachment_note(model.pending_images)} — "
-            "Enter queue · Ctrl+Enter/Alt+S steer"
-        )
     if model.pending_images > 0:
-        return f"{_attachment_note(model.pending_images)} — Enter sends"
-    if running:
-        return ""
-    return _DEFAULT_HINT
+        return _attachment_note(model.pending_images)
+    return ""
 
 
 def composer_placeholder(model: ComposerModel) -> str:
@@ -128,7 +129,9 @@ def composer_placeholder(model: ComposerModel) -> str:
         return "waiting for an answer"
     if facts.compaction:
         return "compacting conversation"
-    return ""
+    if running:
+        return "Queue a follow-up"
+    return "Ask XBot anything"
 
 
 class ComposerInput(TextArea):

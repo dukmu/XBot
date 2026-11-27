@@ -28,7 +28,8 @@ QueuePanel {
 QueuePanel .queue-row {
     height: auto;
     width: 1fr;
-    color: $text-muted;
+    color: ansi_default;
+    text-style: dim;
 }
 """
 

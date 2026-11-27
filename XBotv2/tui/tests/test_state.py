@@ -1258,32 +1258,6 @@ def test_unknown_event_is_rejected_loudly() -> None:
         reduce(SessionState(), object())  # type: ignore[arg-type]
 
 
-# --- turn duration lives in the state, not in a transcript row -------------
-
-
-def test_a_turn_records_when_it_started() -> None:
-    """Progress needs a start time; the previous client kept it in a widget that
-    a snapshot rebuild could drop, and the transcript grew a row per turn."""
-    state = SessionState()
-    reduce(state, connected(), now=100.0)
-    reduce(state, turn_started(3), now=104.0)
-    assert state.turn_started_at == 104.0
-    assert state.facts.turn_open is True
-
-
-def test_no_turn_has_no_duration() -> None:
-    assert SessionState().turn_started_at == 0.0
-
-
-def test_a_second_turn_restarts_the_clock() -> None:
-    state = SessionState()
-    reduce(state, connected(), now=0.0)
-    reduce(state, turn_started(1), now=10.0)
-    reduce(state, turn_finished(1), now=12.0)
-    reduce(state, turn_started(2), now=20.0)
-    assert state.turn_started_at == 20.0
-
-
 def test_a_submission_never_downgrades_a_confirmed_message() -> None:
     """The server's echo can arrive before the local submission is recorded; a
     confirmed message must not be pushed back to "sending"."""

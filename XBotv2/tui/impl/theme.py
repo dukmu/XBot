@@ -62,9 +62,15 @@ Screen.editing-configuration #inline-panel {
     height: auto;
     padding: 0;
     border-top: none;
+    background: ansi_default;
+    background-tint: transparent;
 }
-#job-panel > CollapsibleTitle { color: $text-muted; }
-#job-panel > CollapsibleTitle:focus { color: ansi_default; }
+#job-panel > CollapsibleTitle {
+    color: ansi_default;
+    text-style: dim;
+    background: ansi_default;
+}
+#job-panel > CollapsibleTitle:focus { text-style: bold; }
 #queue {
     height: auto;
     max-height: 4;
@@ -75,22 +81,27 @@ Screen.editing-configuration #inline-panel {
 }
 #composer {
     padding: 0 1;
-    margin-top: 1;
-    background: $background;
+    margin: 1 0;
+    background: ansi_default;
 }
-Screen.editing-configuration #composer {
-    margin-top: 0;
+Screen.editing-configuration #composer,
+Screen.editing-configuration #bottom-bar {
+    display: none;
 }
-#status {
-    background: $background;
-    color: $text-muted;
-}
-#footer {
+#bottom-bar {
     height: 1;
     width: 1fr;
-    padding: 0 1;
-    background: $background;
-    color: $text-muted;
+    padding: 0 1 0 3;
+    background: ansi_default;
+}
+#expand-hint {
+    height: 1;
+    width: auto;
+    margin-left: 2;
+    background: ansi_default;
+    color: ansi_default;
+    link-style: none;
+    link-style-hover: underline;
 }
 """
 

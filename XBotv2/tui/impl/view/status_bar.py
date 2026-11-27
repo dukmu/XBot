@@ -5,8 +5,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import PurePath
 from typing import Iterator, Mapping
-from rich.text import Text
 from rich.cells import cell_len
+from rich.style import Style
+from rich.text import Text
+from textual.events import Resize
 from textual.widgets import Static
 from XBotv2.core.api.domain import ProviderMeasured, UsageSnapshot
 from XBotv2.tui.impl.config import DEFAULT_STATUS_LINE, StatusLineItem
@@ -30,7 +32,9 @@ STATUS_BAR_CSS = """
 StatusBar {
     height: 1;
     width: 1fr;
-    padding: 0 1;
+    background: ansi_default;
+    color: ansi_default;
+    text-style: dim;
 }
 """
 
@@ -54,7 +58,6 @@ class StatusLine:
     context_input_tokens: int = 0
     context_input_estimated: bool = False
     queue_depth: int = 0
-    activity: str = ""
     workspace: str = ""
     thread_id: str = ""
     thread_kind: str = ""
@@ -65,7 +68,6 @@ def status_line_for(
     *,
     session_label: str = "",
     workspace: str = "",
-    activity: str = "",
 ) -> StatusLine:
     """Build the model from the session state; the view adds no facts of its own."""
     context_input_tokens, context_input_estimated = _context_usage(state.usage)
@@ -81,8 +83,7 @@ def status_line_for(
         usage=state.usage,
         context_input_tokens=context_input_tokens,
         context_input_estimated=context_input_estimated,
-        queue_depth=len(state.queue),
-        activity=activity,
+        queue_depth=len(state.human_queue),
         workspace=state.thread.workspace_root if state.thread and state.thread.workspace_root else workspace,
         thread_id=state.thread_id,
         thread_kind=state.thread_kind,
@@ -137,7 +138,7 @@ def _optional_segments(
                 if model.model_mode:
                     name = f"{name} ({model.model_mode})"
                     short = f"{short} ({model.model_mode})"
-                yield name, "bold", short
+                yield name, "dim", short
             case "context":
                 if context := _context_segment(model):
                     yield context
@@ -197,13 +198,30 @@ class StatusBar(Static):
     ):
         super().__init__(id=id)
         self.items = items
+        self._model: StatusLine | None = None
 
-    def show(self, model: StatusLine, *, width: int | None = None) -> None:
-        content = render_status_line(model, width=width or self.size.width or 80, items=self.items)
+    def show(self, model: StatusLine) -> None:
+        self._model = model
+        self._show_at_width(self.size.width)
+
+    def on_resize(self, event: Resize) -> None:
+        self._show_at_width(event.size.width)
+
+    def _show_at_width(self, width: int) -> None:
+        if self._model is None:
+            return
+        content = render_status_line(self._model, width=width, items=self.items)
         if self.content != content:
             self.update(content)
 
 
+def expand_hint() -> Text:
+    hint = Text("Ctrl+O details", style=Style(meta={"@click": "app.expand_blocks"}))
+    hint.stylize("bold", 0, len("Ctrl+O"))
+    hint.stylize("dim", len("Ctrl+O"))
+    return hint
+
+
 __all__ = [
-    "STATUS_BAR_CSS", "StatusBar", "StatusLine",
+    "STATUS_BAR_CSS", "StatusBar", "StatusLine", "expand_hint",
     "render_status_line", "status_line_for"]

@@ -24,7 +24,7 @@ from XBotv2.agents.api.protocol import WORKSPACE_AGENT_RESOURCE, WORKSPACE_AGENT
 from XBotv2.config.api.resources import ConfigurationResource
 from textual.containers import Horizontal, Vertical
 from textual import on
-from textual.widgets import Collapsible, Input, TextArea
+from textual.widgets import Collapsible, Input, Static, TextArea
 
 from XBotv2.jobs.api.contracts import JobView
 from XBotv2.interactions.api.models import UserInputRequest
@@ -53,12 +53,12 @@ from XBotv2.tui.impl.view.settings import SettingsPanel
 from XBotv2.tui.impl.status import Connection, ServerTurn, derive, status_label
 from XBotv2.tui.api.service import LocalSessionNavigation, TerminalDraft, resolve_local_workspace
 from XBotv2.tui.impl.view.composer import Composer, ComposerModel, composer_can_submit
-from XBotv2.tui.impl.view.entries import BlockVisibility, block_choice
-from XBotv2.tui.impl.view.footer import FooterBar
+from XBotv2.tui.impl.view.blocks import ClampedBlock, count_lines
+from XBotv2.tui.impl.view.entries import BlockVisibility, block_choice, format_payload
 from XBotv2.tui.impl.view.jobs import JobPanel
 from XBotv2.tui.impl.view.interaction import InteractionInputPanel
 from XBotv2.tui.impl.view.queue import QueuePanel
-from XBotv2.tui.impl.view.status_bar import StatusBar, StatusLine
+from XBotv2.tui.impl.view.status_bar import StatusBar, StatusLine, expand_hint
 from XBotv2.tui.impl.config import DEFAULT_EXPANDED_BLOCK_LINES, DEFAULT_STATUS_LINE, StatusLineItem
 from XBotv2.tui.impl.view.transcript import TranscriptScroll, TranscriptView
 
@@ -75,7 +75,6 @@ class TextualViewAdapter:
         job_disclosure: Collapsible,
         panels: Horizontal,
         composer: Composer,
-        footer: FooterBar,
         present_interaction: Callable[[InteractionRequest | None], Awaitable[None]],
     ) -> None:
         self.transcript = transcript
@@ -85,32 +84,30 @@ class TextualViewAdapter:
         self.job_disclosure = job_disclosure
         self.panels = panels
         self.composer = composer
-        self.footer = footer
         self.present_interaction = present_interaction
 
     async def render_transcript(
-        self, state: SessionState, *, thinking: str | bool
+        self, state: SessionState, *, thinking: bool
     ) -> bool:
         return await self.transcript.render(state, thinking=thinking)
-
-    async def render_activity(self, text: str | bool) -> None:
-        await self.transcript.render_activity(text)
 
     @property
     def reader_at_end(self) -> bool:
         return self.transcript.reader_at_end
 
     def render_status(self, model: StatusLine) -> None:
-        self.status.show(model, width=self.status.size.width or 80)
+        self.status.show(model)
 
     def render_jobs(self, jobs: Sequence[JobView]) -> None:
         self.jobs.show(jobs, width=self.jobs.size.width or 80)
         running = sum(job.state == "running" for job in jobs)
         queued = sum(job.state == "queued" for job in jobs)
-        self.job_disclosure.title = " · ".join(
-            part for part in ("Background tasks", f"{running} running" if running else "",
-                              f"{queued} queued" if queued else "") if part
+        count = running + queued
+        noun = "task" if count == 1 else "tasks"
+        summary = f"{running} running · {queued} queued" if running and queued else (
+            "running" if running else "queued"
         )
+        self.job_disclosure.title = f"{count} background {noun} · {summary}"
         self._refresh_panels()
 
     def render_queue(self, items: Sequence[PendingInputData]) -> None:
@@ -131,7 +128,6 @@ class TextualViewAdapter:
 
     def render_composer(self, model: ComposerModel) -> None:
         self.composer.show(model)
-        self.footer.show(model, width=self.footer.size.width or 80)
 
     async def render_interaction(self, request: InteractionRequest | None) -> None:
         await self.present_interaction(request)
@@ -262,12 +258,11 @@ class TuiApp(App[None]):
                 collapsed=True, collapsed_symbol="▸", expanded_symbol="▾",
             )
         yield QueuePanel(id="queue")
-        # Bottom of the screen: visible queued prompts, completion, composer,
-        # transient status, then context-sensitive key hints.
         yield CompletionPopup(id="completion", registry=self.commands)
         yield Composer(id="composer", on_submit=self._submit, completion=self.completion)
-        yield StatusBar(items=self._status_line, id="status")
-        yield FooterBar(id="footer")
+        with Horizontal(id="bottom-bar"):
+            yield StatusBar(items=self._status_line, id="status")
+            yield Static(expand_hint(), id="expand-hint")
 
     async def on_mount(self) -> None:
         self.view = TextualViewAdapter(
@@ -284,7 +279,6 @@ class TuiApp(App[None]):
             job_disclosure=self.query_one("#job-panel", Collapsible),
             panels=self.query_one("#panels", Horizontal),
             composer=self.query_one("#composer", Composer),
-            footer=self.query_one("#footer", FooterBar),
             present_interaction=self._present_interaction,
         )
         self.controller = TuiController(
@@ -711,18 +705,22 @@ class TuiApp(App[None]):
             origin = self.controller.state.delegated_approvals.get(request.interaction_id)
             if origin is not None:
                 lines.insert(0, f"Requesting thread: {origin[0]}")
-        if arguments:
-            lines.append(f"Args: {arguments}")
-        lines.append(f"Reason: {request.reason}")
-        return self._selection_screen(
+        lines.append(request.reason)
+        payload = format_payload(arguments) if arguments else ""
+        details = ClampedBlock(
+            payload, label="Arguments", always_show_label=True,
+            always_collapsible=count_lines(payload) > 3, preview_lines=2,
+            max_lines=self.expanded_block_lines, limit_expanded=True,
+        ) if payload else None
+        return SelectionPanel(
             "Permission required",
             (
                 Option("once", "Allow once"),
                 Option("session", request.session_scope_label or "Allow for this session"),
                 Option("deny", "Deny"),
             ),
-            searchable=False,
             description="\n".join(lines),
+            details=details,
             hint="↑↓ choose · Enter confirm · Esc deny",
             compact=True,
             cancel_value="deny",
@@ -988,7 +986,7 @@ class TuiApp(App[None]):
             "client",
             f"Session {session} · Thread {thread}\n"
             f"Activity {activity} · Event cursor {transport.cursor}\n"
-            f"Queued {len(state.queue)} · Awaiting confirmation {len(state.pending_submissions)}\n"
+            f"Queued {len(state.human_queue)} · Awaiting confirmation {len(state.pending_submissions)}\n"
             f"Pending interactions {len(state.pending_interactions)}",
             level="debug",
         )
@@ -1373,7 +1371,7 @@ class TuiApp(App[None]):
             self._notify("queue", "This thread is read-only.")
             return
         identity = (state.session_id, state.thread_id)
-        options = [Option(item.message_id, f"{item.content.replace(chr(10), ' ')[:80]}  [{item.target.value}]") for item in state.queue]
+        options = [Option(item.message_id, f"{item.content.replace(chr(10), ' ')[:80]}  [{item.target.value}]") for item in state.human_queue]
         if not options:
             self._notify("queue", "No queued inputs.")
             return
@@ -1381,7 +1379,7 @@ class TuiApp(App[None]):
             if identity != (state.session_id, state.thread_id) or state.read_only:
                 self._notify("queue", "Thread changed; select the input again.")
                 return
-            item = next((item for item in state.queue if item.message_id == message_id), None)
+            item = next((item for item in state.human_queue if item.message_id == message_id), None)
             if item is None:
                 self._notify("queue", "That input is no longer queued.")
                 return
@@ -1390,7 +1388,7 @@ class TuiApp(App[None]):
                     self._notify("queue", "Thread changed; select the input again.")
                     return
                 if action == "edit":
-                    current = next((entry for entry in state.queue if entry.message_id == message_id), None)
+                    current = next((entry for entry in state.human_queue if entry.message_id == message_id), None)
                     if current is None:
                         self._notify("queue", "That input is no longer queued.")
                         return
@@ -1569,8 +1567,6 @@ class TuiApp(App[None]):
         Close open blocks first when the transcript has mixed disclosure
         states. The next press opens every block from the composer.
         """
-        from XBotv2.tui.impl.view.blocks import ClampedBlock
-
         blocks = [item for item in self.query(ClampedBlock) if item.collapsible]
         if not blocks:
             return

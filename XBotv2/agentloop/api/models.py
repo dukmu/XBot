@@ -31,6 +31,7 @@ class PendingInputData(BaseModel):
     message_id: str
     content: str
     target: InboxTarget
+    kind: Literal["human", "runtime"] = "human"
     media_count: int = 0
     artifact_count: int = 0
     model_config = ConfigDict(extra="forbid", frozen=True)

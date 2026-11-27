@@ -200,13 +200,13 @@ class ThinkingActivity(Static):
         width: 1fr;
         margin-bottom: 0;
         padding-left: 1;
-        color: $text-muted;
-        text-style: italic;
+        color: ansi_default;
+        text-style: dim;
     }
     """
 
-    def __init__(self, text: str = "✳ Thinking…") -> None:
-        super().__init__(text, id="thinking-activity")
+    def __init__(self) -> None:
+        super().__init__("✳ Thinking…", id="thinking-activity")
 
 
 def older_history_label(older: OlderHistory) -> str | None:
@@ -304,19 +304,13 @@ class TranscriptView:
 
     # --- rendering ----------------------------------------------------
 
-    async def render(self, state: SessionState, *, thinking: str | bool = False) -> bool:
+    async def render(self, state: SessionState, *, thinking: bool = False) -> bool:
         """Bring the mounted window in line with ``state``; report if it moved."""
         async with self._lock:
             return await self._render_locked(state, thinking=thinking)
 
-    async def render_activity(self, text: str | bool) -> None:
-        """Update the transient activity without rebuilding the transcript."""
-        async with self._lock:
-            if self._thinking_activity is not None:
-                await self._sync_thinking_activity(text)
-
     async def _render_locked(
-        self, state: SessionState, *, thinking: str | bool | None = None
+        self, state: SessionState, *, thinking: bool | None = None
     ) -> bool:
         identity = (state.session_id, state.thread_id)
         if self._identity != identity:
@@ -363,6 +357,10 @@ class TranscriptView:
             changed = await self._render_older_notice(state)
             changed = await self._apply(plan, prepared) or changed
             changed = await self._refresh_changed(plan, prepared) or changed
+            if thinking and self.visibility.reasoning:
+                stream = state.timeline.get(state.stream_entry_id)
+                if isinstance(stream, AssistantEntry) and stream.reasoning:
+                    thinking = False
             changed = await self._sync_thinking_activity(thinking) or changed
         if changed and following:
             # The scroll target is only known after the new widgets have been
@@ -431,7 +429,7 @@ class TranscriptView:
         self._mounted = plan.mounted
         return changed
 
-    async def _sync_thinking_activity(self, thinking: str | bool | None) -> bool:
+    async def _sync_thinking_activity(self, thinking: bool | None) -> bool:
         """Mount the controller's transient activity after the timeline tail."""
         if thinking is None:
             return False
@@ -440,11 +438,8 @@ class TranscriptView:
                 self._thinking_activity is not None
                 and self._thinking_activity.parent is not None
             ):
-                text = thinking if isinstance(thinking, str) else "✳ Thinking…"
-                if str(self._thinking_activity.content) != text:
-                    self._thinking_activity.update(text)
                 return False
-            self._thinking_activity = ThinkingActivity(thinking if isinstance(thinking, str) else "✳ Thinking…")
+            self._thinking_activity = ThinkingActivity()
             await self.container.mount(self._thinking_activity)
             return True
         if self._thinking_activity is None:

@@ -109,6 +109,7 @@ def _pending_input_snapshot(item: InboxItem) -> PendingInputData:
         message_id=item.id,
         content=item.input.content,
         target=item.target.value,
+        kind=item.input.kind,
         media_count=len(item.input.media),
         artifact_count=len(item.input.artifacts),
     )

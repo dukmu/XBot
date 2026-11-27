@@ -24,7 +24,6 @@ from XBotv2.tui.impl.events import InteractionOpened, InteractionResolved
 from XBotv2.tui.impl.transport import TransportConfig
 from XBotv2.tui.impl.view.completion import CompletionPopup
 from XBotv2.tui.impl.view.composer import Composer
-from XBotv2.tui.impl.view.footer import FooterBar
 from XBotv2.tui.impl.view.interaction import InteractionInputPanel
 from XBotv2.tui.impl.view.jobs import JobPanel
 from XBotv2.tui.impl.view.queue import QueuePanel
@@ -102,7 +101,7 @@ def transcript_text(app: TuiApp) -> str:
 
 
 @pytest.mark.parametrize("startup_warning", [True, False])
-async def test_unavailable_model_points_to_settings_in_the_status_line(
+async def test_unavailable_model_keeps_the_error_in_the_transcript(
     startup_warning: bool,
 ) -> None:
     message = "Provider 'future' is unavailable"
@@ -114,7 +113,8 @@ async def test_unavailable_model_points_to_settings_in_the_status_line(
     app = tui_app(backend, model_warning=message if startup_warning else "")
     async with app.run_test(size=(70, 24)) as pilot:
         await settle(pilot)
-        assert "Model unavailable · /settings" in status_text(app)
+        assert "Model unavailable" in status_text(app)
+        assert "/settings" not in status_text(app)
         assert "warning(model)" in transcript_text(app)
         assert message in transcript_text(app)
         app.query_one("#composer", Composer).load_text("/debug")
@@ -197,7 +197,7 @@ async def test_session_context_and_runtime_status_share_the_bottom_statusline() 
         assert app.query_one("#composer").region.y < status.region.y
 
 
-async def test_context_footer_stays_below_status_and_preserves_draft_on_resize() -> None:
+async def test_single_bottom_bar_preserves_draft_and_status_on_resize() -> None:
     from rich.cells import cell_len
 
     app = app_for(ScriptedBackend())
@@ -205,20 +205,19 @@ async def test_context_footer_stays_below_status_and_preserves_draft_on_resize()
         await settle(pilot)
         composer = app.query_one("#composer", Composer)
         status = app.query_one("#status", StatusBar)
-        footer = app.query_one("#footer", FooterBar)
+        hint = app.query_one("#expand-hint", Static)
         composer.load_text("draft survives resize")
 
-        assert status.region.y == 22
-        assert footer.region.y == 23
-        assert "Ctrl+P" in str(footer.content.plain)
-        assert cell_len(footer.content.plain) <= 80
+        assert status.region.y == hint.region.y == 23
+        assert hint.content.plain == "Ctrl+O details"
+        assert cell_len(status_text(app)) <= status.region.width
 
-        await pilot.resize_terminal(100, 28)
+        await pilot.resize_terminal(60, 28)
         await pilot.pause()
 
-        assert status.region.y == 26
-        assert footer.region.y == 27
-        assert cell_len(footer.content.plain) <= 100
+        assert status.region.y == hint.region.y == 27
+        assert status.region.right < hint.region.x
+        assert cell_len(status_text(app)) <= status.region.width
         assert composer.text == "draft survives resize"
         assert app.screen.focused is composer.input
 
@@ -610,7 +609,7 @@ async def test_jobs_appear_in_their_panel() -> None:
         assert panel.rows == 1
         assert "review the diff" in panel.row_text("j1")
         assert panel.display is True
-        assert "1 running" in app.query_one("#job-panel").title
+        assert "1 background task · running" == app.query_one("#job-panel").title
         assert "1 task" not in status_text(app)
 
 
@@ -641,8 +640,7 @@ async def test_ctrl_enter_steers_through_the_production_app_path() -> None:
     async with app.run_test(size=(100, 24)) as pilot:
         await settle(pilot)
         composer = app.query_one("#composer", Composer)
-        footer = app.query_one("#footer", FooterBar)
-        assert "Enter queue · Ctrl+Enter/Alt+S steer" in str(footer.content)
+        assert composer.input.placeholder == "Queue a follow-up"
         composer.load_text("change direction")
         await pilot.press("ctrl+enter")
         await settle(pilot)
@@ -1666,7 +1664,7 @@ async def test_details_off_hides_a_tool_payload() -> None:
             stream(
                 *frames(
                     ("tool_calls_started", {"calls": [{"call": {"id": "c1", "name": "bash", "args": {"cmd": "ls -la"}}, "category": "execute"}]}),
-                    ("tool_completed", tool_record("c1", "bash", "SECRET-OUTPUT")),
+                    ("tool_completed", tool_record("c1", "bash", "visible preview\nSECRET-OUTPUT")),
                 ),
                 hold=True,
             )
@@ -1675,9 +1673,9 @@ async def test_details_off_hides_a_tool_payload() -> None:
     app = app_for(backend)
     async with app.run_test(size=(100, 24)) as pilot:
         await settle(pilot)
+        assert "⎿ visible preview" in transcript_text(app)
         assert "SECRET-OUTPUT" not in transcript_text(app)
-        assert "Done" in transcript_text(app)
-        await pilot.press("ctrl+o")
+        await pilot.click("#expand-hint")
         await settle(pilot)
         assert "SECRET-OUTPUT" in transcript_text(app)
         composer = app.query_one("#composer", Composer)
@@ -1713,7 +1711,12 @@ def queued(message_id: str, content: str) -> tuple[str, dict]:
 
 
 async def test_a_queued_follow_up_is_visible_and_counted() -> None:
-    backend = ScriptedBackend(streams=[stream(*frames(queued("q1", "after this")), hold=True)])
+    _, update = queued("q1", "after this")
+    update["items"].append({
+        "message_id": "runtime-1", "content": "<runtime_event/>",
+        "target": "next-step", "kind": "runtime",
+    })
+    backend = ScriptedBackend(streams=[stream(*frames(("queue_updated", update)), hold=True)])
     app = app_for(backend)
     async with app.run_test(size=(100, 24)) as pilot:
         await settle(pilot)
@@ -1773,7 +1776,7 @@ async def test_the_jobs_panel_still_shows_while_the_queue_is_hidden() -> None:
         jobs = app.query_one("#jobs", JobPanel)
         disclosure = app.query_one("#job-panel")
         assert jobs.display is True
-        assert disclosure.title == "Background tasks · 1 running"
+        assert disclosure.title == "1 background task · running"
         assert disclosure.collapsed is True, "job details do not consume transcript height by default"
         assert disclosure.region.height == 1
         assert app.query_one("#queue", QueuePanel).display is False
@@ -1810,7 +1813,7 @@ async def test_queued_prompts_are_visible_above_the_composer_and_jobs_stay_compa
         assert queue.region.bottom <= composer.region.y
 
         tasks = app.query_one("#job-panel")
-        assert tasks.title == "Background tasks · 1 running"
+        assert tasks.title == "1 background task · running"
         assert tasks.collapsed is True
 
 
@@ -1848,20 +1851,20 @@ async def test_a_failed_connect_reports_why_and_keeps_the_app_up() -> None:
 # --- where the pieces sit on the screen -----------------------------------
 
 
-async def test_the_status_line_sits_between_composer_and_shortcut_footer() -> None:
-    """Transient status and key hints occupy distinct rows below the input."""
+async def test_the_status_and_disclosure_share_a_row_below_the_composer() -> None:
+    """Status and disclosure share one line below the composer."""
     backend = ScriptedBackend()
     app = app_for(backend)
     async with app.run_test(size=(100, 24)) as pilot:
         await settle(pilot)
         status = app.query_one("#status", StatusBar)
-        footer = app.query_one("#footer", FooterBar)
+        hint = app.query_one("#expand-hint", Static)
         composer = app.query_one("#composer", Composer)
         transcript = app.query_one("#transcript", TranscriptScroll)
         assert status.region.y > composer.region.y, "the status line goes under the input"
         assert status.region.y > transcript.region.y
-        assert status.region.bottom == footer.region.y
-        assert footer.region.bottom == app.size.height, "key hints occupy the last row"
+        assert status.region.y == hint.region.y
+        assert hint.region.bottom == app.size.height
 
 
 async def test_the_completion_popup_sits_above_the_input() -> None:
@@ -1902,10 +1905,10 @@ async def test_a_huge_tool_result_leaves_the_input_on_screen() -> None:
         await settle(pilot)
         composer = app.query_one("#composer", Composer)
         status = app.query_one("#status", StatusBar)
-        footer = app.query_one("#footer", FooterBar)
+        hint = app.query_one("#expand-hint", Static)
         assert composer.region.height > 0 and composer.region.y < 24
-        assert status.region.bottom == footer.region.y
-        assert footer.region.bottom == app.size.height
+        assert status.region.y == hint.region.y
+        assert hint.region.bottom == app.size.height
         assert "row 1999" not in transcript_text(app), "the payload stays folded"
 
 
@@ -2172,14 +2175,14 @@ async def test_settings_uses_server_resources_through_the_client() -> None:
         assert backend.saved.revision == "r1"
 
 
-async def test_settings_footer_preserves_the_composer_draft_on_close() -> None:
+async def test_settings_preserves_the_composer_draft_on_close() -> None:
     app = app_for(ScriptedBackend())
     async with app.run_test(size=(80, 24)) as pilot:
         await settle(pilot)
         composer = app.query_one("#composer", Composer)
         composer.load_text("unsent draft")
 
-        await pilot.click("#footer", offset=(3, 0))
+        await app.run_action("open_settings")
         await pilot.pause()
         assert app.screen.query_one("#settings-title", Static)
 
@@ -2485,8 +2488,11 @@ async def test_inline_panels_keep_conversation_and_composer_visible(opening: str
         assert transcript.region.height > 0
         assert panel.region.height > 0
         assert transcript.region.bottom <= panel.region.y
-        assert panel.region.bottom <= composer.region.y
-        assert composer.region.height > 0 and composer.region.bottom <= 24
+        if opening == "settings":
+            assert not composer.display
+        else:
+            assert panel.region.bottom <= composer.region.y
+            assert composer.region.height > 0 and composer.region.bottom <= 24
         await pilot.press("escape")
         await settle(pilot)
         assert not app.query(panel_type)

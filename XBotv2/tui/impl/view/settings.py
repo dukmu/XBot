@@ -39,9 +39,9 @@ SettingsPanel { width: 100%; height: 1fr; }
 #settings-filter:focus { border: none; }
 #settings-list { height: 1fr; }
 #settings-content { width: 1fr; height: 1fr; padding-left: 1; }
-#settings-toolbar { height: 3; }
-#settings-heading { width: 1fr; height: 1; margin-top: 1; text-style: bold; }
-#settings-scope { width: 17; height: 3; }
+#settings-toolbar { height: 1; margin: 1 0; }
+#settings-heading { width: 1fr; height: 1; text-style: bold; }
+#settings-scope { width: 17; height: 1; }
 #settings-description { height: auto; max-height: 2; color: $text-muted; }
 #settings-editor { height: 1fr; }
 #settings-editor TextArea { height: 1fr; min-height: 6; border: none; padding: 0 1; }
@@ -137,7 +137,7 @@ class SettingsPanel(Widget):
                 with Vertical(id="settings-content"):
                     with Horizontal(id="settings-toolbar"):
                         yield Static("Select a resource", id="settings-heading", markup=False)
-                        yield Select([], id="settings-scope", allow_blank=True, disabled=True)
+                        yield Select([], id="settings-scope", allow_blank=True, disabled=True, compact=True)
                     yield Static("", id="settings-description", markup=False)
                     with VerticalScroll(id="settings-editor"):
                         yield Static("Select a resource to edit.")

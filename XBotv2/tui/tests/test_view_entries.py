@@ -444,10 +444,10 @@ async def test_a_long_tool_result_is_hidden_until_expanded_inside_a_block(height
         assert len(blocks) == 2, "arguments and result expand independently"
         call_block, block = blocks
         assert call_block.label.startswith("● bash")
-        assert block.label.startswith("  ⎿ Done")
+        assert block.label == "  ⎿ output 0"
         assert block.collapsible is True
-        assert block.region.height <= height, "500 lines must not reach the screen"
-        assert block.shown_text == "", "collapsed tool details do not leak partial payload"
+        assert block.region.height <= height, "the preview must stay inside the height cap"
+        assert block.shown_text == "", "only the first line appears in the collapsed label"
         block.toggle()
         await pilot.pause()
         assert block.region.height == height

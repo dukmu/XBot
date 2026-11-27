@@ -25,7 +25,6 @@ def line(**overrides) -> StatusLine:
         "usage": UsageSnapshot(),
         "context_input_tokens": 0,
         "queue_depth": 0,
-        "activity": "",
         "workspace": "",
         "thread_id": "",
         "thread_kind": "main",
@@ -41,7 +40,6 @@ def plain(model: StatusLine, width: int = 200) -> str:
 def test_status_line_shows_context_without_repeating_turn_activity() -> None:
     model = line(
         facts=StatusFacts(connection=Connection.CONNECTED, server_turn=ServerTurn.RUNNING),
-        activity="turn:3 1.2s",
         context_window=4096,
         context_input_tokens=350,
         model_mode="high",
