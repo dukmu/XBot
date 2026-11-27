@@ -17,6 +17,7 @@ from textual.containers import VerticalScroll
 from textual.widgets import Static
 
 from XBotv2.agentloop.api.models import PendingInputData
+from XBotv2.tui.impl.view.display import clip_cells, terminal_label
 
 QUEUE_PANEL_CSS = """
 QueuePanel {
@@ -44,8 +45,7 @@ def queue_row(
     and a panel that grows with its content would take the screen from the
     transcript it is waiting behind.
     """
-    head = f"{position:>2}  {item.content.replace(chr(10), ' ').strip()}"
-    head = f"{head}  [{item.target.value}]"
+    head = f"{position:>2}  [{item.target.value}]  {terminal_label(item.content).strip()}"
     extras = []
     if item.media_count:
         noun = "media item" if item.media_count == 1 else "media items"
@@ -55,16 +55,7 @@ def queue_row(
         extras.append(f"{item.artifact_count} {noun}")
     if extras:
         head = f"{head}  ({', '.join(extras)})"
-    return _clip(head, width)
-
-
-def _clip(text: str, width: int) -> str:
-    width = max(1, width)
-    if len(text) <= width:
-        return text
-    if width <= 3:
-        return text[:width]
-    return f"{text[: width - 3]}..."
+    return clip_cells(head, width)
 
 
 class QueuePanel(VerticalScroll):

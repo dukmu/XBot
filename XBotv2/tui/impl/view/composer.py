@@ -40,7 +40,7 @@ Composer > .composer-row {
 Composer .composer-prompt {
     height: 1;
     width: 2;
-    color: $accent;
+    color: ansi_magenta;
     text-style: bold;
 }
 Composer #composer-input {

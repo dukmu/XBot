@@ -28,6 +28,8 @@ to edit an inherited field. Reset restores inheritance. Runtime variables
 shows the current thread's read-only `$${name}` values. Plugin overlay opens
 the YAML source. Ctrl+F finds text, Ctrl+G reviews changes, and Ctrl+S saves.
 Close keeps a draft for the next `/settings`. Run `/reload` to apply changes.
+Set `textual-tui.config.expanded_block_lines` to control the scrollable height
+of expanded tool blocks. The bundled setting is 12 rows.
 
 The bundled default uses OpenCode Go and `deepseek-v4.1-flash` at `high`
 effort. Store the credential in `OPENCODEGO_API_KEY`. Use `/setup <provider>

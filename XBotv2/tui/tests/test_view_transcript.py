@@ -484,7 +484,7 @@ async def test_streamed_thinking_widget_survives_canonical_completion_identity()
         completed_block = completed_widget.query_one(".reasoning", ClampedBlock)
         assert not completed_block.expanded
         assert completed_block.shown_text == "checking the request"
-        assert "ctrl+o expands" in completed_block.head_text
+        assert "▸ Think" in completed_block.head_text
 
         human_widget = app.view.widget_for("human-record-1")
         assert human_widget is not None

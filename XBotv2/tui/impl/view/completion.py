@@ -16,6 +16,7 @@ from textual.widgets import Static
 
 from XBotv2.commands.api.contracts import CommandDescription
 from XBotv2.tui.impl.commands import CommandRegistry
+from XBotv2.tui.impl.view.display import terminal_label
 
 _MAX_ROWS = 8
 
@@ -33,6 +34,8 @@ CompletionPopup > .completion-row {
     height: 1;
     width: 1fr;
     padding: 0 1;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
 }
 CompletionPopup > .completion-row.selected {
     text-style: reverse;
@@ -196,7 +199,7 @@ class CompletionPopup(Vertical):
         self.state = state
         wanted = state.matches[state.index : state.index + _MAX_ROWS] or state.matches[:_MAX_ROWS]
         while len(self._rows) < len(wanted):
-            row = Static("", classes="completion-row")
+            row = Static("", classes="completion-row", markup=False)
             self._rows.append(row)
             self.mount(row)
         for position, row in enumerate(self._rows):
@@ -207,7 +210,7 @@ class CompletionPopup(Vertical):
             highlighted = wanted[position] is state.current
             row.set_class(highlighted, "selected")
             row.update(
-                f"{wanted[position].name}  {wanted[position].description}"
+                terminal_label(f"{wanted[position].name}  {wanted[position].description}")
             )
         self.set_class(state.visible, "visible")
 

@@ -109,7 +109,7 @@ def test_a_finished_tool_shows_how_long_it_took() -> None:
 @pytest.mark.parametrize(
     ("name", "args", "visible"),
     [
-        ("shell", {"command": "git status"}, "shell(command: git status)"),
+        ("shell", {"command": "git status"}, "Ran git status"),
         ("edit", {"path": "/repo/app.py"}, "edit(path: /repo/app.py)"),
         ("web_search", {"query": "Textual widgets"}, "web_search(query: Textual widgets)"),
         ("read", {"path": "/repo/README.md"}, "read(path: /repo/README.md)"),
@@ -195,6 +195,12 @@ def test_an_empty_payload_renders_as_nothing() -> None:
 
 def test_unicode_payloads_are_not_escaped() -> None:
     assert "中文" in format_payload({"note": "中文"})
+
+
+def test_terminal_output_preserves_literals_and_removes_embedded_styling() -> None:
+    source = "\x1b[31m中文\x1b[0m\r\n[red] `code` " + r"\n" + "\x07"
+    assert format_payload(source) == "中文\n[red] `code` " + r"\n\x07"
+    assert entry_body_renderable(user(content=source)).plain == "❯ 中文\n  [red] `code` " + r"\n\x07"
 
 
 # --- markdown heuristic ---------------------------------------------------
@@ -354,13 +360,15 @@ def test_block_choice_refuses_anything_else() -> None:
 class EntryHarness(App[None]):
     """One entry widget, mounted, so its children exist."""
 
-    def __init__(self, entry) -> None:
+    def __init__(self, entry, **options) -> None:
         super().__init__()
         self._entry = entry
+        self._entry_options = options
 
     async def on_mount(self) -> None:
         await self.mount(entry_widget(
             self._entry, body_renderable=await prepare_entry_body(self._entry, self.screen),
+            **self._entry_options,
         ))
 
 
@@ -426,12 +434,10 @@ def blocks_of(entry_widget) -> list:
     return [child for child in entry_widget.children if isinstance(child, ClampedBlock)]
 
 
-async def test_a_long_tool_result_is_hidden_until_expanded_inside_a_block() -> None:
-    from XBotv2.tui.impl.view.blocks import BLOCK_MAX_LINES
-    from XBotv2.tui.impl.view.entries import entry_widget
-
+@pytest.mark.parametrize("height", [6, 12])
+async def test_a_long_tool_result_is_hidden_until_expanded_inside_a_block(height: int) -> None:
     huge = "\n".join(f"output {index}" for index in range(500))
-    app = EntryHarness(tool(result=huge))
+    app = EntryHarness(tool(result=huge), expanded_block_lines=height)
     async with app.run_test(size=(80, 24)) as pilot:
         await pilot.pause()
         blocks = blocks_of(app.query_one(EntryWidget))
@@ -440,11 +446,11 @@ async def test_a_long_tool_result_is_hidden_until_expanded_inside_a_block() -> N
         assert call_block.label.startswith("● bash")
         assert block.label.startswith("  ⎿ Done")
         assert block.collapsible is True
-        assert block.region.height <= BLOCK_MAX_LINES, "500 lines must not reach the screen"
+        assert block.region.height <= height, "500 lines must not reach the screen"
         assert block.shown_text == "", "collapsed tool details do not leak partial payload"
         block.toggle()
         await pilot.pause()
-        assert block.region.height == BLOCK_MAX_LINES
+        assert block.region.height == height
         assert "output 499" in block.shown_text
 
 
@@ -522,7 +528,7 @@ async def test_short_reasoning_remains_a_collapsible_think_block() -> None:
         ]
         assert block.collapsible is True
         assert "Think" in block.head_text
-        assert "ctrl+o expands" in block.head_text
+        assert "▸ Think" in block.head_text
 
 
 async def test_short_tool_output_remains_collapsible() -> None:

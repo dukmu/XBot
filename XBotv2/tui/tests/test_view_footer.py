@@ -6,6 +6,7 @@ from rich.cells import cell_len
 
 from XBotv2.tui.impl.status import Connection, Interaction, ServerTurn, StatusFacts
 from XBotv2.tui.impl.view.composer import ComposerModel, composer_hint
+from XBotv2.tui.impl.view.display import clip_cells
 from XBotv2.tui.impl.view.footer import render_footer_hints
 
 
@@ -89,3 +90,8 @@ def test_footer_is_clipped_by_terminal_cell_width() -> None:
 
     for width in range(1, 36):
         assert cell_len(render(model, width)) <= width
+
+
+def test_cell_clipping_keeps_cjk_and_joined_emoji_whole() -> None:
+    assert clip_cells("中文应用", 5) == "中文…"
+    assert clip_cells("a👩‍💻b", 3) == "a…"

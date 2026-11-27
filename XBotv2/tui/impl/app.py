@@ -59,7 +59,7 @@ from XBotv2.tui.impl.view.jobs import JobPanel
 from XBotv2.tui.impl.view.interaction import InteractionInputPanel
 from XBotv2.tui.impl.view.queue import QueuePanel
 from XBotv2.tui.impl.view.status_bar import StatusBar, StatusLine
-from XBotv2.tui.impl.config import DEFAULT_STATUS_LINE, StatusLineItem
+from XBotv2.tui.impl.config import DEFAULT_EXPANDED_BLOCK_LINES, DEFAULT_STATUS_LINE, StatusLineItem
 from XBotv2.tui.impl.view.transcript import TranscriptScroll, TranscriptView
 
 class TextualViewAdapter:
@@ -105,7 +105,12 @@ class TextualViewAdapter:
 
     def render_jobs(self, jobs: Sequence[JobView]) -> None:
         self.jobs.show(jobs, width=self.jobs.size.width or 80)
-        self.job_disclosure.title = _panel_title("Tasks", len(jobs))
+        running = sum(job.state == "running" for job in jobs)
+        queued = sum(job.state == "queued" for job in jobs)
+        self.job_disclosure.title = " · ".join(
+            part for part in ("Background tasks", f"{running} running" if running else "",
+                              f"{queued} queued" if queued else "") if part
+        )
         self._refresh_panels()
 
     def render_queue(self, items: Sequence[PendingInputData]) -> None:
@@ -186,6 +191,7 @@ class TuiApp(App[None]):
         status_line: tuple[StatusLineItem, ...] = DEFAULT_STATUS_LINE,
         assistant_label: str = "Assistant",
         transcript_limit: int = 100,
+        expanded_block_lines: int = DEFAULT_EXPANDED_BLOCK_LINES,
         render_interval: float = 0.1,
         new_input_id: Callable[[], str] | None = None,
         local_navigation: LocalSessionNavigation | None = None,
@@ -200,6 +206,7 @@ class TuiApp(App[None]):
         self._status_line = status_line
         self.assistant_label = assistant_label
         self.transcript_limit = transcript_limit
+        self.expanded_block_lines = expanded_block_lines
         self.render_interval = render_interval
         self._new_input_id = new_input_id
         self.local_session_navigation = local_navigation
@@ -250,7 +257,10 @@ class TuiApp(App[None]):
         yield TranscriptScroll(id="transcript")
         yield Vertical(id="inline-panel")
         with Horizontal(id="panels"):
-            yield Collapsible(JobPanel(id="jobs"), title="Tasks", collapsed=True, id="job-panel")
+            yield Collapsible(
+                JobPanel(id="jobs"), title="Background tasks", id="job-panel",
+                collapsed=True, collapsed_symbol="▸", expanded_symbol="▾",
+            )
         yield QueuePanel(id="queue")
         # Bottom of the screen: visible queued prompts, completion, composer,
         # transient status, then context-sensitive key hints.
@@ -264,6 +274,7 @@ class TuiApp(App[None]):
             transcript=TranscriptView(
                 self.query_one("#transcript", TranscriptScroll),
                 limit=self.transcript_limit,
+                expanded_block_lines=self.expanded_block_lines,
                 assistant_label=self.assistant_label,
                 body_reader=lambda session, thread, message, field, offset: self._backend.read_display_body(session, thread, message, field=field, offset=offset),
             ),
@@ -1586,8 +1597,3 @@ class TuiApp(App[None]):
 
 
 __all__ = ["TUI_CSS", "TextualViewAdapter", "TuiApp"]
-
-
-def _panel_title(name: str, count: int) -> str:
-    """One-line summary for a disclosure whose rows remain the source of detail."""
-    return f"{name} · {count}"

@@ -610,7 +610,8 @@ async def test_jobs_appear_in_their_panel() -> None:
         assert panel.rows == 1
         assert "review the diff" in panel.row_text("j1")
         assert panel.display is True
-        assert "1 task" in status_text(app)
+        assert "1 running" in app.query_one("#job-panel").title
+        assert "1 task" not in status_text(app)
 
 
 # --- keys -----------------------------------------------------------------
@@ -1772,7 +1773,7 @@ async def test_the_jobs_panel_still_shows_while_the_queue_is_hidden() -> None:
         jobs = app.query_one("#jobs", JobPanel)
         disclosure = app.query_one("#job-panel")
         assert jobs.display is True
-        assert disclosure.title == "Tasks · 1"
+        assert disclosure.title == "Background tasks · 1 running"
         assert disclosure.collapsed is True, "job details do not consume transcript height by default"
         assert disclosure.region.height == 1
         assert app.query_one("#queue", QueuePanel).display is False
@@ -1809,7 +1810,7 @@ async def test_queued_prompts_are_visible_above_the_composer_and_jobs_stay_compa
         assert queue.region.bottom <= composer.region.y
 
         tasks = app.query_one("#job-panel")
-        assert tasks.title == "Tasks · 1"
+        assert tasks.title == "Background tasks · 1 running"
         assert tasks.collapsed is True
 
 
@@ -2143,7 +2144,7 @@ async def test_settings_uses_server_resources_through_the_client() -> None:
         assert app.focused is editor
         heading = app.query_one("#settings-heading", Static)
         assert "xbot-dev-prod" not in str(heading.content)
-        assert heading.tooltip.endswith("config/plugins.yaml")
+        assert str(heading.tooltip).endswith("config/plugins.yaml")
         editor.load_text("line\n" * 30)
         editor.move_cursor((30, 0))
         await pilot.press("pageup")
@@ -2414,7 +2415,9 @@ async def test_media_only_history_and_nontext_tool_artifacts_are_visible() -> No
     async with app.run_test(size=(80, 24)) as pilot:
         await settle(pilot)
         rendered = transcript_text(app)
-        assert "photo.png" in rendered and "image/png" in rendered and "media/image" in rendered
+        assert "photo.png" in rendered and "image/png" in rendered
+        assert "media/image" not in rendered
+        assert "media/image" in str(app.query_one(".user .attachments", Static).tooltip)
         assert "data.bin" in rendered and "application/octet-stream" in rendered
 
 

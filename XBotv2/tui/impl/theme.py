@@ -20,6 +20,8 @@ TUI_CSS = """
 }
 Screen {
     layout: vertical;
+    background: ansi_default;
+    color: ansi_default;
 }
 #transcript {
     height: 1fr;
@@ -61,6 +63,8 @@ Screen.editing-configuration #inline-panel {
     padding: 0;
     border-top: none;
 }
+#job-panel > CollapsibleTitle { color: $text-muted; }
+#job-panel > CollapsibleTitle:focus { color: ansi_default; }
 #queue {
     height: auto;
     max-height: 4;
@@ -71,7 +75,11 @@ Screen.editing-configuration #inline-panel {
 }
 #composer {
     padding: 0 1;
+    margin-top: 1;
     background: $background;
+}
+Screen.editing-configuration #composer {
+    margin-top: 0;
 }
 #status {
     background: $background;

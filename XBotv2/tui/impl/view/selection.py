@@ -15,6 +15,7 @@ from textual.containers import VerticalScroll
 from textual.events import Key, Resize
 from textual.widget import Widget
 from textual.widgets import Input, Static
+from XBotv2.tui.impl.view.display import clip_cells, terminal_body, terminal_label
 
 MAX_ROWS = 12
 
@@ -160,9 +161,9 @@ class SelectionPanel(Widget):
 
     def compose(self) -> ComposeResult:
         with VerticalScroll(id="selection", classes="compact" if self.compact else ""):
-            yield Static(self.title_text, id="selection-title")
+            yield Static(Text(terminal_label(self.title_text)), id="selection-title")
             if self.description_text:
-                yield Static(self.description_text, id="selection-description")
+                yield Static(Text(terminal_body(self.description_text)), id="selection-description")
             if self.search is not None:
                 yield Input(
                     placeholder=self.placeholder or "type to filter",
@@ -172,7 +173,7 @@ class SelectionPanel(Widget):
                 for _ in range(min(len(self.model.options), MAX_ROWS)):
                     yield Static("", classes="selection-row")
             if self.hint_text:
-                yield Static(self.hint_text, id="selection-hint")
+                yield Static(Text(terminal_label(self.hint_text)), id="selection-hint")
 
     def on_mount(self) -> None:
         self._rows = [node for node in self.query(".selection-row")]
@@ -246,11 +247,9 @@ class SelectionPanel(Widget):
                 self._window_start + position == self.model.index,
                 "selected",
             )
-            rendered = Text(visible[position])
+            label = terminal_label(visible[position])
             width = row.content_size.width
-            if width:
-                rendered.truncate(width, overflow="ellipsis")
-            row.update(rendered)
+            row.update(Text(clip_cells(label, width) if width else label))
         if visible:
             selected = self._rows[self.model.index - self._window_start]
             self.call_after_refresh(selected.scroll_visible, animate=False)

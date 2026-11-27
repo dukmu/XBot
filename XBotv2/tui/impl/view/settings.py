@@ -22,6 +22,7 @@ from XBotv2.config.api.outline import OutlineNode, document_outline, edit_outlin
 from XBotv2.config.api.protocol import ListEditRequest, MappingEditRequest, ProviderSetupRequest
 from XBotv2.config.api.collection_edit import edit_outline_list, edit_outline_mapping
 from XBotv2.config.api.provider_setup import provider_setup
+from XBotv2.tui.impl.view.display import terminal_body, terminal_label
 from XBotv2.tui.impl.view.plugin_config import SchemaField, schema_fields
 
 if TYPE_CHECKING:
@@ -34,7 +35,8 @@ SettingsPanel { width: 100%; height: 1fr; }
 #settings-title { height: 1; text-style: bold; }
 #settings-body { height: 1fr; }
 #settings-resources { width: 25%; min-width: 21; max-width: 28; height: 1fr; }
-#settings-filter { height: 3; }
+#settings-filter { height: 1; margin: 1 0; border: none; padding: 0 1; }
+#settings-filter:focus { border: none; }
 #settings-list { height: 1fr; }
 #settings-content { width: 1fr; height: 1fr; padding-left: 1; }
 #settings-toolbar { height: 3; }
@@ -42,7 +44,8 @@ SettingsPanel { width: 100%; height: 1fr; }
 #settings-scope { width: 17; height: 3; }
 #settings-description { height: auto; max-height: 2; color: $text-muted; }
 #settings-editor { height: 1fr; }
-#settings-editor TextArea { height: 1fr; min-height: 6; }
+#settings-editor TextArea { height: 1fr; min-height: 6; border: none; padding: 0 1; }
+#settings-editor TextArea:focus { border: none; }
 #settings-table { height: 1fr; }
 #settings-find { height: 3; }
 #settings-outline { height: 1fr; min-height: 4; }
@@ -53,7 +56,7 @@ SettingsPanel { width: 100%; height: 1fr; }
 .settings-field-help { height: auto; max-height: 2; color: $text-muted; }
 .settings-field-value { height: 1; color: $text-muted; }
 .settings-field-action { height: 1; min-width: 5; border: none !important; }
-#settings-editor .settings-field-json { height: 6; }
+#settings-editor .settings-field-json { height: 5; min-height: 4; }
 #settings-message { height: auto; }
 #settings-actions { height: 1; align-horizontal: right; }
 #settings-actions Button { height: 1; min-width: 5; margin-left: 1; border: none !important; }
@@ -171,7 +174,7 @@ class SettingsPanel(Widget):
         ]
         listing = self.query_one("#settings-list", OptionList)
         listing.clear_options()
-        listing.add_options([item.title for item in self._filtered])
+        listing.add_options([terminal_label(item.title) for item in self._filtered])
         if self._filtered:
             listing.highlighted = 0
 
@@ -267,22 +270,22 @@ class SettingsPanel(Widget):
         if self.document is None:
             return
         heading = self.query_one("#settings-heading", Static)
-        heading.update(self.resource.title)
-        heading.tooltip = self.document.source or None
+        heading.update(terminal_label(self.resource.title))
+        heading.tooltip = Text(terminal_label(self.document.source)) if self.document.source else None
         description = self.resource.description
         if self.resource.read_only:
             description = f"Read-only · {description}"
         if self.document.inherited is not None:
             policy = "Inherited policy" if self.document.inherited else "Session override"
             description = " · ".join(part for part in (policy, description) if part)
-        self.query_one("#settings-description", Static).update(description)
+        self.query_one("#settings-description", Static).update(terminal_body(description))
         fields = schema_fields(self.document.config_schema)
         if self.resource.format == "table" and isinstance(self.content, dict):
             table = DataTable(id="settings-table", cursor_type="row", zebra_stripes=True)
             await editor.mount(table)
             table.add_columns("Variable", "Value")
             for name, value in self.content.items():
-                table.add_row(Text(name, style="bold"), Text(str(value)))
+                table.add_row(Text(terminal_label(name), style="bold"), Text(terminal_label(str(value))))
         elif self.resource.format == "json" and isinstance(self.content, dict) and fields and not self._raw_mode:
             await editor.mount(*(self._field_row(index, field) for index, field in enumerate(fields)))
         else:
@@ -302,21 +305,21 @@ class SettingsPanel(Widget):
         self._fields[field.name] = field
         present = field.name in self.content
         disabled = self.read_only or field.schema.get("readOnly") is True
-        title = Static(field.label, classes="settings-field-label", markup=False)
+        title = Static(terminal_label(field.label), classes="settings-field-label", markup=False)
         action_id = f"settings-field-action-{index}"
         self._actions[action_id] = (field.name, "remove" if present else "add")
         action = Button("Reset" if present else "Override", id=action_id, classes="settings-field-action",
                         disabled=disabled, compact=True)
         children: list[Widget] = [Horizontal(title, action, classes="settings-field-header")]
         if description := field.schema.get("description"):
-            children.append(Static(str(description), classes="settings-field-help", markup=False))
+            children.append(Static(terminal_body(str(description)), classes="settings-field-help", markup=False))
         if present:
             control_id = f"settings-field-{index}"
             self._controls[control_id] = field
             children.append(_field_control(field, self.content[field.name], control_id, disabled=disabled))
         else:
             value = _inherited_label(field, self._inherited(field))
-            children.append(Static(f"Inherited  {value}", classes="settings-field-value", markup=False))
+            children.append(Static(f"Inherited  {terminal_label(value)}", classes="settings-field-value", markup=False))
         return Vertical(*children, classes="settings-field")
 
     def _focus_source(self) -> None:
@@ -912,7 +915,7 @@ def _field_control(field: SchemaField, value: Any, control_id: str, *, disabled:
         return Checkbox("Enabled", value=value is True, id=control_id,
                         classes="settings-field-checkbox", disabled=disabled)
     if field.kind == "enum":
-        options = [("Unset" if option is None else str(option), str(n)) for n, option in enumerate(field.options)]
+        options = [(Text("Unset" if option is None else terminal_label(str(option))), str(n)) for n, option in enumerate(field.options)]
         selected = next((str(n) for n, option in enumerate(field.options) if type(value) is type(option) and value == option), Select.BLANK)
         return Select(options, value=selected, id=control_id, classes="settings-field-enum", disabled=disabled)
     if field.kind == "json":

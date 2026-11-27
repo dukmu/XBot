@@ -64,6 +64,7 @@
   config:
     render_interval: 0.1
     transcript_limit: 100
+    expanded_block_lines: 12
     history_window: 50
     history_retention: 2000
     fullscreen: true

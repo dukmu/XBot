@@ -55,6 +55,7 @@ class TextualTerminalClient:
             model_warning=config.model_warning,
             status_line=config.status_line,
             transcript_limit=config.transcript_limit,
+            expanded_block_lines=config.expanded_block_lines,
             render_interval=config.render_interval,
             local_navigation=local_navigation,
         )

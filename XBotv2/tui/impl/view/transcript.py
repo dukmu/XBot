@@ -32,6 +32,7 @@ from XBotv2.tui.impl.state import (
     SessionState,
 )
 from XBotv2.tui.impl.timeline import AssistantEntry, Entry, ToolEntry
+from XBotv2.tui.impl.config import DEFAULT_EXPANDED_BLOCK_LINES
 from XBotv2.tui.impl.view.entries import (
     BlockVisibility,
     EntryWidget,
@@ -226,6 +227,7 @@ class TranscriptView:
         container: TranscriptScroll,
         *,
         limit: int = 100,
+        expanded_block_lines: int = DEFAULT_EXPANDED_BLOCK_LINES,
         assistant_label: str = "Assistant",
         visibility: BlockVisibility | None = None,
         body_reader=None,
@@ -236,6 +238,7 @@ class TranscriptView:
         self.body_reader = body_reader
         self._identity = None
         self.limit = limit
+        self.expanded_block_lines = expanded_block_lines
         self.assistant_label = assistant_label
         self.visibility = visibility or BlockVisibility()
         self._widgets: dict[str, Widget] = {}
@@ -408,6 +411,7 @@ class TranscriptView:
             entry, body = prepared[entry_id]
             widget = entry_widget(
                 entry, body_renderable=body,
+                expanded_block_lines=self.expanded_block_lines,
                 assistant_label=self.assistant_label, visibility=self.visibility,
                 body_reader=(lambda entry_id, field, offset, identity=self._identity: self.body_reader(*identity, entry_id, field, offset)) if self.body_reader else None,
             )
@@ -540,6 +544,7 @@ class TranscriptView:
                 widget,
                 entry,
                 body_renderable=body,
+                expanded_block_lines=self.expanded_block_lines,
                 assistant_label=self.assistant_label,
                 visibility=self.visibility,
                 previous=self._rendered.get(entry_id),

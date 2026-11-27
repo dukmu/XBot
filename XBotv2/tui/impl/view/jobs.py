@@ -15,6 +15,7 @@ from textual.containers import VerticalScroll
 from textual.widgets import Static
 
 from XBotv2.jobs.api.contracts import JobView
+from XBotv2.tui.impl.view.display import clip_cells, terminal_label
 
 _UNFINISHED = frozenset({"queued", "running"})
 
@@ -63,13 +64,14 @@ def job_row(job: JobView, *, width: int = 80) -> str:
     glyph = _GLYPHS.get(job.state, "?")
     kind = job.kind
     elapsed = _elapsed(job)
-    head = f"{glyph}  {job.id}  {kind}  {job.state}  {job.label}".rstrip()
+    state = job.state.replace("_", " ")
+    head = f"{glyph}  {job.id} · {kind} · {state} · {job.label}".rstrip()
     if elapsed:
         head = f"{head}  {elapsed}"
-    lines = [_clip(head, width)]
-    detail = job.summary.strip() if job.summary else ""
+    lines = [clip_cells(terminal_label(head), width)]
+    detail = terminal_label(job.summary).strip() if job.summary else ""
     if detail:
-        lines.append(_clip(f"      {detail}", width))
+        lines.append(clip_cells(f"      {detail}", width))
     return "\n".join(lines)
 
 
@@ -77,15 +79,6 @@ def _elapsed(job: JobView) -> str:
     if job.state in _UNFINISHED:
         return ""
     return f"{job.elapsed_ms / 1000:.1f}s"
-
-
-def _clip(text: str, width: int) -> str:
-    width = max(1, width)
-    if len(text) <= width:
-        return text
-    if width <= 3:
-        return text[:width]
-    return f"{text[: width - 3]}..."
 
 
 class JobPanel(VerticalScroll):

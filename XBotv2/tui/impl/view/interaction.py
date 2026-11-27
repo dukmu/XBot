@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from typing import Callable
 
+from rich.text import Text
 from textual.app import ComposeResult
 from textual.containers import VerticalScroll
 from textual.widget import Widget
 from textual.widgets import Input, Static
+from XBotv2.tui.impl.view.display import terminal_body, terminal_label
 
 
 INTERACTION_INPUT_CSS = """
@@ -61,9 +63,9 @@ class InteractionInputPanel(Widget):
     def compose(self) -> ComposeResult:
         with VerticalScroll(id="interaction-input-card"):
             yield Static("Question", id="interaction-input-title")
-            yield Static(self.question, id="interaction-input-question")
+            yield Static(Text(terminal_body(self.question)), id="interaction-input-question")
             if self.source:
-                yield Static(f"Requested by {self.source}", id="interaction-input-source")
+                yield Static(Text(f"Requested by {terminal_label(self.source)}"), id="interaction-input-source")
             yield Input(placeholder="Type an answer", id="interaction-input")
             yield Static("Enter submit · Esc dismiss", id="interaction-input-hint")
 

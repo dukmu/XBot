@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from rich.style import Style
 from rich.text import Text
 from textual.widgets import Static
@@ -19,6 +21,8 @@ FooterBar {
 }
 """
 
+_SHORTCUT = re.compile(r"(?:Ctrl|Alt)\+[A-Za-z+]+(?:/(?:Ctrl|Alt)\+[A-Za-z+]+)?|(?<!\S)(?:Esc|Enter|/[a-z]+|\?)(?=\s|$)")
+
 
 def footer_hint_text(model: ComposerModel) -> str:
     """Name the actions available in the current interaction state."""
@@ -35,12 +39,14 @@ def footer_hint_text(model: ComposerModel) -> str:
         return (
             "Enter queue · Ctrl+Enter/Alt+S steer · Esc interrupt · Ctrl+Q queue · Ctrl+R recall"
         )
-    return "/settings · /attach · Ctrl+P commands"
+    return "/settings · /attach · Ctrl+P commands · Ctrl+O details"
 
 
 def render_footer_hints(model: ComposerModel, *, width: int) -> Text:
     """Render one clipped line, preserving Rich's terminal-cell accounting."""
     result = Text(footer_hint_text(model), style="dim")
+    for match in _SHORTCUT.finditer(result.plain):
+        result.stylize("bold not dim", *match.span())
     if result.plain.startswith("/settings"):
         result.stylize(Style(underline=True, meta={"@click": "app.open_settings"}), 0, len("/settings"))
     result.truncate(max(width, 0), overflow="ellipsis")

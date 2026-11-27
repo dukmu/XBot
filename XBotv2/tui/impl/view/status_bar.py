@@ -5,7 +5,6 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import PurePath
 from typing import Iterator, Mapping
-import regex
 from rich.text import Text
 from rich.cells import cell_len
 from textual.widgets import Static
@@ -13,6 +12,7 @@ from XBotv2.core.api.domain import ProviderMeasured, UsageSnapshot
 from XBotv2.tui.impl.config import DEFAULT_STATUS_LINE, StatusLineItem
 from XBotv2.tui.impl.state import SUBAGENT_THREAD_KIND, SessionState
 from XBotv2.tui.impl.status import Status, StatusFacts, derive, status_label
+from XBotv2.tui.impl.view.display import clip_cells, terminal_label
 
 _BADGE_STYLE: dict[Status, str] = {
     Status.CONNECTING: "dim",
@@ -95,9 +95,9 @@ def render_status_line(
     """Render one row of at most ``width`` columns."""
     width = max(1, width)
     status = derive(model.facts)
-    label = status_label(status, model.facts)
+    label = status_label(status, model.facts, include_jobs=False)
     segments: list[tuple[str, str, str]] = []
-    if status not in {Status.READY, Status.RUNNING} or model.facts.jobs_running:
+    if status not in {Status.READY, Status.RUNNING}:
         segments.append((label, _BADGE_STYLE[status], ""))
     if model.thread_kind == SUBAGENT_THREAD_KIND:
         segments.append((f"subagent:{model.thread_id}", "bold", ""))
@@ -109,13 +109,14 @@ def render_status_line(
     segments.extend(_optional_segments(model, items))
     rendered = Text()
     for text, style, compact in segments:
+        text, compact = terminal_label(text), terminal_label(compact)
         remaining = width - cell_len(rendered.plain)
         separator = 3 if rendered.plain else 0
         if cell_len(text) + separator > remaining:
             if compact and cell_len(compact) + separator <= remaining:
                 text = compact
             elif not rendered.plain:
-                rendered.append(_clip(compact or text, remaining), style=style)
+                rendered.append(clip_cells(compact or text, remaining), style=style)
                 break
             else:
                 continue
@@ -184,25 +185,6 @@ def _context_usage(snapshot: UsageSnapshot) -> tuple[int, bool]:
     if isinstance(observation.observed_context, ProviderMeasured):
         return observation.observed_context.tokens, False
     return observation.estimated_input_tokens, True
-
-
-def _clip(label: str, width: int) -> str:
-    """Shorten to ``width`` columns, marking that something was cut."""
-    if width <= 0:
-        return ""
-    if cell_len(label) <= width:
-        return label
-    marker = "…"
-    available = max(0, width - cell_len(marker))
-    result: list[str] = []
-    used = 0
-    for cluster in regex.findall(r"\X", label):
-        cluster_width = cell_len(cluster)
-        if used + cluster_width > available:
-            break
-        result.append(cluster)
-        used += cluster_width
-    return "".join(result) + marker
 
 
 class StatusBar(Static):

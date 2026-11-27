@@ -34,6 +34,14 @@ The transcript identifies image and non-text artifact references even when an in
 
 Multiline paste edits the composer or the active queue editor. Enter submits the draft or saves the queue edit. Ctrl+C sends the active selection to the terminal clipboard. `/copy` sends the latest completed text reply using OSC 52, which requires support from the terminal and multiplexer. The status line prioritizes approval requests, connection failures and plugin warnings. It then shows the model, reasoning effort, remaining context and workspace as space permits. Estimated context usage carries a `~` marker. The background job panel shows queued and running jobs. Use `/jobs history` to review completed jobs and their output.
 
+The background disclosure reports running and queued counts above the
+composer. It disappears when the active list becomes empty. Tool headings
+carry an arrow for their expanded or collapsed state. Click the heading or
+use Ctrl+O. `textual-tui.config.expanded_block_lines` limits expanded tool
+arguments, results and text artifacts to a scrollable area. The bundled limit
+is 12 rows including the heading. Set it through `/settings` under Tui, or
+override it in `plugins.yaml` and run `/reload`.
+
 If the session cannot load its provider or model, `warning(model)` explains the failure and the status line points to `/settings`. Use `/reload` to apply a repaired local configuration.
 
 Use `/setup <provider> [API_KEY_ENV]` to prepare the global provider selection in Settings. The optional argument is the name of an environment variable. A built-in provider supplies its existing endpoint and models. For a custom provider, fill in the endpoint, protocol, and model. Press Ctrl+S to save, then close Settings and run `/reload` to apply the change.

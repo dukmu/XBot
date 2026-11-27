@@ -16,10 +16,11 @@ from rich.text import Text
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import VerticalScroll
+from textual.events import Click
 from textual.widgets import Static
+from XBotv2.tui.impl.config import DEFAULT_EXPANDED_BLOCK_LINES as BLOCK_MAX_LINES
+from XBotv2.tui.impl.view.display import terminal_body, terminal_label
 
-#: The most rows the complete block may occupy, expanded or not.
-BLOCK_MAX_LINES = 12
 #: How many lines a collapsed block previews.
 BLOCK_PREVIEW_LINES = 2
 
@@ -39,6 +40,9 @@ ClampedBlock > .block-head {{
 ClampedBlock > .block-body {{
     height: auto;
     width: 1fr;
+}}
+ClampedBlock.expanded > .block-body {{
+    padding-left: 2;
 }}
 """
 
@@ -79,6 +83,8 @@ def plan_block(
     unless the reader expanded it. By default a streaming body follows its end;
     passing ``expanded=False`` lets the reader fold it while it is arriving.
     """
+    text = terminal_body(text)
+    label = terminal_label(label)
     lines = count_lines(text)
     if lines <= max_lines and not always_collapsible:
         return BlockPlan(head="", body=text, lines=lines, collapsible=False)
@@ -115,19 +121,13 @@ def _head(
     streaming: bool,
     inline_label: bool,
 ) -> str:
-    """The summary row, including the key that folds and unfolds the block.
-
-    It names a key that works from wherever the reader's focus is (the composer,
-    most of the time): promising "Enter" would be a lie while the input owns the
-    keyboard.
-    """
+    """Mark the disclosure state and keep the summary on one line."""
     marker = "▾" if expanded else "▸"
-    action = "collapses" if expanded else "expands"
-    prefix = label if inline_label else f"{marker} {label}"
+    prefix = f"{label}  {marker}" if inline_label else f"{marker} {label}"
     count = f"{lines} {'line' if lines == 1 else 'lines'}"
     if streaming:
-        return f"{prefix} · {count} streaming · ctrl+o {action}"
-    return f"{prefix} · {count} · ctrl+o {action}"
+        return f"{prefix} · {count} streaming"
+    return f"{prefix} · {count}"
 
 
 class ClampedBlock(VerticalScroll):
@@ -152,6 +152,8 @@ class ClampedBlock(VerticalScroll):
         always_show_label: bool = False,
         always_collapsible: bool = False,
         max_lines: int = BLOCK_MAX_LINES,
+        limit_expanded: bool = False,
+        marker_style: str = "",
         preview_lines: int = BLOCK_PREVIEW_LINES,
         inline_label: bool = False,
         **kwargs,
@@ -163,6 +165,8 @@ class ClampedBlock(VerticalScroll):
         self.collapse_after_streaming = collapse_after_streaming
         self._text = text
         self.max_lines = max_lines
+        self.limit_expanded = limit_expanded
+        self.marker_style = marker_style
         self.preview_lines = preview_lines
         self.inline_label = inline_label
         self._expanded = expanded or streaming
@@ -180,7 +184,7 @@ class ClampedBlock(VerticalScroll):
         self._renderable = renderable
         self.head_widget: Static | None = None
         self.body_widget: Static | None = None
-        self.styles.max_height = None if self._expanded else max_lines
+        self._apply_height()
 
     # --- what this block is -------------------------------------------
     @property
@@ -212,7 +216,8 @@ class ClampedBlock(VerticalScroll):
         self.set_class(self._expanded and self._plan.collapsible, "expanded")
         head = self._head_text()
         if head:
-            self.head_widget = Static(Text(head), classes="block-head")
+            self.head_widget = Static(self._render_head(head), classes="block-head")
+            self.head_widget.tooltip = "Click to toggle this block" if self.collapsible else None
             yield self.head_widget
         self.body_widget = Static(
             self._renderable
@@ -244,13 +249,17 @@ class ClampedBlock(VerticalScroll):
         *,
         renderable: Text | object | None = None,
         streaming: bool = False,
+        marker_style: str | None = None,
     ) -> None:
         """Re-apply content: the same block, updated in place."""
         previous_plan = self._plan
         previous_renderable = self._renderable
+        previous_marker = self.marker_style
         was_streaming = self._plan.streaming
         self._text = text
         self._renderable = renderable
+        if marker_style is not None:
+            self.marker_style = marker_style
         if streaming and self._manual_expanded is None:
             self._expanded = True
         elif (
@@ -261,13 +270,14 @@ class ClampedBlock(VerticalScroll):
         ):
             self._expanded = False
         self._replan(streaming=streaming)
-        if self._plan == previous_plan and renderable == previous_renderable:
+        if self._plan == previous_plan and renderable == previous_renderable and self.marker_style == previous_marker:
             return
         self._apply()
 
-    def on_click(self) -> None:
-        self.focus()
-        self.toggle()
+    def on_click(self, event: Click) -> None:
+        if self.head_widget is not None and self.head_widget.region.contains(event.screen_x, event.screen_y):
+            self.focus()
+            self.toggle()
 
     def _replan(self, *, streaming: bool = False) -> None:
         self._plan = plan_block(
@@ -282,7 +292,8 @@ class ClampedBlock(VerticalScroll):
         )
 
     def _apply(self) -> None:
-        head_text = Text(self._head_text())
+        head = self._head_text()
+        head_text = self._render_head(head)
         body_text = (
             self._renderable
             if (
@@ -291,13 +302,14 @@ class ClampedBlock(VerticalScroll):
             )
             else Text(self._plan.body)
         )
-        if self._head_text():
+        if head:
             if self.head_widget is None:
                 self.head_widget = Static(head_text, classes="block-head")
                 self.mount(self.head_widget, before=0)
             else:
                 if self.head_widget.content != head_text:
                     self.head_widget.update(head_text)
+            self.head_widget.tooltip = "Click to toggle this block" if self.collapsible else None
         elif self.head_widget is not None:
             head = self.head_widget
             self.head_widget = None
@@ -308,7 +320,16 @@ class ClampedBlock(VerticalScroll):
             self.body_widget.display = bool(self._plan.body)
         self.set_class(self._plan.collapsible, "collapsible")
         self.set_class(self._expanded and self._plan.collapsible, "expanded")
-        self.styles.max_height = None if self._expanded else self.max_lines
+        self._apply_height()
+
+    def _apply_height(self) -> None:
+        self.styles.max_height = self.max_lines if self.limit_expanded or not self._expanded else None
+
+    def _render_head(self, head: str) -> Text:
+        text = Text(head)
+        if self.marker_style and head.startswith("● "):
+            text.stylize(self.marker_style, 0, 1)
+        return text
 
     def _head_text(self) -> str:
         return self._plan.head or (self.label if self.always_show_label else "")

@@ -6,6 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 DEFAULT_HISTORY_WINDOW = 50
 DEFAULT_HISTORY_RETENTION = 2000
+DEFAULT_EXPANDED_BLOCK_LINES = 12
 StatusLineItem = Literal["model", "context", "workspace", "session", "tokens", "plugin"]
 DEFAULT_STATUS_LINE: tuple[StatusLineItem, ...] = ("model", "context", "workspace", "plugin")
 
@@ -15,6 +16,10 @@ class TextualTuiConfig(BaseModel):
 
     render_interval: float = Field(default=0.1, gt=0)
     transcript_limit: int = Field(default=100, gt=0)
+    expanded_block_lines: int = Field(
+        default=DEFAULT_EXPANDED_BLOCK_LINES, ge=1,
+        description="Maximum rows in an expanded tool block, including its heading.",
+    )
     workspace: str | None = None
     session_id: str = ""
     thread_id: str = "main"
