@@ -22,11 +22,18 @@ disable it. Agent roles use
 `.agents/<name>.md` under the data root or workspace, with the workspace taking
 precedence. Plugin configuration merges the bundled tree, global
 `<data-dir>/config/plugins.yaml`, workspace `<workspace>/.xbot/plugins.yaml`,
-session overlay, and explicit runtime overrides, in that order. F2 opens
-the available configuration resources. `/setup <provider> [API_KEY_ENV]` edits
-the global overlay. Store the credential in the indicated environment
-variable. `/provider`, `/model`, and `/effort` change the current selection
-using the server's active catalog.
+session overlay, and explicit runtime overrides, in that order. Open
+`/settings` or click it below the composer. Choose a scope and use Override
+to edit an inherited field. Reset restores inheritance. Runtime variables
+shows the current thread's read-only `$${name}` values. Plugin overlay opens
+the YAML source. Ctrl+F finds text, Ctrl+G reviews changes, and Ctrl+S saves.
+Close keeps a draft for the next `/settings`. Run `/reload` to apply changes.
+
+The bundled default uses OpenCode Go and `deepseek-v4.1-flash` at `high`
+effort. Store the credential in `OPENCODEGO_API_KEY`. Use `/setup <provider>
+[API_KEY_ENV]` to prepare a different global selection, or use `/provider`,
+`/model`, and `/effort` for the active thread. `/attach <path>` attaches an
+image to the next message when the selected model supports image input.
 
 ## Work in the terminal
 

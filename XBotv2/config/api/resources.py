@@ -16,8 +16,9 @@ class ConfigurationResource(BaseModel):
     id: str
     title: str
     scopes: tuple[PluginConfigScope, ...]
-    format: Literal["json", "yaml", "markdown"]
+    format: Literal["json", "yaml", "markdown", "table"]
     description: str = ""
+    read_only: bool = False
 
 
 class ConfigurationCatalog(BaseModel):
@@ -30,6 +31,7 @@ class ConfigurationDocument(BaseModel):
     scope: PluginConfigScope
     revision: str
     content: JsonValue
+    inherited_config: dict[str, JsonValue] | None = None
     config_schema: dict[str, JsonValue] | None = None
     source: str | None = None
     inherited: bool | None = None

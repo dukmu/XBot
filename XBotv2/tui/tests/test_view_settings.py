@@ -95,10 +95,10 @@ async def test_yaml_nodes_follow_the_unsaved_source_and_jump_to_the_key():
     backend = Backend()
     backend.catalog = ConfigurationCatalog(
         resources=(
-            *backend.catalog.resources,
             ConfigurationResource(
                 id="config:overlay", title="Plugin overlay", scopes=("global",), format="yaml"
             ),
+            *backend.catalog.resources,
         )
     )
     backend.documents[("config:overlay", "global")] = ConfigurationDocument(
@@ -254,7 +254,7 @@ async def test_generic_form_saves_changed_values_and_preserves_unknown_keys():
     async with app.run_test(size=(80, 30)) as pilot:
         await pilot.pause()
         assert backend.calls == [("read", "new:one", "global")]
-        assert "Applies on reload" in str(app.query_one("#settings-heading", Static).content)
+        assert "Applies on reload" in str(app.query_one("#settings-description", Static).content)
         app.query_one("#settings-field-0", Checkbox).value = False
         app.query_one("#settings-field-1", Input).value = "7"
         await pilot.pause()
@@ -310,6 +310,31 @@ async def test_conflict_retains_draft_until_explicit_discard():
         assert app.panel.document.revision == "r4"
 
 
+async def test_override_starts_from_inherited_value_and_reset_restores_inheritance():
+    backend = Backend()
+    document = backend.documents[("new:one", "global")]
+    document.content.pop("count")
+    document.inherited_config = {"count": 42}
+    app = Harness(backend)
+    async with app.run_test(size=(90, 26)) as pilot:
+        await pilot.pause()
+        values = app.query(".settings-field-value")
+        assert "Inherited  42" in {str(value.content) for value in values.results(Static)}
+        app.query_one("#settings-field-action-1", Button).focus()
+        await pilot.press("enter")
+        editor = app.query_one("#settings-field-1", Input)
+        assert editor.value == "42" and editor.has_focus
+        editor.value = "73"
+        await pilot.pause()
+        assert app.panel.has_draft
+        app.query_one("#settings-field-action-1", Button).focus()
+        await pilot.press("enter")
+        assert not app.panel.has_draft
+        assert "Inherited  42" in {
+            str(value.content) for value in app.query(".settings-field-value").results(Static)
+        }
+
+
 async def test_review_shows_form_changes_and_saves_only_on_request():
     backend = Backend()
     app = Harness(backend)
@@ -317,7 +342,8 @@ async def test_review_shows_form_changes_and_saves_only_on_request():
         field = app.query_one("#settings-field-1", Input)
         field.value = "8"
         field.focus()
-        await pilot.press("f4")
+        await pilot.pause()
+        await pilot.press("ctrl+g")
         preview = app.query_one("#settings-preview", TextArea)
         assert preview.read_only
         assert '-  "count": 2,' in preview.text
@@ -326,11 +352,9 @@ async def test_review_shows_form_changes_and_saves_only_on_request():
 
         await pilot.press("escape")
         assert field.has_focus and field.value == "8"
-        await pilot.press("escape")
         assert app.result == []
-        assert "Unsaved changes" in str(app.query_one("#settings-message", Static).content)
 
-        await pilot.press("f4", "ctrl+s")
+        await pilot.press("ctrl+g", "ctrl+s")
         assert backend.documents[("new:one", "global")].content["count"] == 8
         assert backend.calls[-1][-1] == "r1"
 

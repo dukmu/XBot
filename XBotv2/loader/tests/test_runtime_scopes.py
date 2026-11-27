@@ -72,7 +72,8 @@ async def test_shared_root_isolation_and_repeated_close(tmp_path):
             a, b = await asyncio.gather(sessions.open(request(f"a{index}", tmp_path, plugins=False)), sessions.open(request(f"b{index}", tmp_path, plugins=False)))
             assert a.root is b.root is root
             assert a is not b
-            assert a.require(LLM) is b.require(LLM)
+            assert a.require(LLM).provider_config("opencode-go").headers["x-opencode-session"] == f"a{index}"
+            assert b.require(LLM).provider_config("opencode-go").headers["x-opencode-session"] == f"b{index}"
             assert a.require(MODEL) is not b.require(MODEL)
             assert a.require(TOOLS) is not b.require(TOOLS)
             assert await sessions.locate(f"a{index}", "main") is a
@@ -401,7 +402,7 @@ async def test_jobs_share_registry_but_cannot_cross_thread_authority(tmp_path):
         await root.close()
 
 
-async def test_workspace_provider_overlays_share_only_identical_configs(tmp_path):
+async def test_workspace_provider_overlays_share_clients_for_identical_routes(tmp_path):
     from XBotv2.llm.api.contracts import LLM
     paths = RuntimePaths.from_data_dir(tmp_path / "data")
     first, second = tmp_path / "first", tmp_path / "second"
@@ -432,17 +433,16 @@ async def test_workspace_provider_overlays_share_only_identical_configs(tmp_path
     try:
         sessions = root.require(SESSIONS)
         a, b, twin, selected = await asyncio.gather(*(sessions.open(OpenSession(sid, "main", str(workspace), None, "new", True)) for sid, workspace in [("overlay-a", first), ("overlay-b", second), ("overlay-twin", first), ("overlay-session", first)]))
-        assert a.require(LLM) is twin.require(LLM)
-        assert a.require(LLM) is not b.require(LLM)
+        assert a.require(LLM).provider_config("opencode-go").headers["x-opencode-session"] == "overlay-a"
+        assert twin.require(LLM).provider_config("opencode-go").headers["x-opencode-session"] == "overlay-twin"
         assert a.require(LLM).default_name() == b.require(LLM).default_name() == "local"
         assert a.require(LLM).provider_config("local").default_model == "first-model"
         assert b.require(LLM).provider_config("local").default_model == "second-model"
         assert selected.require(LLM).provider_config("local").default_model == "session-model"
-        assert selected.require(LLM) is not a.require(LLM)
         assert sorted(created) == ["first-model", "second-model", "session-model"]
         provider = a.require(LLM).provider_config("local")
         first_use = a.require(LLM).acquire(provider)
-        twin_use = twin.require(LLM).acquire(provider)
+        twin_use = twin.require(LLM).acquire(twin.require(LLM).provider_config("local"))
         try:
             assert sorted(created) == ["first-model", "second-model", "session-model"]
         finally:

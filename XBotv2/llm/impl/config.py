@@ -26,7 +26,9 @@ from XBotv2.llm.api import contracts
 class MountLlmConfig(contracts.LlmConfig):
     """Keep each declaration available to the owner even if a provider is invalid."""
 
-    providers: SkipValidation[dict[str, contracts.ProviderConfig]] = Field(default_factory=dict)
+    providers: SkipValidation[dict[str, contracts.ProviderConfig]] = Field(
+        default_factory=dict, description="Provider overrides by name. For provider setup, use /setup <provider>.",
+    )
 
     @cached_property
     def validated_catalog(self) -> tuple[contracts.LlmConfig, dict[str, str], str]:

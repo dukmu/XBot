@@ -132,7 +132,11 @@ def _optional_segments(
         match item:
             case "model" if model.provider or model.model:
                 name = "/".join(part for part in (model.provider, model.model) if part)
-                yield (f"{name} ({model.model_mode})" if model.model_mode else name), "", ""
+                short = model.model or name
+                if model.model_mode:
+                    name = f"{name} ({model.model_mode})"
+                    short = f"{short} ({model.model_mode})"
+                yield name, "bold", short
             case "context":
                 if context := _context_segment(model):
                     yield context
@@ -158,15 +162,10 @@ def _context_segment(model: StatusLine) -> tuple[str, str, str] | None:
     if model.context_window > 0 and model.context_input_tokens > 0:
         marker = "~" if model.context_input_estimated else ""
         overflow = model.context_input_tokens > model.context_window
-        remaining = max(0, 100 - model.context_input_tokens * 100 // model.context_window)
-        short = f"ctx {marker}{remaining}% left{'!' if overflow else ''}"
-        return (
-            f"ctx:{marker}{_compact_count(model.context_input_tokens)}"
-            f"/{_compact_count(model.context_window)}"
-            f"{'!' if overflow else ''} · {marker}{remaining}% left",
-            "red" if overflow else "",
-            short,
-        )
+        if overflow:
+            return f"ctx {marker}over limit", "red", "ctx limit"
+        remaining = (model.context_window - model.context_input_tokens) * 100 // model.context_window
+        return f"ctx {marker}{remaining}% left", "dim", f"{marker}{remaining}% left"
     return None
 
 

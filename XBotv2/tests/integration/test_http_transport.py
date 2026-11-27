@@ -7016,11 +7016,20 @@ async def test_configuration_resources_http(client: httpx.AsyncClient, http_app)
     agent_id = next(key for key in resources if key.startswith("agent:"))
     assert resources[agent_id]["format"] == "markdown"
 
+    variables = resources["config:runtime_variables"]
+    assert variables["read_only"] and variables["format"] == "table"
+    variables_url = f"{base}/config:runtime_variables?scope=session"
+    variables_document = (await client.get(variables_url)).json()
+    assert variables_document["content"]["session_id"] == "config-resource"
+    assert variables_document["content"]["thread_id"] == "main"
+    assert (await client.put(variables_url, json=variables_document)).status_code == 400
+
     sandbox_url = f"{base}/config:plugin.sandbox?scope=session"
     config_path = http_app.state.paths.session("config-resource").config_file
     sandbox = (await client.get(sandbox_url)).json()
     assert sandbox["config_schema"]["properties"]["network"]
     assert sandbox["content"] == {}
+    assert sandbox["inherited_config"]["network"] is True
     changed = {**sandbox, "content": {"network": False}}
     from XBotv2.core.api.file_io import lock_text_document
     config_path.parent.mkdir(parents=True, exist_ok=True)

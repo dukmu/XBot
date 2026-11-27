@@ -18,6 +18,7 @@
   name: config
   profiles: [agent, server]
   config:
+    instructions: ""
     user:
       user_id: default-user
       user_name: User
@@ -34,14 +35,24 @@
 - id: agents
   name: agents
   profiles: [agent, server]
+  config:
+    workspace_instructions: true
 
 - id: session
   name: session
   profiles: [agent, server, acp]
+  config:
+    workspace_root: .
+    provider_name: null
+    no_plugins: false
+    replay_process_bytes: 33554432  # 32 MiB across active event streams
 
 - id: jobs
   name: jobs
   profiles: [agent, server]
+  config:
+    completed_limit: 100
+    completed_bytes: 8388608  # 8 MiB
 
 - id: commands
   name: commands
@@ -50,111 +61,214 @@
 - id: textual-tui
   name: tui
   profiles: [client]
+  config:
+    render_interval: 0.1
+    transcript_limit: 100
+    history_window: 50
+    history_retention: 2000
+    fullscreen: true
+    status_line: [model, context, workspace, plugin]
+    # The launcher supplies the active workspace, thread and startup notices.
+    workspace: null
+    session_id: ""
+    thread_id: main
+    agent: null
+    startup_notice: ""
+    model_warning: ""
 
 - id: llm
   name: llm
   profiles: [agent, server]
   config:
-    default_provider: minimax
+    default_provider: opencode-go
     providers:
       minimax:
         protocol: anthropic
         base_url: https://api.minimax.cn/anthropic
+        api_key: null
         api_key_env: MINIMAX_API_TOKEN
+        request_timeout_seconds: 60
+        headers: {}
         default_model: MiniMax-M3
         models:
           - model: MiniMax-M3
+            temperature: null
             max_context_tokens: 1000000
             max_output_tokens: 32768
+            output_token_parameter: max_tokens
+            reasoning_effort: null
+            effort: null
             thinking: adaptive
             input_modalities: [text, image]
+            extra_body: {}
+            mock_responses: []
           - model: MiniMax-M3.1-Flash
+            temperature: null
             max_context_tokens: 1000000
             max_output_tokens: 32768
+            output_token_parameter: max_tokens
             thinking: adaptive
+            reasoning_effort: high
+            effort: [low, medium, high, xhigh, max]
             input_modalities: [text, image]
+            extra_body: {}
+            mock_responses: []
       deepseek:
         protocol: openai
         base_url: https://api.deepseek.com
+        api_key: null
         api_key_env: DEEPSEEK_API_KEY
+        request_timeout_seconds: 60
+        headers: {}
         default_model: deepseek-flash
         models:
           - model: deepseek-flash
+            temperature: null
             max_context_tokens: 1048576
             max_output_tokens: 393216
+            output_token_parameter: max_tokens
             reasoning_effort: high
             effort: [none, low, high, max]
+            thinking: null
             input_modalities: [text, image]
+            extra_body: {}
+            mock_responses: []
           - model: deepseek-v4-pro
+            temperature: null
             max_context_tokens: 1048576
             max_output_tokens: 393216
+            output_token_parameter: max_tokens
             reasoning_effort: high
             effort: [none, low, high, max]
+            thinking: null
+            input_modalities: [text]
+            extra_body: {}
+            mock_responses: []
       opencode-go:
         protocol: openai
         base_url: https://opencode.ai/inference/go/openai/v1
+        api_key: null
         api_key_env: OPENCODEGO_API_KEY
-        # Every request in the conversation uses the same XBot session ID.
-        session_header: x-opencode-session
+        request_timeout_seconds: 60
         headers:
-          User-Agent: XBot-Python/0.2.0
+          x-opencode-session: "$${session_id}"
         default_model: deepseek-v4.1-flash
         models:
           - model: deepseek-v4.1-flash
+            temperature: null
             max_context_tokens: 1000000
+            # XBot's per-request output budget, including reasoning tokens.
             max_output_tokens: 32768
+            output_token_parameter: max_tokens
+            reasoning_effort: high
+            effort: [none, low, high, max]
+            thinking: null
+            input_modalities: [text, image]
+            extra_body: {}
+            mock_responses: []
       openai:
         protocol: openai
         base_url: https://api.openai.com/v1
-        api_key: ""
+        api_key: null
+        api_key_env: OPENAI_API_KEY
+        request_timeout_seconds: 60
+        headers: {}
         default_model: gpt-5.6-luna
         models:
           - model: gpt-5.6-luna
+            temperature: null
             max_context_tokens: 1050000
             max_output_tokens: 128000
             output_token_parameter: max_completion_tokens
             reasoning_effort: high
             effort: [none, low, medium, high, xhigh, max]
+            thinking: null
             input_modalities: [text, image]
+            extra_body: {}
+            mock_responses: []
           - model: gpt-5.6-sol
+            temperature: null
             max_context_tokens: 1050000
             max_output_tokens: 128000
             output_token_parameter: max_completion_tokens
             reasoning_effort: high
             effort: [none, low, medium, high, xhigh, max]
+            thinking: null
             input_modalities: [text, image]
+            extra_body: {}
+            mock_responses: []
           - model: gpt-5.6-terra
+            temperature: null
             max_context_tokens: 1050000
             max_output_tokens: 128000
             output_token_parameter: max_completion_tokens
             reasoning_effort: high
             effort: [none, low, medium, high, xhigh, max]
+            thinking: null
             input_modalities: [text, image]
+            extra_body: {}
+            mock_responses: []
       anthropic:
         protocol: anthropic
         base_url: https://api.anthropic.com
-        api_key: ""
+        api_key: null
+        api_key_env: ANTHROPIC_API_KEY
+        request_timeout_seconds: 60
+        headers: {}
         default_model: claude-sonnet-5-5
         models:
           - model: claude-sonnet-5-5
+            temperature: null
             max_context_tokens: 1000000
             max_output_tokens: 128000
+            output_token_parameter: max_tokens
+            reasoning_effort: high
+            effort: [low, medium, high, xhigh, max]
+            thinking: null  # Use the model's adaptive thinking default.
             input_modalities: [text, image]
+            extra_body: {}
+            mock_responses: []
       lmstudio:
         protocol: openai
         base_url: http://localhost:1234/v1
         api_key: lm-studio
+        api_key_env: null
+        request_timeout_seconds: 60
+        headers: {}
         default_model: qwen/qwen3-1.7b
         models:
           - model: qwen/qwen3-1.7b
             # Set limits and capabilities to match the locally loaded model.
+            temperature: null
             max_context_tokens: 32768
+            max_output_tokens: 4096
+            output_token_parameter: max_tokens
+            reasoning_effort: null
+            effort: null
+            thinking: null
+            input_modalities: [text]
+            extra_body: {}
+            mock_responses: []
       mock:
         protocol: mock
+        base_url: null
+        api_key: null
+        api_key_env: null
+        request_timeout_seconds: 60
+        headers: {}
         default_model: mock
         models:
           - model: mock
+            temperature: null
+            max_context_tokens: 32000
             max_output_tokens: 4096
+            output_token_parameter: max_tokens
+            reasoning_effort: null
+            effort: null
+            thinking: null
+            input_modalities: [text]
+            extra_body: {}
+            mock_responses: []
 
 - id: agentloop
   name: agentloop
@@ -228,6 +342,9 @@
 - id: subagents
   optional: true
   name: subagents
+  config:
+    timeout_seconds: 600
+    max_live_threads: null
 
 - id: goal
   optional: true
@@ -258,6 +375,8 @@
 - id: mcp_plugin
   optional: true
   name: mcp_plugin
+  config:
+    servers: {}
 
 - id: content_cache
   name: content_cache
@@ -269,10 +388,29 @@
 - id: compact
   optional: true
   name: compact
+  config:
+    automatic: true
+    # The trigger leaves room for this reservation, using the model budget when null.
+    output_reservation: null
+    trigger_ratio: 0.8
+    keep_recent_turns: 4
+    summary_max_chars: 8000
 
 - id: browser
   optional: true
   name: browser
+  config:
+    search:
+      backend: yandex
+      region: wt-wt
+      safesearch: moderate
+    network:
+      timeout: 20
+      max_bytes: 5000000
+      private_access: false
+    session:
+      headless: true
+      timeout: 30
 
 - id: interactions
   name: interactions
@@ -285,6 +423,10 @@
 - id: acp
   name: acp_plugin
   profiles: [acp]
+  config:
+    provider_name: null
+    no_plugins: false
+    selected_agent: null
 
 - id: server
   name: server
@@ -293,3 +435,9 @@
 - id: caption
   optional: true
   name: caption
+  config:
+    auto: true
+    model_caption: false
+    allow_access: true
+    max_chars: 60
+    output_tokens: 96

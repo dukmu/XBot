@@ -16,6 +16,7 @@ from XBotv2.core.api.domain import (
     MeasurementUnavailable,
     ModelRoute,
     ProviderMeasured,
+    ReasoningGenerationMode,
     ResolvedModelSelection,
     StandardGenerationMode,
     ToolCallId,
@@ -373,11 +374,15 @@ async def test_anthropic_stream_completes_with_a_typed_terminal_event():
 
 
 @pytest.mark.asyncio
-async def test_minimax_adaptive_thinking_is_sent_and_streamed_as_reasoning():
+@pytest.mark.parametrize(("model_name", "effort"), [
+    ("MiniMax-M3", None), ("MiniMax-M3.1-Flash", "high"), ("claude-sonnet-5-5", "medium"),
+])
+async def test_anthropic_thinking_is_sent_and_streamed_as_reasoning(model_name, effort):
     model = ModelConfig(
-        model="MiniMax-M3",
+        model=model_name,
         max_output_tokens=128,
         thinking="adaptive",
+        reasoning_effort=effort,
     )
     configured_provider = ProviderConfig(
         protocol="anthropic",
@@ -442,9 +447,10 @@ async def test_minimax_adaptive_thinking_is_sent_and_streamed_as_reasoning():
         messages=(ProviderUser(parts=(TextPart(text="hi"),)),),
         tools=(),
         selection=ResolvedModelSelection(
-            route=ModelRoute(provider="minimax", model=model.model),
+            route=ModelRoute(provider="test", model=model.model),
             generation=GenerationSettings(
-                mode=StandardGenerationMode(), max_output_tokens=128
+                mode=ReasoningGenerationMode(effort=effort) if effort else StandardGenerationMode(),
+                max_output_tokens=128,
             ),
             context_window=1_000_000,
         ),
@@ -452,8 +458,10 @@ async def test_minimax_adaptive_thinking_is_sent_and_streamed_as_reasoning():
 
     events = [event async for event in provider.astream(request)]
 
-    assert sent[0]["extra_body"] == {"thinking": {"type": "adaptive"}}
-    assert "reasoning_effort" not in sent[0]
+    extras = {"thinking": {"type": "adaptive"}}
+    if effort:
+        extras["output_config"] = {"effort": effort}
+    assert sent[0]["extra_body"] == extras
     assert any(isinstance(event, ReasoningDelta) for event in events)
     assert events[-1].response.parts[0].text == "reasoning"
 

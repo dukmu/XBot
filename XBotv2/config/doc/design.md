@@ -13,7 +13,7 @@ save a resource at the same path followed by `/{resource_id}?scope=...`.
 Documents carry the resource id, scope, revision, content, and optional JSON
 schema. A stale revision is rejected with 409; unknown resources return 404.
 Owners declare supported scopes, presentation format and when changes apply.
-Config contributes schema-backed settings and the raw overlay. Agents contributes Agent definition documents. Other plugins register their own configuration resources with the same service.
+Config contributes schema-backed settings, the raw overlay, and the read-only Runtime variables resource. Plugin forms show the selected scope's overrides and the lower-layer values. The settings catalog preserves variable references in source configuration. The Runtime variables resource reads the active thread's `$${name}` values from the session. Agents contributes Agent definition documents. Other plugins register their own configuration resources with the same service.
 
 Programmatic runtime overrides apply after file and per-launch overlays. The
 process, session, and thread share these overrides through the scope loader.

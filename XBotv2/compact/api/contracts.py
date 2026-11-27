@@ -13,11 +13,15 @@ class CompactConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    automatic: bool = True
-    output_reservation: int | None = Field(default=None, ge=0)
-    trigger_ratio: float = Field(default=0.8, gt=0.0, le=1.0)
-    keep_recent_turns: int = Field(default=4, ge=1)
-    summary_max_chars: int = Field(default=8_000, ge=1)
+    automatic: bool = Field(default=True, description="Compact automatically as the model context fills.")
+    output_reservation: int | None = Field(
+        default=None, ge=0, description="Tokens reserved for output. Unset uses the model's output budget.",
+    )
+    trigger_ratio: float = Field(
+        default=0.8, gt=0.0, le=1.0, description="Fraction of the context window that triggers compaction. 0.8 means 80%.",
+    )
+    keep_recent_turns: int = Field(default=4, ge=1, description="Number of recent turns kept verbatim.")
+    summary_max_chars: int = Field(default=8_000, ge=1, description="Target summary length in characters.")
 
 
 class CompactionSelection(BaseModel):

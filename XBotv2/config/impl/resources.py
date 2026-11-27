@@ -9,9 +9,11 @@ from XBotv2.config.api.overlay import PluginOverlayDocument
 from XBotv2.config.impl.plugin_catalog import (
     plugin_config_catalog,
     prepare_plugin_config,
+    read_inherited_plugin_config,
     read_overlay_document,
 )
 from XBotv2.config.impl.session_overlay import save_overlay
+from XBotv2.loader.api.tree import OverlayYamlError
 from XBotv2.session.api.contracts import SESSIONS
 
 
@@ -40,7 +42,7 @@ class ConfigurationResources:
                 resources.append(resource)
         return ConfigurationCatalog(resources=tuple(resources))
 
-    async def _provider(self, ctx, resource_id, scope):
+    async def _resolve(self, ctx, resource_id, scope):
         provider = self._providers.get(resource_id.partition(":")[0])
         if provider is None:
             raise ConfigurationResourceNotFound(f"Unknown configuration resource: {resource_id}")
@@ -51,16 +53,22 @@ class ConfigurationResources:
             raise ConfigurationResourceNotFound(f"Unknown configuration resource: {resource_id}")
         if scope not in resource.scopes:
             raise ValueError(f"Unsupported scope for {resource_id}: {scope}")
-        return provider
+        return provider, resource
 
     async def read(self, ctx, resource_id, scope):
-        return await (await self._provider(ctx, resource_id, scope)).read(ctx, resource_id, scope)
+        owner, _ = await self._resolve(ctx, resource_id, scope)
+        return await owner.read(ctx, resource_id, scope)
 
     async def save(self, ctx, document):
-        return await (await self._provider(ctx, document.id, document.scope)).save(ctx, document)
+        owner, resource = await self._resolve(ctx, document.id, document.scope)
+        if resource.read_only:
+            raise ValueError(f"{resource.title} is read-only")
+        return await owner.save(ctx, document)
 
     async def validate(self, ctx, document):
-        owner = await self._provider(ctx, document.id, document.scope)
+        owner, resource = await self._resolve(ctx, document.id, document.scope)
+        if resource.read_only:
+            raise ValueError(f"{resource.title} is read-only")
         validate = getattr(owner, "validate", None)
         if validate is None:
             raise ConfigurationResourceNotFound(f"Validation is unavailable for {document.id}")
@@ -78,18 +86,43 @@ class ConfigResources:
     async def catalog(self, ctx):
         plugins = {}
         for scope in ("global", "workspace", "session"):
-            for plugin in self._catalog(ctx, scope).plugins:
+            try:
+                catalog = self._catalog(ctx, scope)
+            except OverlayYamlError:
+                continue
+            for plugin in catalog.plugins:
                 if plugin.editable:
                     if plugin.plugin_id not in plugins:
                         plugins[plugin.plugin_id] = (plugin.name, [])
                     plugins[plugin.plugin_id][1].append(scope)
-        return (
-            ConfigurationResource(id="config:overlay", title="Plugin overlay", scopes=("global", "workspace", "session"), format="yaml", description="Raw plugin declarations, including plugins without editable schemas. Applied on the next mount."),
-            *(ConfigurationResource(id=f"config:plugin.{plugin_id}", title=name, scopes=tuple(scopes), format="json", description="Plugin configuration for the selected scope; applied on the next mount.") for plugin_id, (name, scopes) in plugins.items()),
+        reference_pages = (
+            ConfigurationResource(
+                id="config:runtime_variables", title="Runtime variables", scopes=("session",),
+                format="table", description="Values available to this thread as $${name}.", read_only=True,
+            ),
+            ConfigurationResource(
+                id="config:overlay", title="Plugin overlay", scopes=("global", "workspace", "session"),
+                format="yaml", description="Edit plugin settings in YAML. Changes apply on reload.",
+            ),
         )
+        forms = tuple(
+            ConfigurationResource(
+                id=f"config:plugin.{plugin_id}", title=name.replace("_", " ").replace("-", " ").capitalize(),
+                scopes=tuple(scopes), format="json", description="Changes apply on reload.",
+            )
+            for plugin_id, (name, scopes) in plugins.items()
+        )
+        return (*forms[:1], *reference_pages, *forms[1:])
 
     async def read(self, ctx, resource_id, scope):
         session_id, workspace = ctx.thread_info.session_id, ctx.thread_info.workspace_root
+        if resource_id == "config:runtime_variables":
+            variables = ctx.require("variables")
+            names = sorted(variables, key=lambda name: name not in {"session_id", "thread_id"})
+            return ConfigurationDocument(
+                id=resource_id, scope=scope, revision=ctx.thread_info.thread_id,
+                content={name: variables[name] for name in names},
+            )
         if resource_id == "config:overlay":
             doc = read_overlay_document(self.paths, workspace, scope, session_id)
             return ConfigurationDocument(
@@ -100,9 +133,14 @@ class ConfigResources:
                 source=str(doc.source) if doc.source is not None else None,
             )
         if resource_id.startswith("config:plugin."):
+            plugin_id = resource_id.removeprefix("config:plugin.")
             catalog = self._catalog(ctx, scope)
-            plugin = next(p for p in catalog.plugins if p.plugin_id == resource_id.removeprefix("config:plugin."))
-            return ConfigurationDocument(id=resource_id, scope=scope, revision=catalog.revision, content=plugin.scope_config, config_schema=plugin.config_schema)
+            plugin = next(p for p in catalog.plugins if p.plugin_id == plugin_id)
+            return ConfigurationDocument(
+                id=resource_id, scope=scope, revision=catalog.revision, content=plugin.scope_config,
+                config_schema=plugin.config_schema,
+                inherited_config=read_inherited_plugin_config(self.paths, workspace, scope, session_id, plugin_id),
+            )
         raise ConfigurationResourceNotFound(f"Unknown configuration resource: {resource_id}")
 
     async def save(self, ctx, document):

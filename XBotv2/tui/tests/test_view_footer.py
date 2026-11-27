@@ -19,7 +19,8 @@ def test_idle_footer_shows_client_actions_without_claiming_interrupt_is_availabl
     shown = render(model)
 
     assert "Ctrl+P" in shown
-    assert "F2 settings" in shown
+    assert "/settings" in shown
+    assert "/attach" in shown
     assert "Esc interrupt" not in shown
 
 

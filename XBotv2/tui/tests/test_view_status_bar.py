@@ -49,7 +49,7 @@ def test_status_line_shows_context_without_repeating_turn_activity() -> None:
     shown = plain(model)
     assert "deepseek/v4" in shown
     assert "high" in shown
-    assert "ctx:350/4.1k" in shown
+    assert "ctx 91% left" in shown
     assert "Running" not in shown
     assert "turn:3" not in shown
 
@@ -68,7 +68,7 @@ def test_status_line_preserves_urgent_state_and_thread() -> None:
 def test_context_overflow_is_explicit() -> None:
     shown = plain(line(context_window=4096, context_input_tokens=5700,
                        context_input_estimated=True))
-    assert "ctx:~5.7k/4.1k!" in shown
+    assert "ctx ~over limit" in shown
 
 
 def test_narrow_status_line_keeps_context_percentage() -> None:

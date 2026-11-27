@@ -114,7 +114,7 @@ async def test_unavailable_model_points_to_settings_in_the_status_line(
     app = tui_app(backend, model_warning=message if startup_warning else "")
     async with app.run_test(size=(70, 24)) as pilot:
         await settle(pilot)
-        assert "Model unavailable · F2 settings" in status_text(app)
+        assert "Model unavailable · /settings" in status_text(app)
         assert "warning(model)" in transcript_text(app)
         assert message in transcript_text(app)
         app.query_one("#composer", Composer).load_text("/debug")
@@ -2120,7 +2120,10 @@ async def test_settings_uses_server_resources_through_the_client() -> None:
             ),))
 
         async def get_configuration(self, session_id, thread_id, resource_id, *, scope):
-            return ConfigurationDocument(id=resource_id, scope=scope, revision="r1", content="original")
+            return ConfigurationDocument(
+                id=resource_id, scope=scope, revision="r1", content="original",
+                source="/home/example/.cache/xbot-dev-prod/config/plugins.yaml",
+            )
 
         async def save_configuration(self, session_id, thread_id, document):
             self.saved = document
@@ -2128,27 +2131,39 @@ async def test_settings_uses_server_resources_through_the_client() -> None:
 
     backend = ResourceBackend()
     app = app_for(backend)
+    copied = []
+    app.copy_to_clipboard = copied.append
     async with app.run_test(size=(80, 24)) as pilot:
         await settle(pilot)
-        await pilot.press("f2")
+        composer = app.query_one("#composer", Composer)
+        composer.load_text("/settings")
+        await pilot.press("enter")
         await settle(pilot)
-        await pilot.press("tab", "tab")
         editor = app.query_one("#settings-text", TextArea)
         assert app.focused is editor
+        heading = app.query_one("#settings-heading", Static)
+        assert "xbot-dev-prod" not in str(heading.content)
+        assert heading.tooltip.endswith("config/plugins.yaml")
         editor.load_text("line\n" * 30)
         editor.move_cursor((30, 0))
         await pilot.press("pageup")
         assert editor.cursor_location[0] < 30
         editor.load_text("changed")
         await pilot.pause()
-        await pilot.press("f4", "f2")
+        await pilot.click("#settings-close")
         await settle(pilot)
         assert app.focused is app.query_one("#composer", Composer).input
         assert not editor.has_focus and editor.text == "changed"
-        await pilot.press("f2")
+        composer.load_text("/settings")
+        await pilot.press("enter")
         await settle(pilot)
+        assert app.focused is editor
+        await pilot.press("ctrl+g")
         preview = app.query_one("#settings-preview", TextArea)
         assert preview.has_focus and "+changed" in preview.text
+        preview.selection = ((0, 4), (0, 9))
+        await pilot.press("ctrl+c")
+        assert copied == ["Saved"]
         await pilot.press("ctrl+s")
         await settle(pilot)
         assert backend.saved.id == "fresh:source"
@@ -2156,18 +2171,18 @@ async def test_settings_uses_server_resources_through_the_client() -> None:
         assert backend.saved.revision == "r1"
 
 
-async def test_settings_shortcut_preserves_the_composer_draft_on_cancel() -> None:
+async def test_settings_footer_preserves_the_composer_draft_on_close() -> None:
     app = app_for(ScriptedBackend())
     async with app.run_test(size=(80, 24)) as pilot:
         await settle(pilot)
         composer = app.query_one("#composer", Composer)
         composer.load_text("unsent draft")
 
-        await pilot.press("f2")
+        await pilot.click("#footer", offset=(3, 0))
         await pilot.pause()
         assert app.screen.query_one("#settings-title", Static)
 
-        await pilot.press("escape")
+        await pilot.click("#settings-close")
         await pilot.pause()
         assert composer.text == "unsent draft"
         assert app.screen.focused is composer.input
@@ -2455,7 +2470,7 @@ async def test_inline_panels_keep_conversation_and_composer_visible(opening: str
             app.controller.dispatch(InteractionOpened(request=request))
             await app.controller.flush()
         elif opening == "settings":
-            await pilot.press("f2")
+            await app.run_action("open_settings")
         else:
             await pilot.press("ctrl+p")
         await settle(pilot)

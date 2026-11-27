@@ -182,7 +182,7 @@ class AnthropicProvider(BaseProvider):
             ]
         derived_extra_body: dict[str, JsonValue] = {}
         if selection.generation.mode.kind == "reasoning":
-            derived_extra_body["reasoning_effort"] = selection.generation.mode.effort
+            derived_extra_body["output_config"] = {"effort": selection.generation.mode.effort}
         extra_body = merge_request_extras(
             derived_extra_body,
             self._extra_body,

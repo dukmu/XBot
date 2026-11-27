@@ -126,7 +126,7 @@ def register_client_commands(commands: CommandsPort, app) -> None:
         commands.register(
             _client_command(
                 "reload",
-                "Reload local configuration (F5 keeps the draft)",
+                "Reload the local runtime and apply configuration changes",
                 "/reload",
                 app._cmd_reload,
             )

@@ -27,6 +27,29 @@ from XBotv2.core.api.paths import RuntimePaths
 from XBotv2.loader.api.contracts import PluginEntry, load_plugin_yaml
 
 
+def _layer_tree(paths, workspace, scope, session_id, *, include_scope=True, expand_env=True):
+    return resolve_agent_tree(
+        paths=paths,
+        workspace_root=workspace,
+        no_plugins=False,
+        plugin_dirs=None,
+        extra_plugins=None,
+        session_id=session_id,
+        include_global=include_scope or scope != "global",
+        include_workspace=scope == "session" or (include_scope and scope == "workspace"),
+        include_session=include_scope and scope == "session",
+        profile=None,
+        expand_env=expand_env,
+    )
+
+
+def read_inherited_plugin_config(paths, workspace, scope, session_id, plugin_id):
+    entry = _layer_tree(
+        paths, workspace, scope, session_id, include_scope=False, expand_env=False,
+    ).entry(plugin_id)
+    return entry.config if entry is not None else {}
+
+
 def plugin_config_catalog(
     paths: RuntimePaths,
     workspace_root: Path | str,
@@ -38,18 +61,7 @@ def plugin_config_catalog(
     workspace = Path(workspace_root).resolve()
     overlay_path = _overlay_path(paths, workspace, scope, session_id)
     scope_configs = _overlay_configs(overlay_path)
-    tree = resolve_agent_tree(
-        paths=paths,
-        workspace_root=workspace,
-        no_plugins=False,
-        plugin_dirs=None,
-        extra_plugins=None,
-        session_id=session_id if scope == "session" else None,
-        include_global=True,
-        include_workspace=scope in {"workspace", "session"},
-        include_session=scope == "session",
-        runtime_overrides=loader.runtime_overrides,
-    )
+    tree = _layer_tree(paths, workspace, scope, session_id, expand_env=False)
     plugins = [
         _descriptor(entry, scope_configs.get(entry.id, {}), loader)
         for entry in tree.entries
@@ -98,29 +110,13 @@ def prepare_plugin_config(
             "Plugin configuration changed on disk; reload before saving."
         )
 
-    lower_tree = resolve_agent_tree(
-        paths=paths,
-        workspace_root=workspace,
-        no_plugins=False,
-        plugin_dirs=None,
-        extra_plugins=None,
-        include_global=patch.scope != "global",
-        include_workspace=patch.scope == "session",
-        include_session=False,
-    )
+    lower_tree = _layer_tree(paths, workspace, patch.scope, session_id, include_scope=False)
     try:
         entry = _entry(lower_tree.entries, plugin_id)
         base_config = entry.config
     except PluginConfigUnavailable:
         # A plugin may first be declared in the layer being edited.
-        current_tree = resolve_agent_tree(
-            paths=paths, workspace_root=workspace, no_plugins=False,
-            plugin_dirs=None, extra_plugins=None,
-            session_id=session_id if patch.scope == "session" else None,
-            include_global=True,
-            include_workspace=patch.scope in {"workspace", "session"},
-            include_session=patch.scope == "session",
-        )
+        current_tree = _layer_tree(paths, workspace, patch.scope, session_id)
         entry = _entry(current_tree.entries, plugin_id)
         base_config = {}
     schema = _declared_schema(entry, loader)

@@ -1486,6 +1486,7 @@ mount_thread.Config = getattr(ConfiguredPlugin, "Config", None)
             "---\ndescription: Reviewer\nmode: subagent\n---\nReview.", encoding="utf-8"
         )
         _write_plugins(temp_data_dir, {
+            "llm": {"config": {"default_provider": "mock"}},
             "subagents": {"config": {"max_live_threads": 1}},
             "permissions": {"config": {"rules": [
                 {"tool_pattern": "read", "decision": "deny"},

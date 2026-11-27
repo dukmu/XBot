@@ -53,12 +53,12 @@ async def test_mount_rejects_only_the_invalid_provider():
         with pytest.raises(InvalidProviderConfig, match="Invalid provider 'broken'.*default_model"):
             service.provider_config("default")
     finally:
-        await directories.release(mounted, service)
-        await directories.release(equivalent, equivalent_service)
+        directories.release(mounted, service)
+        directories.release(equivalent, equivalent_service)
 
 
 @pytest.mark.asyncio
-async def test_session_header_is_stable_and_shared_only_within_its_session():
+async def test_client_leases_share_only_identical_expanded_headers():
     directories = ProviderDirectories()
     observed = []
 
@@ -68,11 +68,13 @@ async def test_session_header_is_stable_and_shared_only_within_its_session():
 
     directories._factories = {"fake": factory}
     cfg = config()
-    route = cfg.providers["test"].model_copy(update={"session_header": "X-Session"})
+    route = cfg.providers["test"]
+    first_route = route.model_copy(update={"headers": {"X-Session": "first"}})
+    other_route = route.model_copy(update={"headers": {"X-Session": "other"}})
     service = directories.acquire(cfg)
-    first = service.acquire(route, session_id="first")
-    follow_up = service.acquire(route, session_id="first")
-    other = service.acquire(route, session_id="other")
+    first = service.acquire(first_route)
+    follow_up = service.acquire(first_route)
+    other = service.acquire(other_route)
 
     assert observed == [{"X-Session": "first"}, {"X-Session": "other"}]
     for lease in (first, follow_up, other):
@@ -105,7 +107,7 @@ async def test_shared_bindings_streams_churn_and_shutdown():
     task = asyncio.create_task(anext(stream))
     await old.started.wait()
     await a.close()
-    await directories.release(first, service)
+    directories.release(first, service)
     assert old.closed == 0
     other = config("two")
     await b.replace(service.acquire(other.providers["test"]))
@@ -119,14 +121,14 @@ async def test_shared_bindings_streams_churn_and_shutdown():
     assert made[1].closed == 0
     await b.close()
     assert made[1].closed == 1
-    await directories.release(first, service)
+    directories.release(first, service)
     for i in range(5):
         cfg = config(str(i))
         item = directories.acquire(cfg)
         model = ModelService()
         await model.replace(item.acquire(cfg.providers["test"]))
         await model.close()
-        await directories.release(cfg, item)
+        directories.release(cfg, item)
     assert not directories._catalogs
     assert all(client.closed == 1 for client in made)
 
@@ -228,7 +230,7 @@ async def test_direct_use_keeps_stream_alive_after_release():
     assert await request == "ok"
     await stream.aclose()
     assert client.closed == 1
-    await directories.release(cfg, service)
+    directories.release(cfg, service)
     await directories.close()
 
 
@@ -309,7 +311,7 @@ async def test_early_stream_close_waits_for_provider_cleanup():
     finally:
         finish.set()
         await closing
-        await directories.release(cfg, service)
+        directories.release(cfg, service)
         await directories.close()
     assert client.closed == 1
 
@@ -400,6 +402,6 @@ async def test_openai_stream_cleanup_precedes_release_with_shared_use(cancel):
                 await closing
         else:
             await closing
-        await directories.release(cfg, service)
+        directories.release(cfg, service)
         await directories.close()
     assert closed == ["stream", "stream", "client"]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from rich.style import Style
 from rich.text import Text
 from textual.widgets import Static
 
@@ -34,12 +35,14 @@ def footer_hint_text(model: ComposerModel) -> str:
         return (
             "Enter queue · Ctrl+Enter/Alt+S steer · Esc interrupt · Ctrl+Q queue · Ctrl+R recall"
         )
-    return "Ctrl+C copy/quit · Ctrl+P commands · F2 settings · F3 sessions · Ctrl+Q queue · Ctrl+R recall"
+    return "/settings · /attach · Ctrl+P commands"
 
 
 def render_footer_hints(model: ComposerModel, *, width: int) -> Text:
     """Render one clipped line, preserving Rich's terminal-cell accounting."""
     result = Text(footer_hint_text(model), style="dim")
+    if result.plain.startswith("/settings"):
+        result.stylize(Style(underline=True, meta={"@click": "app.open_settings"}), 0, len("/settings"))
     result.truncate(max(width, 0), overflow="ellipsis")
     return result
 

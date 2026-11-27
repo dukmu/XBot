@@ -10,12 +10,13 @@ from collections.abc import Awaitable, Callable
 from difflib import unified_diff
 from typing import TYPE_CHECKING, Any
 
+from rich.text import Text
 from textual import on
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widget import Widget
-from textual.widgets import Button, Checkbox, Input, OptionList, Select, Static, TextArea
+from textual.widgets import Button, Checkbox, DataTable, Input, OptionList, Select, Static, TextArea
 
 from XBotv2.config.api.outline import OutlineNode, document_outline, edit_outline_value
 from XBotv2.config.api.protocol import ListEditRequest, MappingEditRequest, ProviderSetupRequest
@@ -32,24 +33,30 @@ SettingsPanel { width: 100%; height: 1fr; }
 #settings { width: 100%; height: 100%; padding: 0 1; }
 #settings-title { height: 1; text-style: bold; }
 #settings-body { height: 1fr; }
-#settings-resources { width: 30%; height: 1fr; }
+#settings-resources { width: 25%; min-width: 21; max-width: 28; height: 1fr; }
 #settings-filter { height: 3; }
 #settings-list { height: 1fr; }
 #settings-content { width: 1fr; height: 1fr; padding-left: 1; }
-#settings-heading { height: auto; }
-#settings-scope { height: 3; }
+#settings-toolbar { height: 3; }
+#settings-heading { width: 1fr; height: 1; margin-top: 1; text-style: bold; }
+#settings-scope { width: 17; height: 3; }
+#settings-description { height: auto; max-height: 2; color: $text-muted; }
 #settings-editor { height: 1fr; }
 #settings-editor TextArea { height: 1fr; min-height: 6; }
+#settings-table { height: 1fr; }
 #settings-find { height: 3; }
 #settings-outline { height: 1fr; min-height: 4; }
 #settings-scalar { height: auto; }
-#settings-fields { height: 1fr; }
-.settings-field-label { height: auto; margin-top: 1; }
-.settings-field-action { height: 1; min-height: 1; }
+.settings-field { height: auto; margin-bottom: 1; }
+.settings-field-header { height: 1; }
+.settings-field-label { width: 1fr; height: 1; text-style: bold; }
+.settings-field-help { height: auto; max-height: 2; color: $text-muted; }
+.settings-field-value { height: 1; color: $text-muted; }
+.settings-field-action { height: 1; min-width: 5; border: none !important; }
+#settings-editor .settings-field-json { height: 6; }
 #settings-message { height: auto; }
-#settings-actions { height: auto; align-horizontal: right; }
-#settings-actions Button { min-width: 6; }
-#settings-actions #settings-mode { width: 9; }
+#settings-actions { height: 1; align-horizontal: right; }
+#settings-actions Button { height: 1; min-width: 5; margin-left: 1; border: none !important; }
 #settings-help { height: 1; color: $text-muted; }
 """
 
@@ -62,12 +69,11 @@ class SettingsPanel(Widget):
         ("escape", "cancel", "Close"),
         ("ctrl+s", "save", "Save"),
         Binding("ctrl+d", "discard", "Discard", priority=True),
-        Binding("f6", "inherit", "Restore inherited policy", priority=True),
         ("ctrl+o", "outline", "Nodes"),
         Binding("ctrl+f", "find", "Find in source", priority=True),
         Binding("up", "find_previous", "Previous match", show=False, priority=True),
         Binding("shift+enter", "find_previous", "Previous match", show=False, priority=True),
-        ("f4", "preview", "Review changes"),
+        Binding("ctrl+g", "preview", "Review changes", priority=True),
         ("e", "edit_outline", "Edit value"),
         ("a", "edit_list('add')", "Add list item"),
         ("m", "add_mapping(False)", "Add key"),
@@ -90,13 +96,15 @@ class SettingsPanel(Widget):
     ) -> None:
         super().__init__()
         self.on_result: Callable[[None], None] | None = None
-        self._resources = sorted(catalog.resources, key=lambda item: item.id != "config:overlay")
+        self._resources = list(catalog.resources)
+        if setup is not None:
+            self._resources.sort(key=lambda item: item.id != "config:overlay")
         if new_document is not None:
             self._resources.insert(0, new_document[0])
         self.new_document = new_document
         self.read = read
         self.save = save
-        self.read_only = read_only
+        self._read_only = read_only
         self.reload_runtime = reload_runtime
         self.setup = setup
         self.resource: Any = None
@@ -121,21 +129,26 @@ class SettingsPanel(Widget):
             yield Static("Settings", id="settings-title")
             with Horizontal(id="settings-body"):
                 with Vertical(id="settings-resources"):
-                    yield Input(placeholder="Filter resources", id="settings-filter")
-                    yield OptionList(id="settings-list", markup=False)
+                    yield Input(placeholder="Filter", id="settings-filter")
+                    yield OptionList(id="settings-list", markup=False, compact=True)
                 with Vertical(id="settings-content"):
-                    yield Static("Select a resource", id="settings-heading", markup=False)
-                    yield Select([], id="settings-scope", allow_blank=True, disabled=True)
+                    with Horizontal(id="settings-toolbar"):
+                        yield Static("Select a resource", id="settings-heading", markup=False)
+                        yield Select([], id="settings-scope", allow_blank=True, disabled=True)
+                    yield Static("", id="settings-description", markup=False)
                     with VerticalScroll(id="settings-editor"):
                         yield Static("Select a resource to edit.")
                     yield Static("", id="settings-message", markup=False)
                     with Horizontal(id="settings-actions"):
-                        yield Button("Nodes", id="settings-mode", disabled=True)
-                        yield Button("Review", id="settings-review", disabled=True)
-                        yield Button("Inherit", id="settings-inherit", disabled=True)
-                        yield Button("Discard", id="settings-reload", disabled=True)
-                        yield Button("Save", id="settings-save", disabled=True)
-            yield Static("Enter select · Ctrl+F find · F4 review · Ctrl+S save · Esc back",
+                        yield Button("Nodes", id="settings-mode", disabled=True, compact=True)
+                        yield Button("Review", id="settings-review", disabled=True, compact=True)
+                        yield Button("Inherit", id="settings-inherit", disabled=True, compact=True)
+                        yield Button("Discard", id="settings-reload", disabled=True, compact=True)
+                        yield Button("Save", id="settings-save", variant="primary", disabled=True, compact=True)
+                        close = Button("Close", id="settings-close", compact=True)
+                        close.can_focus = False
+                        yield close
+            yield Static("Ctrl+F find · Ctrl+G review · Ctrl+S save",
                          id="settings-help")
 
     async def on_mount(self) -> None:
@@ -174,7 +187,7 @@ class SettingsPanel(Widget):
         if self.resource is not None and resource.id == self.resource.id:
             return
         if self._dirty() or self._invalid or self._scalar_index is not None:
-            self._message("Save or close this draft before switching resources.")
+            self._message("Save or discard this draft before switching resources.")
             return
         if not resource.scopes:
             self._message("This resource has no available scope.")
@@ -186,7 +199,7 @@ class SettingsPanel(Widget):
         if self._busy or self.document is None or not isinstance(event.value, str) or event.value == self.document.scope:
             return
         if self._dirty() or self._invalid or self._scalar_index is not None:
-            self._message("Save or close this draft before switching scope.")
+            self._message("Save or discard this draft before switching scope.")
             event.select.value = self.document.scope
             return
         await self._load(self.resource, event.value)
@@ -238,8 +251,7 @@ class SettingsPanel(Widget):
         selector.disabled = len(resource.scopes) < 2
         selector.value = document.scope
         await self._render_editor()
-        if (setup or initial_text is not None) and not self.read_only and resource.format != "json":
-            self.query_one("#settings-text", TextArea).focus()
+        self._focus_source()
         self._message(notice)
         self._busy = False
         self._refresh_actions()
@@ -254,53 +266,71 @@ class SettingsPanel(Widget):
         self._find_index = None
         if self.document is None:
             return
-        self.query_one("#settings-heading", Static).update(
-            "\n".join(
-                part
-                for part in (
-                    self.resource.title, self.document.source, self.resource.description,
-                    "Inherited policy" if self.document.inherited is True else
-                    "Session override · F6 drafts inherited policy" if self.document.inherited is False else "",
-                )
-                if part
-            )
-        )
+        heading = self.query_one("#settings-heading", Static)
+        heading.update(self.resource.title)
+        heading.tooltip = self.document.source or None
+        description = self.resource.description
+        if self.resource.read_only:
+            description = f"Read-only · {description}"
+        if self.document.inherited is not None:
+            policy = "Inherited policy" if self.document.inherited else "Session override"
+            description = " · ".join(part for part in (policy, description) if part)
+        self.query_one("#settings-description", Static).update(description)
         fields = schema_fields(self.document.config_schema)
-        if self.resource.format == "json" and isinstance(self.content, dict) and fields and not self._raw_mode:
-            widgets: list[Widget] = []
-            for index, field in enumerate(fields):
-                self._fields[field.name] = field
-                description = field.schema.get("description")
-                widgets.append(Static(f"{field.label}" + (f" — {description}" if isinstance(description, str) and description else ""), classes="settings-field-label", markup=False))
-                action_id = f"settings-field-action-{index}"
-                present = field.name in self.content
-                self._actions[action_id] = (field.name, "remove" if present else "add")
-                if present:
-                    value = self.content[field.name]
-                    control_id = f"settings-field-{index}"
-                    self._controls[control_id] = field
-                    disabled = self.read_only or field.schema.get("readOnly") is True
-                    if field.kind == "boolean" and not field.nullable:
-                        widgets.append(Checkbox(field.label, value=value is True, id=control_id, classes="settings-field-checkbox", disabled=disabled))
-                    elif field.kind == "enum":
-                        options = [("null" if option is None else str(option), str(n)) for n, option in enumerate(field.options)]
-                        selected = next((str(n) for n, option in enumerate(field.options) if type(value) is type(option) and value == option), Select.BLANK)
-                        widgets.append(Select(options, value=selected, allow_blank=True, id=control_id, classes="settings-field-enum", disabled=disabled))
-                    else:
-                        text = json.dumps(value, ensure_ascii=False) if field.kind == "json" else "" if value is None else str(value)
-                        widgets.append(Input(value=text, id=control_id, classes="settings-field-input", disabled=disabled, password=field.schema.get("format") == "password" or field.schema.get("writeOnly") is True))
-                widgets.append(Button("Remove override" if present else "Set value", id=action_id, classes="settings-field-action", disabled=self.read_only or field.schema.get("readOnly") is True, compact=True))
-            await editor.mount(*widgets)
+        if self.resource.format == "table" and isinstance(self.content, dict):
+            table = DataTable(id="settings-table", cursor_type="row", zebra_stripes=True)
+            await editor.mount(table)
+            table.add_columns("Variable", "Value")
+            for name, value in self.content.items():
+                table.add_row(Text(name, style="bold"), Text(str(value)))
+        elif self.resource.format == "json" and isinstance(self.content, dict) and fields and not self._raw_mode:
+            await editor.mount(*(self._field_row(index, field) for index, field in enumerate(fields)))
         else:
             text = json.dumps(self.content, ensure_ascii=False, indent=2) if self.resource.format == "json" else str(self.content)
             await editor.mount(TextArea(text, id="settings-text", read_only=self.read_only))
         self._refresh_actions()
+
+    @property
+    def read_only(self) -> bool:
+        return self._read_only or (self.resource is not None and self.resource.read_only)
+
+    def _inherited(self, field: SchemaField) -> Any:
+        values = self.document.inherited_config or {}
+        return values.get(field.name, field.schema.get("default", _default_value(field)))
+
+    def _field_row(self, index: int, field: SchemaField) -> Vertical:
+        self._fields[field.name] = field
+        present = field.name in self.content
+        disabled = self.read_only or field.schema.get("readOnly") is True
+        title = Static(field.label, classes="settings-field-label", markup=False)
+        action_id = f"settings-field-action-{index}"
+        self._actions[action_id] = (field.name, "remove" if present else "add")
+        action = Button("Reset" if present else "Override", id=action_id, classes="settings-field-action",
+                        disabled=disabled, compact=True)
+        children: list[Widget] = [Horizontal(title, action, classes="settings-field-header")]
+        if description := field.schema.get("description"):
+            children.append(Static(str(description), classes="settings-field-help", markup=False))
+        if present:
+            control_id = f"settings-field-{index}"
+            self._controls[control_id] = field
+            children.append(_field_control(field, self.content[field.name], control_id, disabled=disabled))
+        else:
+            value = _inherited_label(field, self._inherited(field))
+            children.append(Static(f"Inherited  {value}", classes="settings-field-value", markup=False))
+        return Vertical(*children, classes="settings-field")
+
+    def _focus_source(self) -> None:
+        source = self.query_one_optional("#settings-text", TextArea)
+        if source is not None:
+            source.focus()
 
     @on(Button.Pressed)
     async def button_pressed(self, event: Button.Pressed) -> None:
         name = event.button.id or ""
         if name == "settings-save":
             await self.action_save()
+        elif name == "settings-close":
+            self._dismiss()
         elif name == "settings-review":
             await self.action_preview()
         elif name == "settings-inherit":
@@ -316,23 +346,34 @@ class SettingsPanel(Widget):
                 return
             self._raw_mode = not self._raw_mode
             await self._render_editor()
+            self._focus_source()
         elif name in self._actions:
             field_name, operation = self._actions[name]
             field = self._fields[field_name]
             if operation == "remove":
                 self.content.pop(field_name, None)
             else:
-                self.content[field_name] = copy.deepcopy(field.schema.get("default", _default_value(field)))
+                value = self._inherited(field)
+                self.content[field_name] = {} if isinstance(value, dict) else copy.deepcopy(value)
             self._invalid.discard(field_name)
             await self._render_editor()
+            target = name.replace("-action", "") if operation == "add" else name
+            self.query_one(f"#{target}", Widget).focus()
 
     @on(Input.Changed, ".settings-field-input")
     def field_input_changed(self, event: Input.Changed) -> None:
-        field = self._controls.get(event.input.id or "")
+        self._edit_field(event.input.id, event.value)
+
+    @on(TextArea.Changed, ".settings-field-json")
+    def field_json_changed(self, event: TextArea.Changed) -> None:
+        self._edit_field(event.text_area.id, event.text_area.text)
+
+    def _edit_field(self, control_id: str | None, raw: str) -> None:
+        field = self._controls.get(control_id or "")
         if field is None or self._busy:
             return
         try:
-            value = _parse_value(field, event.value)
+            value = _parse_value(field, raw)
         except ValueError as exc:
             self._invalid.add(field.name)
             self._message(str(exc))
@@ -385,7 +426,7 @@ class SettingsPanel(Widget):
         return self._dirty() or bool(self._invalid) or self._scalar_index is not None
 
     def warn_unsaved(self) -> None:
-        self._message("Unsaved changes. Ctrl+S saves. F2 keeps the draft. Discard reloads the file.")
+        self._message("Unsaved changes. Ctrl+S saves. Close keeps the draft for /settings.")
 
     def _draft_text(self) -> str:
         if self.resource.format == "json" and not self._raw_mode:
@@ -418,7 +459,7 @@ class SettingsPanel(Widget):
         preview = TextArea(difference, id="settings-preview", read_only=True)
         await editor.mount(preview)
         preview.focus()
-        self._message("Review changes · F4 or Esc returns to the draft · Ctrl+S saves")
+        self._message("Ctrl+G returns to the draft · Ctrl+S saves")
         self._refresh_actions()
 
     async def _close_preview(self) -> None:
@@ -463,11 +504,12 @@ class SettingsPanel(Widget):
             self.document = updated
             self.content = copy.deepcopy(updated.content)
             await self._render_editor()
+            self._focus_source()
             description = self.resource.description
             if self.reload_runtime and self.resource.id.startswith(
                 ("config:overlay", "config:plugin.", "agent:")
             ):
-                description = "Close settings and press F5 to apply the change."
+                description = "Close settings and run /reload to apply the change."
             self._message("Saved. " + description)
         self._busy = False
         self._refresh_actions()
@@ -476,6 +518,15 @@ class SettingsPanel(Widget):
         self.query_one("#settings-message", Static).update(message)
 
     def _refresh_actions(self) -> None:
+        table_view = self.resource is not None and self.resource.format == "table"
+        for name in ("save", "reload", "review", "mode"):
+            self.query_one(f"#settings-{name}", Button).display = not table_view
+        help_line = self.query_one("#settings-help", Static)
+        help_line.display = not table_view
+        help_line.update(
+            "Ctrl+F find · Ctrl+G review · Ctrl+S save" if self.query_one_optional("#settings-text")
+            else "Ctrl+G review · Ctrl+S save"
+        )
         save = self.query_one("#settings-save", Button)
         save.disabled = (
             self.read_only
@@ -828,10 +879,10 @@ class SettingsPanel(Widget):
         if self._outline:
             await self._open_yaml()
             return
-        if self._busy or self.has_draft:
-            self.warn_unsaved()
-            return
-        if self.on_result is not None:
+        self._dismiss()
+
+    def _dismiss(self) -> None:
+        if not self._busy and self.on_result is not None:
             self.on_result(None)
 
     async def action_save(self) -> None:
@@ -842,8 +893,6 @@ class SettingsPanel(Widget):
     async def action_discard(self) -> None:
         if not self._busy and self.document is not None and self._preview_focus is None and not self._finding():
             await self._load(self.resource, self.document.scope)
-            if self.resource.format != "json":
-                self.query_one("#settings-text", TextArea).focus()
 
 
 def _settings_diff(saved: str, draft: str) -> str:
@@ -856,6 +905,37 @@ def _settings_diff(saved: str, draft: str) -> str:
 
 def _reject_constant(value: str) -> None:
     raise ValueError(f"Non-finite number: {value}")
+
+
+def _field_control(field: SchemaField, value: Any, control_id: str, *, disabled: bool) -> Widget:
+    if field.kind == "boolean" and not field.nullable:
+        return Checkbox("Enabled", value=value is True, id=control_id,
+                        classes="settings-field-checkbox", disabled=disabled)
+    if field.kind == "enum":
+        options = [("Unset" if option is None else str(option), str(n)) for n, option in enumerate(field.options)]
+        selected = next((str(n) for n, option in enumerate(field.options) if type(value) is type(option) and value == option), Select.BLANK)
+        return Select(options, value=selected, id=control_id, classes="settings-field-enum", disabled=disabled)
+    if field.kind == "json":
+        return TextArea(json.dumps(value, ensure_ascii=False, indent=2), id=control_id,
+                        classes="settings-field-json", read_only=disabled)
+    return Input(value="" if value is None else str(value), id=control_id, classes="settings-field-input",
+                 disabled=disabled, password=_private_field(field))
+
+
+def _private_field(field: SchemaField) -> bool:
+    return field.schema.get("format") == "password" or field.schema.get("writeOnly") is True
+
+
+def _inherited_label(field: SchemaField, value: Any) -> str:
+    if value is None or value == "":
+        return "Unset"
+    if _private_field(field):
+        return "Set"
+    if isinstance(value, bool):
+        return "Enabled" if value else "Disabled"
+    if isinstance(value, (dict, list)):
+        return f"{len(value)} {'entry' if len(value) == 1 else 'entries'}"
+    return str(value).splitlines()[0] if str(value).strip() else "Unset"
 
 
 def _default_value(field: SchemaField) -> Any:

@@ -24,7 +24,7 @@ from XBotv2.agents.api.protocol import WORKSPACE_AGENT_RESOURCE, WORKSPACE_AGENT
 from XBotv2.config.api.resources import ConfigurationResource
 from textual.containers import Horizontal, Vertical
 from textual import on
-from textual.widgets import Collapsible, TextArea
+from textual.widgets import Collapsible, Input, TextArea
 
 from XBotv2.jobs.api.contracts import JobView
 from XBotv2.interactions.api.models import UserInputRequest
@@ -171,9 +171,6 @@ class TuiApp(App[None]):
         Binding("ctrl+t", "agents", "Agent threads"),
         Binding("ctrl+q", "queue_editor", "Edit queue", priority=True),
         Binding("ctrl+r", "recall_input", "Recall message", priority=True),
-        Binding("f2", "settings", "Settings", priority=True),
-        Binding("f3", "sessions", "Sessions", show=False),
-        Binding("f5", "reload_runtime", "Reload session", show=False),
         Binding("ctrl+o", "expand_blocks", "Expand folded content", priority=True),
     ]
 
@@ -225,8 +222,6 @@ class TuiApp(App[None]):
         self._native_drafts: dict[tuple[str, str], TerminalDraft] = {}
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
-        if action == "reload_runtime":
-            return self._active_panel is None and self._can_reload_runtime()
         if self._active_panel is not None:
             if action == "expand_blocks":
                 return self._active_panel is self._active_interaction_screen
@@ -322,7 +317,7 @@ class TuiApp(App[None]):
             self.controller.dispatch(
                 LocalNotice(
                     notice_kind="model",
-                    text=f"{self._model_warning} Use /setup <provider> or F2, then {self._reload_instruction()}.",
+                    text=f"{self._model_warning} Use /settings or /setup <provider>, then {self._reload_instruction()}.",
                     level="warning",
                 )
             )
@@ -338,7 +333,7 @@ class TuiApp(App[None]):
             # traceback out of the alternate screen. The local renderer stays
             # active for settings, drafts and client commands.
             if self._can_reload_runtime():
-                self._notify("runtime", "Press F5 to reload the local session with your draft.")
+                self._notify("runtime", "Use /reload to apply local configuration changes.")
             return
         await self._adopt_commands()
         self._start_connection_tasks()
@@ -552,9 +547,13 @@ class TuiApp(App[None]):
 
         def finish(value) -> None:
             async def close_and_apply() -> None:
-                if self._active_panel is panel:
-                    await self._close_panel(panel)
-                    callback(value)
+                if self._active_panel is not panel:
+                    return
+                if isinstance(panel, SettingsPanel) and panel.has_draft:
+                    self._suspend_settings(panel)
+                    return
+                await self._close_panel(panel)
+                callback(value)
             self.run_worker(close_and_apply(), exclusive=False, name="tui-panel-result")
 
         panel.on_result = finish
@@ -838,10 +837,6 @@ class TuiApp(App[None]):
 
         await show_page()
 
-    async def action_sessions(self) -> None:
-        if self._active_panel is None and self.controller is not None:
-            await self._cmd_session("")
-
     async def _cmd_new(self, args: str) -> None:
         try:
             parts = split_command_args(args)
@@ -885,15 +880,12 @@ class TuiApp(App[None]):
         return navigation is not None and navigation.reload is not None
 
     def _reload_instruction(self) -> str:
-        return "press F5 to reload" if self._can_reload_runtime() else "restart to reconnect"
+        return "run /reload" if self._can_reload_runtime() else "restart to reconnect"
 
     async def _cmd_reload(self, args: str) -> None:
         if args.strip():
             self._notify("reload", "Usage: /reload")
             return
-        await self.action_reload_runtime()
-
-    async def action_reload_runtime(self) -> None:
         navigation = self.local_session_navigation
         if navigation is None or navigation.reload is None or self.controller is None:
             return
@@ -921,7 +913,7 @@ class TuiApp(App[None]):
     def _local_handoff_draft(self, action: str) -> TerminalDraft | None:
         assert self.controller is not None and self.view is not None
         if self._has_settings_draft():
-            self._notify("settings", f"Press F2 to save or discard the settings draft before {action}.", level="warning")
+            self._notify("settings", f"Use /settings to save or discard the draft before {action}.", level="warning")
             return None
         state = self.controller.state
         if (
@@ -1004,12 +996,6 @@ class TuiApp(App[None]):
                                         self.controller.state.facts.connection is not Connection.CONNECTED):
             self._notify("settings", "Open a writable workspace session before creating an Agent.")
             return
-        if isinstance(active, SettingsPanel) and not open_resource:
-            if active.has_draft:
-                self._suspend_settings(active)
-            else:
-                await self._close_panel(active)
-            return
         settings = active if isinstance(active, SettingsPanel) else await self._resume_settings()
         if settings is not None:
             if not open_resource or settings.has_draft:
@@ -1047,8 +1033,8 @@ class TuiApp(App[None]):
         if self.is_mounted:
             self.call_after_refresh(self.query_one("#composer", Composer).input.focus)
 
-    async def action_settings(self) -> None:
-        await self._open_settings()
+    async def action_open_settings(self) -> None:
+        await self._cmd_settings("")
 
     async def action_agents(self) -> None:
         """Inspect the server's subagent threads through the shared picker."""
@@ -1333,20 +1319,15 @@ class TuiApp(App[None]):
             if isinstance(self._active_panel, SettingsPanel):
                 self._active_panel.warn_unsaved()
             else:
-                self._notify("settings", "Press F2 to save or discard the settings draft before quitting.", level="warning")
+                self._notify("settings", "Use /settings to save or discard the draft before quitting.", level="warning")
             return
         self.exit()
 
     async def action_copy_or_quit(self) -> None:
         """Copy an active selection; keep Ctrl-C as the no-selection exit key."""
-        from XBotv2.tui.impl.view.composer import ComposerInput
-
         focused = self.screen.focused
-        selected = (
-            focused.selected_text
-            if isinstance(focused, ComposerInput) and focused.selected_text
-            else self.screen.get_selected_text()
-        )
+        selected = focused.selected_text if isinstance(focused, (Input, TextArea)) else ""
+        selected = selected or self.screen.get_selected_text()
         if selected:
             if self._send_terminal_clipboard(selected):
                 self.screen.clear_selection()
@@ -1357,7 +1338,8 @@ class TuiApp(App[None]):
                     markup=False,
                 )
             return
-        await self.action_quit()
+        if not isinstance(self._active_panel, SettingsPanel):
+            await self.action_quit()
 
     async def action_interrupt(self) -> None:
         if self._queue_edit is not None and self.view is not None:

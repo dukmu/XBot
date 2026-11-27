@@ -374,7 +374,7 @@ class TransportSession:
                 self._emit(
                     LocalNotice(
                         notice_kind="model",
-                        text=f"{exc.message} Edit settings with F2.",
+                        text=f"{exc.message} Open /settings to edit the configuration.",
                         level="warning",
                     )
                 )
@@ -382,7 +382,7 @@ class TransportSession:
                 self._emit(
                     LocalNotice(
                         notice_kind="config",
-                        text=f"{exc.message} Edit settings with F2.",
+                        text=f"{exc.message} Open /settings to edit the configuration.",
                         level="warning",
                     )
                 )

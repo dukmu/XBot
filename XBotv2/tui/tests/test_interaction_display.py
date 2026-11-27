@@ -36,7 +36,7 @@ async def test_interaction_transcript_stays_compact_and_keeps_outcome(kind, prom
 
 def test_footer_hints_follow_the_turn_state():
     for turn, hint in (
-        (ServerTurn.IDLE, "Ctrl+C copy/quit"),
+        (ServerTurn.IDLE, "/settings"),
         (ServerTurn.RUNNING, "Esc interrupt"),
     ):
         model = ComposerModel(facts=StatusFacts(connection=Connection.CONNECTED, server_turn=turn))

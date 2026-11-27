@@ -51,7 +51,7 @@ plugin tree, typed events, and injected services.
 # install the workspace (Python 3.11+, uv)
 uv sync
 
-# interactive TUI client
+# interactive TUI client, with OPENCODEGO_API_KEY set in the environment
 uv run xbot tui --workspace ./output
 
 # try a local session without an API key
@@ -121,9 +121,11 @@ The storage design and implementation status are recorded in
 
 Runtime data defaults to `~/.xbot` (`XBOT_DATA_DIR` / `XBOT_HOME` /
 `--data-dir` override it); the workspace defaults to the startup directory;
-the provider defaults to `minimax`. On first run XBotv2 seeds the global user
+the provider defaults to `opencode-go`. On first run XBotv2 seeds the global user
 tree into `<data-dir>/config/plugins.yaml`, which overlays the bundled
-`xcore.yaml` tree.
+`xcore.yaml` tree. The installed tree lists built-in settings and the complete
+provider and model presets. Put your overrides in the global, workspace, or
+session file.
 
 ```text
 ~/.xbot/                         # default runtime data
@@ -150,16 +152,25 @@ set `api_key_env` to the name of its variable:
         request_timeout_seconds: 60
 ```
 
-The bundled MiniMax and DeepSeek entries use this form. An explicit, nonempty
+The bundled remote providers use this form. An explicit, nonempty
 `api_key` takes precedence. Use `api_key_env` for optional provider entries.
 The general `$${env:NAME}` syntax still requires the variable at configuration
 load. The provider reports transport timeouts through the normal turn error
 stream.
 
-Set `OPENCODEGO_API_KEY` and select `--provider opencode-go` to use DeepSeek
-V4.1 Flash through OpenCode Go. The provider's `session_header` uses the
-current XBot session ID for `x-opencode-session` on each request, including
-requests made after reopening the session.
+Set `OPENCODEGO_API_KEY` to use the default DeepSeek V4.1 Flash model through
+OpenCode Go. It accepts text and images and defaults to `high` reasoning
+effort. In the TUI, `/attach <path>` attaches an image to the next message,
+and `/effort` shows the available levels for the current model. The generic
+`$${session_id}` variable expands into the `x-opencode-session` request
+header for each thread in the session, including after reopening it.
+
+Open `/settings` or click it beneath the composer. Choose a plugin to see the
+inherited values for the selected scope. Select Override to edit a value and
+Reset to inherit it again. Runtime variables lists the current thread's
+read-only `$${name}` values. Plugin overlay opens the YAML source. Ctrl+F
+searches source, Ctrl+G reviews changes, and Ctrl+S saves. Close keeps unsaved
+edits for the next `/settings`. Use `/reload` to apply saved local settings.
 
 Provider definitions live in the `llm` plugin's tree config; sessions,
 rollout history, usage, and artifacts are stored per

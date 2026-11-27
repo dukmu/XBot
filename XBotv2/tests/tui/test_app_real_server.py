@@ -78,7 +78,7 @@ async def base_url(
     no_plugins = scenario in {
         "core", "existing_state", "permission", "permission_deny", "interaction", "thinking_stream",
         "thinking_activity", "queue_stream", "long_history_stream",
-        "minimax_thinking", "transcript_product",
+        "minimax_thinking", "transcript_product", "catalog_effort",
         "unicode_tool",
         "unicode_compact",
         "partial_failure",
@@ -207,6 +207,8 @@ async def base_url(
                 }
             },
         }
+    if scenario == "catalog_effort":
+        llm_config["providers"]["default"]["models"][0]["effort"] = ["none", "high"]
     plugin_entries = [
         {
             "id": "llm",
@@ -946,14 +948,11 @@ async def test_real_cli_tui_pty_completes_permission_and_user_input_round_trip(
             lambda screen: "ask_user" in screen
             and "Allow once" in screen
             and "Allow for this session" in screen
-            and "Deny" in screen,
+            and "Deny" in screen
+            and any(line.lstrip().startswith("● ask_user") for line in screen.splitlines()),
             description="the permission request rendered in the real TTY",
         )
         assert '"options": [' not in permission_screen
-        assert any(
-            line.lstrip().startswith("● ask_user")
-            for line in permission_screen.splitlines()
-        ), "the running tool step needs a compact action marker"
         assert "Tool: ask_user" in permission_screen
         assert "Enter confirm · Esc deny" in permission_screen
         (captures / "permission.txt").write_text(
@@ -1268,7 +1267,7 @@ async def test_real_cli_tui_pty_shows_thinking_block_while_reasoning_streams(
             ),
             description="the same Think block after the assistant completes",
         )
-        assert "ctx:~" in completed
+        assert "ctx ~" in completed
         assert len(completed.splitlines()) == 24
         assert max(map(len, completed.splitlines()), default=0) <= 80
         (captures / "thinking-completed.txt").write_text(
@@ -1608,10 +1607,9 @@ async def test_real_cli_tui_pty_shows_thinking_activity_without_reasoning(
 
         completed = await _wait_for_tmux_screen(
             session_name,
-            lambda screen: REPLY in screen,
+            lambda screen: REPLY in screen and "Thinking" not in screen,
             description="the normal answer to replace its transient thinking activity",
         )
-        assert "Thinking" not in completed
         assert len(completed.splitlines()) == 24
         (captures / "completed.txt").write_text(completed, encoding="utf-8")
     finally:
@@ -1626,23 +1624,20 @@ async def test_real_cli_tui_pty_shows_thinking_activity_without_reasoning(
 
 
 @pytest.mark.parametrize("base_url", ["core"], indirect=True)
-async def test_real_cli_settings_overlay_uses_f2_and_preserves_draft(
+async def test_real_cli_settings_command_edits_reviews_and_saves_an_overlay(
     real_client: XBotClient,
     base_url: str,
     tmp_path: Path,
 ) -> None:
-    """The generic resource editor saves through HTTP without consuming the draft."""
+    """The command focuses source, previews a draft and saves through HTTP."""
     if shutil.which("tmux") is None:
         pytest.skip("tmux is required for the real TTY interaction smoke")
     await real_client.open_session(session_id=SESSION_ID, thread_id=THREAD_ID, mode="new")
     catalog = await real_client.list_configuration(SESSION_ID, THREAD_ID)
-    resource_index = next(index for index, resource in enumerate(catalog.resources) if resource.id == "config:overlay")
-    resource = catalog.resources[resource_index]
+    resource = next(resource for resource in catalog.resources if resource.id == "config:overlay")
     scope = resource.scopes[0]
     original = await real_client.get_configuration(SESSION_ID, THREAD_ID, resource.id, scope=scope)
-    rows = yaml.safe_load(original.content)
-    rows.append({"id": "coretools", "config": {"shell_max_timeout_seconds": 91}})
-    content = yaml.safe_dump(rows, sort_keys=False)
+    comment = "# Edited from the terminal\n"
     name = f"xbot-settings-{uuid.uuid4().hex[:10]}"
     captures = tmp_path / "settings-pty-captures"
     captures.mkdir()
@@ -1651,28 +1646,36 @@ async def test_real_cli_settings_overlay_uses_f2_and_preserves_draft(
         "--session", SESSION_ID, "--no-plugins", "--data-dir", str(tmp_path / "client-data"),
     ])
     try:
-        _tmux("new-session", "-d", "-s", name, "-x", "110", "-y", "40",
+        _tmux("new-session", "-d", "-s", name, "-x", "80", "-y", "24",
               "-c", str(Path(__file__).resolve().parents[3]), command)
-        _resize_tmux_window(name, 110, 40)
+        _resize_tmux_window(name, 80, 24)
         await _wait_for_tmux_screen(name, pty_connected, description="the client to attach")
-        _tmux("send-keys", "-t", name, "-l", "unsent draft")
-        _tmux("send-keys", "-t", name, "F2")
+        _tmux("send-keys", "-t", name, "-l", "/settings")
+        _tmux("send-keys", "-t", name, "Enter")
+        await _wait_for_tmux_screen(
+            name, lambda screen: "Runtime variables" in screen and "Inherited" in screen,
+            description="settings form with inherited values",
+        )
+        _tmux("send-keys", "-t", name, "Down", "Enter")
+        await _wait_for_tmux_screen(
+            name, lambda screen: "Read-only" in screen and "session_id" in screen,
+            description="the read-only runtime variables page",
+        )
+        _tmux("send-keys", "-t", name, "Down", "Enter")
         opened = await _wait_for_tmux_screen(
-            name, lambda screen: "Filter resources" in screen and "Plugin overlay" in screen,
-            description="the server-described configuration directory",
+            name, lambda screen: "Plugin overlay" in screen and "Edit plugin settings in YAML" in screen,
+            description="the default editable configuration resource",
         )
         (captures / "opened.txt").write_text(opened, encoding="utf-8")
-        _tmux("send-keys", "-t", name, *("Down" for _ in range(resource_index)), "Enter")
-        selected = await _wait_for_tmux_screen(
-            name, lambda screen: "Raw plugin declarations" in screen,
-            description="the selected resource's document and owner description",
-        )
-        (captures / "selected.txt").write_text(selected, encoding="utf-8")
-        _tmux("send-keys", "-t", name, "Tab", "Tab", "F7")
-        _tmux("set-buffer", "-b", name, "--", content)
+        assert original.source not in opened
+        _tmux("set-buffer", "-b", name, "--", comment)
         _tmux("paste-buffer", "-p", "-r", "-d", "-b", name, "-t", name)
-        await asyncio.sleep(.1)
-        (captures / "edited.txt").write_text(_capture_tmux_screen(name), encoding="utf-8")
+        _tmux("send-keys", "-t", name, "C-g")
+        reviewed = await _wait_for_tmux_screen(
+            name, lambda screen: "+# Edited from the terminal" in screen,
+            description="the unsaved change in the review",
+        )
+        (captures / "reviewed.txt").write_text(reviewed, encoding="utf-8")
         _tmux("send-keys", "-t", name, "C-s")
         saved = await _wait_for_tmux_screen(
             name, lambda screen: "Saved." in screen,
@@ -1680,11 +1683,11 @@ async def test_real_cli_settings_overlay_uses_f2_and_preserves_draft(
         )
         (captures / "saved.txt").write_text(saved, encoding="utf-8")
         document = await real_client.get_configuration(SESSION_ID, THREAD_ID, resource.id, scope=scope)
-        assert document.content == content
+        assert document.content == comment + original.content
         _tmux("send-keys", "-t", name, "Escape")
         closed = await _wait_for_tmux_screen(
-            name, lambda screen: "Filter resources" not in screen and "unsent draft" in screen,
-            description="returning to the untouched composer draft",
+            name, lambda screen: "Edit plugin settings in YAML" not in screen and pty_connected(screen),
+            description="returning to the conversation",
         )
         (captures / "closed.txt").write_text(closed, encoding="utf-8")
     finally:
@@ -2647,8 +2650,7 @@ async def test_real_reasoning_and_usage_reach_the_tui(real_client: XBotClient) -
         assert app.controller is not None
         counters = app.controller.state.usage.total_counters
         assert (counters.input, counters.output, counters.cache_read) == (120, 35, 30)
-        assert "ctx:~" in status
-        assert "/4.1k" in status
+        assert "ctx ~" in status
 
 
 @pytest.mark.parametrize("base_url", ["compact"], indirect=True)
@@ -3393,7 +3395,7 @@ async def test_real_cli_subagent_thread_is_read_only_and_survives_process_resume
         )
         assert "<runtime_event" not in parent
         assert '"kind": "job_completed"' not in parent
-        assert "ctx:~" in parent and "!" in parent
+        assert "ctx ~over limit" in parent
         (captures / "parent-complete.txt").write_text(parent, encoding="utf-8")
 
         threads = (await real_client.list_threads(SESSION_ID)).threads
@@ -3433,7 +3435,7 @@ async def test_real_cli_subagent_thread_is_read_only_and_survives_process_resume
         )
         assert "<runtime_event" not in resumed_parent
         assert '"kind": "job_completed"' not in resumed_parent
-        assert "ctx:~" in resumed_parent and "!" in resumed_parent
+        assert "ctx ~over limit" in resumed_parent
         (captures / "parent-resumed.txt").write_text(
             resumed_parent, encoding="utf-8"
         )
@@ -3572,6 +3574,7 @@ async def test_provider_commands_use_the_real_catalogue(real_client: XBotClient)
         )
 
 
+@pytest.mark.parametrize("base_url", ["catalog_effort"], indirect=True)
 async def test_model_commands_use_the_real_catalogue(real_client: XBotClient) -> None:
     app = tui(real_client)
     async with app.run_test(size=(100, 24)) as pilot:
@@ -3593,6 +3596,13 @@ async def test_model_commands_use_the_real_catalogue(real_client: XBotClient) ->
             pilot,
             lambda: f"Model switched to {provider} ({model})" in transcript_text(app),
             description="the model selection",
+        )
+        composer.load_text("/effort high")
+        await pilot.press("enter")
+        await wait_for(
+            pilot,
+            lambda: f"{provider}/{model} (high)" in status_text(app),
+            description="the live reasoning effort in the footer",
         )
 
 

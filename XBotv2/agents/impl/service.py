@@ -189,9 +189,7 @@ class AgentsService(AgentRuntimePort):
         if options.model_override is not None:
             await self._model.replace_override(options.model_override)
         else:
-            await self._model.replace(self._providers.acquire(
-                provider, model_config, session_id=launch.session_id,
-            ))
+            await self._model.replace(self._providers.acquire(provider, model_config))
         self._log.info(
             "agent.created",
             session_id=launch.session_id,
@@ -340,7 +338,7 @@ class AgentsService(AgentRuntimePort):
         # an error or cancellation from releasing the previous client.
         replace_error = None
         if not self._model_is_override:
-            use = self._providers.acquire(provider, model_config, session_id=state.session.session_id)
+            use = self._providers.acquire(provider, model_config)
             try:
                 await self._model.replace(use)
             except BaseException as exc:
@@ -420,7 +418,7 @@ class AgentsService(AgentRuntimePort):
             )
         replace_error = None
         if not self._model_is_override:
-            use = self._providers.acquire(provider, model_config, session_id=state.session.session_id)
+            use = self._providers.acquire(provider, model_config)
             try:
                 await self._model.replace(use)
             except BaseException as exc:
@@ -495,7 +493,7 @@ class AgentsService(AgentRuntimePort):
             )
         replace_error = None
         if not self._model_is_override:
-            use = self._providers.acquire(entry, model_config, session_id=state.session.session_id)
+            use = self._providers.acquire(entry, model_config)
             try:
                 await self._model.replace(use)
             except BaseException as exc:

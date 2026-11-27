@@ -53,21 +53,23 @@ def resolve_agent_tree(
     include_workspace: bool = True,
     include_session: bool = True,
     runtime_overrides: PluginOverlay | None = None,
+    profile: str | None = "agent",
+    expand_env: bool = True,
 ) -> PluginTree:
     """Resolve base, global, workspace, session, then memory overlays."""
     external_entries = _external_entries(plugin_dirs, frozenset())
-    tree = PluginTree([*PluginTree.from_yaml(DEFAULT_TREE).entries, *external_entries])
+    tree = PluginTree([*PluginTree.from_yaml(DEFAULT_TREE, expand_env=expand_env).entries, *external_entries])
     excluded = frozenset(entry.id for entry in tree.entries if no_plugins and entry.optional)
     tree = tree.excluding(excluded)
 
     if include_global:
         tree = _patch_file(
-            tree, paths.config_dir / "plugins.yaml", "global", excluded, not no_plugins
+            tree, paths.config_dir / "plugins.yaml", "global", excluded, not no_plugins, expand_env=expand_env
         )
     workspace = Path(workspace_root).resolve()
     if include_workspace:
         tree = _patch_file(
-            tree, workspace / ".xbot" / "plugins.yaml", "workspace", excluded, not no_plugins
+            tree, workspace / ".xbot" / "plugins.yaml", "workspace", excluded, not no_plugins, expand_env=expand_env
         )
     if include_session and session_id is not None:
         tree = _patch_file(
@@ -76,16 +78,17 @@ def resolve_agent_tree(
             "session",
             excluded,
             not no_plugins,
+            expand_env=expand_env,
         )
     if extra_plugins:
         tree = tree.patched_with(
-            PluginOverlay.parse(extra_plugins),
+            PluginOverlay.parse(extra_plugins, expand_env=expand_env),
             excluded=excluded,
             allow_new=False,
         )
     if runtime_overrides is not None:
         tree = tree.patched_with(runtime_overrides, excluded=excluded, allow_new=False)
-    return tree.for_profile("agent")
+    return tree.for_profile(profile) if profile is not None else tree
 
 
 def _patch_file(
@@ -94,12 +97,14 @@ def _patch_file(
     scope: OverlayScope,
     excluded: frozenset[str],
     allow_new: bool,
+    *,
+    expand_env: bool = True,
 ) -> PluginTree:
     try:
         document = read_overlay_yaml(path, scope)
     except FileNotFoundError:
         return tree
-    overlay = PluginOverlay.parse(document)
+    overlay = PluginOverlay.parse(document, expand_env=expand_env)
     return tree.patched_with(overlay, excluded=excluded, allow_new=allow_new)
 
 

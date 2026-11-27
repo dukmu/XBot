@@ -102,8 +102,7 @@ def build_llm_commands(
         if len(parts) == 1:
             changed = await runtime.select_effort(parts[0])
             return CommandResult(
-                f"Effort switched to {changed.reasoning_effort} "
-                f"({changed.model_mode}).",
+                f"Effort switched to {changed.reasoning_effort}.",
                 effects=("thread",),
             )
         return command_usage("/effort [<level>]")

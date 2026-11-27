@@ -14,6 +14,9 @@ update_plugin_config = partial(_update, loader=loader)
 from XBotv2.config.impl.seed import ensure_initial_config
 from XBotv2.core.api.paths import RuntimePaths
 from XBotv2.compact.api.contracts import CompactConfig
+from XBotv2.llm.api.contracts import ModelConfig, ProviderConfig
+from XBotv2.loader.api.contracts import PluginTree
+from XBotv2.loader.api.tree import DEFAULT_TREE
 
 
 def test_catalog_exposes_declared_schema_without_plugin_specific_rules(tmp_path):
@@ -30,6 +33,34 @@ def test_catalog_exposes_declared_schema_without_plugin_specific_rules(tmp_path)
     llm = next(item for item in catalog.plugins if item.plugin_id == "llm")
     assert llm.editable is True
     assert llm.config_schema["properties"]["providers"]["type"] == "object"
+
+
+def test_bundled_tree_lists_every_plugin_and_provider_setting():
+    for entry in PluginTree.from_yaml(DEFAULT_TREE).entries:
+        schema = loader.config_schema(entry)
+        if schema is not None:
+            assert entry.config.keys() == schema.model_fields.keys(), entry.id
+            schema.model_validate(entry.config)
+        if entry.id == "llm":
+            for name, provider in entry.config["providers"].items():
+                assert provider.keys() == ProviderConfig.model_fields.keys(), name
+                ProviderConfig.model_validate(provider)
+                for model in provider["models"]:
+                    assert model.keys() == ModelConfig.model_fields.keys(), model["model"]
+                    assert 0 < model["max_output_tokens"] < model["max_context_tokens"]
+
+
+def test_catalog_keeps_environment_templates_when_displaying_configuration(tmp_path, monkeypatch):
+    paths = RuntimePaths.from_data_dir(tmp_path / "data")
+    ensure_initial_config(paths)
+    monkeypatch.setenv("XBOT_TEST_CONFIG_VALUE", "secret-placeholder")
+    (paths.config_dir / "plugins.yaml").write_text(
+        '- id: llm\n  config:\n    providers:\n      opencode-go:\n        api_key: "$${env:XBOT_TEST_CONFIG_VALUE}"\n',
+        encoding="utf-8",
+    )
+    catalog = plugin_config_catalog(paths, tmp_path, "workspace")
+    llm = next(item for item in catalog.plugins if item.plugin_id == "llm")
+    assert llm.effective_config["providers"]["opencode-go"]["api_key"] == "$${env:XBOT_TEST_CONFIG_VALUE}"
 
 
 def test_update_uses_scope_revision_and_validates_against_lower_layer(tmp_path):
@@ -51,7 +82,7 @@ def test_update_uses_scope_revision_and_validates_against_lower_layer(tmp_path):
     )
     compact = next(item for item in updated_global.plugins if item.plugin_id == "compact")
     assert compact.scope_config == {"automatic": False}
-    assert compact.effective_config == {"automatic": False}
+    assert compact.effective_config == CompactConfig(automatic=False).model_dump()
 
     workspace_catalog = plugin_config_catalog(paths, workspace, "workspace")
     updated_workspace = update_plugin_config(
@@ -66,10 +97,7 @@ def test_update_uses_scope_revision_and_validates_against_lower_layer(tmp_path):
     )
     compact = next(item for item in updated_workspace.plugins if item.plugin_id == "compact")
     assert compact.scope_config == {"keep_recent_turns": 2}
-    assert compact.effective_config == {
-        "automatic": False,
-        "keep_recent_turns": 2,
-    }
+    assert compact.effective_config == CompactConfig(automatic=False, keep_recent_turns=2).model_dump()
 
     with pytest.raises(PluginConfigConflict):
         update_plugin_config(
@@ -116,7 +144,7 @@ def test_session_scope_uses_workspace_as_its_lower_layer(tmp_path):
     )
     compact = next(item for item in updated.plugins if item.plugin_id == "compact")
     assert compact.scope_config == {"keep_recent_turns": 2}
-    assert compact.effective_config == {"automatic": False, "keep_recent_turns": 2}
+    assert compact.effective_config == CompactConfig(automatic=False, keep_recent_turns=2).model_dump()
 
 
 def test_catalog_discovers_external_plugin_from_workspace_overlay(tmp_path, monkeypatch):

@@ -100,6 +100,26 @@ plugins:
     }
 
 
+@pytest.mark.parametrize(("session_id", "thread_id"), [("s1", "main"), ("s1", "child"), ("s2", "main")])
+def test_bundled_provider_uses_runtime_variables_and_advertises_real_model_capabilities(
+    tmp_path, session_id, thread_id,
+):
+    from XBotv2.llm.api.contracts import LlmConfig
+
+    paths = RuntimePaths.from_data_dir(tmp_path)
+    entry = load_plugin_tree(paths, tmp_path, session_id=session_id, thread_id=thread_id).entry("llm")
+    config = LlmConfig.model_validate(entry.config)
+    assert config.default_provider == "opencode-go"
+    provider = config.providers[config.default_provider]
+    model = provider.resolve()
+    assert provider.headers["x-opencode-session"] == session_id
+    assert provider.api_key_env == "OPENCODEGO_API_KEY"
+    assert model.model == "deepseek-v4.1-flash"
+    assert model.reasoning_effort == "high"
+    assert model.effort == ["none", "low", "high", "max"]
+    assert model.input_modalities == ["text", "image"]
+
+
 def test_plugin_config_expands_permission_regex_before_permission_loading(tmp_path):
     workspace = tmp_path / "workspace"
     workspace.mkdir(parents=True)

@@ -10,7 +10,6 @@ import uuid
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager
 from dataclasses import dataclass, field
 from typing import AsyncIterator, Literal
-from XBotv2.agents.api.events import AGENT_CONFIGURED, AgentConfigured
 from XBotv2.agentloop.api.contracts import (
     Claimed,
     Consumed,
@@ -51,6 +50,7 @@ from XBotv2.core.api.runtime_logging import DEFAULT_RUNTIME_LOG, RuntimeLog
 from XBotv2.agentloop.api.events import Events, ObserveInbox
 from XBotv2.core.api.timing import conversation_stats
 from XBotv2.core.api.history import HistoryPage
+from XBotv2.core.api.metadata import THREAD_METADATA_CHANGED, ThreadMetadataChanged
 from XBotv2.agentloop.api.storage import ARCHIVE, ExecutionRecord
 from XBotv2.core.api.tools import ToolCall
 from XBotv2.core.api.messages import HumanInputMessage, RuntimeNoticeMessage
@@ -164,7 +164,7 @@ class AgentLoop:
         events.on(Events.INBOX_CHANGED, self._on_inbox_changed)
         events.on(RUNTIME_EVENT, self._on_runtime_event)
         events.on(HISTORY_CHANGED, self._on_history_changed)
-        events.on(AGENT_CONFIGURED, self._on_agent_configured)
+        events.on(THREAD_METADATA_CHANGED, self._on_metadata_changed)
 
     @property
     def busy(self) -> bool:
@@ -272,13 +272,11 @@ class AgentLoop:
             )
         )
 
-    async def _on_agent_configured(self, event: AgentConfigured) -> None:
-        """Publish the effective selection without flattening its fields."""
-        self.publish_event(
-            AgentConfiguredEvent(
-                runtime_selection=event.runtime_selection,
-            )
-        )
+    async def _on_metadata_changed(self, event: ThreadMetadataChanged) -> None:
+        selection = event.current.runtime_selection
+        previous = event.previous.runtime_selection
+        if (selection.agent_name, selection.model) != (previous.agent_name, previous.model):
+            self.publish_event(AgentConfiguredEvent(runtime_selection=selection))
 
     def publish_event(
         self,

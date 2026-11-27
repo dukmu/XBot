@@ -11,12 +11,11 @@ provider-neutral port to the loop.
 
 from __future__ import annotations
 
-import asyncio
 import logging
 
 from xcore.api.context import Context
 from xcore.api.services import ServiceKey
-from XBotv2.llm.impl.service import LlmService, ModelService
+from XBotv2.llm.impl.service import LlmService, ModelService, ProviderPool
 from XBotv2.llm.impl.config import MountLlmConfig
 from XBotv2.core.api.operations import EmptyRequest
 from XBotv2.llm.api.contracts import LlmConfig, LIST_PROVIDERS, ProviderCatalog, LLM, MODEL
@@ -38,6 +37,7 @@ def build_llm_service(
     config: LlmConfig | None = None,
     *,
     factories=None,
+    pool: ProviderPool | None = None,
     invalid_providers: dict[str, str] | None = None,
     catalog_error: str = "",
 ) -> LlmService:
@@ -55,6 +55,7 @@ def build_llm_service(
     service = LlmService(
         config,
         factories=factories,
+        pool=pool,
         invalid_providers=invalid_providers,
         catalog_error=catalog_error,
     )
@@ -69,8 +70,7 @@ class ProviderDirectories:
     def __init__(self):
         self._catalogs = {}
         self._factories = None
-        self._close_task = None
-        self._releasing = set()
+        self._pool = ProviderPool()
 
     @staticmethod
     def _catalog_config(config: LlmConfig):
@@ -81,7 +81,7 @@ class ProviderDirectories:
         return key, valid, invalid, problem
 
     def acquire(self, config):
-        if self._close_task is not None:
+        if self._pool.closing:
             raise RuntimeError("provider directories are closed")
         key, valid, invalid, catalog_error = self._catalog_config(config)
         item = self._catalogs.get(key)
@@ -93,6 +93,7 @@ class ProviderDirectories:
             catalog = build_llm_service(
                 valid,
                 factories=self._factories,
+                pool=self._pool,
                 invalid_providers=invalid,
                 catalog_error=catalog_error,
             )
@@ -102,7 +103,7 @@ class ProviderDirectories:
         item[1] += 1
         return item[0]
 
-    async def release(self, config, service):
+    def release(self, config, service):
         key, _, _, _ = self._catalog_config(config)
         item = self._catalogs.get(key)
         if item is None or item[0] is not service:
@@ -110,34 +111,10 @@ class ProviderDirectories:
         item[1] -= 1
         if item[1] == 0:
             del self._catalogs[key]
-            task = asyncio.create_task(service.close())
-            self._releasing.add(task)
-            try:
-                await asyncio.shield(task)
-            except asyncio.CancelledError:
-                await task
-                raise
-            finally:
-                self._releasing.discard(task)
 
     async def close(self):
-        if self._close_task is None:
-            catalogs = [item[0] for item in self._catalogs.values()]
-            self._catalogs.clear()
-            releasing = list(self._releasing)
-
-            async def close_catalogs():
-                results = await asyncio.gather(*(catalog.close() for catalog in catalogs), *releasing, return_exceptions=True)
-                for result in results:
-                    if isinstance(result, BaseException):
-                        raise result
-
-            self._close_task = asyncio.create_task(close_catalogs())
-        try:
-            await asyncio.shield(self._close_task)
-        except asyncio.CancelledError:
-            await self._close_task
-            raise
+        self._catalogs.clear()
+        await self._pool.close()
 
 
 PROVIDER_DIRECTORY = ServiceKey[ProviderDirectories]("llm.directory")
@@ -166,7 +143,7 @@ def mount_thread(ctx, config):
         try:
             await model.close()
         finally:
-            await directory.release(config, service)
+            directory.release(config, service)
 
     ctx.dispose(close)
     ctx.provide(LLM, service)

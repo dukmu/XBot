@@ -53,5 +53,6 @@ def schema_fields(schema: dict[str, JsonValue] | None) -> tuple[SchemaField, ...
             kind = field["type"]
         else:
             kind = "json"
-        fields.append(SchemaField(name, str(field.get("title") or name), kind, field, nullable, options))
+        label = field.get("title") or name.replace("_", " ").capitalize()
+        fields.append(SchemaField(name, str(label), kind, field, nullable, options))
     return tuple(fields)

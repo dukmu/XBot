@@ -127,8 +127,8 @@ def _entry_id(data: dict[str, Any]) -> str:
     return _identifier(value, field_name="id")
 
 
-def _config(value: Any) -> dict[str, JsonValue]:
-    resolved = _resolve_ref(value)
+def _config(value: Any, *, expand_env: bool) -> dict[str, JsonValue]:
+    resolved = _resolve_ref(value) if expand_env else value
     if not isinstance(resolved, dict):
         raise TypeError("plugin config must resolve to a mapping")
     try:
@@ -173,14 +173,14 @@ def _profiles(value: Any) -> frozenset[str] | None:
     return frozenset(resolved)
 
 
-def _entry_from_dict(value: Any) -> PluginEntry:
+def _entry_from_dict(value: Any, *, expand_env: bool) -> PluginEntry:
     data = _mapping(value, subject="entry")
     if "name" not in data:
         raise ValueError("complete plugin entry requires a name")
     return PluginEntry(
         id=_entry_id(data),
         name=_identifier(data["name"], field_name="name"),
-        config=_config(data.get("config", {})),
+        config=_config(data.get("config", {}), expand_env=expand_env),
         disabled=_disabled(data.get("disabled", False)),
         optional=_disabled(data.get("optional", False)),
         isolate=_isolate(data.get("isolate")),
@@ -188,7 +188,7 @@ def _entry_from_dict(value: Any) -> PluginEntry:
     )
 
 
-def _patch_from_dict(value: Any) -> PluginPatch:
+def _patch_from_dict(value: Any, *, expand_env: bool) -> PluginPatch:
     data = _mapping(value, subject="patch")
     return PluginPatch(
         id=_entry_id(data),
@@ -197,7 +197,7 @@ def _patch_from_dict(value: Any) -> PluginPatch:
             if "name" in data
             else UNSET
         ),
-        config=_config(data["config"]) if "config" in data else UNSET,
+        config=_config(data["config"], expand_env=expand_env) if "config" in data else UNSET,
         disabled=_disabled(data["disabled"]) if "disabled" in data else UNSET,
         optional=_disabled(data["optional"]) if "optional" in data else UNSET,
         isolate=_isolate(data["isolate"]) if "isolate" in data else UNSET,
@@ -217,8 +217,8 @@ class PluginOverlay:
         self.patches = list(patches)
 
     @classmethod
-    def parse(cls, data: Any) -> "PluginOverlay":
-        return cls([_patch_from_dict(item) for item in plugin_document_entries(data)])
+    def parse(cls, data: Any, *, expand_env: bool = True) -> "PluginOverlay":
+        return cls([_patch_from_dict(item, expand_env=expand_env) for item in plugin_document_entries(data)])
 
     @classmethod
     def from_yaml(cls, path: Path | str) -> "PluginOverlay":
@@ -238,13 +238,13 @@ class PluginTree:
         self.entries = list(entries)
 
     @classmethod
-    def parse(cls, data: Any) -> "PluginTree":
-        return cls([_entry_from_dict(item) for item in plugin_document_entries(data)])
+    def parse(cls, data: Any, *, expand_env: bool = True) -> "PluginTree":
+        return cls([_entry_from_dict(item, expand_env=expand_env) for item in plugin_document_entries(data)])
 
     @classmethod
-    def from_yaml(cls, path: Path | str) -> "PluginTree":
+    def from_yaml(cls, path: Path | str, *, expand_env: bool = True) -> "PluginTree":
         with open(path, encoding="utf-8") as stream:
-            return cls.parse(load_plugin_yaml(stream))
+            return cls.parse(load_plugin_yaml(stream), expand_env=expand_env)
 
     def patched_with(
         self,
