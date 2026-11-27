@@ -6,8 +6,9 @@ skills, and applies each activated skill's per-turn Tool scope.
 
 - **Import/profile:** `XBotv2.skills.impl.plugin`, Agent profile.
 - **Source:** `skills/impl/plugin.py`, `registry.py`, `skill_tool.py`, and `permission_scope.py`.
-- **Injects:** `tools`, `commands`, `variables`, `sandbox`, `runtime_paths`.
-- **Lifecycle:** discovers skills at `APPLICATION_INITIALIZED`; clears active
+- **Injects** `tools`, `variables` and `runtime_paths`. Commands adds slash
+  catalog entries when mounted. Sandbox enables shell placeholders when available.
+- **Lifecycle** discovers skills at `session/init` and clears active
   permissions and runtime registrations on turn end or plugin disposal.
 - **Prompt input:** a user message beginning with a discovered `/<skill-name>`
   is expanded only when that skill is user-invocable.

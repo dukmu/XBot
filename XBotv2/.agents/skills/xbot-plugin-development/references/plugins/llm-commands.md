@@ -1,3 +1,6 @@
-# llm-commands
+# Provider, model, and effort commands
 
-See the [LLM documentation](../../../../../llm/doc/design.md) for commands, provider routes, configuration and ownership.
+`/provider`, `/model`, and `/effort` are human commands backed by the
+current catalog. Use `/help <command>` for syntax. Agent selection and
+explicit user choices are saved on their thread. See [LLM](llm.md) and
+[agent/model routes](server-routes-llm.md).

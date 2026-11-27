@@ -1,9 +1,10 @@
 # HTTP and SSE API
 
-This page is the endpoint index. The detailed request/response schemas,
-operation ownership, SSE payloads, and router contribution examples are in the
-skill's [HTTP route references](../.agents/skills/xbot-plugin-development/references/plugins/README.md)
-and [XBot API guide](../.agents/skills/xbot-plugin-development/references/xbot-api.md).
+This page records resource routes and their transport contracts. The
+running server's OpenAPI schema publishes request and response models.
+The handbook's [client guide](../.agents/skills/xbot-plugin-development/references/client-runtime.md)
+describes client behavior, and its [API map](../.agents/skills/xbot-plugin-development/references/xbot-api.md)
+points to owner declarations.
 
 The server is FastAPI with typed Pydantic wire models. The route owner is the
 plugin's `api/protocol.py`; `impl/plugin.py` contributes the router when the
@@ -303,11 +304,15 @@ an unsupported kind instead of silently skipping it.
 
 | Method | Path | Operation | Result |
 |---|---|---|---|
+| GET | `/sessions/{session_id}/interactions/pending` | `list_pending_interactions` | `PendingSessionInteractions` |
 | POST | `/sessions/{session_id}/threads/{thread_id}/interactions/permission-response` | `respond_permission` | `InteractionResponse` |
 | POST | `/sessions/{session_id}/threads/{thread_id}/interactions/user-input` | `respond_user_input` | `InteractionResponse` |
 
 Permission response bodies are owned by `permissions`; user-input bodies are
 owned by `interactions`. A response ID is opaque and is not parsed by clients.
+The session-level list returns pending requests in active threads as
+`{thread_id, request}` items. Use the originating `thread_id` when responding.
+Each thread's stream and pending list still report its own requests.
 
 ## Commands and Tools
 
@@ -367,20 +372,20 @@ owner resolves its name and interprets its arguments. An empty command returns
 
 `ProviderCatalog.providers` lists configurations that passed loading. `warnings` lists provider configuration diagnostics. In a session, `/provider list` reports diagnostics for that session's mounted configuration along with the valid choices.
 
-Agent source documents select global or workspace scope and include raw frontmatter, prompt text, and a revision. Saves validate the definition, reject stale revisions, and refresh the current session's Agent catalogs; an active Agent must be selected again to use the new definition. Other existing sessions retain their mounted catalogs.
+Agent definitions use the `agent:<name>` configuration resource in global
+or workspace scope. Its document content is Markdown with YAML frontmatter.
+Saves validate the definition, reject stale revisions, and refresh the
+current session's Agent catalogs. Select the Agent again to apply its
+updated definition.
 
-## Policy, Todo, and jobs
+## Todo and jobs
 
 | Method | Path | Operation | Result |
 |---|---|---|---|
-| GET | `/sessions/{session_id}/policy` | `get_session_policy` | `SessionPolicyResponse` |
-| PATCH | `/sessions/{session_id}/policy` | `update_session_policy` | `SessionPolicyResponse` |
 | GET | `/sessions/{session_id}/threads/{thread_id}/todos` | `get_todos` | Todo response |
 | GET | `/sessions/{session_id}/threads/{thread_id}/jobs` | `list_jobs` | `JobListResponse` |
 | POST | `/sessions/{session_id}/threads/{thread_id}/jobs/{job_id}/stop` | `stop_job` | `JobStopResponse` |
 | POST | `/sessions/{session_id}/threads/{thread_id}/jobs/stop` | `stop_all_jobs` | `JobStopResponse` |
-
-The policy PATCH accepts `replace_permissions` and `replace_sandbox` for complete validated session policy replacements. A replacement cannot be combined with a partial patch for the same policy. Successful changes are persisted and propagated to active session threads.
 
 ## Plugin configuration
 
@@ -397,6 +402,9 @@ effective merged value, and an opaque content revision. The Web client uses
 the same generic editor for every plugin; it does not contain plugin-name
 specific controls. A PATCH must send the revision returned by GET, so a stale
 tab receives `plugin_config_conflict` rather than overwriting another edit.
+Use the `permissions` and `sandbox` entries to edit each plugin's policy.
+Both read the session configuration on reopen and apply session updates to
+active threads.
 
 `global` writes `<data-dir>/config/plugins.yaml`, `workspace` writes the
 active workspace `.xbot/plugins.yaml`, and `session` writes the active

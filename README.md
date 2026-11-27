@@ -2,15 +2,13 @@
 
 **A readable, plugin-extensible client/server agent runtime.**
 
-XBotv2 is a from-scratch AI agent runtime built around one rule: the agent
-loop only does three things — **call the model, run the returned tools,
-repeat**. Everything else lives in plugins that communicate through events
-and injected services, never by reaching into the loop.
+XBotv2 is a Python agent runtime. AgentLoop calls the model, runs its Tools,
+and manages each thread's turns. Capabilities attach through the XCore
+plugin tree, typed events, and injected services.
 
 ![Python](https://img.shields.io/badge/python-3.11%2B-blue)
 ![Protocol](https://img.shields.io/badge/protocol-v3-1f6feb)
 ![Plugin runtime](https://img.shields.io/badge/plugins-XCore-7C3AED)
-![Tests](https://img.shields.io/badge/tests-700%2B-brightgreen)
 
 ## Highlights
 
@@ -29,20 +27,23 @@ and injected services, never by reaching into the loop.
 - **Unified filesystem tools.** `read`, `edit`, `path`, and `search` cover
   UTF-8, binary, media, diffs, path operations, and search — one permission
   path per concrete operation.
-- **One job lifecycle for background work.** Background shell commands and
-  subagents share job lifecycle controls. The model's `job` tool can list,
-  inspect, wait for, and cancel background work in the calling thread.
-- **Workspace-native.** `AGENTS.md` is read for every model request,
-  `<workspace>/.agents/*.md` define workspace Agents, and
-  `<workspace>/.xbot/plugins.yaml` overlays the plugin tree — all owned by
-  the `workspace_instructions` plugin.
+- **Delegation and background Shell.** Jobs manages background Shell
+  processes. Subagents manages independent child threads and their
+  lifecycles. TUI shows child approval requests and returns decisions
+  to the requesting thread.
+- **Workspace-native.** Workspace Instructions contributes `AGENTS.md`.
+  Agents resolves roles from `<workspace>/.agents/*.md`.
+  Config applies `<workspace>/.xbot/plugins.yaml`.
 - **Multiple clients, one protocol.** Textual TUI, Web workbench, terminal,
   and an Agent Client Protocol (ACP v1) adapter over the same HTTP/SSE
   (protocol v3) transport.
 - **Provider-neutral adapters.** MiniMax, OpenAI, Anthropic, LM Studio, and
   Mock behind one normalized `Message` / `ModelResponse` contract.
-- **Evaluation-driven.** A HarnessBench (104 tasks) + Inspect harness with
-  per-commit result archives drives iteration instead of "tests are green".
+- **Bounded conversation recovery.** The SQLite backend indexes history pages.
+  Compact replaces the model working set and preserves the full transcript.
+- **Built-in handbook.** Open `/xbot-plugin-development` in TUI, or ask the
+  Agent about XBot. The same guide covers user workflows, runtime design,
+  and plugin development.
 
 ## Quick start
 
@@ -74,13 +75,6 @@ prompt. The exit status is 0 for a completed input, 1 for an execution failure,
 The completed answer goes to stdout and execution notices go to stderr.
 Run `uv run xbot --help` for every mode and option.
 
-Run `xbot doctor --provider mock` to check local startup configuration, or omit
-`--provider` to check the configured default. Use `--json` for scripts. The
-check reports configuration layers, data directory access, shared store
-manifest validity, the selected model and credential status, and installed
-plugin declarations. It runs without loading plugins or making model requests.
-It returns 2 for a startup configuration error and 0 when only warnings remain.
-
 The wheel also installs `xbot-web-tools`, a stdio MCP worker that exposes
 `web_search` and `web_fetch` for clients such as xbot_cpp. It starts without a
 model or session store. The worker shares the Python browser plugin's public URL
@@ -95,83 +89,33 @@ python -m pip install 'xbotv2[browser]'
 python -m playwright install chromium
 ```
 
-Both runtimes can exchange a saved text and tool conversation workset:
+### Sessions
 
-```bash
-xbot session export workset.json --session <id> --data-dir ./source-data
-xbot session import workset.json --workspace ./target-workspace --data-dir ./target-data
-```
-
-Import prints the new session ID. Set `--provider` during import to choose a
-provider installed on the destination. The source stays intact. The file
-contains the active conversation workset and model observations. Attachments,
-queued inputs, approvals, and the full audit trail stay with the source data.
-
-For live handoff on Linux, initialize an empty directory once and give both
-implementations the same store path. `session list` shows the available IDs.
-Either implementation can continue with an ID. The stored workspace
-and provider carry forward, and `--workspace` and `--provider` override them.
-
-```bash
-xbot session init ./shared-data
-xbot once --data-dir ./shared-data --provider mock "Start the release notes"
-xbot session list --data-dir ./shared-data
-xbot tui --data-dir ./shared-data --session <id>
-xbot serve --data-dir ./shared-data --session <id>
-```
-
-The shared `main` thread supports `once`, the local terminal, and an HTTP
-server scoped to one session. Text, tool history, file artifacts and input
-receipts carry over. Use the original input ID to fetch an existing result
-after a handoff. The store keeps one writer per session and retains complete
-file contents by SHA-256. Stop the active runtime before opening the same
-session in the other runtime. Use `xbot session upgrade --data-dir ./shared-data`
-to enable interactive entry points on an earlier shared store. Interrupted
-inputs remain in the journal for review before manual resubmission.
-
-On a current shared store, the workspace, model, reasoning effort, and Agent
-are saved when they are selected. The next runtime can restore those choices
-without an intervening conversation turn. Use `session upgrade` to enable this
-behavior on an earlier shared store. The receiving runtime loads the named
-model and Agent from its available definitions.
-
-On Linux, close the runtimes using the shared store, then create a verified
-backup before upgrading. The destination must be a new directory outside
-the source. The command publishes it once the copy passes verification.
+Python starts in a fresh data directory on first use. List sessions and use an
+ID to continue in the CLI or terminal client.
 
 ```sh
-xbot session backup ./before-upgrade --data-dir ./shared-data
-xbot session upgrade --data-dir ./shared-data
+xbot once --data-dir ./xbot-data --provider mock "Start the release notes"
+xbot session list --data-dir ./xbot-data
+xbot tui --data-dir ./xbot-data --session "$SESSION_ID"
 ```
 
-To return to the saved state, open `./before-upgrade` with `--data-dir` and
-resume the same session ID using a runtime that supports the saved format.
-The backup keeps the original store format, local configuration, and recorded
-workspace paths.
-
-Run `xbot session verify --data-dir ./shared-data` before relying on a shared
-store backup or after copying it. Use `--session <id>` to check one saved
-session. Verification opens the shared journals and referenced files read-only,
-even in a backup without lock files. It reports damaged journal lines, invalid
-objects, and pending work. Close the runtime before checking an active store.
-
-To convert a native Python data root on Linux, close its running instances and
-choose a new destination. Use the C++ executable for a native C++ root.
+Use a ZIP package to export the current thread's workset and its referenced
+attachments. Import creates a new session and prints its ID. Use `--provider`
+on import to select a provider available on the destination.
 
 ```sh
-xbot session migrate plan ./shared-data --data-dir ./old-data
-xbot session migrate apply ./shared-data --data-dir ./old-data
-xbot session migrate verify --data-dir ./shared-data
+xbot session export workset.zip --session "$SESSION_ID" --data-dir ./xbot-data
+xbot session import workset.zip --workspace ./target-workspace --data-dir ./target-data
 ```
 
-`plan` validates the migration in a temporary directory. `apply` publishes the
-verified store in one step. Use `--session <id>` to transfer a single session,
-or `--provider <name>` to select a provider available in the destination runtime.
-Each primary thread retains its session ID. Extra main threads receive separate
-IDs listed in `migration/report.json`. The backup at `migration/native` retains
-the original files, including subthreads and plugin state. Both executables can
-verify this backup and continue migrated main threads. To roll back, reopen the
-original data directory with its native runtime.
+A thread restores its saved working set and reads older conversation records by
+page. In Textual, `/recover` recalls text from a turn interrupted by service exit.
+`/jobs history` shows background jobs saved in that thread and can read captured
+shell output after a restart.
+
+The storage design and implementation status are recorded in
+[PRODUCT_RUNTIME_REFACTOR.md](PRODUCT_RUNTIME_REFACTOR.md).
 
 ## Configuration
 
@@ -184,7 +128,9 @@ tree into `<data-dir>/config/plugins.yaml`, which overlays the bundled
 ```text
 ~/.xbot/                         # default runtime data
 ├── config/plugins.yaml          # global user tree overlay (seeded on first run)
-└── sessions/<session-id>/threads/<thread>/...
+├── .agents/skills/xbot-plugin-development/
+├── storage/state.sqlite3
+└── sessions/<session-id>/       # session configuration and artifact bodies
 
 <workspace>/
 ├── AGENTS.md                    # workspace instructions, read per request
@@ -264,12 +210,12 @@ build Agent internals.
 
 ## Plugins
 
-Everything beyond the loop is a plugin: `permissions`, `sandbox`,
-`permission_request` (approval), `persistence`, `usage`, `compact`,
+The runtime mounts owners including `permissions`, `sandbox`,
+`persistence`, `usage`, `compact`,
 `interactions`, `skills`, `mcp`, `agents`, `goal`, `todolist`, `browser`,
 `token_manager`, `content_cache`, and `workspace_instructions` — wired by the
-plugin tree in `xcore.yaml`. Workspace extensions and Agent definitions are
-discovered by `workspace_instructions`, so a same-named workspace Agent
+plugin tree in `xcore.yaml`. Workspace instructions, Agent definitions,
+and plugin overrides each have an owner. A same-named workspace Agent
 overrides built-ins and data-root definitions.
 
 ## Tool system
@@ -277,16 +223,16 @@ overrides built-ins and data-root definitions.
 The `agentloop` tool service registers, guards, validates, and dispatches
 tools. Tool owners capture their own invocation dependencies; the executor
 never looks up permissions, sandbox, approval, or job services. Built-in
-tools include the merged filesystem quartet (`read` / `edit` / `path` /
-`search`), shell with background jobs, `ask_user`, `send_message`,
-`request_permission`, and the subagent suite (`spawn_subagent` /
-`wait_subagent` / `read_subagent` / `cancel_subagent`). Skills (SKILL.md) and
-MCP servers register tools through the same registry.
+tools include `read`, `edit`, `path`, `search`, `shell`, `job`,
+`ask_user`, `request_permission`, `request_sandbox_access`,
+`subagent`, and `interact`. Skills and MCP register through the same
+registry. Available tools depend on the active plugin tree and Agent role.
+Grouped tools can be found with `discover_tools`.
 
 ## Development
 
 ```bash
-uv run pytest                # XBotv2 suite (700+ tests)
+uv run pytest               # XBotv2 suite
 uv run pytest XCore/tests -q # plugin runtime suite
 PYTHONPATH=.:XCore uv run python scripts/check_architecture.py
 ```
@@ -299,8 +245,9 @@ boundaries — run it before committing refactors. Documentation starts at
 [`XBotv2/docs/README.md`](XBotv2/docs/README.md), with the
 [plugin system](XBotv2/docs/plugins.md), [security](XBotv2/docs/security.md),
 [persistence](XBotv2/docs/persistence.md), and [HTTP API](XBotv2/docs/http-api.md)
-as the short entry points. Detailed contracts and router references live in
-the bundled `xbot-plugin-development` skill.
+as entry points. The bundled [product and development handbook](XBotv2/.agents/skills/xbot-plugin-development/SKILL.md)
+is available from an installed runtime. Start with [Using XBot](XBotv2/.agents/skills/xbot-plugin-development/references/using-xbot.md)
+or [First plugin](XBotv2/.agents/skills/xbot-plugin-development/references/first-plugin.md).
 
 ## License
 

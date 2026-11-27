@@ -1,3 +1,5 @@
-# `workspace_instructions`
+# Workspace instructions
 
-See [workspace_instructions design and usage](../../../../../workspace_instructions/doc/design.md).
+This owner discovers applicable workspace instructions and contributes
+them through AgentLoop context hooks. Agents owns Markdown roles. Config
+owns plugin overlays. See [Using XBot](../using-xbot.md#start-and-configure-a-session).

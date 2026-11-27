@@ -1,4 +1,4 @@
 interface:
-  display_name: "XBot Plugin Development"
-  short_description: "Develop XBotv2 plugins with typed boundaries"
-  default_prompt: "Use $xbot-plugin-development to design or implement an XBotv2 plugin."
+  display_name: "XBot Product and Development Handbook"
+  short_description: "Use, diagnose, and extend XBot Python"
+  default_prompt: "Use $xbot-plugin-development to explain or work on the XBot Python runtime."

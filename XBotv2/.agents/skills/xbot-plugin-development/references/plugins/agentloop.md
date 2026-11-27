@@ -1,8 +1,7 @@
-# `agentloop`
+# AgentLoop
 
-Owns the live working set, inbox, turn sequencing and standard tool execution.
-
-See the [owner overview](../../../../../agentloop/README.md) and
-[design and development guide](../../../../../agentloop/doc/design.md) for
-actual APIs, dependencies, state, configuration and examples. Public declarations
-live in `agentloop/api/`; loader and runtime implementation live in `impl/`.
+AgentLoop owns Engine, inbox admission, context assembly, the Tool
+registry and execution, and the conversation archive. Its public services
+include `AGENT_LOOP`, `INBOX`, `TOOLS`, and `ARCHIVE`.
+See [tool dispatch](tools.md), [context hooks](context-builder.md), and
+[history and storage](../session-trace.md).

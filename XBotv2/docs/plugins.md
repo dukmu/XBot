@@ -23,10 +23,11 @@ only then revokes services and releases storage/locks.
 | llm | directories and shared clients by resolved config | — | independent model binding |
 | agents | definition infrastructure | — | current definition and explicit selections |
 | session | opening/closing/identity/locating | owner identity | identity and event stream |
-| persistence | readers/resource definitions | writer lock | durable stores/artifacts |
+| persistence | generic Store and owner schemas | scoped writer lease | scoped read and write transactions |
 | jobs | one registry | — | authorized lifetime binding |
 | subagents | — | collaboration coordinator | delegation tools and owned children |
-| agentloop | HTTP routes | — | Engine, working set, inbox, turn execution |
+| agentloop | HTTP routes and archive | — | Engine, context, working set, inbox, turn execution |
+| coretools | — | — | filesystem/Shell tools and executor selection |
 | server / ACP | listener and transport | — | locate owner capabilities through session API |
 | interactions | — | — | user interaction and client event sinks |
 | tui | terminal client | — | — |
@@ -39,9 +40,11 @@ reapplies explicit provider/model/effort facts; it does not freeze old prompts.
 The configuration order is bundled tree, global overlay, workspace overlay,
 session overlay, explicit memory override. `--no-plugins` disables entries
 marked `optional`; the loader has no list of business plugin names. External
-plugin directory discoveries are optional. Subagents currently limit nested
-delegation in their own thread facet.
+plugin directory discoveries are optional. A thread facet declares
+`supports_subagents` to opt in. Permissions and Sandbox mark their boundaries
+as required for descendants when mounted on the parent. Agent-level plugin
+configuration is validated by its active owner through the Agent settings hook.
 
 See [loader](../loader/doc/design.md), [session](../session/doc/design.md),
-[persistence](../persistence/doc/design.md) and the runnable
+[persistence](persistence.md) and the runnable
 [first-plugin guide](../.agents/skills/xbot-plugin-development/references/first-plugin.md).

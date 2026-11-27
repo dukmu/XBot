@@ -10,6 +10,20 @@ In the main thread, `/recover-tools`, `/tool-history`, and `/changes` include re
 
 Subagents provides continuous child threads through the standard tool registry. The session owns each child runtime, its inbox and conversation archive. Inputs use the ordinary AgentLoop submission path; child tasks are not jobs.
 
+Delegation accepts Agent definitions with `mode: subagent` or `mode: all`.
+A new child starts with the parent's current provider unless its definition
+specifies a route. A resumed child uses its saved selection. A thread facet
+opts in to delegation in its plugin declaration. The loader preserves any
+parent facet declared mandatory for descendants. Active plugins validate the
+Agent-level `plugin_config` they own.
+
+The same tool registry enforces the child's role selection and the parent's
+effective tools at disclosure and execution. Permissions and Sandbox compose
+through the parent chain. TUI displays pending child approvals with their
+thread of origin and submits decisions to the requesting thread's interaction
+endpoint. Pending requests are kept out of the parent thread's event stream and
+conversation.
+
 `spawn_subagent` returns a stable thread ID and acceptance status. `send_message` delivers a steer without waking an idle child; `followup_task` starts another task on the same thread. `list_subagents`, `wait_subagent`, `read_subagent`, `cancel_subagent`, and `close_subagent` use thread IDs. Wait defaults to any active direct child and can return ready, empty, timeout, or steered. Reading pages the latest completed response from the archive using a character cursor. An unfinished archived task without a matching live execution or pending input is reported as interrupted. Cancelling retains the thread; closing releases its live slot.
 
 `SubagentsConfig.max_live_threads` defaults to `None`, allowing unlimited live child threads. A limit counts all open child threads in a session, including idle and nested children. Reopening a child consumes a slot again. Zero disables new child activation. `timeout_seconds` defaults to 600. The common spawn operation can override the child deadline, and zero disables the deadline. An `interact` wait timeout limits the wait itself.

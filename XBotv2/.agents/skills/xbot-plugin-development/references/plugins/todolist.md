@@ -1,12 +1,6 @@
-# `todolist`
+# Todo
 
-Owns the thread task list, task tools and read-only HTTP projection.
-
-See the [plugin overview](../../../../../todolist/README.md) and its
-[design and configuration](../../../../../todolist/doc/design.md) for the
-current dependencies, lifecycle, state, defaults and usage.
-
-`api/models.py` defines task state; `api/events.py` defines `TaskChanged`; `api/service.py` declares `GET_TODOS`.
-
-Cross-plugin consumers import these `api` modules. The loader entry and
-business implementation are under `impl/`; the package root has no exports.
+Todo owns a durable thread checklist, dependencies and reminder behavior.
+Use the mounted Todo Tool for the checklist and the owner API for integration.
+Its indexes, transaction updates and fork copy live with the Todo owner.
+See `XBotv2/todolist/doc/design.md`.

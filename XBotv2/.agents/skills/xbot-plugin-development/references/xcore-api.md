@@ -1,5 +1,9 @@
 # XCore API Reference
 
+This page describes generic XCore APIs. XBot plugins use the scoped
+Persistence service for durable business data. See
+[Sessions and storage](session-trace.md) for that contract.
+
 Primary sources when a checkout is available: `XCore/docs/features/plugins.md`,
 `services.md`, `events.md`, `lifecycle.md`, `schema.md`, and
 `XCore/docs/features/api.md`. For pip/uv installations, use the version-matched
@@ -516,7 +520,7 @@ their `inject` declaration. The constructors and ownership table are in
 [plugins_list.md](plugins_list.md). A test that omits one of these should
 assert `handle.missing_dependencies`; it should not inject `None` solely to
 make the fiber load. For an application-level fixture, call XBot's
-`start_application(...)` so the launcher publishes the complete service set;
+`XBotv2.runtime.open_runtime(...)` so the launcher publishes the complete service set;
 do not copy launcher wiring into every plugin test.
 
 ## Async listeners and blocking work

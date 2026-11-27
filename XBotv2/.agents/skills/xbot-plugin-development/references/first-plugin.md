@@ -18,8 +18,7 @@ extensions/
 ```
 
 The loader discovers `hello_plugin.impl.plugin` under an explicitly supplied
-plugin directory. Installed packages can instead use an explicit complete
-module name in `plugins.yaml`. Do not export a `plugin` singleton or put
+plugin directory. Distribute an installed plugin using a named `xbot.plugins.v1` entry point. Do not export a `plugin` singleton or put
 registration at the package root.
 
 Define the shared contract in `api/contracts.py`:
@@ -64,6 +63,7 @@ def mount_thread(ctx, config):
 mount_thread.inject = (GREETING,)
 mount_thread.provide = ()
 mount_thread.Config = Config
+mount_thread.supports_subagents = True
 ```
 
 A function is mounted only for its declared scope. There is no factory layer.
@@ -71,11 +71,18 @@ Declarations are real runtime boundaries: publish only services in `provide`,
 list required services in `inject`, and never depend on a private service
 falling through to a parent. Config validation occurs before activation.
 
-An overlay entry can use the exact implementation module:
+Publish the module through a named wheel entry point:
+
+```toml
+[project.entry-points."xbot.plugins.v1"]
+"example.hello" = "hello_plugin.impl.plugin"
+```
+
+Then enable it in the overlay with its entry-point name:
 
 ```yaml
 - id: hello
-  name: hello_plugin.impl.plugin
+  name: pip:example.hello
   optional: true
   config:
     message: Hello from the plugin
@@ -117,7 +124,12 @@ resources. A synchronous disposer cannot stand in for completion. Register
 Agent tools through the public `TOOLS` registry and its normal guard/execution
 path. Human slash commands, Agent tools and prompt expansion remain separate.
 
-For a full runtime test use `XBotv2.main.open_runtime`, locate/open a thread
+For a full runtime test use `XBotv2.runtime.open_runtime`, locate/open a thread
 through `SESSIONS`, then require the responsible owner's API. The session API
 returns an actual Context. Main thread ID is `main`; child IDs identify the
 thread independently of the selected Agent definition.
+
+When a facet is safe for a delegated thread, declare `supports_subagents`
+on its function or SDK `PluginFacet`. Its Tools still follow the live
+parent's tool and authorization boundaries. For durable plugin data and
+prompt hooks, see [extension patterns](extension-patterns.md).

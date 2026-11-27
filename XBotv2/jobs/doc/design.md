@@ -1,8 +1,8 @@
 # Background jobs
 
-Jobs owns the thread registry for background execution, cancellation, waiting and job queries. It provides `JOBS` (`JobsPort`) and depends on commands and the Agent loop engine. Registry tasks, runners, completion waiters and retained job results are runtime state. `JobView` is the live public query result. A shared session can supply a scoped journal for saved transitions.
+Jobs owns the thread registry for background execution, cancellation, waiting and queries. It provides `JOBS` (`JobsPort`). Registry tasks, runners and completion waiters live in the runtime. Jobs stores lifecycle records under the thread's write lease. `JobView` describes live jobs.
 
-Job owners register their own runners using the `JOBS` service. It emits `JOB_UPDATED` and `JOB_COMPLETED`; the plugin also sends completion to the loop inbox without waking a new turn and publishes client runtime events. The `/jobs` command lists or stops jobs, and the HTTP router provides list and stop operations. It contributes no Agent tool or prompt itself.
+Job owners register their runners using the `JOBS` service. It emits `JOB_UPDATED` and `JOB_COMPLETED`. The plugin sends completion to the loop inbox without waking a new turn and publishes client runtime events. It contributes Agent tools and HTTP list and stop operations. The optional Commands plugin makes `/jobs` available.
 
 Active jobs remain available for their lifetime. The process-wide registry uses
 `completed_limit` (default 100) and `completed_bytes` (default 8 MiB) for its
@@ -37,21 +37,16 @@ A runner may raise `JobExecutionError` with a lightweight terminal result.
 for its output artifact reference and exit code, including timeout output;
 completion notices and job summaries still carry no output body.
 
-## Shared session history
+## Thread history
 
-In the `main` thread of a shared data root with `job-history`, `/jobs history`
-lists active checkpoints and the latest 50 saved terminal jobs. Use `/jobs history
-<id> [offset]` to see a saved exit code and page through available shell output.
-The output is verified against its stored SHA-256 before display. Use
-`xbot session upgrade --data-dir PATH` to enable the feature in an older shared
-root. The upgrade preserves existing records.
+Use `/jobs history` to list the latest 20 saved jobs in the current thread.
+Use `/jobs history <id> [offset]` to view the exit code and page through
+captured shell output. Output is read using its scoped artifact reference.
 
-The Agent can discover `job_history` in the `planning` family for this
-shared thread. Omit `id` to list saved outcomes, or provide `id` and an
-optional byte `offset` to read verified output. The terminal command can
-inspect the same data while a turn is running.
+The Agent can discover `job_history` in the `planning` family. Omit `id`
+to list saved jobs, or provide `id` and a byte `offset` to read output.
+The terminal command can inspect the same data while a turn is running.
 
-Opening the thread after interruption records whether each unfinished job was
-still queued or had started. A started job with no terminal record has an
-unknown outcome. Runtime owners retain control of their live processes.
-History can be used after switching runtimes and never restarts a command.
+After interruption, the last saved transition shows whether a job was queued
+or running. A running job without a saved terminal state has an unknown
+outcome. Reviewing history does not restart a command.

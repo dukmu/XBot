@@ -5,17 +5,20 @@ Tool service. When Playwright is installed, it also registers `browser_open`,
 `browser_snapshot`, `browser_click`, `browser_fill`, `browser_press`,
 `browser_select`, `browser_screenshot` and `browser_close`. Install the
 `xbotv2[browser]` extra and run `python -m playwright install chromium` in the
-runtime environment. The plugin depends on the session, sandbox and artifact store. The lazy
-HTTP client and Chromium session are runtime resources, closed on plugin
-disposal; screenshots are written to thread artifacts. Page element references
+runtime environment. The plugin registers tool schemas through AgentLoop and
+stores screenshots as thread artifacts. It closes its lazy HTTP client and
+Chromium session on plugin disposal. Page element references
 are temporary and can become stale after a page change.
 
 `BrowserConfig` is validated when the plugin is applied. Defaults are search
-backend `yandex`, region `wt-wt`, safesearch `moderate`; network timeout 20
-seconds, maximum response size 5,000,000 bytes, `private_access=false`; and
-headless browser mode with a 30-second session timeout. URL validation checks
-network destinations, including redirects, and browser access observes the
-sandbox network flag. Local file URLs must pass the sandbox path policy.
+backend `yandex`, region `wt-wt` and safesearch `moderate`. The default network
+timeout is 20 seconds, the response limit is 5,000,000 bytes and private
+addresses are disabled. The browser runs headless with a 30-second timeout.
+`web_fetch` checks each URL and redirect through the thread's
+`coretools/check-network-access` Hook. Search and Chromium use the same Hook
+for thread-level network permission. Chromium's proxy validates destinations
+at connection time. Local file URLs use the executor selected by
+`coretools/filesystem-executor`. Sandbox can supply both policies.
 
 For example, an Agent can call `web_fetch` with `{"url":"https://example.com"}`
 through the normal registry and guards; use `browser_open` and subsequent

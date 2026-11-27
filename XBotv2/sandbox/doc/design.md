@@ -9,15 +9,21 @@ processes and mounts exist for the duration of execution. Physical filesystem op
 
 `SandboxConfig` controls enabled, network, workspace and external read/write
 access, and resource rules. `/sandbox` inspects and updates session policy.
-Interactive parent threads register `request_sandbox_access`: it submits a
-named permission request through `ApprovalPort.request`, and applies an
-approved resource rule to session settings. Subagents and noninteractive
-threads do not register that tool. Sandbox enforcement itself does not ask for
-approval, and permission grants do not change the sandbox ceiling.
+Interactive threads register `request_sandbox_access` through the standard
+tool registry and submit named requests through `ApprovalPort.request`. One-use
+grants apply to the next sandboxed execution. Session grants from the main
+thread update session settings. A grant from a child thread lasts until that
+thread closes or is unloaded, and stays within the parent's effective access.
+Sandbox enforcement itself does not ask for approval. Tool permission grants
+leave sandbox policy unchanged.
+
+Path access, Bubblewrap mounts and network access compose with the live
+parent policy. A child role can tighten those settings. Existing processes
+keep the sandbox mounted at launch.
 
 Tool handlers resolve `SANDBOX` and call `run_shell`, `filesystem` or path
 queries after the normal tool guards have run. Policy changes affect later
-executions; running processes keep their mounts. See [configuration and usage](configuration.md) for defaults, commands and execution behavior.
+executions. See [configuration and usage](configuration.md) for defaults, commands and execution behavior.
 
 ```python
 from XBotv2.sandbox.api.models import SANDBOX

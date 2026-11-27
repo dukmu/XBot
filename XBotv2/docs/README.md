@@ -1,21 +1,22 @@
 # XBotv2 documentation
 
-XBotv2 is a plugin-composed client/server Agent runtime. This directory keeps
-only the short project entry points. The detailed, versioned extension manual
-is the bundled [xbot-plugin-development skill](../.agents/skills/xbot-plugin-development/SKILL.md),
-including XCore APIs, every built-in plugin, service/event contracts, router
-details, testing patterns, and installed-package workflows.
+XBotv2 is a plugin-composed client/server Agent runtime. The bundled
+[XBot product and development handbook](../.agents/skills/xbot-plugin-development/SKILL.md)
+is also available as `/xbot-plugin-development` in the terminal. It gives
+the Agent version-matched product guidance, runtime architecture, owner
+and API references, and plugin development examples.
 
-- [Getting started](getting-start.md) — install and run a minimal plugin.
+- [Using XBot](../.agents/skills/xbot-plugin-development/references/using-xbot.md)
+  covers day-to-day use, recovery, delegation, and approvals.
+- [Getting started](getting-start.md) covers installation and a minimal plugin.
 - [Plugins](plugins.md) — tree and ownership map; details live in the skill.
 - [Security](security.md) — sandbox and permission boundaries.
 - [Persistence](persistence.md) — history, state, and artifacts.
-- [HTTP API](http-api.md) — transport index; schemas and route details live in the skill.
+- [HTTP API](http-api.md) — endpoint and wire contract reference.
 - [Clients and runtime behavior](clients.md) — Textual TUI, command discovery,
   streaming, interactions, read-only thread views, and status/usage.
 - [Development](development.md) — repository workflow and verification.
 - [`project/`](project/) — engineering behavior, backlog, and recorded findings.
 
-The source checkout and the installed package are authoritative. Keep this
-directory concise; add detailed API material to the skill rather than creating
-a second documentation system.
+Public contracts and owner docs live with their packages. The handbook links
+to the relevant references so Agents can load them on demand.

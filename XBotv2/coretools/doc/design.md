@@ -4,20 +4,11 @@ The Agent-profile `coretools` component registers filesystem and shell Tools
 through the shared Tool registry. Large-text externalization is owned by the
 separate `content_cache` component.
 
-- **Source:** `coretools/impl/` and `coretools/api/models.py`.
-- **Requires:** `tools`, `session`, `artifacts`, `sandbox`, `jobs`,
-  `workspace_root`; `permissions` is optional and is resolved lazily for
-  shell escalation.
-- **Provides:** registered Tools; no service.
-- **Hooks:** workspace-declared callbacks at their declared Agent-loop stage.
-
-## Registered Tools
-
-`filesystem_tools()` registers `read`, `edit`, `path`, and `search`;
-`shell_tools()` registers `shell`, `list_shells`, `wait_shell`, `read_shell`,
-and `cancel_shell`. Handlers return the shared `ToolOutcome` union
-(`ToolSucceeded`, `ToolFailed`, `ToolDenied`, or `ToolCancelled`), not the
-retired `ToolResult` shape.
+CoreTools requires the Tool registry, thread artifacts, and workspace path.
+It registers `read`, `edit`, `path`, `search`, and foreground `shell`.
+An installed Sandbox subscribes to the executor selection hooks and supplies
+the thread's configured process and filesystem executor. Jobs owns
+`start_shell` and the background inspection tools in `shell_jobs`.
 
 The default Agent receives these tools directly. `discover_tools` loads
 task-board operations from `planning`, explicit access requests from
@@ -30,40 +21,32 @@ when the tool runs.
 `read(path, mode="auto", ...)` reads text files and lists directories within
 the same configured bounds as the explicit `utf8` and `list` modes. The tool
 also supports binary content, metadata (`stat`), and model-visible media
-(`media`). Media input accepts exactly one of `path`, `url`, or `data`;
-remote reads require network capability. `edit` supports `write`, exact-text
-`replace`, and unified-diff `patch`. `path` supports `move`, `copy`, `delete`,
-and `mkdir`; `search` supports content and filename search.
+(`media`). Media input accepts exactly one of `path`, `url`, or `data`.
+URL reads require authorization through the thread's
+`coretools/check-network-access` Hook. The Hook runs before the initial
+request and each redirect, and a denial takes precedence. Sandbox can
+contribute its network decision through this Hook.
+`edit` supports `write`, exact-text `replace`, and unified-diff `patch`.
+`path` supports `move`, `copy`, `delete`, and `mkdir`. `search` supports
+content and filename search.
 
 `edit` uses a previously read snapshot to detect external changes. For
 `replace`, the old text must match; ambiguous replacement fails unless
 `replace_all=True`. Filesystem access remains subject to the sandbox.
 
-The `shell` Tool runs a command in the session workspace by default. A
-foreground call returns its result; `background=True` starts a session-owned
-job. The four `*_shell` helpers list, wait for, read, or cancel those jobs.
-Job identities are runtime-owned and do not survive session shutdown. Commands
-write combined stdout/stderr to a controlled spool from process launch, including
-sandboxed commands. Foreground output of at most 8000 bytes is returned directly.
-Larger foreground output is stored as an immutable artifact and returned with a
-preview of up to 6000 head bytes and 2000 tail bytes. Background output is always
-stored as an artifact. Invalid UTF-8 is replaced only for display; artifact bytes
-are unchanged.
+The `shell` Tool runs a foreground command in the workspace. Its timeout is
+positive and capped by `shell_max_timeout_seconds`. It returns up to 8,000 bytes
+directly. Longer output is saved as an artifact with a bounded preview.
+The timeout kills and reaps the process group and returns partial output.
 
-Background terminal results retain only the artifact reference and exit code.
-Nonzero exits remain failures; foreground failures and failed background jobs
-retain readable output. Timeout kills and reaps the process group and retains
-its partial output as a failed result. Cancellation kills and reaps the group,
-then removes its unpublished spool. `read_shell` reads at a byte cursor with
-`max_bytes` between 1 and 65536 (default 8000), and never rereads the entire
-artifact. A page may split a UTF-8 sequence; its display uses replacement
-characters, while cursor advancement counts original bytes. The capture is
-combined stdout/stderr; the stream selector does not provide separate captures.
-`wait_shell` returns status and exit information, not output.
+Discover `start_shell` to run a background command through Jobs. A background
+timeout of zero leaves the runtime unbounded until the job is cancelled or
+the thread closes. Jobs exposes the exit code and artifact through its
+existing status and output tools. Output offsets count original bytes.
 
-Requesting `sandbox_permissions="require_escalated"` asks to run outside the
-sandbox. This is not an approval bypass: the permissions layer must approve
-it. If the optional approval layer is absent, the call fails closed.
+Both tools can request `sandbox_permissions="require_escalated"` with a
+justification. The Tool registry requires an approval-capable guard before
+the call can execute outside the configured sandbox.
 
 ## Configuration and workspace extensions
 
@@ -78,6 +61,12 @@ a sequence of `Tool` values. These declarations are loaded at application
 composition time. Hook event payloads are producer-owned typed values; consult
 the event definition for the selected stage rather than assuming a universal
 context dictionary.
+
+Workspace `stage` names such as `before/tool-call` resolve to the declared
+AgentLoop event keys. Use `after/tool-call` to transform an execution before
+it enters history. Use `tool/message-observed` to observe the stored message.
+Every listener receives that event, including when an earlier hook transformed
+the execution.
 
 There is no `ToolResultCacheHook`, `AFTER_TOOLS` result-cache contract, or
 `tool_results` configuration here. Oversized accepted user input and Tool
@@ -95,13 +84,10 @@ and the artifact store.
 
 For example, an Agent can call `read` with `{"path":"README.md"}` or `shell` with `{"command":"git status"}` through the normal Tool registry and guards.
 
-`read` recognizes managed logical paths such as
-`artifact:records/<selection-hash>` and earlier-process cache paths. Permission
+`read` resolves managed `artifact:<id>` paths using the active thread's artifact store. Permission
 path scopes and sandbox checks use the same current physical target as the
 read itself; a logical ref cannot gain workspace-path authorization and then
-silently read a different data/cache target. The handler pins/rebuilds that
-view for the complete operation and still executes through ordinary registry,
-guards and sandbox filesystem I/O.
+silently read a different data/cache target. The handler resolves the artifact for the operation through the ordinary registry, guards, and filesystem executor.
 
 Background shell startup explicitly takes independent use rights for the
 current request's exposed paths. Commands are opaque and remain unchanged, so

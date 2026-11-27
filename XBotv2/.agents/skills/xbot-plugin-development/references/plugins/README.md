@@ -1,23 +1,10 @@
-# Built-in Plugin Details
+# Built-in owner references
 
-Each page describes one XBot built-in plugin using a consistent format:
-
-- **identity/profile** — tree `id`, import `name`, process profile;
-- **source** — key source files with line references;
-- **inject/provides** — activation dependencies and services published;
-- **events** — events subscribed, emitted, or short-circuited;
-- **data models** — public classes, dataclasses, Protocols with real code snippets;
-- **API surface** — Tool signatures, commands, operations, HTTP routes;
-- **extension** — typical `apply()` pattern;
-- **cross-references** — depends-on / depended-by;
-- **pitfalls** — real-world mistakes observed in development.
-
-These are navigation references. Migrated plugins own their documentation in
-`doc/` and public contracts in `api/`; their package roots have no exports.
-Follow each plugin's README for its current source and focused tests.
-
-For Textual/client behavior, dynamic commands, streaming, and typed client
-interactions, see the [client/runtime reference](../client-runtime.md).
+Each page records an owner's responsibilities and current public entry
+points. For exact schemas, use the running server's OpenAPI document or
+the installed `XBotv2/docs/http-api.md`. Owner source and applicable
+design docs can be located with `importlib.resources.files("XBotv2")`.
+[Runtime architecture](../xbot-architecture.md) · [Public API map](../xbot-api.md)
 
 ## Plugin packages
 
@@ -31,14 +18,14 @@ interactions, see the [client/runtime reference](../client-runtime.md).
 | `jobs` | [jobs.md](jobs.md) |
 | `commands` | [commands.md](commands.md) |
 | `llm` | [llm.md](llm.md) |
-| `agentloop` | [agentloop.md](agentloop.md) |
-| `context_builder` (name `context_builder`) | [context-builder.md](context-builder.md) |
+| `agentloop` | [AgentLoop](agentloop.md), [context hooks](context-builder.md) |
 | `prompts` | [prompts.md](prompts.md) |
 | `sandbox` | [sandbox.md](sandbox.md) |
 | `permissions` | [permissions.md](permissions.md) |
 | `coretools` | [coretools.md](coretools.md) |
 | `subagents` | [subagents.md](subagents.md) |
 | `goal` | [goal.md](goal.md) |
+| `teams` | [team.md](team.md) |
 | `todolist` | [todolist.md](todolist.md) |
 | `skills` | [skills.md](skills.md) |
 | `mcp_plugin` (name `mcp_plugin`) | [mcp-plugin.md](mcp-plugin.md) |
@@ -84,6 +71,3 @@ not separate tree entries or plugin packages:
 | `workspaces` | [HTTP](server-routes-workspaces.md) |
 | `jobs` | [HTTP](server-routes-jobs.md) |
 | `config` | [HTTP](server-routes-config.md) |
-
-> Carrier facets are **not** separate plugins or Agent Tools. The owning root
-> plugin activates them only when their declared carrier services exist.

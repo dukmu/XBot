@@ -1,56 +1,62 @@
-# XBot ownership and runtime
+# XBot Python runtime architecture
 
-XBot has one process XCore root. The loader imports only implementation modules
-and mounts the scope functions they declare. There is no application factory,
-Host or alternate runtime container.
+## Scope and entry points
 
-Owners use `api/`, `impl/`, `doc/`, `tests/`. Cross-owner imports use `api/`.
-The implementation entry is `impl/plugin.py`, with ordinary `mount_process`,
-`mount_session`, `mount_thread` functions. Every function declares `inject` and
-`provide`; `Config` declares its validation model. No facet means no instance.
-A module with no facets is a configuration error. External module names are
-exact and plugin-directory discovery uses `<package>/impl/plugin.py`.
+`XBotv2.runtime.open_runtime` starts one independent XCore root. CLI, HTTP
+and ACP compose the same Python core. A process owns shared services and
+carrier listeners. A session owns writer lifetime and child coordination.
+Thread scopes own Agent selection, model context, inbox, tool registry,
+event stream and live interactions. Session and thread facilities share an
+HTTP contract. A session or thread ID addresses persistent data, while an
+active scope represents a live runtime.
 
-The root owns shared provider definitions/connections, configuration resources,
-process jobs registry, carrier listeners and SessionManager. A session owner
-holds writer ownership and subagent coordination. Its thread scopes own
-mutable model selection, loop/working set, inbox, tools, commands and
-interactions. Equal resolved provider configuration shares a directory;
-workspace/session overlays remain independent. Agent definitions cache source
-parsing, while each thread binds variables and selection separately.
+`SESSIONS.open` and `open_thread` return XCore Context objects. Transports
+locate the target thread through `SESSIONS` and resolve the responsible
+service. Session owns identity and lifecycle. Agents resolves the role and
+model selection. AgentLoop constructs and runs the Engine. Provider
+adapters normalize their own stream, retries, tools, and usage.
 
-`SESSIONS.open` / `open_thread` return real Contexts. Transports locate a thread
-through `SESSIONS.locate`, then resolve the responsible business API there.
-SessionManager manages identities and owner lifetimes, not turns or provider,
-permission, tool or interaction forwarding. Main thread identity is `main`;
-child identity is independent of its Agent reference.
+## Plugin ownership and composition
 
-`AGENT_LOOP` is the one execution service: submit, interrupt, status and history
-control. Its Engine, asyncio locks and tasks remain implementation details.
-Agent definitions and selection belong to agents; Engine construction belongs
-to agentloop. On resume, agents reread the saved Agent reference against current
-definitions and reapply explicit provider/model/effort facts.
+Owners organize declarations in `api/`, implementation in `impl/`, design
+in `doc/`, and focused tests beside them. Import another owner's public
+API. An `impl/plugin.py` can declare `mount_process`, `mount_session` and
+`mount_thread` with explicit `inject`, `provide`, and optional `Config`.
+The loader mounts the declared facet at its correct scope. An optional
+facet can fail and dispose its own effects. A required dependency or
+activation failure prevents opening that scope.
 
-Scopes isolate declared services, including disabled facet declarations. A
-missing private service never resolves a parent's same-named service. XCore
-checks publication against owner and scope declarations. Required failures and
-cycles prevent opening; optional failures dispose only their own facet.
-`no_plugins` uses entry `optional` flags, with no named capability list.
+Embedded core-only composition declares Persistence, Session, LLM,
+AgentLoop, Config, Agents, Server, and CoreTools in
+`XBotv2.runtime.CORE_PLUGINS`. Normal composition resolves the configured
+tree. `--no-plugins` omits entries declared optional. These are different
+startup modes. Use the actual tree and role to determine available behavior.
 
-Concurrent opens share an initialization task and shield it from individual
-caller cancellation. Independent roots cannot share a session writer lock,
-even in one PID. A failed opening rolls back its new owner while preserving
-existing data and accepted input. Close retains failed owners for retry and
-prevents a replacement writer until cleanup succeeds.
+Thread facets opt in to delegation with `supports_subagents = True`.
+`required_in_subagents = True` preserves an active parent facet required
+for descendants. Permissions and Sandbox declare this to preserve their
+boundary. Role settings are collected through the Agent settings hook.
+Ownership follows the active plugin and its scope. Dynamic registrations
+and event listeners are disposed with their owner.
 
-Closing stops admissions, cancels and awaits owned turns/provider streams,
-tools, commands, interactions, children and jobs, then revokes effects and
-releases storage/locks. Started synchronous tool workers are awaited through
-cancellation. HTTP/ACP own listening and connection lifetimes; signals close
-the root through generic lifecycle callbacks. Interactions own user input and
-TUI owns `TerminalClient` / `TERMINAL_CLIENT`.
+## Runtime decisions and durability
 
-Persistence still uses JSONL/JSON. SQLite and bounded working sets are a later
-storage change. Provider caches are not currently bounded. Three imports of
-general workspace operations from `core.filesystem` remain audited migration
-work; persistence is not a universal workspace executor.
+AgentLoop owns the tool registry and dispatch pipeline. Commands owns
+human slash commands. The plugin that contributes a prompt fragment or hook
+also owns its lifecycle. Session-level client discovery of pending approvals
+leaves each interaction owned by its starting thread. UI state and event
+replay windows are projections. They are separate from model context and
+durable conversation history.
+
+Persistence provides scoped owner schemas, queries, transactions, pagination
+and writer leases. AgentLoop, Session, Goal, Todo, Team, Jobs, Permissions,
+Usage, and other durable owners declare their own data. A session fork
+coordinates owner copies through public storage contracts. Durable positions
+index conversation pages and the active working set is restored on demand.
+[Storage details](session-trace.md)
+
+Closing stops new work, drains live turns and resources, disposes effects,
+then releases ownership. Child scopes wake on demand and reusing a saved
+child preserves its thread identity. Plugin effects and runtime caches
+follow their owning scope. See [built-in owners](plugins_list.md) for the
+service map.

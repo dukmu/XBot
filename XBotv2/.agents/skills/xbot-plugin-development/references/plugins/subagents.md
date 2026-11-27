@@ -1,15 +1,12 @@
 # Subagents
 
-Subagents provides Agent-facing child-thread collaboration through the standard tool registry. It depends on the current session, sessions service, Agent catalog, session launch settings, no-plugins setting, jobs and tools. The launcher uses the existing session lifecycle to create or reopen children, submit inputs and deliver messages; it does not own a second runtime or mailbox. Launcher locks are temporary runtime state, while the session owner retains the child thread and history and jobs holds execution state.
+Use `subagent` for spawning, listing and role discovery. `interact`
+sends work, waits, interrupts, closes and resumes a direct child. HTTP clients
+can invoke `subagent.spawn`, `subagent.list`, and `subagent.interact` via
+the operation catalog. `SUBAGENT_CONTROL` is the mounted API.
 
-The plugin registers `spawn_subagent`, `send_message`, `followup_task`, `list_subagents`, `wait_subagent`, `read_subagent` and `cancel_subagent`. It contributes the visible Agent catalog on `CONTEXT_COMPONENTS_BUILT`. There are no slash commands or HTTP routes. Cancellation stops the job while leaving the child thread available.
-
-`SubagentsConfig.timeout_seconds` defaults to 600 seconds and is applied at registration to `spawn_subagent`; the other tools use their standard timeout. For example:
-
-```python
-from XBotv2.subagents.api.contracts import SubagentsConfig
-
-config = SubagentsConfig(timeout_seconds=300)
-```
-
-See `XBotv2/subagents/doc/design.md` and `XBotv2/subagents/api/` for the contracts.
+Each child owns a live thread and its pending interactions. Closing releases
+that runtime while keeping its archived history. The parent's effective Tools,
+permissions and Sandbox define the boundary. TUI retrieves child approvals and
+responds to the originating thread. See [product delegation](../using-xbot.md#delegate-and-approve-work)
+and [client interactions](../client-runtime.md#typed-interactions).

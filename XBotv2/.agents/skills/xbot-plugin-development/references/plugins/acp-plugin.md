@@ -1,3 +1,6 @@
-# acp-plugin
+# ACP carrier
 
-See [acp_plugin documentation](../../../../../acp_plugin/doc/design.md) for its API, responsibilities, dependencies, effects and examples.
+ACP runs on its own carrier profile and translates editor session,
+prompt and cancellation requests into the same runtime APIs. Its public
+contracts live in `XBotv2.acp_plugin.api`. Launch it with `xbot acp`.
+See [client behavior](../client-runtime.md) for shared ownership rules.

@@ -54,9 +54,9 @@ standard pipeline rather than only the handler.
 | Unload leaks a dynamic Tool | Record the returned registration name and unregister it in owner cleanup. |
 | Permission or sandbox behavior differs | The Tool bypassed the standard registry/guard/capability path. |
 | Test passes locally but not in XBot | The test used a different interpreter, installed a second XBot copy, or injected a checkout `PYTHONPATH` into a wheel-based project. |
-| State appears in the wrong directory | The plugin wrote a path itself instead of using `ctx.state.namespace(...)`. |
+| State appears in the wrong directory | Bind the plugin schema with the owner and use the intended global, session, or thread scope. |
 | Plugin imports in tests but not XBot | Compare `sys.executable`, `command -v xbot`, package `__file__`, and editable install metadata. |
-| Plugin object retains prior runtime | The loader creates fresh no-argument plugin instances; move runtime fields into an apply-created owner. |
+| Plugin object retains prior runtime | Construct live services within the owning facet and release them at scope close. |
 | Unknown config keys remain in validated data | Use `.strict()` to discard them; XCore strict strips unknown keys rather than rejecting them. |
 | Stop leaves a client/process alive | Register cleanup immediately after acquisition and test partial apply failure. |
 | Consumer needs hand-written reload | Publish a service and declare required `inject`; let XCore roll consumers between running and pending. |

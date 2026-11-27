@@ -13,7 +13,7 @@ the human `/sandbox` command, observes `POLICY_CHANGED`, and contributes
 the sandbox summary on `CONTEXT_BUILD_INPUTS_READY`.
 
 The sandbox denies access outside its configured ceiling. It never asks for
-permission. Tool permission approval does not mutate it. Trusted plugins may consume its capabilities. Interactive parent threads can request a resource rule through `request_sandbox_access`, subject to human approval.
+permission. Tool permission approval does not mutate it. Trusted plugins may consume its capabilities. Interactive threads can request a resource rule through `request_sandbox_access`, subject to human approval. A child thread can receive access up to its parent's effective policy.
 
 ## Configuration
 

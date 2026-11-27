@@ -1,0 +1,89 @@
+# Using XBot Python
+
+## Start and configure a session
+
+```sh
+xbot tui --workspace .
+xbot once --provider mock "Check that XBot starts"
+xbot session list --data-dir ./xbot-data
+xbot tui --data-dir ./xbot-data --session "$SESSION_ID"
+```
+
+`serve` runs the HTTP/SSE service, `web` opens the Web workbench when its
+bundle is installed, and `acp` serves an ACP editor integration. TUI can attach
+to a running service with `--server`. `once` is noninteractive. Tools that ask
+the human are unavailable in that mode, and operations requiring approval
+fail closed. Use an interactive client for an approval workflow.
+
+The data root defaults to `~/.xbot`; `--data-dir` or `XBOT_DATA_DIR` selects
+another one. Workspace instructions live in `AGENTS.md`. Agent roles use
+`.agents/<name>.md` under the data root or workspace, with the workspace taking
+precedence. Plugin configuration merges the bundled tree, global
+`<data-dir>/config/plugins.yaml`, workspace `<workspace>/.xbot/plugins.yaml`,
+session overlay, and explicit runtime overrides, in that order. F2 opens
+the available configuration resources. `/setup <provider> [API_KEY_ENV]` edits
+the global overlay. Store the credential in the indicated environment
+variable. `/provider`, `/model`, and `/effort` change the current selection
+using the server's active catalog.
+
+## Work in the terminal
+
+| Need | Use |
+|---|---|
+| Inspect available human commands or an individual command | `/help` or `/help <command>` |
+| Select or edit an Agent role | `/agent list`, `/agent use <name>`, or `/agent-new <name>` |
+| View a child or older thread | `/thread <id>` |
+| Recover interrupted input or inspect a stopped execution | `/recover`, `/recover-children`, or `/recover-tools` |
+| Inspect background Shell jobs and saved output | `/jobs` and `/jobs history` |
+| Keep a durable objective or compact the model's working set | `/goal` or `/compact` when the corresponding owner is loaded |
+| Inspect permissions and filesystem policy | `/permission` and `/sandbox` |
+
+TUI status slots describe the active run, model/context, and loaded plugin
+state. System notices and attributed context are separate from user input.
+Use the saved transcript and recovery views for prior actions. A dispatched
+tool with no saved result has an unknown outcome. Check its effects before
+repeating it. [Client behavior and event types](client-runtime.md)
+
+## Delegate and approve work
+
+A role declares `mode: primary`, `subagent`, or `all` in its Markdown
+frontmatter. It can set `tool_policy`, `model_policy`, and execution `limits`.
+Active plugins validate any `plugin_config` entries they own. Permissions and
+Sandbox consume their own role settings.
+
+Use the `subagent` Tool to discover eligible roles, start a child, or list
+direct children. Use `interact` to send a follow-up, wait, interrupt, close,
+or resume. Keep a child's thread ID across follow-ups. Prefer a background
+child when the parent can continue independently. Closing a child releases
+its live runtime and preserves its history. Resume wakes the selected child
+on demand. A child starts with its parent's current provider unless its role
+specifies a route. A resumed child uses its saved selection.
+
+The Tool registry intersects the child's tools with its ancestors' effective
+tools. Permission decisions and Sandbox capabilities also follow the parent
+chain. A child can request Tool permission or a Sandbox resource through the
+standard approval flow. The TUI displays the requesting thread even when a
+different thread is selected. Read the requested operation and scope before
+deciding. An explicit denial still applies. For Sandbox, an approval can
+only grant a path allowed by the parent, and `Allow once` applies to the next
+sandboxed execution. A child's longer Sandbox grant lasts until that runtime
+closes or unloads. [Subagents](plugins/subagents.md) · [Permissions](plugins/permissions.md) · [Sandbox](plugins/sandbox.md)
+
+## Choose the Agent capability
+
+Use the normal Tool registry and progressively discover groups related to
+the task. CoreTools supplies filesystem and Shell operations. The Browser
+plugin supplies `web_search` and `web_fetch`; interactive browser tools also
+require Playwright and Chromium. Skills loads focused instructions when the
+Agent activates a discovered Skill. Model-initiated Skill loads follow the
+normal Tool permission policy. The human can invoke an available Skill as
+a slash prompt. MCP adds tools, resources, and prompts
+through its own integration. Jobs manages background Shell jobs. Subagents
+has its own thread lifecycle. Goal tracks an objective, Todo tracks a
+checklist, and Team manages coordination boards when enabled.
+[Built-in capabilities](plugins_list.md)
+
+When the model needs less history, use Compact. The working set keeps an
+attributed summary and recent complete turns. The transcript remains
+available through paginated reads, and large bodies or media can be fetched
+through their artifact references. [History and storage](session-trace.md)

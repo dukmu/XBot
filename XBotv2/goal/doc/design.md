@@ -8,13 +8,10 @@ An Agent step or tool-call limit pauses the goal, preserving its checkpoint and 
 
 An execution error on a goal-owned turn blocks that goal and preserves its progress. Provider failures show a category alongside the live runtime error. In a shared main thread, use `/recover-tools` and `/changes` to inspect confirmed results before resuming. The resumed Agent receives the saved next action and a reminder to check earlier effects before repeating changes.
 
-The model uses `goal` to start, inspect, checkpoint, pause, block, or complete a goal. A checkpoint needs the current goal ID and revision, new `progress`, and one `next_action`. A successful round can schedule one continuation for that checkpoint. Running background jobs defer an eligible continuation until completion. The continuation carries the objective, progress, and next action in a runtime input. Changes emit `GoalChanged` through the application runtime event.
+The model uses `goal` to start, inspect, checkpoint, pause, block, or complete a goal. A checkpoint needs the current goal ID and revision, new `progress`, and one `next_action`. A successful round can schedule one continuation for that checkpoint. Running background jobs defer an eligible continuation until completion. The continuation carries the objective, progress, and next action in a runtime input. A human turn with an armed goal receives an attributed note after the conversation history. The note is scoped to the request, so a phase change leaves the existing system and history prefix intact.
 
 `api/models.py` defines the states, usage stats, and snapshot. The `goal` namespace stores the snapshot, usage baseline, and the last dispatched revision. An interruption, error, or scope close disarms the running instance. Stats account for goal rounds, tool calls, and model usage.
 
-On a shared data root with `goal-checkpoint`, both runtimes read and write the
-goal, revision, phase, progress, next action, and counters through the shared
-`main` thread. Scheduling authority and dispatch reservations belong to the
-running instance. Opening the thread restores status and waits for an explicit
-`/goal resume`. Use `xbot session upgrade --data-dir PATH` to enable the feature
-on an older shared root.
+Goal owns its schema through the thread-scoped storage API. Scheduling
+authority and dispatch reservations belong to the running instance. Opening
+the thread restores status and waits for an explicit `/goal resume`.

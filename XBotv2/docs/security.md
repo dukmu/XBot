@@ -14,9 +14,9 @@ The permission system is a Tool-call policy: it matches Tool names, parameter
 values, and supported resolved filesystem paths using bounded full-match
 regular expressions.
 
-Approval cannot widen the sandbox. If a sandbox guard rejects a call, that
-permission-layer attempt is consumed as an authorization attempt but execution
-does not occur.
+Tool permission and Sandbox access are separate decisions. An effective
+Sandbox rejection blocks the operation. Child Tool policies, filesystem
+mounts and network access compose with the live parent chain.
 
 ## Permission requests and approvals
 
@@ -26,10 +26,10 @@ It carries a Tool name, parameter patterns, and a reason. A running Tool's
 payloads and share only the approval transport.
 
 - `once`: one matching permission authorization attempt.
-- `session`: persisted in the current Agent thread's permissions namespace;
+- `session`: persisted by Permissions for the current Agent thread;
   it survives restart/resume of that thread and is inherited by child Agents
   through the parent permission chain.
-- `deny`: always wins over an allow at the same effective policy layer.
+- `deny`: blocks a matching operation through the effective parent chain.
 
 `check()` is a read-only policy query. The registered permission guard owns the
 authorization attempt and consumes a matching one-shot grant only after the
@@ -40,17 +40,21 @@ failure class.
 While a turn is live, a client that reloads or reconnects rebuilds an
 unanswered dialog from `OpenSessionResponse.pending_interactions`; clients must
 not rely on the bounded event-replay window for a request that requires an
-answer. Deciding when an unanswered request may be abandoned is a client
-concern, not a server-side timeout.
+answer. TUI discovers pending requests across live threads in the session and
+routes replies to the requesting thread. The owner's lifecycle controls when
+a pending interaction closes.
 
 ## Sandbox and cwd
 
 The shell workspace is the default cwd. Omitted cwd and the explicit workspace
 cwd are normalized consistently. Host execution requires
 `sandbox_permissions=require_escalated` and a nonempty justification. The
-human `/sandbox` command and the authenticated session-policy route are the
-configuration surfaces for changing the policy; an Agent cannot rewrite the
-policy through shell text.
+human `/sandbox` command updates policy. The `request_sandbox_access` Tool
+submits a request for one resource through the approval service. A child
+grant remains within the parent's policy. An approved one-use Sandbox grant
+applies to the next sandboxed execution. A longer child grant lasts until
+the thread closes or unloads, while a main-thread session grant updates the
+session configuration.
 
 The escalation parameter belongs to the shell Tool, not to permission policy.
 The shell declares a typed per-call sandbox-escape predicate on its Tool

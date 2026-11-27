@@ -12,7 +12,7 @@ The Agent runtime and session manager own execution, thread state, and
 persistence. HTTP/SSE, Textual, Web, and ACP are transport/client boundaries;
 client code does not call the Engine directly. The terminal UI is a Textual
 client mounted through the `tui` client plugin and the generic client launch
-contract. The [TUI documentation](../../../tui/doc/design.md) describes its public terminal-client contract and implementation layers.
+contract. The terminal owner documents its public contract in `XBotv2/tui/doc/design.md`.
 
 Subagent threads are represented by ordinary thread summaries with
 `kind="subagent"`, `parent_thread_id`, and runtime status. Textual supports
@@ -77,6 +77,13 @@ waiters before publishing requests; attach/resume snapshots expose pending
 interactions separately from event replay so the client can rebuild a live
 dialog. An interaction ID is not the outer turn ID or message request ID.
 
+For approvals owned by a different active thread, TUI also reads
+`GET /sessions/{session_id}/interactions/pending`. The response includes each
+request's originating thread. TUI routes a decision to that thread's
+permission-response endpoint. Per-thread snapshots and SSE continue to carry
+the current thread's own requests. Reconnecting the TUI can recover a live
+child approval while viewing the main thread.
+
 Permission grants authorize Tool calls under permission policy; they do not
 change sandbox capabilities. User-input answers provide data to the waiting
 Tool; they do not authorize it. Do not collapse these flows into one generic
@@ -85,8 +92,8 @@ approval model.
 ## History, resume, status, and usage
 
 An attach may request `history_limit` (1–500); message history and append-order
-trajectory are distinct read models with cursor contracts. Compaction appends a
-surface replacement and leaves earlier trajectory records durable. Resume
+trajectory are distinct read models with cursor contracts. Compaction saves a working-set
+replacement and leaves earlier trajectory records durable. Resume
 hydrates persisted thread state but does not replay prior permission decisions
 or user-input answers. Pending live interactions are exposed separately when
 they remain answerable.

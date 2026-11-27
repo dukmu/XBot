@@ -33,9 +33,8 @@ They parse source with AST and do not import application modules. Migrated
 plugins define public declarations in `api/`, keep implementation in `impl/`,
 and expose no package-root facade. The audits check cross-plugin imports
 against that boundary and report remaining legacy declarations separately.
-The [core](../core/doc/design.md), [loop](../agentloop/doc/design.md) and
-[context builder](../context_builder/doc/design.md) owner guides define their
-current boundaries and remaining storage/runtime migration work.
+The [core](../core/doc/design.md) and [AgentLoop](../agentloop/doc/design.md)
+owner guides describe canonical contracts, context assembly and runtime ownership.
 Focused tests live beside their plugin; the default pytest discovery includes
 them and the central integration/client suites. A green test suite does not prove interactive
 Web/TUI behavior, provider interoperability, socket permissions, or
@@ -43,7 +42,7 @@ documentation accuracy.
 
 ## Embedded process composition
 
-Use `XBotv2.main.open_runtime(paths=...)` for the same process startup used by
+Use `XBotv2.runtime.open_runtime(paths=...)` for the same process startup used by
 CLI, HTTP and ACP. It creates one root and mounts the loader's process facets.
 Open a thread through `root.require(SESSIONS).open(OpenSession(...))`, which
 returns its real Context. Resolve tools, loop execution, permissions or other

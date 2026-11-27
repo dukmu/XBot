@@ -76,8 +76,11 @@ These IDs are not the outer turn ID or input request ID.
 
 An attach/resume snapshot includes unanswered `pending_interactions`, allowing
 clients to reconstruct dialogs after reconnect. Live requests are registered
-before they are exposed to the client. Permission grants do not change sandbox
-policy, and user-input requests do not authorize Tools. See [Security](security.md)
+before they are exposed to the client. TUI also queries the session-level pending
+interaction list and shows the requesting thread for delegated approvals.
+It submits decisions to that thread. Each thread's snapshot and stream
+represent its own interactions. Permission grants leave sandbox policy unchanged,
+and user-input answers supply data. See [Security](security.md)
 and the skill's [interaction](../.agents/skills/xbot-plugin-development/references/plugins/interactions.md)
 and [permission](../.agents/skills/xbot-plugin-development/references/plugins/permissions.md)
 references.
@@ -89,9 +92,10 @@ turn status, runtime selection, usage, and status slots. The Textual TUI can
 switch between threads and inspect subagent threads in read-only mode; that UI
 mode is a client behavior, not a claim that every transport rejects writes to a
 subagent thread. Background tasks and subagent threads have separate lifecycle
-and read models. The TUI reads a thread summary once when it attaches, then
-uses the watchdog only while a submission or turn is unsettled. An idle client
-does not poll the HTTP thread listing. The `/session` chooser starts on the
+and read models. The TUI uses the existing watchdog to refresh cross-thread
+approvals even while the displayed thread is idle. It reads live thread status
+while there is unsettled work and tracks an archived view when that thread wakes.
+The `/session` chooser starts on the
 current session, shows both title and stable session ID, and windows long
 catalogues while the selection moves instead of hiding rows past the display
 limit.

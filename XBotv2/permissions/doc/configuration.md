@@ -10,7 +10,7 @@ standard tool service so the permission guard evaluates them.
 - **Tool:** `request_permission` is registered only in interactive sessions;
   it requests a rule for future matching calls and never invokes the named Tool.
 - **Commands:** `/permission` inspects and updates session policy/grants.
-- **Routes:** the session protocol owns
+- **Routes:** Permissions owns
   `POST /sessions/{session_id}/threads/{thread_id}/interactions/permission-response`.
 
 ## Policy contracts
@@ -39,16 +39,14 @@ layers are loaded in this order: built-in tree, global
 `<data-dir>/config/plugins.yaml`, workspace `<workspace>/.xbot/plugins.yaml`,
 then the active session's `<data-dir>/sessions/<session-id>/config.yaml`.
 Later layers patch earlier entries by plugin id and recursively merge config
-mappings; later scalar/list values replace earlier values. Agent
-`permission_policy` frontmatter is also expanded by the shared variable
-service before it is validated as a policy.
+mappings; later scalar/list values replace earlier values. Agent frontmatter can declare its policy under `plugin_config.permissions`. The Permissions entry can also declare `agent_policies` by Agent name. The owner parses both after the loader expands variables.
 
 The resulting permission configuration is evaluated once. In particular, a
 later `rules` list replaces the earlier list completely, including any deny
 rules it contained; retain those rules explicitly if they should still apply.
 Changing one session rule through `/permission set` creates a session `rules`
 list and therefore replaces the lower-priority list under the same merge rule.
-Removing the last session rule restores the lower-priority list.
+Removing the last session rule restores the lower-priority list. Approved grants are stored with the thread that received them and expire for purposes of a fork.
 
 Use `$${NAME}` for a runtime variable and `$${env:NAME}` for an environment
 variable. Environment references resolve while configuration files are read;
