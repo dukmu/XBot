@@ -7,6 +7,7 @@ import re
 import secrets
 from dataclasses import dataclass
 from collections.abc import AsyncIterator, Iterable
+from contextlib import AbstractAsyncContextManager
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol, TypeVar
@@ -17,16 +18,14 @@ from XBotv2.core.api.metadata import ThreadMetadata
 from XBotv2.core.api.timing import SessionStats
 from XBotv2.core.api.domain import EventScope, InboxTarget, UsageSnapshot
 from XBotv2.session.api.records import ConversationRecord
-from XBotv2.interactions.api.contracts import InteractionReceipt
-from XBotv2.interactions.api.models import UserInputRequest
-from XBotv2.permissions.api.models import PermissionRequest
 
 if TYPE_CHECKING:
     from XBotv2.core.api.providers import Provider
+    from XBotv2.session.api.storage import StagedThread, ThreadFacts, ThreadRepository
 
 
 SessionMode = Literal["new", "resume"]
-PendingInteraction = UserInputRequest | PermissionRequest
+PendingInteraction = dict[str, JsonValue]
 
 
 def new_session_id() -> str:
@@ -225,6 +224,13 @@ class SessionResourceRemoved:
 
 
 @dataclass(frozen=True, slots=True)
+class SessionCatalogChange:
+    revision: int
+    session_id: str
+    workspace_root: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class SessionInfo:
     session_id: str
     workspace_root: Path
@@ -243,6 +249,7 @@ class ThreadInfo:
 
 
 class SessionsPort(Protocol):
+    def stage_import(self, facts: ThreadFacts) -> AbstractAsyncContextManager[StagedThread]: ...
     def thread_repository(self, session_id: str, thread_id: str): ...
     def bind_thread_repository(self, session_id: str, thread_id: str):
         """Bind a new repository to the current storage lease."""
@@ -253,11 +260,17 @@ class SessionsPort(Protocol):
     async def new_thread_id(self, session_id: str, agent_ref: str) -> str: ...
     async def locate(self, session_id: str, thread_id: str) -> Context: ...
     async def scopes(self, session_id: str) -> tuple[Context, ...]: ...
+    def hold_session_writer(
+        self, session_id: str, thread_id: str,
+    ) -> AbstractAsyncContextManager[ThreadRepository]: ...
     def session_exists(self, session_id: str) -> bool: ...
     async def open(self, request: OpenSession) -> Context: ...
     async def catalog_summary(self, session_id: str) -> SessionSummary: ...
 
     async def list_sessions(self, *, limit: int = 100, cursor: str | None = None, workspace_root: str | None = None) -> SessionPage: ...
+    async def catalog_changes(
+        self, after: int, *, limit: int = 100
+    ) -> tuple[SessionCatalogChange, ...]: ...
     async def session_summary(self, session_id: str) -> SessionSummary: ...
     async def rename_session(self, session_id: str, title: str) -> SessionSummary: ...
     async def fork_session(self, session_id: str) -> str: ...
@@ -284,8 +297,6 @@ from xcore.api.services import ServiceKey
 SESSION_INFO: ServiceKey[SessionInfo] = ServiceKey("session_info")
 THREAD_INFO: ServiceKey[ThreadInfo] = ServiceKey("thread_info")
 SESSIONS: ServiceKey[SessionsPort] = ServiceKey("sessions")
-PINNED_SESSION: ServiceKey[SessionKey] = ServiceKey("pinned_session")
-PINNED_CHILD_THREADS: ServiceKey[bool] = ServiceKey("pinned_child_threads")
 
 THREAD_OPENED: EventKey[Context] = EventKey("session/thread-opened")
 

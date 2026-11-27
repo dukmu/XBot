@@ -100,7 +100,7 @@ async def test_assistant_completion_is_committed_before_it_is_published(
 async def test_assistant_persistence_failure_prevents_completed_event(
     temp_data_dir, temp_workspace, monkeypatch
 ):
-    from XBotv2.agentloop.impl.storage import MessageHistoryStore
+    from XBotv2.agentloop.impl.history_store import HistoryRepository
 
     services = await thread_scope(
         paths=RuntimePaths.from_data_dir(temp_data_dir),
@@ -110,14 +110,14 @@ async def test_assistant_persistence_failure_prevents_completed_event(
         llm_override=MockLLM(responses=[{"content": "must not publish"}]),
         extra_plugins=[{"id": "caption", "config": {"auto": False}}],
     )
-    original_append = MessageHistoryStore.append
+    original_append = HistoryRepository.append
 
-    async def fail_assistant_append(self, messages, *, expected_version=None):
+    async def fail_assistant_append(self, messages, **options):
         if any(isinstance(message, AssistantMessage) for message in messages):
             raise OSError("assistant persistence failed")
-        return await original_append(self, messages, expected_version=expected_version)
+        return await original_append(self, messages, **options)
 
-    monkeypatch.setattr(MessageHistoryStore, "append", fail_assistant_append)
+    monkeypatch.setattr(HistoryRepository, "append", fail_assistant_append)
     try:
         events = [event async for event in engine_of(services).run_turn(InboxItem(
             target=InboxTarget.NEXT_TURN,
@@ -301,6 +301,9 @@ async def test_turn_end_hook_observes_the_complete_durable_conversation(
         async def lookup(term: str) -> str:
             return f"found:{term}"
 
+        services.permissions.replace_policies((PermissionPolicy(rules=(
+            PermissionRule(tool_pattern="lookup", decision="allow"),
+        )),))
         engine_of(services).tools.register(Tool.from_function(lookup), cleanup="caller")
         info = services.require(THREAD_INFO)
         archive = services.root.require(ARCHIVE)

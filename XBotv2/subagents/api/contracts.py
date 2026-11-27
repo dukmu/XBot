@@ -5,7 +5,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 from xcore.api.services import ServiceKey
 
-from XBotv2.protocol.api.models import OperationThreadScope, WireModel
+from XBotv2.core.api.domain import OperationThreadScope, StrictModel
 
 
 class SubagentsConfig(BaseModel):
@@ -26,7 +26,7 @@ SUBAGENTS = ServiceKey("subagents")
 SUBAGENT_CONTROL = ServiceKey("subagents.control")
 
 
-class ChildSpawn(WireModel):
+class ChildSpawn(StrictModel):
     prompt: str = ""
     agent: str = ""
     thread_id: str = ""
@@ -36,12 +36,12 @@ class ChildSpawn(WireModel):
     timeout_seconds: float | None = None
 
 
-class ChildList(WireModel):
+class ChildList(StrictModel):
     session_id: str | None = None
     parent_thread_id: str | None = None
 
 
-class ChildInteraction(WireModel):
+class ChildInteraction(StrictModel):
     sender: OperationThreadScope
     action: Literal["send", "wait", "interrupt", "close", "resume"] = "wait"
     thread_id: str = ""
@@ -52,7 +52,7 @@ class ChildInteraction(WireModel):
     mode: Literal["any", "all"] = "any"
 
 
-class ChildState(WireModel):
+class ChildState(StrictModel):
     thread_id: str
     agent: str
     state: Literal["idle", "running", "error", "closed"]
@@ -60,12 +60,12 @@ class ChildState(WireModel):
     parent_thread_id: str
 
 
-class ChildError(WireModel):
+class ChildError(StrictModel):
     code: str
     message: str
     thread_id: str = ""
 
 
-class ChildWait(WireModel):
+class ChildWait(StrictModel):
     reason: Literal["ready", "steered", "timeout", "empty"]
     threads: tuple[ChildState, ...]

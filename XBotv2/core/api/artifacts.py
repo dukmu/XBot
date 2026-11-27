@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from enum import Enum
+from dataclasses import dataclass
 from typing import Protocol
-from collections.abc import AsyncIterable, AsyncIterator, Sequence
+from collections.abc import AsyncIterable, AsyncIterator
 from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from pathlib import Path
 
@@ -16,7 +17,6 @@ class ArtifactKind(str, Enum):
     ATTACHMENT = "attachments"
     TOOL_RESULT = "tool_results"
     CONTEXT = "context"
-    BROWSER = "browser"
 
 
 class ArtifactRef(BaseModel):
@@ -31,27 +31,20 @@ class ArtifactRef(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
+@dataclass(frozen=True, slots=True)
+class ArtifactPayload:
+    content: AsyncIterator[bytes]
+    media_type: str
+    name: str
+    size: int
+
+
 class ArtifactStorePort(Protocol):
-    async def reference_records(
-        self,
-        stream_id: str,
-        *,
-        after_seq: int = 0,
-        through_seq: int | None = None,
-        record_ids: Sequence[str] | None = None,
-        kind: ArtifactKind = ArtifactKind.CONTEXT,
-        name: str = "records.jsonl",
-    ) -> ArtifactRef: ...
-
     async def reference(self, identity: str) -> ArtifactRef: ...
-
-    def using(self) -> AbstractAsyncContextManager[None]: ...
 
     def pin(self, artifact: ArtifactRef | str) -> AbstractAsyncContextManager[str]: ...
 
     async def expose(self, artifact: ArtifactRef | str, resources: AsyncExitStack) -> str: ...
-
-    async def handoff(self) -> AsyncExitStack: ...
 
     def resolve_model_path(self, value: str) -> str: ...
 
@@ -61,13 +54,7 @@ class ArtifactStorePort(Protocol):
 
     def resolve_path(self, path: str) -> AbstractAsyncContextManager[str]: ...
 
-    async def selection_stream(self, artifact: ArtifactRef | str) -> str | None: ...
-
-    def read_records(self, artifact: ArtifactRef | str) -> AsyncIterator[dict]: ...
-
     def spool_file(self) -> AbstractAsyncContextManager[Path]: ...
-
-    def publication(self) -> AbstractAsyncContextManager[None]: ...
 
     def prepare_stream(
         self,
@@ -107,16 +94,6 @@ class ArtifactStorePort(Protocol):
         limit: int | None = None,
         chunk_size: int = 256 * 1024,
     ) -> AsyncIterator[bytes]: ...
-
-    async def export_reference(
-        self,
-        artifact: ArtifactRef,
-        destination: Path,
-        *,
-        supplied_streams: Sequence[str] = (),
-    ) -> None: ...
-
-    async def import_reference(self, source: Path, artifact: ArtifactRef) -> None: ...
 
     async def export_file(self, artifact: ArtifactRef, destination: Path) -> None: ...
 

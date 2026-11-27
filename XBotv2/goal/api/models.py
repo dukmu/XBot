@@ -2,12 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from dataclasses import dataclass
 from typing import Annotated, Literal, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from xcore.api.services import ServiceKey
 
 MAX_GOAL_OBJECTIVE_CHARS = 4_000
 MAX_GOAL_CHECKPOINT_CHARS = 4_000
@@ -88,13 +85,3 @@ class GoalSnapshot(BaseModel):
     state: GoalState
     activation: GoalActivation = "none"
     model_config = ConfigDict(extra="forbid", frozen=True)
-
-
-@dataclass(frozen=True, slots=True)
-class SharedGoalState:
-    scope: tuple[str, str]
-    read: Callable[[], GoalState | None]
-    write: Callable[[GoalState], None]
-
-
-SHARED_GOAL_STATE = ServiceKey[SharedGoalState]("goal.shared_state")

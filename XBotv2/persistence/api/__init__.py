@@ -1,0 +1,1 @@
+"""Public storage declarations."""

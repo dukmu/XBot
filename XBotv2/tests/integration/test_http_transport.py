@@ -36,6 +36,7 @@ from openai.types.chat import ChatCompletionChunk
 from pydantic import BaseModel, ValidationError
 from XBotv2.jobs.api.contracts import Running
 from XBotv2.jobs.api.protocol import JobCompletedEvent
+from XBotv2.config.api.protocol import OVERLAY_RESOURCE
 from XBotv2.core.api.paths import RuntimePaths
 from XBotv2.core.api.errors import OperationError
 from XBotv2.loader.api.contracts import PluginOverlay
@@ -61,7 +62,7 @@ from XBotv2.core.api.tools import (
     ToolSucceeded,
 )
 from XBotv2.client import XBotClient, XBotClientError
-from XBotv2.coretools.impl.shell import ShellJobResult, ShellJobSpec, ShellRunner, start_shell
+from XBotv2.jobs.impl.shell import ShellJobResult, ShellJobSpec, ShellRunner, start_shell
 from httpx import ASGITransport
 from XBotv2.llm.impl.mock import MockLLM
 from XBotv2.llm.impl.openai import OpenAICompatibleProvider
@@ -70,7 +71,8 @@ from XBotv2.agentloop.api.events import RUNTIME_EVENT
 from XBotv2.agentloop.api.events import RuntimeEvent
 from XBotv2.main import open_runtime
 from XBotv2.protocol.api.version import PROTOCOL_VERSION
-from XBotv2.session.api.contracts import InteractionReceipt, OpenSession, OpenThread
+from XBotv2.interactions.api.contracts import InteractionReceipt
+from XBotv2.session.api.contracts import OpenSession, OpenThread
 from XBotv2.agentloop.api.models import SendMessage
 from XBotv2.session.api.contracts import SessionEvent, SessionResourceChanged
 from XBotv2.agentloop.api.outputs import (
@@ -95,7 +97,6 @@ from XBotv2.session.api.records import project_message
 from XBotv2.core.api.messages import AssistantMessage, HumanInputMessage, RuntimeNoticeMessage
 from XBotv2.permissions.api.models import PermissionPolicy, PermissionRule
 from XBotv2.interactions.api.models import ClientNotice
-from XBotv2.agentloop.impl.execution import TurnEventRouter
 from XBotv2.session.impl.event_stream import SessionEventStream
 from XBotv2.usage.api.events import UsageUpdated
 
@@ -253,16 +254,16 @@ async def test_message_cursor_rejects_invalid_positions(
 async def test_plugin_overlay_api_preserves_raw_content_and_rejects_invalid_writes(http_app) -> None:
     async with XBotClient("http://test", transport=ASGITransport(app=http_app)) as sdk:
         await sdk.open_session(session_id="overlay-document", thread_id="main")
-        original = await sdk.get_plugin_overlay("overlay-document", "main", scope="workspace")
-        raw = "plugins:\n  - id: terminal-client\n    disabled: true\n    optional: true\n    profiles: [client]\n"
-        saved = await sdk.save_plugin_overlay("overlay-document", "main", original.model_copy(update={"text": raw}))
-        assert saved.text == raw
+        original = await sdk.get_configuration("overlay-document", "main", OVERLAY_RESOURCE, scope="workspace")
+        raw = "# Local text\r\nplugins:\r\n  - id: sandbox\r\n    config: {network: false}\r\n"
+        saved = await sdk.save_configuration("overlay-document", "main", original.model_copy(update={"content": raw}))
+        assert saved.content == raw
         with pytest.raises(XBotClientError) as conflict:
-            await sdk.save_plugin_overlay("overlay-document", "main", original)
+            await sdk.save_configuration("overlay-document", "main", original.model_copy(update={"content": raw}))
         assert conflict.value.status_code == 409
         with pytest.raises(XBotClientError):
-            await sdk.save_plugin_overlay("overlay-document", "main", saved.model_copy(update={"text": "plugins: wrong"}))
-        assert (await sdk.get_plugin_overlay("overlay-document", "main", scope="workspace")).text == raw
+            await sdk.save_configuration("overlay-document", "main", saved.model_copy(update={"content": "plugins: wrong"}))
+        assert (await sdk.get_configuration("overlay-document", "main", OVERLAY_RESOURCE, scope="workspace")).content == raw
 
 
 @pytest.mark.asyncio
@@ -271,173 +272,75 @@ async def test_agent_document_api_saves_validates_and_refreshes_catalog(http_app
         await sdk.open_session(session_id="agent-document", thread_id="main")
         catalog = await sdk.list_agents("agent-document", "main")
         name = catalog.active
-        document = await sdk.get_agent_document("agent-document", "main", name, scope="workspace")
-        metadata = dict(document.metadata)
+        resource_id = f"agent:{name}"
+        document = await sdk.get_configuration("agent-document", "main", resource_id, scope="workspace")
+        assert isinstance(document.content, str)
+        _, frontmatter, _ = document.content.split("---", 2)
+        metadata = yaml.safe_load(frontmatter)
         metadata["description"] = "Edited Agent definition"
-        changed = document.model_copy(update={"metadata": metadata, "prompt": "Updated prompt."})
-        saved = await sdk.update_agent_document("agent-document", "main", changed)
-        assert saved.prompt == "Updated prompt."
-        assert next(agent for agent in (await sdk.list_agents("agent-document", "main")).agents if agent.name == name).description == "Edited Agent definition"
+        source = f"---\n{yaml.safe_dump(metadata, sort_keys=False)}---\nUpdated prompt.\n"
+        changed = document.model_copy(update={"content": source})
+        saved = await sdk.save_configuration("agent-document", "main", changed)
+        assert saved.content == source
+        updated_catalog = await sdk.list_agents("agent-document", "main")
+        assert next(agent for agent in updated_catalog.agents if agent.name == name).description == "Edited Agent definition"
         with pytest.raises(XBotClientError) as conflict:
-            await sdk.update_agent_document("agent-document", "main", changed)
+            await sdk.save_configuration("agent-document", "main", changed)
         assert conflict.value.status_code == 409
-        invalid = saved.model_copy(update={"metadata": {"mode": "invalid", "description": "Bad"}})
+        invalid = saved.model_copy(update={"content": "---\nmode: invalid\n---\nBad prompt.\n"})
         with pytest.raises(XBotClientError):
-            await sdk.update_agent_document("agent-document", "main", invalid)
-        assert (await sdk.get_agent_document("agent-document", "main", name, scope="workspace")) == saved
+            await sdk.save_configuration("agent-document", "main", invalid)
+        assert await sdk.get_configuration("agent-document", "main", resource_id, scope="workspace") == saved
 
-
-@pytest.mark.asyncio
-async def test_session_policy_api_persists_reloads_and_preserves_rules(http_app) -> None:
-    async with XBotClient(
-        "http://test",
-        transport=ASGITransport(app=http_app),
-    ) as sdk:
-        await sdk.open_session(session_id="sdk-policy", thread_id="main")
-        policy_path = http_app.state.paths.session("sdk-policy").config_file
-        policy_path.parent.mkdir(parents=True, exist_ok=True)
-        policy_path.write_text(
-            yaml.safe_dump({
-                "plugins": [
-                    {
-                        "id": "permissions",
-                        "config": {
-                            "default_decision": "ask",
-                            "rules": [{
-                                "tool_pattern": "read",
-                                "param_patterns": {},
-                                "path_scope": None,
-                                "decision": "allow",
-                            }],
-                        },
-                    },
-                    {
-                        "id": "sandbox",
-                        "config": {
-                            "resources": [{"path": "/tmp/approved", "access": "readwrite"}],
-                        },
-                    },
-                ],
-            }),
-            encoding="utf-8",
-        )
-
-        updated = await sdk.update_session_policy(
-            "sdk-policy",
-            permissions={"shell": "allow", "edit": "deny"},
-            sandbox={"network": False, "external_write": "deny"},
-        )
-        ctx = await http_app.state.manager.locate("sdk-policy", "main")
-        sandbox = ctx.require(SANDBOX)
-
-        assert [
-            (rule.tool_pattern, rule.decision)
-            for rule in updated.permissions.rules
-        ] == [("edit", "deny"), ("shell", "allow"), ("read", "allow")]
-        assert updated.sandbox.resources[0].path == "/tmp/approved"
-        assert updated.sandbox.resources[0].access == "readwrite"
-        assert ctx.require(PERMISSIONS).check("shell") == "allow"
-        assert ctx.require(PERMISSIONS).check(
-            "edit", {"path": "a.txt", "mode": "write"}
-        ) == "deny"
-        assert ctx.require(SANDBOX).network is False
-        assert ctx.require(SANDBOX).external_write == "deny"
-        assert ctx.require(SANDBOX) is sandbox
-        assert ctx.jobs is not None
-        assert ctx.require(TOOLS).resolve("shell") is not None
-
-        cleared = await sdk.update_session_policy(
-            "sdk-policy",
-            remove_permissions=["shell", "edit"],
-            remove_sandbox=["network"],
-        )
-        assert [rule.tool_pattern for rule in cleared.permissions.rules] == ["read"]
-        assert cleared.sandbox.network is True
-        assert (await sdk.get_session_policy("sdk-policy")) == cleared
-
-        from XBotv2.permissions.api.models import PermissionPolicy, PermissionRule
-        from XBotv2.sandbox.api.models import SandboxConfig, SandboxResourceConfig
-        replaced = await sdk.update_session_policy(
-            "sdk-policy",
-            replace_permissions=PermissionPolicy(default_decision="deny", rules=(
-                PermissionRule(tool_pattern="shell", decision="allow", param_patterns={"command": "echo .*"}),
-            )),
-            replace_sandbox=SandboxConfig(network=False, resources=[
-                SandboxResourceConfig(path="/tmp/example", access="readonly"),
-            ]),
-        )
-        assert replaced.permissions.default_decision == "deny"
-        assert replaced.permissions.rules[0].param_patterns == {"command": "echo .*"}
-        assert replaced.sandbox.resources[0].path == "/tmp/example"
-        assert ctx.require(PERMISSIONS).check("other") == "deny"
-        assert ctx.require(SANDBOX).network is False
-        assert (await sdk.get_session_policy("sdk-policy")) == replaced
 
 
 @pytest.mark.asyncio
-async def test_session_policy_replacement_persists_empty_rules_over_inherited_rules(http_app) -> None:
-    from XBotv2.permissions.api.models import PermissionPolicy
+async def test_session_permission_and_sandbox_settings_are_owned_and_apply_on_resume(http_app) -> None:
+    from XBotv2.config.api.contracts import PatchPluginConfig
 
+    session_id = "separate-plugin-settings"
     async with XBotClient("http://test", transport=ASGITransport(app=http_app)) as sdk:
-        session_id = "empty-permission-rules"
         await sdk.open_session(session_id=session_id, thread_id="main")
-        initial_ctx = await http_app.state.manager.locate(session_id, "main")
-        events = initial_ctx.require(THREAD_EVENTS).subscribe()
-        try:
-            await sdk.send_message(session_id, "main", "Persist this session", request_id="persist")
-            await _await_turn_end(events)
-        finally:
-            await events.aclose()
-        before = await sdk.get_session_policy(session_id)
-        assert before.effective_permissions.rules
-
-        updated = await sdk.update_session_policy(
+        original = await sdk.list_plugin_config(session_id, "main", scope="session")
+        permissions = {"default_decision": "deny", "rules": []}
+        saved_permissions = await sdk.update_plugin_config(
             session_id,
-            replace_permissions=PermissionPolicy(default_decision="deny", rules=()),
+            "main",
+            "permissions",
+            PatchPluginConfig(scope="session", revision=original.revision, config=permissions),
         )
-        assert updated.permissions.rules == ()
-        assert updated.effective_permissions.rules == ()
-        ctx = await http_app.state.manager.locate(session_id, "main")
-        assert ctx.require(PERMISSIONS).check("shell") == "deny"
-        path = http_app.state.paths.session(session_id).config_file
-        rows = yaml.safe_load(path.read_text(encoding="utf-8"))["plugins"]
-        permission_config = next(row["config"] for row in rows if row["id"] == "permissions")
-        assert permission_config["rules"] == []
-        sandbox_updated = await sdk.update_session_policy(session_id, sandbox={"network": False})
-        assert sandbox_updated.effective_permissions.rules == ()
-        rows = yaml.safe_load(path.read_text(encoding="utf-8"))["plugins"]
-        permission_config = next(row["config"] for row in rows if row["id"] == "permissions")
-        assert permission_config["rules"] == []
+        sandbox = {"network": False, "external_write": "deny"}
+        saved = await sdk.update_plugin_config(
+            session_id,
+            "main",
+            "sandbox",
+            PatchPluginConfig(scope="session", revision=saved_permissions.revision, config=sandbox),
+        )
+        entries = {plugin.plugin_id: plugin.scope_config for plugin in saved.plugins}
+        assert entries["permissions"] == permissions
+        assert entries["sandbox"] == sandbox
 
         await sdk.close_session(session_id)
         await sdk.open_session(session_id=session_id, thread_id="main", mode="resume")
-        resumed = await sdk.get_session_policy(session_id)
-        assert resumed.permissions.rules == ()
-        assert resumed.effective_permissions.rules == ()
-        resumed_ctx = await http_app.state.manager.locate(session_id, "main")
-        assert resumed_ctx.require(PERMISSIONS).check("shell") == "deny"
+        active = await http_app.state.manager.locate(session_id, "main")
+        assert active.require(PERMISSIONS).check("shell") == "deny"
+        assert active.require(SANDBOX).network is False
 
+        reset = await sdk.update_plugin_config(
+            session_id,
+            "main",
+            "sandbox",
+            PatchPluginConfig(scope="session", revision=saved.revision, config={}),
+        )
+        entries = {plugin.plugin_id: plugin.scope_config for plugin in reset.plugins}
+        assert entries["sandbox"] == {}
+        assert entries["permissions"] == permissions
 
-@pytest.mark.asyncio
-async def test_session_policy_api_rejects_update_during_turn(http_app) -> None:
-    async with XBotClient(
-        "http://test",
-        transport=ASGITransport(app=http_app),
-    ) as sdk:
-        await sdk.open_session(session_id="busy-policy", thread_id="main")
-        ctx = await http_app.state.manager.locate("busy-policy", "main")
-        async with ctx.require(AGENT_LOOP).idle("hold test operation"):
-            with pytest.raises(XBotClientError) as raised:
-                await asyncio.create_task(sdk.update_session_policy(
-                    "busy-policy", permissions={"shell": "allow"},
-                ))
-
-        assert raised.value.status_code == 409
-        assert raised.value.code == "thread_busy"
-
-
-
-
+        await sdk.close_session(session_id)
+        await sdk.open_session(session_id=session_id, thread_id="main", mode="resume")
+        active = await http_app.state.manager.locate(session_id, "main")
+        assert active.require(PERMISSIONS).check("shell") == "deny"
+        assert active.require(SANDBOX).network is True
 
 
 @pytest.mark.asyncio
@@ -1002,8 +905,6 @@ async def test_http_resume_leftover_thread_dir_does_not_create_empty_session(
     tmp_path: Path,
 ) -> None:
     """A leftover state directory without metadata must not reopen empty."""
-    from XBotv2.core.api.paths import RuntimePaths
-
     data_dir = RuntimePaths.from_data_dir(http_app.state.paths.data_dir)
     leftover = (
         data_dir.session("leftover").thread("main").root
@@ -1100,15 +1001,14 @@ async def test_http_session_listing_and_resume_preserve_main_thread_workspace(
         {"content": "Create durable session evidence", "request_id": "history-main-1"},
     )
     sessions = await client.get("/sessions")
-    assert RuntimePaths.from_data_dir(http_app.state.paths.data_dir).session(
-        "history-main"
-    ).root.exists(), "the first committed turn materializes the session"
+    committed = next(item for item in sessions.json()["sessions"] if item["session_id"] == "history-main")
+    assert not committed["blank"]
     resumed = await client.post(
         "/sessions",
         json={"session_id": "history-main", "thread_id": "main", "mode": "resume"},
     )
 
-    assert sessions.json()["sessions"][-1]["workspace_root"] == str(workspace.resolve())
+    assert committed["workspace_root"] == str(workspace.resolve())
     assert threads.json()["threads"][0]["workspace_root"] == str(workspace.resolve())
     assert resumed.status_code == 200
     assert resumed.json()["data"]["key"]["thread_id"] == "main"
@@ -1169,8 +1069,6 @@ async def test_http_open_then_close_without_input_leaves_no_session_data(
     http_app,
 ) -> None:
     """An idle TUI attachment must not create a durable empty conversation."""
-    from XBotv2.core.api.paths import RuntimePaths
-
     session_id = "unused-no-input"
     paths = RuntimePaths.from_data_dir(http_app.state.paths.data_dir)
     session_root = paths.session(session_id).root
@@ -1280,7 +1178,8 @@ async def test_http_builtin_commands_execute_through_command_plane(
 
     tasks = await run("/jobs")
     assert tasks["status"] == "ok"
-    assert tasks["message"] == "No background jobs."
+    assert "No active background jobs." in tasks["message"]
+    assert "/jobs history" in tasks["message"]
 
     unknown = await run("/provider use nope")
     assert unknown["status"] == "error"
@@ -1339,7 +1238,9 @@ async def test_delete_session_closes_runtime_and_removes_persisted_state(
     await _submit_turn(client, http_app, "delete-me", "main", {
         "content": "persist before deletion",
     })
-    assert session_root.is_dir()
+    messages = await client.get("/sessions/delete-me/threads/main/messages")
+    assert messages.status_code == 200
+    assert messages.json()["items"]
 
     deleted = await client.delete("/sessions/delete-me")
     assert deleted.status_code == 200
@@ -1347,6 +1248,9 @@ async def test_delete_session_closes_runtime_and_removes_persisted_state(
     assert not session_root.exists()
     assert (await client.get("/sessions/delete-me")).status_code == 404
     assert (await client.delete("/sessions/delete-me")).status_code == 404
+    with pytest.raises(OperationError) as removed:
+        await http_app.state.test_context.require(ARCHIVE).surface("delete-me", "main")
+    assert removed.value.code == "scope_conflict"
 
 
 
@@ -1613,68 +1517,6 @@ async def test_http_effort_switches_only_advertised_tiers(
     assert "available: low, medium, high" in unsupported.json()["message"]
 
 
-@pytest.mark.asyncio
-async def test_http_policy_api_updates_live_session_policy(
-    client: httpx.AsyncClient,
-    http_app,
-) -> None:
-    open_response = await client.post(
-        "/sessions", json={"session_id": "policy", "thread_id": "t"}
-    )
-    assert open_response.status_code == 200
-
-    policy_response = await client.patch(
-        "/sessions/policy/policy",
-        json={
-            "permissions": {"read": "allow", "shell": "allow"},
-            "sandbox": {"external_read": "readonly"},
-        },
-    )
-    ctx = await http_app.state.manager.locate("policy", "t")
-    cached_path = (
-        http_app.state.paths.session("policy").thread("t").artifacts_dir
-        / "tool_results"
-        / "cached.txt"
-    )
-    cached_path.parent.mkdir(parents=True)
-    cached_path.write_text("cached after policy update", encoding="utf-8")
-    [cached_result] = await ctx.require(TOOLS).execute_all([
-        ToolCall(
-            id="read-cached-policy",
-            name="read",
-            args={"path": str(cached_path)},
-        ),
-    ])
-    status_response = await client.get("/sessions/policy/policy")
-
-    assert policy_response.status_code == 200
-    assert status_response.status_code == 200
-    assert isinstance(cached_result.message.outcome, ToolSucceeded)
-    assert "cached after policy update" in "".join(
-        part.text for part in cached_result.message.outcome.output.parts
-    )
-    assert {
-        rule["tool_pattern"]
-        for rule in status_response.json()["permissions"]["rules"]
-    } == {"read", "shell"}
-    assert {
-        rule["tool_pattern"]
-        for rule in status_response.json()["effective_permissions"]["rules"]
-    } == {"read", "shell"}
-    assert status_response.json()["sandbox"]["external_read"] == "readonly"
-    assert status_response.json()["effective_sandbox"]["external_read"] == "readonly"
-    assert (
-        status_response.json()["effective_sandbox"]["enabled"]
-        is ctx.require(SANDBOX).enabled
-    )
-    events_path = http_app.state.paths.session("policy").thread("t").rollout_file
-    events = events_path.read_text(encoding="utf-8") if events_path.exists() else ""
-    assert "permission_override_set" not in events
-    assert "sandbox_override_set" not in events
-
-
-
-
 @pytest.mark.parametrize(
     ("event_type", "request_id", "expected_value"),
     [
@@ -1744,30 +1586,27 @@ async def test_live_interaction_is_pending_before_event_is_published(
                 pending_ids=receipt.pending_ids,
             ),
         )
-    router = ClientEventRouter()
-    router.register_interaction(registration)
-    emitted = []
+    owner = Context()
+    await owner.start()
+    try:
+        router = ClientEventRouter(owner=owner)
+        router.interactive = True
+        router.register_interaction(registration)
+        emitted = []
 
-    class _Runtime:
-        _context = Context()
-        _context.provide(CLIENT_EVENTS, router)
+        async def respond(frame: RuntimeEvent) -> None:
+            emitted.append(frame.event)
+            if frame.event == request:
+                assert request_id in waiter.pending_request_ids()
+                router.resolve(request_id, resolution)
 
-        def publish_event(self, event, *, scope):
-            emitted.append((event, scope))
-
-    runtime = _Runtime()
-    turn_events = TurnEventRouter(runtime, request_id)
-    dispose_sink = router.install(turn_events.live_sink)
-    sink_task = asyncio.create_task(router.request(request))
-    await asyncio.sleep(0)
-    assert request_id in waiter.pending_request_ids()
-    assert emitted[0][0] == request
-
-    router.resolve(request_id, resolution)
-    result = await sink_task
-    dispose_sink()
+        owner.on(RUNTIME_EVENT, respond)
+        result = await router.request(request)
+    finally:
+        await owner.close()
     assert result == resolution
-    assert emitted[1][0].interaction_id == request_id
+    assert emitted[0] == request
+    assert emitted[1].interaction_id == request_id
     if isinstance(result, Allowed):
         assert expected_value == "allow"
     elif isinstance(result, Answered):
@@ -1818,70 +1657,28 @@ async def test_http_permission_response_rejects_always_scope() -> None:
 
 
 @pytest.mark.asyncio
-async def test_http_policy_patch_reset_rebuilds_live_policy(
-    client: httpx.AsyncClient,
-    http_app,
-) -> None:
-    open_response = await client.post(
-        "/sessions", json={"session_id": "policy-reset", "thread_id": "t"}
-    )
-    assert open_response.status_code == 200
-    ctx = await http_app.state.manager.locate("policy-reset", "t")
+@pytest.mark.parametrize(
+    ("plugin_id", "invalid"), [
+        ("permissions", {"default_decision": "sometimes"}),
+        ("sandbox", {"external_read": "ask"}),
+    ],
+)
+async def test_http_config_edit_validates_the_owning_plugin_schema(http_app, plugin_id, invalid) -> None:
+    from XBotv2.config.api.contracts import PatchPluginConfig
 
-    permission_set = await client.patch(
-        "/sessions/policy-reset/policy",
-        json={"permissions": {"shell": "deny"}},
-    )
-    assert permission_set.status_code == 200
-    assert ctx.require(PERMISSIONS).check("shell", {}) == "deny"
-
-    permission_reset = await client.patch(
-        "/sessions/policy-reset/policy",
-        json={"remove_permissions": ["shell"]},
-    )
-    assert permission_reset.status_code == 200
-    # Removing the session override reveals the bundled xcore.yaml rule.
-    assert ctx.require(PERMISSIONS).check("shell", {}) == "allow"
-
-    sandbox_status = await client.get("/sessions/policy-reset/policy")
-    assert sandbox_status.status_code == 200
-    from XBotv2.sandbox.api.models import SandboxConfig
-    assert sandbox_status.json()["sandbox"] == SandboxConfig().model_dump()
-    assert (
-        sandbox_status.json()["effective_sandbox"]["enabled"]
-        is ctx.require(SANDBOX).enabled
-    )
-
-    sandbox_update = await client.patch(
-        "/sessions/policy-reset/policy",
-        json={"sandbox": {"external_read": "deny"}},
-    )
-    assert sandbox_update.status_code == 200
-    assert ctx.require(SANDBOX).external_read == "deny"
-
-
-@pytest.mark.asyncio
-async def test_http_policy_api_rejects_invalid_permission_values(
-    client: httpx.AsyncClient,
-) -> None:
-    open_response = await client.post(
-        "/sessions", json={"session_id": "policy-invalid", "thread_id": "t"}
-    )
-    assert open_response.status_code == 200
-
-    permission_response = await client.patch(
-        "/sessions/policy-invalid/policy",
-        json={"permissions": {"shell": "sometimes"}},
-    )
-    sandbox_response = await client.patch(
-        "/sessions/policy-invalid/policy",
-        json={"sandbox": {"external_read": "ask"}},
-    )
-
-    assert permission_response.status_code == 400
-    assert permission_response.json()["code"] == "invalid_request"
-    assert sandbox_response.status_code == 400
-    assert sandbox_response.json()["code"] == "invalid_request"
+    session_id = "invalid-plugin-config"
+    async with XBotClient("http://test", transport=ASGITransport(app=http_app)) as sdk:
+        await sdk.open_session(session_id=session_id, thread_id="main")
+        before = await sdk.list_plugin_config(session_id, "main", scope="session")
+        with pytest.raises(XBotClientError) as error:
+            await sdk.update_plugin_config(
+                session_id, "main", plugin_id,
+                PatchPluginConfig(scope="session", revision=before.revision, config=invalid),
+            )
+        assert error.value.status_code == 400
+        assert error.value.code == "invalid_plugin_config"
+        assert (await sdk.list_plugin_config(session_id, "main", scope="session")).revision == before.revision
+        assert not http_app.state.paths.session(session_id).config_file.exists()
 
 
 @pytest.mark.asyncio
@@ -1955,9 +1752,9 @@ async def test_http_open_session_failure_returns_stable_json_error(tmp_path: Pat
     ) as ac:
         response = await ac.post("/sessions", json={"session_id": "bad", "thread_id": "t"})
 
-    assert response.status_code == 500
+    assert response.status_code == 400
     body = response.json()
-    assert body["code"] == "session_open_failed"
+    assert body["code"] == "provider_config_invalid"
     assert "requires api_key" in body["message"]
     await server.close()
 
@@ -2318,7 +2115,7 @@ async def test_typed_task_stop_is_idempotent(
     async def run(*args, **kwargs):
         await asyncio.Event().wait()
 
-    monkeypatch.setattr("XBotv2.coretools.impl.shell.run_shell_command", run)
+    monkeypatch.setattr("XBotv2.jobs.impl.shell.run_shell_command", run)
     await client.post(
         "/sessions", json={"session_id": "task-stop", "thread_id": "t"}
     )
@@ -2355,7 +2152,7 @@ async def test_jobs_command_lists_stops_and_reports_unknown_job(
         started.set()
         await asyncio.Event().wait()
 
-    monkeypatch.setattr("XBotv2.coretools.impl.shell.run_shell_command", run)
+    monkeypatch.setattr("XBotv2.jobs.impl.shell.run_shell_command", run)
     await client.post(
         "/sessions", json={"session_id": "jobs-command", "thread_id": "t"}
     )
@@ -2397,7 +2194,7 @@ async def test_jobs_command_lists_stops_and_reports_unknown_job(
 
 
 @pytest.mark.asyncio
-async def test_session_close_preserves_accepted_inbox_and_resume_consumes_it(http_app) -> None:
+async def test_session_close_preserves_passive_inbox_for_the_next_turn(http_app) -> None:
     llm = MockLLM(responses=[{"content": "seeded"}, {"content": "resumed input"}])
     ctx = await http_app.state.manager.open_session(
         session_id="fold-resume",
@@ -2434,9 +2231,12 @@ async def test_session_close_preserves_accepted_inbox_and_resume_consumes_it(htt
         llm_override=llm,
     )
 
-    async with asyncio.timeout(5):
-        while resumed.require(AGENT_LOOP).busy or resumed.require(AGENT_LOOP).pending_input_count:
-            await asyncio.sleep(0)
+    assert [item.message_id for item in resumed.require(AGENT_LOOP).pending_inputs()] == ["f-1"]
+    assert not resumed.require(AGENT_LOOP).busy
+    assert llm.call_count == 1
+    await asyncio.wait_for(
+        _drain_stream(_runtime_command(resumed, "continue", "continue-request")), timeout=5,
+    )
     records = await http_app.state.test_context.require(ARCHIVE).surface("fold-resume", "t")
     assert sum(isinstance(item, RuntimeNoticeMessage) and item.id == "f-1" for item in records) == 1
     assert not resumed.require(AGENT_LOOP).pending_inputs()
@@ -3399,10 +3199,10 @@ async def test_real_http_open_session_replays_an_unanswered_interaction(
         )
         snapshot = snapshot_response.data
         pending = snapshot.pending_interactions
-        assert [item.kind for item in pending] == ["user_input_required"]
-        assert pending[0].interaction_id == request_id
-        assert pending[0].question == "Continue?"
-        assert pending[0].resume_supported is True
+        assert [item["kind"] for item in pending] == ["user_input_required"]
+        assert pending[0]["interaction_id"] == request_id
+        assert pending[0]["question"] == "Continue?"
+        assert pending[0]["resume_supported"] is False
 
         await client.respond_user_input(
             session_id, thread_id, request_id=request_id, answer="continue"
@@ -4062,7 +3862,7 @@ async def test_goal_interrupt_and_cold_resume_do_not_restart_stale_work(
     skills_app,
 ) -> None:
     from XBotv2.core.api.stream import ModelCompleted
-    from XBotv2.goal.api.models import ActiveGoal
+    from XBotv2.goal.api.models import PausedGoal
 
     class BlockingContinuationLLM(MockLLM):
         def __init__(self):
@@ -4097,19 +3897,19 @@ async def test_goal_interrupt_and_cold_resume_do_not_restart_stale_work(
         while runtime.require(AGENT_LOOP).busy:
             await asyncio.sleep(0)
     before = await runtime.require("goal").snapshot()
-    assert isinstance(before.state, ActiveGoal)
-    assert before.activation == "disarmed"
+    assert isinstance(before.state, PausedGoal)
+    assert before.activation == "none"
     calls = len(llm.request_history)
     await manager.close_session("goal-interrupt-resume", reason="test")
     resumed = await manager.open_session(**(launch | {"mode": "resume"}))
     try:
         await asyncio.sleep(0.05)
         after = await resumed.require("goal").snapshot()
-        assert isinstance(after.state, ActiveGoal)
+        assert isinstance(after.state, PausedGoal)
         assert after.state.goal_id == before.state.goal_id
         assert after.state.revision == before.state.revision
         assert after.state.stats == before.state.stats
-        assert after.activation == "disarmed"
+        assert after.activation == "none"
         assert len(llm.request_history) == calls
         assert resumed.require(AGENT_LOOP).pending_input_count == 0
         llm.started.clear()
@@ -4321,7 +4121,7 @@ async def test_goal_waits_for_background_job_and_running_steer_then_continues_on
         ref = await _kwargs["artifacts"].put(ArtifactKind.TOOL_RESULT, b"job result")
         return ShellJobResult(ref, 0)
 
-    monkeypatch.setattr("XBotv2.coretools.impl.shell.run_shell_command", run_shell)
+    monkeypatch.setattr("XBotv2.jobs.impl.shell.run_shell_command", run_shell)
 
     class JobGoalLLM(MockLLM):
         goal_requests = 0
@@ -4469,82 +4269,46 @@ async def test_http_command_reports_its_own_usage_error(
 
 
 @pytest.mark.asyncio
-async def test_http_policy_patch_persists_sandbox_to_yaml(
+async def test_http_plugin_config_persists_sandbox_to_yaml(
     client: httpx.AsyncClient,
     http_app,
 ) -> None:
-    open_resp = await client.post(
-        "/sessions", json={"session_id": "sandbox-persist", "thread_id": "t"}
-    )
-    assert open_resp.status_code == 200
-    policy_path = http_app.state.paths.session("sandbox-persist").config_file
-    policy_path.parent.mkdir(parents=True, exist_ok=True)
-    kept_resources = [{"path": "/tmp/approved", "access": "readwrite"}]
-    policy_path.write_text(
-        yaml.safe_dump({
-            "plugins": [
-                {"id": "sandbox", "config": {"resources": kept_resources}},
-            ],
-        }),
-        encoding="utf-8",
-    )
+    session_id = "sandbox-persist"
+    opened = await client.post("/sessions", json={"session_id": session_id, "thread_id": "t"})
+    assert opened.status_code == 200
+    base = f"/sessions/{session_id}/threads/t/plugin-config"
+    scope = {"scope": "session"}
+    sandbox_path = http_app.state.paths.session(session_id).config_file
+    resources = [{"path": "/tmp/approved", "access": "readwrite"}]
 
-    set_network = await client.patch(
-        "/sessions/sandbox-persist/policy",
-        json={"sandbox": {"network": False}},
-    )
-    assert set_network.status_code == 200
-    assert set_network.json()["sandbox"]["network"] is False
+    async def replace_sandbox(config):
+        catalog = (await client.get(base, params=scope)).json()
+        response = await client.patch(
+            f"{base}/sandbox", params=scope,
+            json={"revision": catalog["revision"], "config": config},
+        )
+        assert response.status_code == 200, response.text
+        document = yaml.safe_load(sandbox_path.read_text(encoding="utf-8"))
+        entry = next(row for row in document["plugins"] if row["id"] == "sandbox")
+        assert entry["config"] == config
 
-    # Set external_read=deny — also persisted
-    set_ext = await client.patch(
-        "/sessions/sandbox-persist/policy",
-        json={"sandbox": {"external_read": "deny"}},
-    )
-    assert set_ext.status_code == 200
-
-    ctx = await http_app.state.manager.locate("sandbox-persist", "t")
+    await replace_sandbox({"resources": resources, "network": False, "external_read": "deny"})
+    ctx = await http_app.state.manager.locate(session_id, "t")
     assert ctx.require(SANDBOX).network is False
     assert ctx.require(SANDBOX).external_read == "deny"
 
-    # The session configuration was updated.
-    assert policy_path.exists()
-    doc = yaml.safe_load(policy_path.read_text(encoding="utf-8"))
-    sandbox_entry = next(row for row in doc["plugins"] if row["id"] == "sandbox")
-    assert sandbox_entry["config"]["network"] is False
-    assert sandbox_entry["config"]["external_read"] == "deny"
-    assert sandbox_entry["config"]["resources"] == kept_resources
+    await replace_sandbox({"resources": resources})
+    assert ctx.require(SANDBOX).network is True
+    assert ctx.require(SANDBOX).external_read == "readonly"
 
-    await client.patch(
-        "/sessions/sandbox-persist/policy",
-        json={"remove_sandbox": ["network"]},
-    )
-    doc = yaml.safe_load(policy_path.read_text(encoding="utf-8"))
-    sandbox_entry = next(row for row in doc["plugins"] if row["id"] == "sandbox")
-    assert sandbox_entry["config"] == {
-        "external_read": "deny",
-        "resources": kept_resources,
-    }
-
-    await client.patch(
-        "/sessions/sandbox-persist/policy",
-        json={"remove_sandbox": ["external_read"]},
-    )
-    doc = yaml.safe_load(policy_path.read_text(encoding="utf-8"))
-    sandbox_entry = next(row for row in doc["plugins"] if row["id"] == "sandbox")
-    assert sandbox_entry["config"] == {"resources": kept_resources}
-
+    await http_app.state.manager.close_session(session_id)
     resumed = await client.post(
-        "/sessions",
-        json={
-            "session_id": "sandbox-persist",
-            "thread_id": "t",
-            "mode": "resume",
-        },
+        "/sessions", json={"session_id": session_id, "thread_id": "t", "mode": "resume"},
     )
     assert resumed.status_code == 200
-    resumed_ctx = await http_app.state.manager.locate("sandbox-persist", "t")
+    resumed_ctx = await http_app.state.manager.locate(session_id, "t")
     assert resumed_ctx.require(SANDBOX).network is True
+
 
 
 @pytest.mark.asyncio
@@ -4594,26 +4358,22 @@ async def test_http_plugin_config_catalog_is_schema_driven_and_revisioned(
 
 
 @pytest.mark.asyncio
-async def test_http_policy_patch_rejects_invalid_sandbox_values(
-    client: httpx.AsyncClient,
+@pytest.mark.parametrize("invalid", [{"external_read": "garbage"}, {"network": "maybe"}])
+async def test_http_plugin_config_rejects_invalid_sandbox_values(
+    client: httpx.AsyncClient, invalid: dict,
 ) -> None:
-    await client.post(
-        "/sessions", json={"session_id": "sandbox-validate", "thread_id": "t"}
-    )
-
+    await client.post("/sessions", json={"session_id": "sandbox-validate", "thread_id": "t"})
+    base = "/sessions/sandbox-validate/threads/t/plugin-config"
+    scope = {"scope": "session"}
+    catalog = (await client.get(base, params=scope)).json()
     bad = await client.patch(
-        "/sessions/sandbox-validate/policy",
-        json={"sandbox": {"external_read": "garbage"}},
+        f"{base}/sandbox", params=scope,
+        json={"revision": catalog["revision"], "config": invalid},
     )
     assert bad.status_code == 400
-    assert bad.json()["code"] == "invalid_request"
+    assert bad.json()["code"] == "invalid_plugin_config"
+    assert (await client.get(base, params=scope)).json() == catalog
 
-    bad_network = await client.patch(
-        "/sessions/sandbox-validate/policy",
-        json={"sandbox": {"network": "maybe"}},
-    )
-    assert bad_network.status_code == 400
-    assert bad_network.json()["code"] == "invalid_request"
 
 
 @pytest.mark.asyncio
@@ -5386,7 +5146,7 @@ async def test_todo_and_usage_survive_http_close_resume(
     page = await client.get("/sessions/todo-recovery/threads/main/todos/completed", params={"limit": 1})
     assert page.status_code == 200
     assert [task["id"] for task in page.json()["tasks"]] == ["1"]
-    assert page.json()["next_after"] == 1
+    assert page.json()["next_after"] is None
     assert (await client.get("/sessions/todo-recovery/threads/main/todos/completed", params={"after": 1})).json()["tasks"] == []
     assert (await client.get("/sessions/todo-recovery/threads/main/todos/completed", params={"limit": 401})).status_code == 400
     final_updates = [
@@ -5505,10 +5265,6 @@ async def test_http_switches_primary_agent_without_replacing_thread_history(
         "  route:\n    provider: default\n    model: test\n"
         "  context_window: 64000\n"
         "tool_policy:\n  enabled:\n    - read\n"
-        "permission_policy:\n  default_decision: deny\n  rules:\n"
-        "    - tool_pattern: read\n      decision: allow\n"
-        "    - tool_pattern: edit\n      decision: deny\n"
-        "    - tool_pattern: shell\n      decision: deny\n"
         "---\nExplore only.",
         encoding="utf-8",
     )
@@ -5528,7 +5284,7 @@ async def test_http_switches_primary_agent_without_replacing_thread_history(
     app.state.paths = server.runtime_paths
     app.state.workspace_root = server.workspace_root
     server.require(LLM).unregister("openai")
-    server.require(LLM).register("openai", lambda *_: MockLLM(responses=[{'content': 'session title'}, {'content': 'existing answer'}]))
+    server.require(LLM).register("openai", lambda *_: MockLLM(responses=[{"content": "existing answer"}]))
     async with httpx.AsyncClient(
         transport=ASGITransport(app=app), base_url="http://test"
     ) as ac:
@@ -5657,14 +5413,24 @@ async def test_typed_history_undo_fork_and_clear_persist_atomically(
 
     paths = RuntimePaths.from_data_dir(tmp_path / "data")
     source_session = paths.session("history")
-    source = source_session.thread("t")
-    source_records = [json.loads(line) for line in source.rollout_file.read_text(encoding="utf-8").splitlines()]
-    assert any(record["kind"] == "input_accepted" and record["data"]["item"]["input"]["content"] == "second" for record in source_records)
+    async def trajectory(session_id):
+        response = await client.get(f"/sessions/{session_id}/threads/t/trajectory")
+        assert response.status_code == 200, response.text
+        return response.json()["page"]["items"]
+
+    source_records = await trajectory("history")
+    assert any(
+        record["kind"] == "message_appended"
+        and record["message"]["kind"] == "human_input"
+        and record["message"]["parts"][0]["text"] == "second"
+        for record in source_records
+    )
     assert source_records[-1]["kind"] == "surface_replaced"
-    assert source_records[-1]["data"]["operation"] == "undo"
-    persistence = http_app.state.test_context.require(PERSISTENCE)
-    await persistence.state("history", "t").namespace("permissions").set("sample", "source-only")
-    artifact = (await persistence.artifacts("history", "t").put(ArtifactKind.CONTEXT, b"cached"))
+    assert source_records[-1]["operation"] == "undo"
+    source = await http_app.state.manager.locate("history", "t")
+    rule = PermissionRule(tool_pattern="read", decision="allow")
+    await source.require(PERMISSIONS).grant_session(rule)
+    artifact = await source.artifacts.put(ArtifactKind.CONTEXT, b"cached")
     source_session.config_file.write_text(
         "plugins:\n- id: permissions\n  config: {}\n",
         encoding="utf-8",
@@ -5673,20 +5439,21 @@ async def test_typed_history_undo_fork_and_clear_persist_atomically(
     assert forked.status_code == 200, forked.text
     fork_id = forked.json()["session_id"]
     fork_session = paths.session(fork_id)
-    fork_paths = fork_session.thread("t")
 
-    assert await persistence.state("history", "t").namespace("permissions").get("sample") == "source-only"
-    assert await persistence.state(fork_id, "t").namespace("permissions").get("sample") is None
-    assert (await persistence.artifacts(fork_id, "t").read(artifact)) == b"cached"
+    assert source.require(PERMISSIONS).session_grants() == (rule,)
+    artifact_copy = await client.get(f"/sessions/{fork_id}/threads/t/artifacts/{artifact.id}")
+    assert artifact_copy.status_code == 200 and artifact_copy.content == b"cached"
     assert fork_session.config_file.read_text(encoding="utf-8") == (
         "plugins:\n- id: permissions\n  config: {}\n"
     )
-    fork_records = [json.loads(line) for line in fork_paths.rollout_file.read_text(encoding="utf-8").splitlines()]
+    fork_records = await trajectory(fork_id)
     assert fork_records[:len(source_records)] == source_records
     resumed = await client.post(
         "/sessions",
         json={"session_id": fork_id, "thread_id": "t", "mode": "resume"},
     )
+    fork_thread = await http_app.state.manager.locate(fork_id, "t")
+    assert not fork_thread.require(PERMISSIONS).session_grants()
     assert [
         item["content"]
         for item in resumed.json()["data"]["history"]["items"]
@@ -5701,13 +5468,10 @@ async def test_typed_history_undo_fork_and_clear_persist_atomically(
     assert cleared.json()["history"]["items"] == []
     current = await client.get("/sessions/history/threads/t/messages")
     assert current.json()["items"] == []
-    cleared_records = [
-        json.loads(line)
-        for line in source.rollout_file.read_text(encoding="utf-8").splitlines()
-    ]
+    cleared_records = await trajectory("history")
     assert cleared_records[:len(source_records)] == source_records
     assert cleared_records[-1]["kind"] == "surface_replaced"
-    assert cleared_records[-1]["data"]["operation"] == "clear"
+    assert cleared_records[-1]["operation"] == "clear"
 
     await client.post("/sessions/history/close")
     inactive_fork = await client.post("/sessions/history/fork")
@@ -5753,7 +5517,9 @@ async def test_typed_history_mutations_validate_and_reject_busy_threads(
     assert busy_fork.json()["code"] == "thread_busy"
     assert busy_delete.status_code == 409
     assert busy_delete.json()["code"] == "thread_busy"
-    assert http_app.state.paths.session("typed-history").root.is_dir()
+    read = await client.get("/sessions/typed-history/threads/t/messages")
+    assert read.status_code == 200
+    assert read.json()["items"]
 
     undone = await client.post(
         "/sessions/typed-history/threads/t/history/undo",
@@ -6268,7 +6034,7 @@ async def test_background_task_updates_and_completion_use_session_stream(
         return ShellJobResult(ref, 0)
 
     monkeypatch.setattr(
-        "XBotv2.coretools.impl.shell.run_shell_command", run
+        "XBotv2.jobs.impl.shell.run_shell_command", run
     )
     llm = MockLLM(responses=[
         {"content": "session title"},
@@ -6344,7 +6110,7 @@ async def test_multiple_completions_keep_distinct_inbox_messages(
         return ShellJobResult(ref, 0)
 
     monkeypatch.setattr(
-        "XBotv2.coretools.impl.shell.run_shell_command", run
+        "XBotv2.jobs.impl.shell.run_shell_command", run
     )
     llm = MockLLM(responses=[
         {"content": "session title"},
@@ -6430,7 +6196,7 @@ async def test_http_interrupt_leaves_shared_background_shell_running(
         await asyncio.Event().wait()
 
     monkeypatch.setattr(
-        "XBotv2.coretools.impl.shell.run_shell_command", run_shell_command
+        "XBotv2.jobs.impl.shell.run_shell_command", run_shell_command
     )
 
     ctx = await http_app.state.manager.open_session(
@@ -6705,10 +6471,22 @@ async def test_subagent_message_and_followup_share_one_hosted_child_thread(
                 yield ModelCompleted(response=self.to_response(response))
                 return
 
-            if "spawn_subagent" not in {tool.name for tool in request.tools}:
-                yield ModelCompleted(response=self.to_response({
-                    "content": "Collaboration session",
-                }))
+            names = {tool.name for tool in request.tools}
+            planned_tools = {
+                0: "spawn_subagent", 1: "send_message", 2: "wait_subagent", 3: "read_subagent",
+                5: "send_message", 7: "followup_task", 8: "wait_subagent", 9: "read_subagent",
+                11: "followup_task", 12: "wait_subagent", 13: "read_subagent", 15: "send_message",
+            }
+            needed = planned_tools.get(self.parent_step)
+            if "discover_tools" not in names:
+                yield ModelCompleted(response=self.to_response({"content": "Collaboration session"}))
+                return
+            if needed is not None and needed not in names:
+                yield ModelCompleted(response=self.to_response({"tool_calls": [{
+                    "id": f"discover-subagents-{self.parent_step}",
+                    "name": "discover_tools",
+                    "args": {"group": "subagents", "query": needed},
+                }]}))
                 return
 
             if self.parent_step == 0:
@@ -7234,52 +7012,31 @@ async def test_configuration_resources_http(client: httpx.AsyncClient, http_app)
     response = await client.get(base)
     assert response.status_code == 200, response.text
     resources = {r["id"]: r for r in response.json()["resources"]}
-    assert {"config:overlay", "config:permissions", "config:sandbox"} <= resources.keys()
+    assert {"config:overlay", "config:plugin.permissions", "config:plugin.sandbox"} <= resources.keys()
     agent_id = next(key for key in resources if key.startswith("agent:"))
     assert resources[agent_id]["format"] == "markdown"
 
-    policy_url = f"{base}/config:sandbox?scope=session"
+    sandbox_url = f"{base}/config:plugin.sandbox?scope=session"
     config_path = http_app.state.paths.session("config-resource").config_file
+    sandbox = (await client.get(sandbox_url)).json()
+    assert sandbox["config_schema"]["properties"]["network"]
+    assert sandbox["content"] == {}
+    changed = {**sandbox, "content": {"network": False}}
+    from XBotv2.core.api.file_io import lock_text_document
     config_path.parent.mkdir(parents=True, exist_ok=True)
-    original = b'# keep this comment\r\nplugins:\r\n  - id: llm # keep\r\n    config: {default_provider: "mock"}\r\n'
-    config_path.write_bytes(original)
-    policy = (await client.get(policy_url)).json()
-    assert policy["config_schema"]["properties"]["network"]
-    assert policy["inherited"] is True
-    changed = {**policy, "content": {**policy["content"], "network": False}}
-    global_path = http_app.state.paths.config_dir / "plugins.yaml"
-    global_override = global_path.read_bytes()
-    global_path.write_text(
-        "plugins:\n  - id: sandbox\n    config: {workspace_write: deny}\n",
-        encoding="utf-8",
-    )
-    try:
-        assert (await client.get(policy_url)).json()["content"]["workspace_write"] == "deny"
-        assert (await client.put(policy_url, json=changed)).status_code == 409
-        assert config_path.read_bytes() == original
-    finally:
-        global_path.write_bytes(global_override)
-    from XBotv2.persistence.api.files import lock_text_document
     with lock_text_document(config_path):
-        assert (await client.put(policy_url, json=changed)).status_code == 409
-    assert config_path.read_bytes() == original
-    saved = await client.put(policy_url, json=changed)
-    assert saved.status_code == 200, saved.text
-    assert saved.json()["content"]["network"] is False
-    assert saved.json()["inherited"] is False
-    assert config_path.read_bytes() == original + b'  - {"id": "sandbox", "config": {"network": false}}\r\n'
-    assert (await client.get("/sessions/config-resource/policy")).json()["sandbox"]["network"] is False
-    assert (await client.put(policy_url, json=changed)).status_code == 409
-    latest = saved.json()
-    competing = {**latest, "content": {**latest["content"], "network": True}}
-    outcomes = await asyncio.gather(client.put(policy_url, json=competing), client.put(policy_url, json=competing))
-    assert sorted(result.status_code for result in outcomes) == [200, 409]
-    latest = next(result.json() for result in outcomes if result.status_code == 200)
-    reset = await client.put(policy_url, json={**latest, "content": None})
+        assert (await client.put(sandbox_url, json=changed)).status_code == 409
+    assert not config_path.exists()
+    outcomes = await asyncio.gather(
+        client.put(sandbox_url, json=changed), client.put(sandbox_url, json=changed),
+    )
+    assert sorted(outcome.status_code for outcome in outcomes) == [200, 409]
+    saved = next(outcome.json() for outcome in outcomes if outcome.status_code == 200)
+    assert saved["content"] == {"network": False}
+    reset = await client.put(sandbox_url, json={**saved, "content": {}})
     assert reset.status_code == 200, reset.text
-    assert reset.json()["inherited"] is True
-    assert config_path.read_bytes() == original + b'  - {"id": "sandbox"}\r\n'
-    assert (await client.get(f"{base}/config:sandbox?scope=global")).status_code == 400
+    assert reset.json()["content"] == {}
+    assert (await client.get(f"{base}/config:plugin.sandbox?scope=global")).status_code == 200
 
     agent_url = f"{base}/{agent_id}?scope=workspace"
     doc = (await client.get(agent_url)).json()

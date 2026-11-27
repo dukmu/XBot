@@ -1,15 +1,11 @@
 """HTTP routes owned by agentloop."""
 
 from __future__ import annotations
-from XBotv2.interactions.api.contracts import CLIENT_EVENTS, InteractionNotPending
-from XBotv2.interactions.api.models import Answered
-from XBotv2.permissions.api.models import Allowed, Denied
 from XBotv2.persistence.api.contracts import PERSISTENCE
 from XBotv2.agentloop.api.contracts import AGENT_LOOP, AgentLoopPort, HumanInput, InputPayload, RuntimeInput
 from XBotv2.agentloop.api.outputs import ExecutionEnded
 from XBotv2.agentloop.api.storage import (
     ARCHIVE,
-    SHARED_INPUT_RECEIPTS,
     ConversationArchive,
     ExecutionRecord,
 )
@@ -34,11 +30,6 @@ from XBotv2.protocol.api.http_util import (
     _sse_response,
     HttpServerError,
 )
-from XBotv2.interactions.api.protocol import (
-    InteractionResponse,
-    UserInputResponseRequest,
-)
-from XBotv2.permissions.api.protocol import PermissionResponseRequest
 from XBotv2.protocol.api.models import (
     OperationThreadScope,
     ResourceResponse,
@@ -47,23 +38,20 @@ from XBotv2.protocol.api.models import (
 )
 from XBotv2.server.api.contracts import contribute_operations, operation
 from XBotv2.agentloop.api.protocol import (
-    RECOVERY_DRAFTS,
     ReadRecoveryDraft,
     RecoveryDraft,
     RecoveryDraftList,
+    RecoveryDraftSummary,
 )
 from XBotv2.protocol.api.sse import encode_server_event
 from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.domain import Cursor, InboxTarget
-from XBotv2.core.api.artifacts import ArtifactRef
 from XBotv2.core.api.history import HistoryPage, TrajectoryRead
 from XBotv2.core.api.messages import AssistantMessage
 from XBotv2.core.api.parts import TextPart
-from XBotv2.persistence.api.shared_store import SharedInputReceipt
 from XBotv2.session.api.events import MessagePublishedEvent, QueueReplacedEvent
 from XBotv2.session.api.contracts import (
     SessionsPort,
-    InteractionReceipt,
     OpenedThread,
     OpenSession,
     OpenThread,
@@ -208,32 +196,7 @@ class InputOperations:
             if await ctx.artifacts.reference(item.id) != item:
                 raise ValueError("Artifact reference does not match the scoped record")
 
-    async def _receipt(
-        self, ctx: Context, scope: OperationThreadScope, identity: str
-    ) -> SharedInputReceipt | None:
-        reader = ctx.get(SHARED_INPUT_RECEIPTS, strict=False)
-        if reader is None:
-            return None
-        return await asyncio.to_thread(reader, scope.session_id, scope.thread_id, identity)
 
-    @staticmethod
-    def _receipt_payload(receipt: SharedInputReceipt, identity: str) -> InputPayload:
-        message = next((m for m in receipt.messages if m.get("id") == identity), {})
-        media = tuple(
-            ArtifactRef.model_validate(part["media"])
-            for part in message.get("parts", ())
-            if part.get("kind") == "media"
-        )
-        artifacts = tuple(ArtifactRef.model_validate(ref) for ref in message.get("artifacts", ()))
-        if message.get("kind") == "runtime_notice":
-            return RuntimeInput(
-                content=receipt.text,
-                source=message["source"],
-                event=message["event"],
-                media=media,
-                artifacts=artifacts,
-            )
-        return HumanInput(content=receipt.text, media=media, artifacts=artifacts)
 
     async def _locate(self, scope: OperationThreadScope) -> Context | JSONResponse:
         try:
@@ -263,22 +226,6 @@ class InputOperations:
                 status=400, code="invalid_input", message="Message requires content or media"
             ).response()
         identity = request.message_id.strip(" \t\r\n")
-        if identity and (saved := await self._receipt(ctx, request.scope, identity)) is not None:
-            if saved.status in {"cancelled", "discarded", "removed"}:
-                return InputProblem(status=409, code="input_cancelled", message=identity).response()
-            native = None
-            if payload.media or payload.artifacts:
-                native = await self.archive.execution_for_input(
-                    request.scope.session_id, request.scope.thread_id, identity
-                )
-            if native is None:
-                if payload.model_dump() != self._receipt_payload(saved, identity).model_dump():
-                    return InputProblem(
-                        status=409, code="input_id_conflict", message=identity
-                    ).response()
-                return SubmissionReceipt(
-                    scope=request.scope, message_id=identity, target="completed", duplicate=True
-                )
         try:
             await self._validate_artifacts(ctx, payload)
             result = await ctx.require(AGENT_LOOP).send_message(
@@ -472,8 +419,6 @@ class InputOperations:
     ) -> InputCompletion | JSONResponse | None:
         scope = request.scope
         sid, tid, identity = scope.session_id, scope.thread_id, request.message_id
-        if (receipt := await self._receipt(ctx, scope, identity)) is not None:
-            return self._shared_completion(scope, identity, receipt)
         saved = await self.archive.input_for_id(sid, tid, identity)
         if saved is None:
             return InputProblem(
@@ -481,6 +426,8 @@ class InputOperations:
             ).response()
         item, state = saved
         execution = await self.archive.execution_for_input(sid, tid, identity)
+        if state.status == "pending":
+            return None
         if execution is None or execution.status == "running":
             if state.status in {"removed", "discarded"}:
                 return InputCompletion(
@@ -490,7 +437,16 @@ class InputOperations:
                     input=item.input,
                 )
             return None
-        outcome = {"completed": "succeeded", "cancelled": "cancelled", "failed": "error"}
+        outcome = {
+            "completed": "succeeded", "cancelled": "cancelled",
+            "failed": "error", "interrupted": "error",
+        }
+        failures = {
+            "failed": InputFailure(code="engine_error", message="Input failed"),
+            "interrupted": InputFailure(
+                code="execution_interrupted", message="The service stopped during this turn"
+            ),
+        }
         result = await self._output(scope, execution) if execution.status == "completed" else None
         return InputCompletion(
             message_id=identity,
@@ -498,64 +454,26 @@ class InputOperations:
             turn_message_id=execution.input_ids[0],
             input=item.input,
             result=result,
-            error=InputFailure(code="engine_error", message="Input failed")
-            if execution.status == "failed"
-            else None,
+            error=failures.get(execution.status),
         )
 
-    def _shared_completion(
-        self, scope: OperationThreadScope, identity: str, receipt: SharedInputReceipt
-    ) -> InputCompletion:
-        payload = self._receipt_payload(receipt, identity)
-        if receipt.status != "completed":
-            status = (
-                "cancelled" if receipt.status in {"cancelled", "discarded", "removed"} else "error"
-            )
-            failure = None
-            if status == "error":
-                failure = (
-                    InputFailure(
-                        code="input_interrupted",
-                        message="Input was interrupted before it completed",
-                    )
-                    if receipt.status == "interrupted"
-                    else InputFailure(code="engine_error", message="Input failed")
-                )
-            return InputCompletion(
-                message_id=identity,
-                status=status,
-                turn_message_id=receipt.turn_message_id,
-                input=payload,
-                error=failure,
-            )
-        reply = []
-        final_text = None
-        started = False
-        for message in receipt.messages:
-            if message.get("id") == receipt.turn_message_id:
-                started = True
-                continue
-            if not started or message.get("kind") != "assistant":
-                continue
-            parts = message.get("parts", ())
-            text = "".join(part["text"] for part in parts if part.get("kind") == "text")
-            reply.append(text)
-            if not any(part.get("kind") == "tool_call" for part in parts):
-                final_text = text
-        return InputCompletion(
-            message_id=identity,
-            status="succeeded",
-            turn_message_id=receipt.turn_message_id,
-            input=payload,
-            result=InputOutput(
-                text="".join(reply),
-                final_text=final_text,
-                turn=receipt.turn,
-                history=receipt.history,
-                session_id=scope.session_id,
-                thread_id=scope.thread_id,
-            ),
-        )
+    async def list_recovery(self, scope: OperationThreadScope) -> RecoveryDraftList | JSONResponse:
+        ctx = await self._locate(scope)
+        if isinstance(ctx, JSONResponse):
+            return ctx
+        rows = await self.archive.recovery_previews(scope.session_id, scope.thread_id)
+        return RecoveryDraftList(items=tuple(
+            RecoveryDraftSummary(message_id=identity, preview=preview) for identity, preview in rows
+        ))
+
+    async def read_recovery(self, request: ReadRecoveryDraft) -> RecoveryDraft | JSONResponse:
+        ctx = await self._locate(request.scope)
+        if isinstance(ctx, JSONResponse):
+            return ctx
+        sid, tid, identity = request.scope.session_id, request.scope.thread_id, request.message_id
+        content = await self.archive.recovery_text(sid, tid, identity)
+        return RecoveryDraft(message_id=identity, content=content)
+
 
     async def _output(self, scope: OperationThreadScope, execution: ExecutionRecord) -> InputOutput:
         sid, tid = scope.session_id, scope.thread_id
@@ -576,16 +494,6 @@ class InputOperations:
 
 async def mount_input_operations(ctx: Context) -> None:
     owner = InputOperations(ctx.sessions, ctx.require(ARCHIVE))
-
-    async def list_recovery(scope: OperationThreadScope) -> RecoveryDraftList:
-        source = ctx.get(RECOVERY_DRAFTS, strict=False)
-        return source.list(scope) if source is not None else RecoveryDraftList()
-
-    async def read_recovery(request: ReadRecoveryDraft) -> RecoveryDraft:
-        source = ctx.get(RECOVERY_DRAFTS, strict=False)
-        if source is None:
-            return RecoveryDraft(message_id=request.message_id)
-        return await asyncio.to_thread(source.read, request)
 
     await contribute_operations(
         ctx,
@@ -612,7 +520,7 @@ async def mount_input_operations(ctx: Context) -> None:
             "agent.input.recovery",
             1,
             OperationThreadScope,
-            list_recovery,
+            owner.list_recovery,
         ),
         operation(
             "agentloop",
@@ -620,7 +528,7 @@ async def mount_input_operations(ctx: Context) -> None:
             "agent.input.recovery",
             1,
             ReadRecoveryDraft,
-            read_recovery,
+            owner.read_recovery,
         ),
     )
 

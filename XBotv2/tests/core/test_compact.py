@@ -1,7 +1,7 @@
 from XBotv2.tests.runtime import engine_of
 from XBotv2.agentloop.api.state import LOOP_STATE
 from XBotv2.agentloop.api.storage import ARCHIVE
-from XBotv2.context_builder.impl.builder import ContextBuilder
+from XBotv2.agentloop.impl.context_builder import ContextBuilder
 """Compaction preserves typed history boundaries and bounded summaries."""
 
 import asyncio
@@ -95,6 +95,15 @@ def test_compaction_prefix_retains_requested_recent_turns():
     assert history_chars(messages) == sum(len(f"turn {index}") for index in range(4))
 
 
+def test_in_turn_steering_keeps_the_recent_turn_boundary():
+    messages = (
+        _human(0, "older work"),
+        _human(1, "review the release"),
+        _human(2, "exclude unknown owners").model_copy(update={"steering": True}),
+    )
+    assert compact_prefix_end(messages, keep_recent_turns=1) == 1
+
+
 def test_compaction_prefix_requires_at_least_one_recent_turn():
     with pytest.raises(ValueError, match=">= 1"):
         compact_prefix_end((_human(1, "one"),), keep_recent_turns=0)
@@ -180,14 +189,19 @@ async def _run_turn(engine, content: str) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("with_usage", [False, True])
 async def test_compact_command_runs_through_application_and_persists_summary(
-    temp_data_dir, temp_workspace
+    temp_data_dir, temp_workspace, with_usage,
 ):
+    from XBotv2.llm.api.contracts import AUXILIARY_USAGE_OBSERVED
+
     provider = MockLLM(responses=[
-        {"content": "A title"},
         {"content": "First answer"},
         {"content": "Second answer"},
-        {"content": "The user is researching X. Keep decision Y."},
+        {
+            "content": "The user is researching X. Keep decision Y.",
+            "usage_metadata": {"input_tokens": 17},
+        },
     ])
     options = dict(
         paths=RuntimePaths.from_data_dir(temp_data_dir),
@@ -196,21 +210,24 @@ async def test_compact_command_runs_through_application_and_persists_summary(
         workspace_root=temp_workspace,
         plugin_dirs=[],
         llm_override=provider,
-        extra_plugins=[{
-            "id": "compact",
-            "config": {"automatic": False, "keep_recent_turns": 1},
-        }],
+        extra_plugins=[
+            {"id": "usage", "disabled": not with_usage},
+            {"id": "compact", "config": {"automatic": False, "keep_recent_turns": 1}},
+        ],
     )
     application = await thread_scope(**options)
     compact_service = application.compact
     commands = application.commands
     tools = engine_of(application).tools
     runtime_events = []
+    observations = []
     try:
         application.on(
             RUNTIME_EVENT,
             lambda event: runtime_events.append(event.event),
         )
+        application.on(AUXILIARY_USAGE_OBSERVED, observations.append)
+        assert application.has("usage") is with_usage
         assert application.commands.get("compact") is not None
         await _run_turn(engine_of(application), "Research X")
         await _run_turn(engine_of(application), "Remember decision Y")
@@ -234,7 +251,10 @@ async def test_compact_command_runs_through_application_and_persists_summary(
         assert [item.parts[0].text for item in history if isinstance(item, HumanInputMessage)] == [
             "Remember decision Y",
         ]
-        assert provider.call_count == 4
+        assert provider.call_count == 3
+        assert [item.observation.purpose.owner for item in observations] == ["compact"]
+        if with_usage:
+            assert application.usage.snapshot().total_counters.input == 17
         assert await _surface(application) == tuple(history)
         assert await application.require(LOOP_STATE).history.open_transactions("compaction") == frozenset()
     finally:
@@ -250,7 +270,6 @@ async def test_compact_command_failure_preserves_live_and_persisted_history(
     temp_data_dir, temp_workspace
 ):
     provider = MockLLM(responses=[
-        {"content": "A title"},
         {"content": "First answer"},
         {"content": "Second answer"},
     ])
@@ -293,7 +312,6 @@ async def test_cancelled_compact_command_publishes_failure_and_aborts_transactio
     temp_data_dir, temp_workspace
 ):
     provider = MockLLM(responses=[
-        {"content": "A title"},
         {"content": "First answer"},
         {"content": "Second answer"},
     ])
@@ -367,7 +385,6 @@ async def test_cancelled_precompact_listener_publishes_failure_and_aborts_transa
     temp_data_dir, temp_workspace
 ):
     provider = MockLLM(responses=[
-        {"content": "A title"},
         {"content": "First answer"},
         {"content": "Second answer"},
         {"content": "Summary ready for listener"},
@@ -442,7 +459,6 @@ async def test_cancelled_agent_compact_tool_preserves_history_and_aborts_transac
     temp_data_dir, temp_workspace
 ):
     provider = MockLLM(responses=[
-        {"content": "A title"},
         {"content": "First answer"},
         {
             "tool_calls": [{
@@ -549,7 +565,6 @@ async def test_cancelled_automatic_compaction_preserves_history_and_aborts_trans
 ):
     paths = RuntimePaths.from_data_dir(temp_data_dir)
     provider = MockLLM(responses=[
-        {"content": "A title"},
         {"content": "First answer"},
         {"content": "Second answer"},
     ])
@@ -662,7 +677,6 @@ async def test_cancelled_context_overflow_compaction_preserves_history_and_abort
     class OverflowDuringSummaryMock(MockLLM):
         def __init__(self):
             super().__init__(responses=[
-                {"content": "A title"},
                 {"content": "First answer"},
                 {"content": "Second answer"},
             ])
@@ -790,7 +804,6 @@ async def test_compact_listener_rejection_aborts_before_live_or_durable_commit(
     temp_data_dir, temp_workspace, tmp_path
 ):
     provider = MockLLM(responses=[
-        {"content": "A title"},
         {"content": "First answer"},
         {"content": "Second answer"},
         {"content": "This proposal should be rejected."},
@@ -866,7 +879,6 @@ async def test_automatic_compaction_below_threshold_leaves_history_unchanged(
     monkeypatch.setattr(tokens, "estimate_request_tokens", estimate)
     monkeypatch.setattr(engine_module, "estimate_request_tokens", estimate)
     provider = MockLLM(responses=[
-        {"content": "A title"},
         {"content": "First answer"},
     ])
     application = await thread_scope(
@@ -905,7 +917,7 @@ async def test_automatic_compaction_below_threshold_leaves_history_unchanged(
         assert await _surface(application) == tuple(
             engine_of(application).messages
         )
-        assert provider.call_count == 2
+        assert provider.call_count == 1
         request = provider.request_history[-1]
         main_calls = [call for call in calls if call[:2] == (request.messages, request.tools)]
         assert main_calls == [(request.messages, request.tools, original_estimate(request.messages, request.tools))]
@@ -1032,7 +1044,6 @@ async def test_automatic_compaction_is_triggered_before_request_and_survives_res
 ):
     paths = RuntimePaths.from_data_dir(temp_data_dir)
     provider = MockLLM(responses=[
-        {"content": "A title"},
         {"content": "First answer"},
         {"content": "Second answer"},
         {"content": "Keep the key decision: use the typed runtime boundary."},
@@ -1087,7 +1098,7 @@ async def test_automatic_compaction_is_triggered_before_request_and_survives_res
         ]
         assert len(summaries) == 1
         assert "typed runtime boundary" in summaries[0].summary
-        assert provider.call_count == 6
+        assert provider.call_count == 5
         assert any(
             isinstance(part, TextPart)
             and "typed runtime boundary" in part.text
@@ -1126,7 +1137,6 @@ async def test_automatic_summary_failure_preserves_the_full_live_and_durable_his
     temp_data_dir, temp_workspace
 ):
     provider = MockLLM(responses=[
-        {"content": "A title"},
         {"content": "First answer"},
         {"content": ""},
         {"content": "Third answer after summary failure"},
@@ -1190,7 +1200,7 @@ async def test_automatic_summary_failure_preserves_the_full_live_and_durable_his
         assert [
             item for item in live if isinstance(item, CompactionSummaryMessage)
         ] == [item for item in before if isinstance(item, CompactionSummaryMessage)]
-        assert provider.call_count == 4
+        assert provider.call_count == 3
     finally:
         await application.root.close()
 
@@ -1203,7 +1213,6 @@ async def test_provider_context_overflow_recovery_retries_at_most_once(
     class OverflowMock(MockLLM):
         def __init__(self):
             super().__init__(responses=[
-                {"content": "A title"},
                 {"content": "First answer"},
                 {"content": "Second answer"},
                 {"content": "Retain the key decision: typed boundaries."},
@@ -1337,7 +1346,6 @@ async def test_automatic_summary_provider_failure_continues_with_original_reques
     class SummaryFailureMock(MockLLM):
         def __init__(self):
             super().__init__(responses=[
-                {"content": "A title"},
                 {"content": "First answer"},
                 {"content": "Second answer"},
                 {"content": "Original request continued"},
@@ -1447,7 +1455,6 @@ async def test_agent_compact_tool_runs_through_registry_and_continues_the_turn(
     temp_data_dir, temp_workspace
 ):
     provider = MockLLM(responses=[
-        {"content": "A title"},
         {"content": "First answer"},
         {
             "tool_calls": [{
@@ -1501,7 +1508,7 @@ async def test_agent_compact_tool_runs_through_registry_and_continues_the_turn(
             if isinstance(item, ToolMessage)
         }
         assert retained_calls & retained_results
-        assert provider.call_count == 5
+        assert provider.call_count == 4
         assert any(
             isinstance(part, TextPart)
             and "task continued after compaction" in part.text
@@ -1859,7 +1866,7 @@ async def test_compaction_releases_context_and_the_session_continues(
 
         # A large first turn plus a short second one push the request estimate
         # over the threshold, leaving a compactable prefix behind.
-        await _run_turn(engine_of(application), "big " * 5_000)
+        await _run_turn(engine_of(application), "big " * 6_000)
         await _run_turn(engine_of(application), "short follow-up")
 
         if automatic:

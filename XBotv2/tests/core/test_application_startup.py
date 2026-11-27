@@ -183,14 +183,12 @@ async def test_persistence_mount_identity_does_not_control_history(tmp_path, cap
         events = await _run_turn(engine_of(application), "remember this")
         assert not any(event.kind == "error" for event in events)
         assert await application.root.require(ARCHIVE).turn_count("custom-mount", "main") == 1
-        await application.state.namespace("extension").set("value", "durable")
     finally:
         await application.root.close()
     resumed = await start(mode="resume")
     try:
         assert engine_of(resumed).messages[0].parts[0].text == "remember this"
         assert engine_of(resumed).turn_count == 1
-        assert await resumed.state.namespace("extension").get("value") == "durable"
         assert "ServiceConflictError" not in caplog.text
     finally:
         await resumed.root.close()
@@ -241,7 +239,17 @@ async def test_direct_restore_from_another_directory_uses_saved_workspace(tmp_pa
 
 @pytest.mark.asyncio
 async def test_runtime_state_is_shared_restorable_and_thread_local(tmp_path):
+    from XBotv2.persistence.api.contracts import Field, Model, OwnerSchema, ThreadScope, ValueType
+    from XBotv2.session.api.storage import SESSION_LEASE
+
     paths = RuntimePaths.from_data_dir(tmp_path / "data")
+    entry = Model("entries", "thread", (Field("key", ValueType.TEXT), Field("value", ValueType.INT)), ("key",))
+    schema = OwnerSchema("startup_test_extension", 1, (entry,))
+
+    def state(scope):
+        info = scope.require(THREAD_INFO)
+        store = scope.require(PERSISTENCE).bind(schema)
+        return store.at(ThreadScope(info.session_id, info.thread_id), scope.require(SESSION_LEASE))
 
     async def start(thread_id, mode="new"):
         return await thread_scope(mode=mode,
@@ -253,31 +261,29 @@ async def test_runtime_state_is_shared_restorable_and_thread_local(tmp_path):
     first = await start("first")
     try:
         assert not paths.session("state-owner").thread("first").root.exists()
-        plugin_state = first.state.namespace("extension")
-        persisted_view = first.root.require(PERSISTENCE).state("state-owner", "first").namespace("extension")
+        plugin_state = state(first)
+        persisted_view = state(first)
         await first.require(THREAD_REPOSITORY).ensure()
         # Load both views before writing: separate caches would lose a key.
-        assert await plugin_state.keys() == []
-        assert await persisted_view.keys() == []
-        await plugin_state.set("first", 1)
-        await persisted_view.set("second", 2)
-        assert {key: await plugin_state.get(key) for key in await plugin_state.keys()} == {"first": 1, "second": 2}
+        assert plugin_state.read(lambda tx: tx.get(entry, ("first",))) is None
+        assert persisted_view.read(lambda tx: tx.get(entry, ("second",))) is None
+        plugin_state.write(lambda tx: tx.insert(entry, {"key": "first", "value": 1}))
+        persisted_view.write(lambda tx: tx.insert(entry, {"key": "second", "value": 2}))
+        assert plugin_state.read(lambda tx: tx.get(entry, ("second",)))["value"] == 2
     finally:
         await first.root.close()
-    assert paths.session("state-owner").database_file.exists()
 
     restored = await start("first", mode="resume")
     try:
-        state = restored.state.namespace("extension")
-        assert {key: await state.get(key) for key in await state.keys()} == {
-            "first": 1, "second": 2,
-        }
+        saved = state(restored)
+        assert saved.read(lambda tx: tx.get(entry, ("first",)))["value"] == 1
+        assert saved.read(lambda tx: tx.get(entry, ("second",)))["value"] == 2
         sibling = await restored.root.require(SESSIONS).open_thread(OpenThread(
             "state-owner", "second", "first", str(tmp_path), None, "new", True,
             model_override=MockLLM(),
         ))
         try:
-            assert await sibling.state.namespace("extension").keys() == []
+            assert state(sibling).read(lambda tx: tx.get(entry, ("first",))) is None
             assert not paths.session("state-owner").thread("second").root.exists()
         finally:
             await restored.root.require(SESSIONS).close_thread("state-owner", "second")
@@ -288,39 +294,52 @@ async def test_runtime_state_is_shared_restorable_and_thread_local(tmp_path):
 
 @pytest.mark.asyncio
 async def test_interaction_routing_belongs_to_the_plugin_lifecycle(tmp_path):
-    from XBotv2.interactions.api.models import Answered
+    from XBotv2.agentloop.api.contracts import AGENT_LOOP
+    from XBotv2.interactions.api.contracts import CLIENT_EVENTS
+    from XBotv2.interactions.api.models import Answered, UserInputRecorded, UserInputRequest
+    from XBotv2.session.api.contracts import THREAD_EVENTS
 
     paths = RuntimePaths.from_data_dir(tmp_path / "data")
     parent = await thread_scope(
         paths=paths, session_id="routing", thread_id="parent",
-        workspace_root=tmp_path, llm_override=MockLLM(responses=[]),
+        workspace_root=tmp_path,
+        llm_override=MockLLM([
+            {"tool_calls": [{"id": "ask-after-close", "name": "ask_user", "args": {
+                "question": "Continue?",
+                "options": [
+                    {"label": "yes", "description": "Continue the task"},
+                    {"label": "no", "description": "Pause the task"},
+                ],
+            }}]},
+            {"content": "Continuing"},
+        ]),
     )
-    received = []
-
-    async def answer(request):
-        received.append(request.question)
-        return Answered(answer="continue")
-
-    dispose_sink = parent.client_events.install(answer)
-    child = None
+    events = parent.require(THREAD_EVENTS).subscribe()
     try:
         child = await parent.root.require(SESSIONS).open_thread(OpenThread(
             "routing", "child", "parent", str(tmp_path), None, "new", True,
             model_override=MockLLM(),
         ))
-        response = await child.interactions.request_user_input("child question")
-        assert response == Answered(answer="continue")
-        assert received == ["child question"]
+        assert child.require(CLIENT_EVENTS) is not parent.require(CLIENT_EVENTS)
         await parent.root.require(SESSIONS).close_thread("routing", "child")
         assert not child.has("client_events")
-        # Unloading the child must not remove the parent's routing capability.
-        response = await parent.interactions.request_user_input("parent question")
-        assert response == Answered(answer="continue")
-        assert received == ["child question", "parent question"]
+        await parent.require(AGENT_LOOP).send_message("Ask me", "continue-after-child")
+        receipt = None
+        async with asyncio.timeout(5):
+            async for frame in events:
+                event = frame.event
+                if isinstance(event, UserInputRequest):
+                    assert event.question == "Continue?"
+                    parent.require(CLIENT_EVENTS).resolve(event.interaction_id, Answered(answer="yes"))
+                if isinstance(event, UserInputRecorded):
+                    receipt = event
+                    break
+                if event.kind == "turn_ended":
+                    break
+        assert receipt is not None
+        assert receipt.resolution == Answered(answer="yes")
     finally:
-        if child is not None:
-            await parent.root.require(SESSIONS).close_thread("routing", "child")
-        dispose_sink()
+        await events.aclose()
         await parent.root.close()
 
 
@@ -390,17 +409,13 @@ mount_thread.Config = getattr(Plugin, "Config", None)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("policy_entry", [
-    {"id": "permissions", "disabled": True},
-    {"id": "permissions", "config": {"default_decision": "not-a-decision"}},
-])
-async def test_agent_cannot_activate_without_its_permission_guard(tmp_path, policy_entry):
+async def test_enabled_permissions_with_invalid_policy_fail_to_mount(tmp_path):
     llm = MockLLM(responses=[{"content": "must not run"}])
     with pytest.raises(LoadError, match="permissions"):
         await thread_scope(
             paths=RuntimePaths.from_data_dir(tmp_path / "data"),
             workspace_root=tmp_path, llm_override=llm,
-            extra_plugins=[policy_entry],
+            extra_plugins=[{"id": "permissions", "config": {"default_decision": "not-a-decision"}}],
         )
     assert not llm.request_history
 
@@ -967,10 +982,12 @@ mount_thread.Config = getattr(NormalClosePlugin, "Config", None)""",
             assert escape.argument == "sandbox_permissions"
             assert "inspect the host" in escape.reason
 
+            from XBotv2.permissions.api.models import PermissionConfig
+            policy = PermissionConfig.model_validate(application.settings.plugin_config("permissions").effective)
             assert all(
                 "sandbox_permissions" not in rule.param_patterns
-                for policy in application.settings.permission_policies()
-                for rule in policy.rules
+                for effective in (policy, *policy.agent_policies.values())
+                for rule in effective.rules
             ), "the default permission policy must not restate tool arguments"
         finally:
             await application.root.close()
@@ -1211,7 +1228,7 @@ mount_thread.Config = getattr(ConfiguredPlugin, "Config", None)
 ]),
         )
         assert application.require(THREAD_INFO).session_id == "test-session"
-        assert not RuntimePaths.from_data_dir(temp_data_dir).session("test-session").database_file.exists()
+        assert not await application.require(THREAD_REPOSITORY).persisted()
 
     @pytest.mark.asyncio
     async def test_application_startup_includes_workspace_agents_md(self, temp_data_dir, temp_workspace):
@@ -1927,9 +1944,8 @@ async def test_metadata_initialization_is_durable_and_resume_is_read_only(tmp_pa
     monkeypatch.setattr(manager_module, "load_plugin_tree", load_tree)
     paths = RuntimePaths.from_data_dir(tmp_path / "data")
     first = await thread_scope(paths=paths, session_id="metadata-once", workspace_root=tmp_path, no_plugins=True, llm_override=MockLLM([{"content": "saved"}]))
-    database_file = paths.session("metadata-once").database_file
     try:
-        assert not database_file.exists()
+        assert not await first.require(THREAD_REPOSITORY).persisted()
         await _run_turn(engine_of(first), "persist selection")
         expected = first.loop_state.metadata.value
         facts = await first.require(THREAD_REPOSITORY).load()

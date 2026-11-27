@@ -2,8 +2,9 @@
 
 from starlette.responses import JSONResponse
 
-from XBotv2.persistence.api.contracts import PERSISTENCE
-from XBotv2.protocol.api.models import OperationThreadScope
+from XBotv2.agentloop.api.storage import ARCHIVE
+from XBotv2.persistence.api.contracts import Domain, SessionScope
+from XBotv2.core.api.domain import OperationThreadScope
 from XBotv2.server.api.contracts import contribute_operations, operation
 from XBotv2.session.api.contracts import SESSIONS, SessionNotFound, ThreadNotActive
 from XBotv2.team.api.models import (
@@ -16,11 +17,12 @@ from XBotv2.team.api.models import (
 )
 from XBotv2.team.api.service import TEAM
 from XBotv2.team.impl.service import TeamService
-from XBotv2.team.impl.storage import TeamFailure
+from XBotv2.team.impl.storage import TeamFailure, TeamStorage
 
 
-async def mount_operations(ctx):
+async def mount_operations(ctx, domain: Domain):
     sessions = ctx.require(SESSIONS)
+    archive = ctx.require(ARCHIVE)
 
     async def dispatch(action, request):
         actor = request if isinstance(request, OperationThreadScope) else request.actor
@@ -30,7 +32,11 @@ async def mount_operations(ctx):
             except ThreadNotActive:
                 if action not in {"list", "read"}:
                     raise
-                owner = TeamService(ctx, ctx.require(PERSISTENCE), sessions, actor.session_id)
+                owner = TeamService(
+                    TeamStorage(domain.at(SessionScope(actor.session_id)), actor.session_id),
+                    sessions,
+                    archive,
+                )
             else:
                 owner = scope.get(TEAM, strict=False)
                 if owner is None:

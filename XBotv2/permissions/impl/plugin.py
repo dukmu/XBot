@@ -11,29 +11,32 @@ from __future__ import annotations
 from XBotv2.session.api.contracts import SESSIONS
 from XBotv2.agents.api.contracts import AGENT_CATALOG
 from XBotv2.commands.api.contracts import COMMANDS
-from XBotv2.interactions.api.contracts import INTERACTIONS
-from XBotv2.config.api.contracts import SETTINGS
+from XBotv2.config.api.contracts import SETTINGS, SettingsPort
 
 from XBotv2.agentloop.api.contracts import TOOLS, ToolsPort
 from collections.abc import Awaitable, Callable, Sequence
 import asyncio
-from pydantic import JsonValue, TypeAdapter
+from pydantic import JsonValue
 from xcore.api.context import Context
-from XBotv2.persistence.api.contracts import StatePort
-from XBotv2.session.api.storage import THREAD_REPOSITORY
-from XBotv2.agents.api.events import AGENT_CONFIGURED, AgentConfigured
+from xcore.api.services import ServiceKey
+from XBotv2.persistence.api.contracts import Domain, PERSISTENCE, ThreadScope
+from XBotv2.session.api.storage import COPY_SESSION, SESSION_LEASE, THREAD_REPOSITORY
+from XBotv2.agents.api.events import AGENT_CONFIGURED, COLLECT_AGENT_PLUGIN_SETTINGS, AgentConfigured
 from XBotv2.agents.api.contracts import AgentCatalogPort, AgentDefinition
 from XBotv2.agentloop.api.events import THREAD_INITIALIZED
 from XBotv2.agentloop.api.events import ThreadInitialized
-from XBotv2.config.api.events import POLICY_CHANGED, PolicyChanged
+from XBotv2.config.api.events import PLUGIN_CONFIG_CHANGED, PluginConfigChanged
 from XBotv2.core.api.tools import ToolCall
 from XBotv2.core.api.variables import RuntimeVariables
 from XBotv2.interactions.api.contracts import (
+    CLIENT_EVENTS,
+    INTERACTIONS,
     InteractionReceipt,
     InteractionRegistration,
 )
 from XBotv2.permissions.api.models import (
     PermissionDecision,
+    PermissionConfig,
     PermissionPolicy,
     PermissionRule,
     PermissionsPort,
@@ -54,9 +57,15 @@ from XBotv2.permissions.impl.rules import (
     requested_permission_rule,
 )
 from XBotv2.permissions.impl.system import PermissionSystem
+from XBotv2.permissions.impl.storage import SCHEMA, PermissionGrants
 from XBotv2.permissions.impl.approval import ApprovalService
 from XBotv2.permissions.api.protocol import PermissionResponseRecorded
+from XBotv2.permissions.impl.http import build_router
+from XBotv2.server.api.contracts import contribute_router
 from XBotv2.agentloop.api.events import Events
+
+
+_GRANTS_DATA = ServiceKey[Domain]("permissions.grants")
 
 
 def _permission_response_recorded(
@@ -79,8 +88,7 @@ class PermissionsService(PermissionsPort):
         self,
         policies: Sequence[PermissionPolicy],
         variables: RuntimeVariables,
-        store: StatePort,
-        thread_repository,
+        store: PermissionGrants,
         parent: PermissionsPort | None = None,
         tools: ToolsPort | None = None,
         artifacts=None,
@@ -89,7 +97,6 @@ class PermissionsService(PermissionsPort):
         self._agent_policy: PermissionPolicy | None = None
         self._grants: list[PermissionRule] = []
         self._store = store
-        self._thread_repository = thread_repository
         self._lock = asyncio.Lock()
         self._tools = tools
         self._system = PermissionSystem(variables=variables, parent=parent, artifacts=artifacts)
@@ -170,14 +177,7 @@ class PermissionsService(PermissionsPort):
         return tuple(self._grants)
 
     async def restore(self) -> None:
-        if set(await self._store.keys()) - {"grants"}:
-            raise ValueError(
-                "Unsupported permission state layout; expected grants snapshot"
-            )
-        rules = TypeAdapter(list[PermissionRule]).validate_python(
-            await self._store.get("grants", []),
-        )
-        self._replace_grants(rules)
+        self._replace_grants(await self._store.read())
 
     async def grant_session(
         self,
@@ -189,60 +189,48 @@ class PermissionsService(PermissionsPort):
             if rule in self._grants:
                 return
             updated = [*self._grants, rule]
-            await self._thread_repository.ensure()
-            await self._store.set(
-                "grants",
-                [item.model_dump(exclude_none=True) for item in updated],
-            )
+            await self._store.replace(updated)
             self._replace_grants(updated)
 
     async def revoke_session(self, index: int) -> None:
         async with self._lock:
             if index < 1 or index > len(self._grants):
-                raise ValueError(
-                    f"Grant index must be between 1 and {len(self._grants)}"
-                )
+                raise ValueError(f"Grant index must be between 1 and {len(self._grants)}")
             updated = [*self._grants]
             updated.pop(index - 1)
-            await self._thread_repository.ensure()
-            await self._store.set(
-                "grants",
-                [item.model_dump(exclude_none=True) for item in updated],
-            )
+            await self._store.replace(updated)
             self._replace_grants(updated)
 
     async def clear_session_grants(self) -> int:
         async with self._lock:
             count = len(self._grants)
             if count:
-                await self._thread_repository.ensure()
-                await self._store.set("grants", [])
+                await self._store.replace([])
                 self._replace_grants([])
             return count
 
 
 class PermissionsComponent:
-    inject = [
+    """Register the permission system as ``ctx.permissions`` and its guard."""
+
+    inject = {"required": (
         THREAD_REPOSITORY,
         "thread_info",
         "interactive",
         SESSIONS,
         TOOLS,
-        "client_events",
-        INTERACTIONS,
         "variables",
-        COMMANDS,
         SETTINGS,
-        "state",
+        _GRANTS_DATA,
+        SESSION_LEASE,
         "artifacts",
         AGENT_CATALOG,
-    ]
-    """Register the permission system as ``ctx.permissions`` and its guard."""
+    ), "optional": (CLIENT_EVENTS, INTERACTIONS, COMMANDS)}
 
     name = "xbot.permissions"
-    Config = PermissionPolicy
+    Config = PermissionConfig
 
-    async def apply(self, ctx: Context, config: PermissionPolicy) -> None:
+    async def apply(self, ctx: Context, config: PermissionConfig) -> None:
         info = ctx.thread_info
         parent = None
         if info.parent_thread_id:
@@ -250,41 +238,49 @@ class PermissionsComponent:
                 info.session_id, info.parent_thread_id
             )
             parent = parent_scope.require(PERMISSIONS)
-        approval = ApprovalService(
-            ctx,
-            ctx.client_events,
-            ctx.require(INTERACTIONS).create_waiter(
+        client = ctx.get(CLIENT_EVENTS, strict=False)
+        interactions = ctx.get(INTERACTIONS, strict=False)
+        approval = ApprovalService(client if interactions is not None else None)
+        ctx.set(APPROVAL, approval)
+        if client is not None and interactions is not None:
+            waiter = interactions.create_waiter(
                 timed_out=lambda reason: Denied(reason=reason),
                 cancelled=lambda reason: Denied(reason=reason),
-            ),
-        )
-        ctx.set(APPROVAL, approval)
-        ctx.dispose(
-            ctx.client_events.register_interaction(
+            )
+            ctx.dispose(client.register_interaction(
                 InteractionRegistration(
                     kind="permission_request",
                     request_type=PermissionRequest,
                     resolution_types=(Allowed, Denied),
-                    waiter=approval.waiter,
+                    waiter=waiter,
                     timeout_seconds=lambda _request: None,
                     recorded_event=_permission_response_recorded,
                 )
-            )
-        )
-        ctx.on(Events.SESSION_CLOSE, approval.session_closed)
-        permissions = PermissionsService(
-            ctx.require(SETTINGS).permission_policies(),
-            ctx.variables,
-            ctx.state.namespace("permissions"),
+            ))
+            ctx.on(Events.SESSION_CLOSE, lambda _event: waiter.cancel_all("session_closed"))
+        settings = ctx.require(SETTINGS)
+        grants = PermissionGrants(
+            ctx.require(_GRANTS_DATA).at(
+                ThreadScope(info.session_id, info.thread_id), ctx.require(SESSION_LEASE)
+            ),
             ctx.require(THREAD_REPOSITORY),
+        )
+        permissions = PermissionsService(
+            (config,),
+            ctx.variables,
+            grants,
             parent=parent,
             tools=ctx.require(TOOLS),
             artifacts=ctx.artifacts,
         )
         ctx.set(PERMISSIONS, permissions)
-        for command in build_permissions_commands(ctx.require(SETTINGS), permissions):
-            ctx.require(COMMANDS).register(command)
-        handlers = PermissionHandlers(permissions, ctx.emit, ctx.require(AGENT_CATALOG))
+        if ctx.has(COMMANDS):
+            commands = ctx.require(COMMANDS)
+            for command in build_permissions_commands(settings, permissions):
+                commands.register(command)
+        handlers = PermissionHandlers(
+            permissions, ctx.emit, ctx.require(AGENT_CATALOG), settings, config
+        )
 
         guard = PermissionGuard(
             permissions,
@@ -294,15 +290,18 @@ class PermissionsComponent:
         )
         ctx.require(TOOLS).guard(guard.check, approval=True)
         ctx.on(THREAD_INITIALIZED, handlers.configure_initial, prepend=True)
+        ctx.on(COLLECT_AGENT_PLUGIN_SETTINGS,
+               lambda support: support.validators.update(permissions=PermissionPolicy.model_validate))
         ctx.on(AGENT_CONFIGURED, handlers.configure_agent, prepend=True)
-        ctx.on(POLICY_CHANGED, handlers.update_policy)
+        ctx.on(PLUGIN_CONFIG_CHANGED, handlers.update_policy)
 
-        if ctx.interactive:
+        if ctx.interactive and client is not None and interactions is not None:
             from XBotv2.permissions.impl.tools import RequestPermissionTool
 
             tool = RequestPermissionTool(
                 approval,
                 handlers.apply_decision,
+                tools=ctx.require(TOOLS),
             )
             ctx.require(TOOLS).register(tool.as_tool())
 
@@ -313,10 +312,15 @@ class PermissionHandlers:
         permissions: PermissionsService,
         emit: Callable[[str, object], Awaitable[object]],
         agents: AgentCatalogPort,
+        settings: SettingsPort,
+        config: PermissionConfig,
     ) -> None:
         self._permissions = permissions
         self._emit = emit
         self._agents = agents
+        self._settings = settings
+        self._config = config
+        self._agent_name = ""
 
     async def apply_decision(
         self,
@@ -331,9 +335,7 @@ class PermissionHandlers:
                 and self._permissions.check(call.name, call.args) == "deny"
             ):
                 decision = Denied(reason="A deny rule overrides the approval")
-        rule_decision: PermissionDecision = (
-            "allow" if isinstance(decision, Allowed) else "deny"
-        )
+        rule_decision: PermissionDecision = "allow" if isinstance(decision, Allowed) else "deny"
         rule = (
             requested_permission_rule(
                 data.model_dump(),
@@ -362,46 +364,55 @@ class PermissionHandlers:
 
     async def configure_initial(self, event: ThreadInitialized) -> None:
         await self._permissions.restore()
-        self._configure_agent(
-            self._agents.get(event.metadata.runtime_selection.agent_name)
-        )
+        self._configure_agent(self._agents.get(event.metadata.runtime_selection.agent_name))
 
     async def configure_agent(self, event: AgentConfigured) -> None:
         self._configure_agent(self._agents.get(event.runtime_selection.agent_name))
 
     def _configure_agent(self, agent: AgentDefinition | None) -> None:
         if agent is not None:
-            self._permissions.configure_agent(agent.permission_policy)
+            self._agent_name = agent.name
+            configured = agent.plugin_config.get("permissions")
+            policy = (
+                PermissionPolicy.model_validate({"default_decision": "allow", **configured})
+                if configured is not None
+                else self._config.agent_policies.get(
+                    agent.name, PermissionPolicy(default_decision="allow")
+                )
+            )
+            self._permissions.configure_agent(policy)
 
-    async def update_policy(self, event: PolicyChanged) -> None:
-        self._permissions.replace_policies(event.permission_policies)
+    async def update_policy(self, event: PluginConfigChanged) -> None:
+        if event.plugin_id == "permissions":
+            effective = self._settings.plugin_config("permissions").effective
+            self._config = PermissionConfig.model_validate(effective)
+            self._permissions.replace_policies((self._config,))
+            self._configure_agent(self._agents.get(self._agent_name))
 
 
 async def mount_thread(ctx, config):
     await PermissionsComponent().apply(ctx, config)
 
 
+mount_thread.supports_subagents = True
+mount_thread.required_in_subagents = True
 mount_thread.inject = getattr(PermissionsComponent, "inject", ())
 mount_thread.provide = ("approval", "permissions")
 mount_thread.Config = getattr(PermissionsComponent, "Config", None)
 
 
-from XBotv2.persistence.api.contracts import PERSISTENCE
-from XBotv2.session.api.storage import FORK_COPY_STATE, FORK_COPY_THREAD
-
-
 def mount_process(ctx, config):
-    async def copy_state(event):
-        await (
-            ctx.require(PERSISTENCE)
-            .state(event.target_session_id, event.thread_id)
-            .namespace("permissions")
-            .clear()
-        )
+    ctx.provide(_GRANTS_DATA, ctx.require(PERSISTENCE).bind(SCHEMA))
+    # Approved scoped grants stay with the thread the user approved.
+    ctx.on(COPY_SESSION, lambda event: event.completed.add(SCHEMA.owner))
+    ctx.inject(["server", SESSIONS], mount_http)
 
-    ctx.on(FORK_COPY_STATE, lambda event: event.handled.add("permissions"))
-    ctx.on(FORK_COPY_THREAD, copy_state)
+
+async def mount_http(ctx: Context) -> None:
+    await contribute_router(
+        ctx, owner="xbot.permissions.http", router=build_router(sessions=ctx.require(SESSIONS))
+    )
 
 
 mount_process.inject = (PERSISTENCE,)
-mount_process.provide = ()
+mount_process.provide = (_GRANTS_DATA,)

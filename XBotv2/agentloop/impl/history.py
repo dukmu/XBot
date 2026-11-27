@@ -25,7 +25,8 @@ class ConversationHistory(Sequence[ConversationMessage]):
         sink: HistorySink | None = None,
     ) -> None:
         self._surface = list(messages)
-        if len({message.id for message in self._surface}) != len(self._surface):
+        self._surface_by_id = {message.id: message for message in self._surface}
+        if len(self._surface_by_id) != len(self._surface):
             raise ValueError("Conversation message identities must be unique")
         self._sink = sink
         self._storage_version = None
@@ -40,6 +41,9 @@ class ConversationHistory(Sequence[ConversationMessage]):
     def ids(self) -> tuple[str, ...]:
         """The identity of every message on the current surface, in order."""
         return tuple(message.id for message in self._surface)
+
+    def get(self, message_id: str) -> ConversationMessage | None:
+        return self._surface_by_id.get(message_id)
 
     @property
     def surface_revision(self) -> HistoryRevision:
@@ -56,23 +60,31 @@ class ConversationHistory(Sequence[ConversationMessage]):
         if state is not None:
             self._storage_version, messages = state
             self._surface = list(messages)
+            self._surface_by_id = {message.id: message for message in messages}
             self._surface_revision = uuid4().hex
             self._transcript_revision = uuid4().hex
 
-    async def append(self, message: ConversationMessage) -> None:
-        await self.extend((message,))
+    async def append(
+        self, message: ConversationMessage, *, starts_turn: bool = False
+    ) -> int | None:
+        return await self._extend((message,), starts_turn=starts_turn)
 
     async def extend(self, messages: Iterable[ConversationMessage]) -> None:
         added = tuple(messages)
-        if not added:
-            return
+        if added:
+            await self._extend(added)
+
+    async def _extend(
+        self, added: tuple[ConversationMessage, ...], *, starts_turn: bool = False
+    ) -> int | None:
         async with self._mutation_lock:
             await self.synchronize()
-            self._validate_identities(added)
+            additions = self._index_additions(added)
+            turns = None
             if self._sink is not None:
                 try:
-                    self._storage_version = await self._sink.append(
-                        added, expected_version=self._storage_version
+                    self._storage_version, turns = await self._sink.append(
+                        added, expected_version=self._storage_version, starts_turn=starts_turn
                     )
                 except BaseException as error:
                     try:
@@ -81,7 +93,9 @@ class ConversationHistory(Sequence[ConversationMessage]):
                         raise error from recovery_error
                     raise
             self._surface.extend(added)
+            self._surface_by_id.update(additions)
             self._surface_revision = uuid4().hex
+            return turns
 
     async def replace(
         self,
@@ -93,9 +107,7 @@ class ConversationHistory(Sequence[ConversationMessage]):
         if not self._surface:
             await self.extend(replacement)
             return
-        await self.replace_range(
-            0, len(self._surface), replacement, operation=operation
-        )
+        await self.replace_range(0, len(self._surface), replacement, operation=operation)
 
     async def replace_range(
         self,
@@ -113,15 +125,13 @@ class ConversationHistory(Sequence[ConversationMessage]):
             if proposed_revision != self.surface_revision:
                 raise ValueError("History changed before replacement commit")
             if start < 0 or end > len(self._surface) or start >= end:
-                raise ValueError(
-                    "History replacement range must be non-empty and current"
-                )
+                raise ValueError("History replacement range must be non-empty and current")
             replacement = tuple(messages)
             if preserve_transcript and len(replacement) != 1:
                 raise ValueError(
                     "Transcript-preserving replacement must produce one surface record"
                 )
-            identities = self._validate_identities(replacement)
+            additions = self._index_additions(replacement)
             source = self._surface[start:end]
             source_ids = tuple(message.id for message in source)
             if self._sink is not None:
@@ -142,12 +152,10 @@ class ConversationHistory(Sequence[ConversationMessage]):
             if not preserve_transcript:
                 self._transcript_revision = uuid4().hex
             self._surface[start:end] = replacement
+            for identity in source_ids:
+                del self._surface_by_id[identity]
+            self._surface_by_id.update(additions)
             self._surface_revision = uuid4().hex
-
-    async def begin_turn(self, input_id: str) -> int | None:
-        if self._sink is not None:
-            return await self._sink.begin_turn(input_id)
-        return None
 
     async def record(self, event: DurableEvent, *, durable: bool = False) -> None:
         """Append a log-only trajectory event without changing the surface."""
@@ -163,14 +171,13 @@ class ConversationHistory(Sequence[ConversationMessage]):
             return frozenset()
         return await self._sink.open_transactions(transaction_kind)
 
-    def _validate_identities(
+    def _index_additions(
         self, messages: Sequence[ConversationMessage]
-    ) -> list[str]:
-        identities = [message.id for message in messages]
-        duplicates = {message.id for message in self._surface}.intersection(identities)
-        if len(identities) != len(set(identities)) or duplicates:
+    ) -> dict[str, ConversationMessage]:
+        indexed = {message.id: message for message in messages}
+        if len(indexed) != len(messages) or any(key in self._surface_by_id for key in indexed):
             raise ValueError("Conversation message identities must be unique")
-        return identities
+        return indexed
 
     def page(
         self,
@@ -215,9 +222,7 @@ class ConversationHistory(Sequence[ConversationMessage]):
             if isinstance(message, HumanInputMessage)
         ]
         if turns > len(user_indexes):
-            raise ValueError(
-                f"Cannot undo {turns} turns; history has {len(user_indexes)}."
-            )
+            raise ValueError(f"Cannot undo {turns} turns; history has {len(user_indexes)}.")
         await self.replace_range(
             user_indexes[-turns],
             len(self._surface),
@@ -236,9 +241,7 @@ class ConversationHistory(Sequence[ConversationMessage]):
     @overload
     def __getitem__(self, index: slice) -> list[ConversationMessage]: ...
 
-    def __getitem__(
-        self, index: int | slice
-    ) -> ConversationMessage | list[ConversationMessage]:
+    def __getitem__(self, index: int | slice) -> ConversationMessage | list[ConversationMessage]:
         return self._surface[index]
 
     def __iter__(self) -> Iterator[ConversationMessage]:

@@ -5,12 +5,11 @@ from __future__ import annotations
 from typing import Generic, Literal, TypeVar
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 from XBotv2.protocol.api.version import PROTOCOL_VERSION
-from XBotv2.core.api.domain import EventScope
+from XBotv2.core.api.domain import EventScope, StrictModel
+from XBotv2.core.api.domain import OperationThreadScope as OperationThreadScope
 
 
-class WireModel(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
+class WireModel(StrictModel):
     def wire_payload(self) -> dict[str, JsonValue]:
         """Encode a concrete event model without its routing discriminator."""
         return self.model_dump(mode="json", exclude={"kind"})
@@ -28,11 +27,6 @@ class HelloResponse(WireModel):
     protocol_version: str = PROTOCOL_VERSION
     session_id: str = ""
     thread_id: str = "main"
-
-
-class OperationThreadScope(WireModel):
-    session_id: str = ""
-    thread_id: str = ""
 
 
 class OperationRequest(WireModel):

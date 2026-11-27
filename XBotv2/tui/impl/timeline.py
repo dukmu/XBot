@@ -17,7 +17,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from enum import Enum
 from itertools import islice
-from typing import Any, ClassVar, Iterator, Literal, Mapping
+from typing import Any, ClassVar, Iterable, Iterator, Literal, Mapping
 
 from pydantic import JsonValue
 from XBotv2.session.api.records import DisplayBody
@@ -92,6 +92,7 @@ class AssistantEntry(Entry):
     content: str = ""
     reasoning: str = ""
     streaming: bool = False
+    completed: bool = True
     body_ref: DisplayBody | None = None
     reasoning_ref: DisplayBody | None = None
 
@@ -241,6 +242,9 @@ class Timeline:
 
     def __iter__(self) -> Iterator[Entry]:
         return iter(self._entries.values())
+
+    def __reversed__(self) -> Iterator[Entry]:
+        return reversed(self._entries.values())
 
     # --- windows ------------------------------------------------------
     def window(self, *, size: int, end: str | None = None) -> TimelineWindow:

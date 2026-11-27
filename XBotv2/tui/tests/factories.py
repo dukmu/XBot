@@ -124,7 +124,10 @@ def snapshot(**overrides: Any) -> OpenSessionResponse:
         status_slots=overrides.pop("status_slots", {}),
         event_cursor=overrides.pop("event_cursor", 0),
         pending_inputs=overrides.pop("pending_inputs", ()),
-        pending_interactions=overrides.pop("pending_interactions", ()),
+        pending_interactions=tuple(
+            item if isinstance(item, dict) else item.model_dump(mode="json")
+            for item in overrides.pop("pending_interactions", ())
+        ),
         **overrides,
     )
     return OpenSessionResponse(data=opened)
@@ -582,6 +585,10 @@ class ScriptedBackend:
             if item.thread_id == thread_id:
                 return item
         raise ValueError(f"thread {thread_id!r} not found")
+
+    async def list_pending_interactions(self, session_id: str):
+        from XBotv2.interactions.api.protocol import PendingSessionInteractions
+        return PendingSessionInteractions()
 
     async def list_jobs(self, session_id: str, thread_id: str) -> Any:
         self.job_reads.append((session_id, thread_id))

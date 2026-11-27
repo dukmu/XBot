@@ -14,11 +14,12 @@ from dataclasses import replace
 from typing import Literal
 from xml.sax.saxutils import escape
 from xcore.api.context import Context
+from xcore.api.services import ServiceKey
 from XBotv2.commands.api.contracts import COMMANDS, Command, CommandResult, command_usage
-from XBotv2.persistence.api.contracts import StatePort
-from XBotv2.persistence.api.shared_task_board import SHARED_TASK_BOARD
-from XBotv2.session.api.storage import THREAD_REPOSITORY
-from XBotv2.todolist.impl.storage import SharedTaskStorage, TaskStorage
+from XBotv2.persistence.api.contracts import Domain, PERSISTENCE, ThreadScope
+from XBotv2.persistence.api.copy import copy_records
+from XBotv2.session.api.storage import COPY_SESSION, SESSION_LEASE, THREAD_REPOSITORY, CopySession
+from XBotv2.todolist.impl.storage import FORK_RECORDS, SCHEMA, TaskStorage
 from XBotv2.agentloop.api.events import Events, TurnStarted
 from XBotv2.agentloop.api.events import RUNTIME_EVENT
 from XBotv2.agentloop.api.events import RuntimeEvent
@@ -36,7 +37,12 @@ from XBotv2.todolist.api.models import (
     TaskValidationError,
 )
 from XBotv2.todolist.api.events import TaskChanged
-from XBotv2.todolist.api.service import (GET_TODOS, GET_COMPLETED_TODOS, CompletedTasksRequest, CompletedTasksPage)
+from XBotv2.todolist.api.service import (
+    GET_TODOS,
+    GET_COMPLETED_TODOS,
+    CompletedTasksRequest,
+    CompletedTasksPage,
+)
 from XBotv2.todolist.impl.parsing import (
     parse_task_id,
     parse_task_ids,
@@ -45,7 +51,7 @@ from XBotv2.todolist.impl.parsing import (
 )
 from XBotv2.todolist.impl.http import board_operation, build_router
 
-_STALE_TURNS_KEY = "stale_turns"
+_TASK_DATA = ServiceKey[Domain]("todolist.data")
 _COMPACT_OPERATION = "compact:"
 #: Nudge injected as a persisted turn when the list has not moved for a while.
 _STALE_NAG = (
@@ -81,18 +87,14 @@ class TaskService:
 
     def __init__(
         self,
-        store: StatePort,
+        storage: TaskStorage,
         *,
         agent_name: str,
-        thread_id: str,
-        thread_repository,
         engine: AgentLoopPort,
         events: Context,
         config: TaskConfig,
-        shared_storage: SharedTaskStorage | None = None,
     ) -> None:
-        self._store = store
-        self._storage = shared_storage or TaskStorage(store, thread_id, thread_repository)
+        self._storage = storage
         self._agent_name = agent_name
         self._engine = engine
         self._events = events
@@ -123,9 +125,9 @@ class TaskService:
     ) -> ToolOutcome:
         """Manage the current thread's task board for multi-step work.
 
-        Add takes subject and optional id, description, activeForm and owner.
-        Update takes id and status or subject. Remove takes id. Depends takes
-        prerequisite and dependent. List shows active tasks and what blocks
+        Add takes subject and returns the task's id. Update and remove use
+        that exact id in the top-level `id` field. Update accepts status or
+        subject. Depends takes prerequisite and dependent. List shows active tasks and what blocks
         them. Stats counts active tasks and edges. Start and complete tasks
         after their prerequisites finish. Complete from verified results.
         """
@@ -141,10 +143,10 @@ class TaskService:
             pending = sum(task.status == "pending" for task in current.tasks)
             return _json_outcome(
                 {
-                    "total": len(current.tasks),
+                    "total": len(current.tasks) + current.completed_count,
                     "pending": pending,
                     "in_progress": len(current.tasks) - pending,
-                    "completed": 0,
+                    "completed": current.completed_count,
                     "edges": len(board.edges),
                 }
             )
@@ -157,9 +159,11 @@ class TaskService:
                 return result
             edge = DependencyEdge(prerequisite=prerequisite, dependent=dependent)
             return _json_outcome({"edges": len(board.edges) + (edge not in board.edges)})
-        task = current.find(id or "")
+        if not id:
+            return failed_text("task_id_required", f"todo {action} requires the task's top-level id field.")
+        task = current.find(id)
         if task is None:
-            return _unknown_task(id or "")
+            return _unknown_task(id)
         if action == "update":
             if status is None and subject is None:
                 return _json_outcome(_task_document(task))
@@ -246,11 +250,16 @@ class TaskService:
             owner=parsed_owner,
         )
         try:
-            await self._storage.change(task=task, create=True, max_tasks=self._config.max_tasks)
+            await self._storage.change(
+                expected_version=current.version,
+                task=task,
+                create=True,
+                max_tasks=self._config.max_tasks,
+            )
         except TaskValidationError as exc:
             return failed_text(exc.code, str(exc))
         await self._changed()
-        return await self._result(
+        return _result(
             _task_document(task) if structured else f"Created task #{task.id}: {task.subject}"
         )
 
@@ -405,24 +414,12 @@ class TaskService:
             )
 
         additions = (
-            *(
-                DependencyEdge(prerequisite=task.id, dependent=value)
-                for value in blocks
-            ),
-            *(
-                DependencyEdge(prerequisite=value, dependent=task.id)
-                for value in blocked_by
-            ),
+            *(DependencyEdge(prerequisite=task.id, dependent=value) for value in blocks),
+            *(DependencyEdge(prerequisite=value, dependent=task.id) for value in blocked_by),
         )
         removals = (
-            *(
-                DependencyEdge(prerequisite=task.id, dependent=value)
-                for value in unblocks
-            ),
-            *(
-                DependencyEdge(prerequisite=value, dependent=task.id)
-                for value in unblocked_by
-            ),
+            *(DependencyEdge(prerequisite=task.id, dependent=value) for value in unblocks),
+            *(DependencyEdge(prerequisite=value, dependent=task.id) for value in unblocked_by),
         )
         if set(additions).intersection(removals):
             return failed_text(
@@ -443,6 +440,7 @@ class TaskService:
             return succeeded_text(f"Task #{task.id} is unchanged.")
         try:
             await self._storage.change(
+                expected_version=current.version,
                 task=updated_task,
                 additions=additions,
                 removals=removals,
@@ -452,7 +450,7 @@ class TaskService:
             return failed_text(exc.code, str(exc))
         updated = await self._changed()
         if structured:
-            return await self._result(_task_document(updated_task))
+            return _result(_task_document(updated_task))
         content = f"Updated task #{task.id}: {_describe_update(updated_task)}"
         if (
             self._config.verification_nudge
@@ -460,7 +458,7 @@ class TaskService:
             and not _has_unfinished(updated)
         ):
             content = f"{content}\n{_VERIFICATION_NUDGE}"
-        return await self._result(content)
+        return _result(content)
 
     @_serialized
     async def task_delete(self, task_id: str) -> ToolOutcome:
@@ -474,9 +472,15 @@ class TaskService:
             return failed_text(exc.code, str(exc))
         if await self._storage.get(parsed_id) is None:
             return _unknown_task(parsed_id)
-        await self._storage.change(delete=parsed_id, max_tasks=self._config.max_tasks)
+        version = await self._storage.version()
+        try:
+            await self._storage.change(
+                expected_version=version, delete=parsed_id, max_tasks=self._config.max_tasks
+            )
+        except TaskValidationError as exc:
+            return failed_text(exc.code, str(exc))
         await self._changed()
-        return await self._result(
+        return _result(
             f"Deleted task #{parsed_id}.",
         )
 
@@ -510,14 +514,10 @@ class TaskService:
             return succeeded_text("\n".join(lines))
         current = await self.snapshot()
         if not current.tasks:
-            return succeeded_text(
-                f"No active tasks. {current.completed_count} completed."
-            )
+            return succeeded_text(f"No active tasks. {current.completed_count} completed.")
         return succeeded_text(_format_task_list(current))
 
-    async def completed_page(
-        self, request: CompletedTasksRequest
-    ) -> CompletedTasksPage:
+    async def completed_page(self, request: CompletedTasksRequest) -> CompletedTasksPage:
         tasks, cursor = await self._storage.completed_page(request.after, request.limit)
         return CompletedTasksPage(tasks=tasks, next_after=cursor)
 
@@ -525,22 +525,8 @@ class TaskService:
         return await self.snapshot()
 
     async def on_turn_start(self, _event: TurnStarted) -> None:
-        """Count turns since the last task change and nudge once past the bound.
-
-        The nudge is a persisted turn-reminder, not a per-request projection:
-        the task list itself already travels in the tool calls, so the reminder
-        only says that the tools have gone unused. The counter resets after
-        each nudge, so the reminder recurs every ``reminder_after_turns`` turns
-        instead of on every request.
-        """
-        current = await self.snapshot()
-        if not _has_unfinished(current):
-            return
-        turns = await self._stale_turns() + 1
-        if turns >= self._config.reminder_after_turns:
+        if await self._storage.tick_reminder(self._config.reminder_after_turns):
             await self._inject(_render_stale_reminder(), event="reminder")
-            turns = 0
-        await self._store.set(_STALE_TURNS_KEY, turns)
 
     async def on_compaction(self, event: HistoryChanged) -> None:
         """Re-state the unfinished tasks once, after history is summarized.
@@ -582,14 +568,9 @@ class TaskService:
         )
         return tasks
 
-    async def _stale_turns(self) -> int:
-        stored = await self._store.get(_STALE_TURNS_KEY)
-        return stored if isinstance(stored, int) and stored > 0 else 0
 
-    async def _result(self, content: str | dict) -> ToolOutcome:
-        # Any mutation of the list resets the "tools not used recently" nudge.
-        await self._store.set(_STALE_TURNS_KEY, 0)
-        return _json_outcome(content) if isinstance(content, dict) else succeeded_text(content)
+def _result(content: str | dict) -> ToolOutcome:
+    return _json_outcome(content) if isinstance(content, dict) else succeeded_text(content)
 
 
 def _blocking_tasks(tasks: TaskList, task: Task) -> list[str]:
@@ -597,7 +578,8 @@ def _blocking_tasks(tasks: TaskList, task: Task) -> list[str]:
     return [
         value
         for value in tasks.prerequisites(task.id)
-        if value not in tasks.completed_prerequisites and ((blocker := tasks.find(value)) is None or blocker.status != "completed")
+        if value not in tasks.completed_prerequisites
+        and ((blocker := tasks.find(value)) is None or blocker.status != "completed")
     ]
 
 
@@ -713,9 +695,7 @@ def _has_unfinished(tasks: TaskList) -> bool:
 
 def _render_stale_reminder() -> str:
     return (
-        '<system_reminder source="todo" event="reminder">\n'
-        + _STALE_NAG
-        + "\n</system_reminder>"
+        '<system_reminder source="todo" event="reminder">\n' + _STALE_NAG + "\n</system_reminder>"
     )
 
 
@@ -731,8 +711,8 @@ def _render_compaction_reminder(tasks: TaskList, unfinished: list[Task]) -> str:
 
 class TodolistRuntimeComponent:
     inject = {
-        "required": [TOOLS, "state", "agent_loop", LOOP_STATE, THREAD_REPOSITORY],
-        "optional": [COMMANDS, SHARED_TASK_BOARD],
+        "required": [TOOLS, AGENT_LOOP, LOOP_STATE, THREAD_REPOSITORY, SESSION_LEASE, _TASK_DATA],
+        "optional": [COMMANDS],
     }
     name = "todolist"
     Config = TaskConfig
@@ -741,22 +721,19 @@ class TodolistRuntimeComponent:
         engine: AgentLoopPort = ctx.require(AGENT_LOOP)
         resolved = config or TaskConfig()
         state = ctx.require(LOOP_STATE)
-        journal = ctx.get(SHARED_TASK_BOARD, strict=False)
-        shared_storage = (
-            SharedTaskStorage(journal)
-            if journal is not None
-            and journal.scope == (state.session.session_id, state.session.thread_id)
-            else None
+        storage = TaskStorage(
+            ctx.require(_TASK_DATA).at(
+                ThreadScope(state.session.session_id, state.session.thread_id),
+                ctx.require(SESSION_LEASE),
+            ),
+            ctx.require(THREAD_REPOSITORY),
         )
         service = TaskService(
-            ctx.state.namespace(self.name),
+            storage,
             agent_name=state.metadata.value.runtime_selection.agent_name,
-            thread_id=state.session.thread_id,
-            thread_repository=ctx.require(THREAD_REPOSITORY),
             engine=engine,
             events=ctx,
             config=resolved,
-            shared_storage=shared_storage,
         )
         ctx.set("todolist", service)
         ctx.on(GET_TODOS.name, service.get_snapshot)
@@ -788,17 +765,28 @@ async def mount_thread(ctx, config):
     await ctx.plugin(TodolistRuntimeComponent(), config)
 
 
+mount_thread.supports_subagents = True
 mount_thread.inject = ()
 mount_thread.provide = ("todolist",)
 mount_thread.Config = TaskConfig
 
 
 def mount_process(ctx, config):
-    from XBotv2.session.api.storage import FORK_COPY_STATE
+    domain = ctx.require(PERSISTENCE).bind(SCHEMA)
+    ctx.provide(_TASK_DATA, domain)
 
-    ctx.on(FORK_COPY_STATE, lambda event: event.handled.add("todolist"))
+    async def copy_session(event: CopySession) -> None:
+        if SCHEMA.owner not in event.owners:
+            return
+        for thread in event.thread_ids:
+            source = domain.at(ThreadScope(event.source_session_id, thread))
+            target = domain.at(ThreadScope(event.target_session_id, thread), event.target_lease)
+            await copy_records(source, target, FORK_RECORDS)
+        event.completed.add(SCHEMA.owner)
+
+    ctx.on(COPY_SESSION, copy_session)
     ctx.inject(["server", "sessions"], mount_http)
 
 
-mount_process.inject = ()
-mount_process.provide = ()
+mount_process.inject = (PERSISTENCE,)
+mount_process.provide = (_TASK_DATA,)

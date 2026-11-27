@@ -13,25 +13,25 @@ from pathlib import Path
 from pydantic import JsonValue
 
 from XBotv2.config.api.tree import load_plugin_tree as resolve_plugin_tree
-from XBotv2.config.impl.policy import load_session_policy, patch_session_policy
 
 logger = logging.getLogger("xbotv2.config")
 
 from XBotv2.config.api.contracts import (
     ConfigPluginConfig,
-    PatchPolicy,
-    PolicySnapshot,
-    SETTINGS,
+    PluginConfigConflict,
+    SessionPluginConfig,
     SettingsPort,
 )
-from XBotv2.config.api.events import POLICY_CHANGED, PolicyChanged
-from XBotv2.loader.api.contracts import PluginTree
+from XBotv2.config.api.overlay import read_overlay_file
+from XBotv2.config.impl.plugin_catalog import edit_plugin_overrides, overrides_from
+from XBotv2.config.impl.session_overlay import save_overlay
+from XBotv2.core.api.file_io import run_file_io
+from XBotv2.loader.api.contracts import PluginOverlay, PluginTree
 from XBotv2.core.api.domain import UserContext
 from XBotv2.core.api.runtime_logging import RuntimeLog
 from XBotv2.core.api.paths import RuntimePaths
-from xcore.api.context import Context
-from XBotv2.permissions.api.models import PermissionPolicy
 from XBotv2.session.api.contracts import SESSIONS
+from xcore.api.context import Context
 
 
 class ConfigService(SettingsPort):
@@ -49,6 +49,7 @@ class ConfigService(SettingsPort):
         extra_plugins: list[dict[str, JsonValue]] | None = None,
         plugin_dirs: list[Path | str] | None = None,
         no_plugins: bool = False,
+        runtime_overrides: PluginOverlay | None = None,
     ) -> None:
         self.paths = paths
         self.session_id = session_id
@@ -59,14 +60,10 @@ class ConfigService(SettingsPort):
         self._extra_plugins = extra_plugins or []
         self._plugin_dirs = plugin_dirs or []
         self._no_plugins = no_plugins
+        self._runtime_overrides = runtime_overrides
 
     def user_context(self) -> UserContext:
-        """Read the user identity from the live resolved Config declaration.
-
-        Session-scope overlay writes change the resolved tree; returning a
-        construction-time capture made this reader stale while ``policy()``
-        already re-resolved. Both now read the same source at call time.
-        """
+        """Read the user identity from the live resolved Config declaration."""
         tree = self.load_plugin_tree(self.workspace_root, self.session_id)
         entry = tree.entry("config")
         if entry is None or entry.disabled:
@@ -87,80 +84,37 @@ class ConfigService(SettingsPort):
             extra_plugins=self._extra_plugins,
             plugin_dirs=self._plugin_dirs,
             no_plugins=self._no_plugins,
+            runtime_overrides=self._runtime_overrides,
         )
-
-    def permission_policies(self) -> tuple[PermissionPolicy, ...]:
-        """Resolve the final configuration policy once before Agent restrictions."""
-        tree = self.load_plugin_tree(self.workspace_root, self.session_id)
-        entry = tree.entry("permissions")
-        if entry is None or entry.disabled:
-            return ()
-        return (PermissionPolicy.model_validate(entry.config),)
 
     def memory(self) -> str:
         if not self.paths.memory_file.exists():
             return ""
         return self.paths.memory_file.read_text(encoding="utf-8")
 
-    def policy(self) -> PolicySnapshot:
-        tree = self.load_plugin_tree(self.workspace_root, self.session_id)
-        permissions = _entry_config(tree, "permissions")
-        sandbox = _entry_config(tree, "sandbox")
-        return PolicySnapshot(
-            policy=load_session_policy(self.paths, self.session_id),
-            effective_permissions=permissions,
-            effective_sandbox=sandbox,
+    def plugin_config(self, plugin_id: str) -> SessionPluginConfig:
+        path = self.paths.session(self.session_id).config_file
+        source = read_overlay_file(path, "session")
+        entry = self.load_plugin_tree(self.workspace_root, self.session_id).entry(plugin_id)
+        if entry is None or entry.disabled:
+            raise ValueError(f"Plugin {plugin_id!r} is inactive for this thread")
+        return SessionPluginConfig(
+            dict(entry.config), overrides_from(source, plugin_id), source.revision
         )
 
-    async def update_policy(self, patch: PatchPolicy) -> PolicySnapshot:
-        policy = patch_session_policy(
-            paths=self.paths,
-            session_id=self.session_id,
-            patch=patch,
+    async def replace_plugin_config(
+        self, plugin_id: str, revision: str, overrides: dict[str, JsonValue]
+    ) -> None:
+        path = self.paths.session(self.session_id).config_file
+        document = await run_file_io(read_overlay_file, path, "session")
+        if document.revision != revision:
+            raise PluginConfigConflict("Plugin overlay changed on disk; reload before saving.")
+        draft = await run_file_io(edit_plugin_overrides, document, plugin_id, overrides)
+        await save_overlay(
+            self.paths, self.workspace_root, draft, self.session_id, self.thread_id,
+            self.events.require(SESSIONS), changed_plugin=plugin_id,
         )
-        tree = self.load_plugin_tree(self.workspace_root, self.session_id)
-        permissions = _entry_config(tree, "permissions")
-        sandbox = _entry_config(tree, "sandbox")
-        for scope in await self.events.require(SESSIONS).scopes(self.session_id):
-            settings = scope.require(SETTINGS)
-            snapshot = settings.policy()
-            await scope.emit(
-                POLICY_CHANGED,
-                PolicyChanged(
-                    policy=policy,
-                    permission_policies=settings.permission_policies(),
-                    effective_sandbox=snapshot.effective_sandbox,
-                ),
-            )
-        self._log.info(
-            "config.policy.updated",
-            permission_fields=sorted((patch.permissions or {}).keys()),
-            removed_permissions=sorted(patch.remove_permissions),
-            sandbox_fields=sorted((patch.sandbox or {}).keys()),
-            removed_sandbox=sorted(patch.remove_sandbox),
-        )
-        return PolicySnapshot(
-            policy=policy,
-            effective_permissions=permissions,
-            effective_sandbox=sandbox,
-        )
+
 
 
 __all__ = ["ConfigService"]
-
-
-def _entry_config(tree: PluginTree, plugin_id: str) -> dict[str, JsonValue]:
-    """Return one generic plugin declaration without validating its fields.
-
-    A missing or disabled entry is reported: an absent policy entry must not
-    look identical to "no overrides", or a typo'd/disabled plugin silently
-    degrades to model defaults.
-    """
-    entry = tree.entry(plugin_id)
-    if entry is None:
-        logger.info("config.policy.entry.missing plugin=%s", plugin_id)
-        return {}
-    if entry.disabled:
-        logger.info("config.policy.entry.disabled plugin=%s", plugin_id)
-        return {}
-    return dict(entry.config)

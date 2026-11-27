@@ -6,7 +6,7 @@ from typing import Literal
 from pydantic import ValidationError
 
 from XBotv2.core.api.tools import ToolInvocation, failed_text, succeeded_text
-from XBotv2.protocol.api.models import OperationThreadScope, WireModel
+from XBotv2.core.api.domain import OperationThreadScope, StrictModel
 from XBotv2.team.api.models import (
     After,
     ByIds,
@@ -19,7 +19,7 @@ from XBotv2.team.api.models import (
 from XBotv2.team.impl.storage import TeamFailure
 
 
-class ReadParameters(WireModel):
+class ReadParameters(StrictModel):
     mode: Literal["count", "latest", "ids", "after"] = "latest"
     count: int | None = None
     ids: tuple[str, ...] = ()

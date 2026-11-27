@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
-import yaml
 from pydantic import BaseModel, JsonValue
 from XBotv2.loader.api.configuration import plugin_config_json_schema, validate_plugin_config
 from XBotv2.loader.api.tree import resolve_agent_tree
+from XBotv2.config.api.collection_edit import YamlOverlayDraft
 from XBotv2.config.api.contracts import (
     PatchPluginConfig,
     PluginConfigCatalog,
@@ -18,14 +19,12 @@ from XBotv2.config.api.contracts import (
 )
 from XBotv2.config.api.overlay import (
     PluginOverlayDocument,
-    checked_overlay,
     overlay_revision,
     read_overlay_file,
     write_overlay_file,
 )
-from XBotv2.persistence.api.files import write_text_atomic
 from XBotv2.core.api.paths import RuntimePaths
-from XBotv2.loader.api.contracts import PluginEntry, PluginOverlay, load_plugin_yaml
+from XBotv2.loader.api.contracts import PluginEntry, load_plugin_yaml
 
 
 def plugin_config_catalog(
@@ -49,6 +48,7 @@ def plugin_config_catalog(
         include_global=True,
         include_workspace=scope in {"workspace", "session"},
         include_session=scope == "session",
+        runtime_overrides=loader.runtime_overrides,
     )
     plugins = [
         _descriptor(entry, scope_configs.get(entry.id, {}), loader)
@@ -76,10 +76,24 @@ def update_plugin_config(
     *, loader,
 ) -> PluginConfigCatalog:
     """Validate and replace one layer's config object for a declared plugin."""
+    draft = prepare_plugin_config(paths, workspace_root, plugin_id, patch, session_id, loader=loader)
+    write_overlay_document(paths, workspace_root, draft, session_id)
+    return plugin_config_catalog(paths, workspace_root, patch.scope, session_id, loader=loader)
+
+
+def prepare_plugin_config(
+    paths: RuntimePaths,
+    workspace_root: Path | str,
+    plugin_id: str,
+    patch: PatchPluginConfig,
+    session_id: str | None,
+    *, loader,
+) -> PluginOverlayDocument:
+    """Resolve the schema and prepare a complete replacement document."""
     workspace = Path(workspace_root).resolve()
     path = _overlay_path(paths, workspace, patch.scope, session_id)
-    actual_revision = overlay_revision(path)
-    if patch.revision != actual_revision:
+    document = read_overlay_file(path, patch.scope)
+    if patch.revision != document.revision:
         raise PluginConfigConflict(
             "Plugin configuration changed on disk; reload before saving."
         )
@@ -116,16 +130,7 @@ def update_plugin_config(
     except ValueError as exc:
         raise ValueError(str(exc)) from exc
 
-    document = _overlay_document(path)
-    rows = _document_rows(document)
-    _replace_config(rows, plugin_id, patch.config)
-    PluginOverlay.parse(document)
-    _publish_overlay(
-        path,
-        patch.revision,
-        yaml.safe_dump(document, allow_unicode=True, sort_keys=False),
-    )
-    return plugin_config_catalog(paths, workspace, patch.scope, session_id, loader=loader)
+    return edit_plugin_overrides(document, plugin_id, patch.config)
 
 
 def read_overlay_document(paths: RuntimePaths, workspace_root: Path | str, scope: PluginConfigScope, session_id: str | None) -> PluginOverlayDocument:
@@ -200,11 +205,6 @@ def _overlay_path(
     return paths.session(session_id).config_file
 
 
-def _publish_overlay(path: Path, revision: str, content: str) -> None:
-    with checked_overlay(path, revision):
-        write_text_atomic(path, content)
-
-
 def _overlay_configs(path: Path) -> dict[str, dict[str, JsonValue]]:
     document = _overlay_document(path)
     configs: dict[str, dict[str, JsonValue]] = {}
@@ -243,16 +243,53 @@ def _document_rows(
     return values
 
 
-def _replace_config(
-    rows: list[dict[str, JsonValue]],
+def _source_entry(text, plugin_id):
+    document = load_plugin_yaml(text)
+    if document is None:
+        return ("plugins",), (), None
+    prefix = (
+        ()
+        if isinstance(document, list)
+        else (("plugins",) if "plugins" in document else ("entries",))
+    )
+    rows = _document_rows(document)
+    index = next(
+        (i for i, row in enumerate(rows) if row.get("id", row.get("name")) == plugin_id),
+        None,
+    )
+    return prefix, rows, index
+
+
+def overrides_from(document: PluginOverlayDocument, plugin_id: str) -> dict:
+    _, rows, index = _source_entry(document.text, plugin_id)
+    return dict(rows[index].get("config", {})) if index is not None else {}
+
+
+def edit_plugin_overrides(
+    document: PluginOverlayDocument,
     plugin_id: str,
-    config: dict[str, JsonValue],
-) -> None:
-    for row in rows:
-        if row.get("id", row.get("name")) == plugin_id:
-            row["config"] = dict(config)
-            return
-    rows.append({"id": plugin_id, "config": dict(config)})
+    overrides: dict,
+) -> PluginOverlayDocument:
+    prefix, rows, index = _source_entry(document.text, plugin_id)
+    if (rows[index].get("config", {}) if index is not None else {}) == overrides:
+        return document
+    draft = YamlOverlayDraft(document.text)
+    if index is not None:
+        target = (*prefix, f"[{index}]")
+        draft.remove((*target, "config"))
+        if overrides:
+            draft.put(target, "config", overrides)
+    else:
+        if load_plugin_yaml(draft.text) is None:
+            newline = "\r\n" if "\r\n" in draft.text else "\n"
+            if draft.text and not draft.text.endswith("\n"):
+                draft.text += newline
+            draft.text += "plugins: []" + newline
+        draft.add_plugin(prefix, rows, {"id": plugin_id, "config": overrides})
+    _, saved_rows, saved_index = _source_entry(draft.text, plugin_id)
+    if saved_index is None or saved_rows[saved_index].get("config", {}) != overrides:
+        raise ValueError("Plugin configuration edit could not be applied")
+    return replace(document, text=draft.text)
 
 
 def _merge_config(

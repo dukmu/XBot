@@ -12,6 +12,7 @@ from XBotv2.agentloop.api.events import THREAD_INITIALIZED
 from XBotv2.agentloop.api.events import ThreadInitialized
 from XBotv2.core.api.tools import Tool, ToolOutcome, failed_text, succeeded_text
 from XBotv2.agentloop.api.events import Events, SessionLifecycle
+from XBotv2.session.api.events import COLLECT_STATUS_SLOTS, StatusSlots
 from xcore.api.context import Context
 from pydantic import JsonValue
 from .mcp_client import MCPClient
@@ -99,7 +100,7 @@ class MCPCompletionHandler:
 
 
 class MCPPlugin:
-    inject = [TOOLS, MODEL, INTERACTIONS, "thread_info", "usage", LOOP_STATE]
+    inject = (TOOLS, MODEL, "thread_info", LOOP_STATE)
     name = MCP_PLUGIN_ID
     Config = MCPConfig
 
@@ -114,14 +115,13 @@ class MCPPlugin:
         self._owner = ctx
         self._tools = ctx.require(TOOLS)
         self._model = ctx.require(MODEL)
-        self._interactions = ctx.require(INTERACTIONS)
         self._session = ctx.thread_info
-        self._usage = ctx.usage
         self._loop_state = ctx.require(LOOP_STATE)
         self._config = config
         ctx.pre_stop(self._dispose)
         ctx.on(THREAD_INITIALIZED, self._on_session_init)
         ctx.on(Events.SESSION_CLOSE, self._on_session_close)
+        ctx.on(COLLECT_STATUS_SLOTS, self._report_startup_warning)
 
     async def _on_session_init(self, _event: ThreadInitialized) -> None:
         if self._initialized:
@@ -143,9 +143,9 @@ class MCPPlugin:
                     transport_config,
                     callbacks=client_callbacks(
                         self._model,
-                        self._interactions,
+                        self._owner.get(INTERACTIONS, strict=False),
                         self._session,
-                        self._usage,
+                        self._owner,
                         lambda: self._loop_state.metadata.value.runtime_selection.model,
                     ),
                 )
@@ -179,6 +179,13 @@ class MCPPlugin:
     async def _on_session_close(self, ctx: SessionLifecycle) -> None:
         await self._rollback_all()
         self._server_status.clear()
+
+    def _report_startup_warning(self, slots: StatusSlots) -> None:
+        failed = [name for name, status in self._server_status.items() if status["status"] == "error"]
+        if failed:
+            first = " ".join(failed[0].split())[:32] or "(unnamed server)"
+            others = f" +{len(failed) - 1}" if len(failed) > 1 else ""
+            slots.add("warning(mcp)", f"{first}{others} unavailable")
 
     def _register_server_tools(
         self,
@@ -354,6 +361,7 @@ def mount_thread(ctx, config):
     MCPPlugin().apply(ctx, config)
 
 
+mount_thread.supports_subagents = True
 mount_thread.inject = getattr(MCPPlugin, "inject", ())
 mount_thread.provide = ()
 mount_thread.Config = getattr(MCPPlugin, "Config", None)

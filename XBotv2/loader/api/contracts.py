@@ -83,7 +83,8 @@ def _resolve_ref(value: Any) -> Any:
     return value
 
 
-def _raw_entries(data: Any) -> list[Any]:
+def plugin_document_entries(data: Any) -> list[Any]:
+    """Read the raw entries without resolving environment values or plugin schemas."""
     if data is None:
         return []
     if isinstance(data, list):
@@ -217,7 +218,7 @@ class PluginOverlay:
 
     @classmethod
     def parse(cls, data: Any) -> "PluginOverlay":
-        return cls([_patch_from_dict(item) for item in _raw_entries(data)])
+        return cls([_patch_from_dict(item) for item in plugin_document_entries(data)])
 
     @classmethod
     def from_yaml(cls, path: Path | str) -> "PluginOverlay":
@@ -238,7 +239,7 @@ class PluginTree:
 
     @classmethod
     def parse(cls, data: Any) -> "PluginTree":
-        return cls([_entry_from_dict(item) for item in _raw_entries(data)])
+        return cls([_entry_from_dict(item) for item in plugin_document_entries(data)])
 
     @classmethod
     def from_yaml(cls, path: Path | str) -> "PluginTree":

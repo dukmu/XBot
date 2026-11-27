@@ -42,17 +42,14 @@ from XBotv2.config.api.resources import (
     ConfigurationResource,
     ConfigurationResourcesPort,
 )
-from XBotv2.config.impl.plugin_catalog import (
-    read_overlay_document,
-    write_overlay_document,
-)
+from XBotv2.config.impl.plugin_catalog import read_overlay_document
+from XBotv2.config.impl.session_overlay import save_overlay
+from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.paths import RuntimePaths
 from XBotv2.protocol.api.models import OperationThreadScope
 from XBotv2.server.api.contracts import contribute_operations, operation
 from XBotv2.session.api.contracts import (
-    PINNED_SESSION,
     THREAD_INFO,
-    SessionKey,
     SessionNotFound,
     SessionsPort,
     ThreadNotActive,
@@ -102,12 +99,10 @@ class OverlayOperations:
         sessions: SessionsPort,
         workspace: Path,
         resources: ConfigurationResourcesPort,
-        pinned: SessionKey | None = None,
     ) -> None:
         self.paths = paths
         self.sessions = sessions
         self.workspace = workspace
-        self.pinned = pinned
         self.resources = resources
 
     async def catalog(self, thread: OperationThreadScope) -> ConfigurationCatalog:
@@ -147,8 +142,6 @@ class OverlayOperations:
             return self.workspace
         if not thread.session_id or not thread.thread_id:
             return None
-        if self.pinned == SessionKey(thread.session_id, thread.thread_id):
-            return self.workspace
         try:
             runtime = await self.sessions.locate(thread.session_id, thread.thread_id)
         except ThreadNotActive:
@@ -181,7 +174,10 @@ class OverlayOperations:
             workspace, scope, session_id = await self._source(change.key)
             if apply:
                 draft = PluginOverlayDocument(scope, change.revision, change.content)
-                return reply(write_overlay_document(self.paths, workspace, draft, session_id))
+                saved = await save_overlay(
+                    self.paths, workspace, draft, session_id, change.key.thread.thread_id, self.sessions,
+                )
+                return reply(saved)
             validate_overlay_document(change.content)
             current = read_overlay_document(self.paths, workspace, scope, session_id)
             if current.revision != change.revision:
@@ -198,7 +194,9 @@ class OverlayOperations:
                 else "revision_conflict"
             )
             return problem(code, str(exc))
-        except (OSError, ValueError) as exc:
+        except OperationError as exc:
+            return problem(exc.code, str(exc))
+        except (OSError, ValueError, SessionNotFound) as exc:
             return problem("configuration_io", str(exc))
 
     async def _agent_document(
@@ -238,7 +236,6 @@ async def mount_operations(ctx: Context) -> None:
         ctx.sessions,
         ctx.workspace_root,
         ctx.require(CONFIG_RESOURCES),
-        ctx.get(PINNED_SESSION, strict=False),
     )
     await contribute_operations(
         ctx,

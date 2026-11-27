@@ -30,7 +30,10 @@ def history_chars(messages: Sequence[ConversationMessage]) -> int:
 def compact_prefix_end(messages: Sequence[ConversationMessage], keep_recent_turns: int) -> int:
     if keep_recent_turns < 1:
         raise ValueError("keep_recent_turns must be >= 1")
-    user_indexes = [i for i, m in enumerate(messages) if isinstance(m, HumanInputMessage)]
+    user_indexes = [
+        i for i, message in enumerate(messages)
+        if isinstance(message, HumanInputMessage) and not message.steering
+    ]
     if len(user_indexes) > keep_recent_turns:
         candidate = user_indexes[-keep_recent_turns]
     else:
@@ -42,10 +45,6 @@ def compact_prefix_end(messages: Sequence[ConversationMessage], keep_recent_turn
     while candidate > 0 and not boundaries[candidate]:
         candidate -= 1
     return candidate
-
-
-def leading_system_messages(messages: Sequence[ConversationMessage]) -> list[ConversationMessage]:
-    return []
 
 
 def tool_pairing_boundaries(messages: Sequence[ConversationMessage]) -> list[bool]:
@@ -66,4 +65,4 @@ def tool_pairing_boundaries(messages: Sequence[ConversationMessage]) -> list[boo
     return boundaries
 
 
-__all__ = ["compact_prefix_end", "history_chars", "leading_system_messages", "tool_pairing_boundaries"]
+__all__ = ["compact_prefix_end", "history_chars", "tool_pairing_boundaries"]

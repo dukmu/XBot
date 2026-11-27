@@ -3,20 +3,16 @@ from __future__ import annotations
 
 from functools import partial
 from xcore.api.plugins import bound_effect
-from XBotv2.agentloop.api.contracts import AGENT_LOOP
-from XBotv2.config.api.contracts import GET_POLICY, UPDATE_POLICY, PatchPluginConfig, PatchPolicy, PluginConfigConflict
+from XBotv2.config.api.contracts import PatchPluginConfig
 from XBotv2.config.api.resources import ConfigurationCatalog, ConfigurationDocument, ConfigurationResource, ConfigurationResourceNotFound
-from XBotv2.config.impl.policy import policy_revision
 from XBotv2.config.api.overlay import PluginOverlayDocument
 from XBotv2.config.impl.plugin_catalog import (
     plugin_config_catalog,
-    update_plugin_config,
+    prepare_plugin_config,
     read_overlay_document,
-    write_overlay_document,
 )
-from XBotv2.core.api.operations import EmptyRequest
-from XBotv2.permissions.api.models import PermissionPolicy
-from XBotv2.sandbox.api.models import SandboxConfig
+from XBotv2.config.impl.session_overlay import save_overlay
+from XBotv2.session.api.contracts import SESSIONS
 
 
 class ConfigurationResources:
@@ -90,8 +86,6 @@ class ConfigResources:
         return (
             ConfigurationResource(id="config:overlay", title="Plugin overlay", scopes=("global", "workspace", "session"), format="yaml", description="Raw plugin declarations, including plugins without editable schemas. Applied on the next mount."),
             *(ConfigurationResource(id=f"config:plugin.{plugin_id}", title=name, scopes=tuple(scopes), format="json", description="Plugin configuration for the selected scope; applied on the next mount.") for plugin_id, (name, scopes) in plugins.items()),
-            ConfigurationResource(id="config:permissions", title="Session permissions", scopes=("session",), format="json", description="Effective policy; changes apply to the current session immediately."),
-            ConfigurationResource(id="config:sandbox", title="Session sandbox", scopes=("session",), format="json", description="Effective policy; changes apply to the current session immediately."),
         )
 
     async def read(self, ctx, resource_id, scope):
@@ -109,44 +103,25 @@ class ConfigResources:
             catalog = self._catalog(ctx, scope)
             plugin = next(p for p in catalog.plugins if p.plugin_id == resource_id.removeprefix("config:plugin."))
             return ConfigurationDocument(id=resource_id, scope=scope, revision=catalog.revision, content=plugin.scope_config, config_schema=plugin.config_schema)
-        key = resource_id.removeprefix("config:")
-        snapshot = await ctx.require(AGENT_LOOP).invoke(GET_POLICY, EmptyRequest())
-        model = PermissionPolicy if key == "permissions" else SandboxConfig
-        effective = (
-            snapshot.effective_permissions if key == "permissions" else snapshot.effective_sandbox
-        )
-        content = model.model_validate(effective).model_dump(mode="json")
-        revision = policy_revision([snapshot.policy.get(key, {}), effective])
-        return ConfigurationDocument(
-            id=resource_id,
-            scope=scope,
-            revision=revision,
-            content=content,
-            config_schema=model.model_json_schema(),
-            source=str(self.paths.session(session_id).config_file),
-            inherited=key not in snapshot.policy,
-        )
+        raise ConfigurationResourceNotFound(f"Unknown configuration resource: {resource_id}")
 
     async def save(self, ctx, document):
         session_id, workspace = ctx.thread_info.session_id, ctx.thread_info.workspace_root
+        changed_plugin = None
         if document.id == "config:overlay":
             if not isinstance(document.content, str):
                 raise ValueError("Plugin overlay must be YAML text")
-            write_overlay_document(
-                self.paths,
-                workspace,
-                PluginOverlayDocument(
-                    scope=document.scope, revision=document.revision, text=document.content
-                ),
-                session_id,
+            draft = PluginOverlayDocument(
+                scope=document.scope, revision=document.revision, text=document.content,
             )
         elif document.id.startswith("config:plugin."):
             if not isinstance(document.content, dict):
                 raise ValueError("Plugin configuration must be an object")
-            update_plugin_config(
+            changed_plugin = document.id.removeprefix("config:plugin.")
+            draft = prepare_plugin_config(
                 self.paths,
                 workspace,
-                document.id.removeprefix("config:plugin."),
+                changed_plugin,
                 PatchPluginConfig(
                     scope=document.scope, revision=document.revision, config=document.content
                 ),
@@ -154,35 +129,9 @@ class ConfigResources:
                 loader=self.loader,
             )
         else:
-            key = document.id.removeprefix("config:")
-            model = PermissionPolicy if key == "permissions" else SandboxConfig
-            loop = ctx.require(AGENT_LOOP)
-            snapshot = await loop.invoke(GET_POLICY, EmptyRequest())
-            previous = snapshot.policy.get(key, {})
-            effective = (
-                snapshot.effective_permissions
-                if key == "permissions"
-                else snapshot.effective_sandbox
-            )
-            if document.revision != policy_revision([previous, effective]):
-                raise PluginConfigConflict("Session policy changed; reload before saving")
-            options = {"revision_key": key, "expected_revision": policy_revision(previous)}
-            if document.content is None:
-                patch = PatchPolicy(reset=key, **options)
-            else:
-                baseline = model.model_validate(effective).model_dump(mode="json")
-                value = model.model_validate(document.content).model_dump(
-                    mode="json", exclude_unset=True
-                )
-                override = {
-                    name: field if field != baseline.get(name) else previous[name]
-                    for name, field in value.items()
-                    if field != baseline.get(name) or name in previous
-                }
-                patch = (
-                    PatchPolicy(replace_permissions=override, **options)
-                    if key == "permissions"
-                    else PatchPolicy(replace_sandbox=override, **options)
-                )
-            await loop.invoke(UPDATE_POLICY, patch)
+            raise ConfigurationResourceNotFound(f"Unknown configuration resource: {document.id}")
+        await save_overlay(
+            self.paths, workspace, draft, session_id, ctx.thread_info.thread_id,
+            ctx.require(SESSIONS), changed_plugin=changed_plugin,
+        )
         return await self.read(ctx, document.id, document.scope)

@@ -14,16 +14,15 @@ from XBotv2.agentloop.api.protocol import (
     RecoveryDraftList,
     ToolListResponse,
 )
-from XBotv2.config.api.protocol import PermissionDecision, SandboxKey, SandboxValue, SessionPolicyPatch, SessionPolicyResponse
-from XBotv2.config.api.protocol import DocumentChange, DocumentKey, DocumentReply
+from XBotv2.config.api.protocol import DocumentChange, DocumentKey, DocumentReply, PluginConfigPatchRequest
 from XBotv2.config.api.contracts import PatchPluginConfig, PluginConfigCatalog, PluginConfigScope
 from XBotv2.config.api.resources import ConfigurationCatalog, ConfigurationDocument
-from XBotv2.interactions.api.protocol import InteractionResponse, UserInputResponseRequest
+from XBotv2.interactions.api.protocol import (
+    InteractionResponse, PendingSessionInteractions, UserInputResponseRequest,
+)
 from XBotv2.jobs.api.protocol import JobListResponse, JobStopResponse
 from XBotv2.llm.api.protocol import EffortSelectionRequest, EffortSelectionResponse, ProviderSelectionRequest, ProviderSelectionResponse
 from XBotv2.llm.api.contracts import ProviderCatalog
-from XBotv2.permissions.api.models import PermissionPolicy
-from XBotv2.sandbox.api.models import SandboxConfig
 from XBotv2.permissions.api.protocol import PermissionResponseRequest
 from XBotv2.protocol.api.models import ErrorResponse, HealthResponse, HelloRequest, HelloResponse, ServerEvent, WireModel
 from XBotv2.protocol.api.models import OperationRequest, OperationThreadScope
@@ -323,38 +322,6 @@ class XBotClient:
             raise XBotClientError(status, ErrorResponse(code=error.code, message=error.message))
         raise ValueError("Configuration operation returned no document")
 
-    async def get_session_policy(self, session_id: str) -> SessionPolicyResponse:
-        return await self._request(
-            "GET",
-            f"/sessions/{_segment(session_id)}/policy",
-            SessionPolicyResponse,
-        )
-
-    async def update_session_policy(
-        self,
-        session_id: str,
-        *,
-        permissions: dict[str, PermissionDecision] | None = None,
-        remove_permissions: list[str] | None = None,
-        sandbox: dict[SandboxKey, SandboxValue] | None = None,
-        remove_sandbox: list[SandboxKey] | None = None,
-        replace_permissions: PermissionPolicy | None = None,
-        replace_sandbox: SandboxConfig | None = None,
-    ) -> SessionPolicyResponse:
-        return await self._request(
-            "PATCH",
-            f"/sessions/{_segment(session_id)}/policy",
-            SessionPolicyResponse,
-            SessionPolicyPatch(
-                replace_permissions=replace_permissions,
-                replace_sandbox=replace_sandbox,
-                permissions=permissions or {},
-                remove_permissions=remove_permissions or [],
-                sandbox=sandbox or {},
-                remove_sandbox=remove_sandbox or [],
-            ),
-        )
-
     async def list_plugin_config(
         self,
         session_id: str,
@@ -380,7 +347,7 @@ class XBotClient:
             "PATCH",
             f"{thread_path(session_id, thread_id)}/plugin-config/{_segment(plugin_id)}",
             PluginConfigCatalog,
-            patch,
+            PluginConfigPatchRequest(revision=patch.revision, config=patch.config),
             params={"scope": patch.scope},
         )
 
@@ -443,6 +410,11 @@ class XBotClient:
     ) -> ThreadSummary:
         return await self._request(
             "GET", thread_path(session_id, thread_id), ThreadSummary
+        )
+
+    async def list_pending_interactions(self, session_id: str) -> PendingSessionInteractions:
+        return await self._request(
+            "GET", f"/sessions/{_segment(session_id)}/interactions/pending", PendingSessionInteractions
         )
 
     async def close_thread(

@@ -111,7 +111,10 @@ class PermissionSystem:
             local = self._check_local(tool_name, effective)
             if self.parent is None:
                 return local
-            return _meet(self.parent.check(tool_name, effective), local)
+            parent = self.parent.check(tool_name, effective)
+            if parent == "ask" and local == "allow" and self._has_grant(tool_name, effective):
+                return "allow"
+            return _meet(parent, local)
 
     def _check_local(
         self,
@@ -124,10 +127,7 @@ class PermissionSystem:
             for rule in policy.rules
         ):
             return "deny"
-        if any(
-            self._rule_matches(rule, tool_name, args)
-            for rule in (*self._once_grants, *self._session_grants)
-        ):
+        if self._has_grant(tool_name, args):
             return "allow"
         decisions = tuple(
             self._policy_decision(policy, tool_name, args)
@@ -138,6 +138,12 @@ class PermissionSystem:
         if "ask" in decisions:
             return "ask"
         return "allow"
+
+    def _has_grant(self, tool_name: str, args: dict[str, JsonValue]) -> bool:
+        return any(
+            self._rule_matches(rule, tool_name, args)
+            for rule in (*self._once_grants, *self._session_grants)
+        )
 
     def _policy_decision(
         self,
@@ -164,7 +170,7 @@ class PermissionSystem:
             for index, grant in enumerate(self._once_grants):
                 if self._rule_matches(grant, tool_name, effective):
                     self._once_grants.pop(index)
-                    return
+                    break
             if self.parent is not None:
                 self.parent.consume_once(tool_name, effective)
 

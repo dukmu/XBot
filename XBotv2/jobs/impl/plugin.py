@@ -18,14 +18,14 @@ from XBotv2.core.api.errors import OperationError
 from XBotv2.agentloop.api.contracts import TOOLS, AgentLoopPort, InboxItem, RuntimeInput
 from XBotv2.core.api.tools import Tool, ToolOutcome, failed_text, succeeded_text
 from xcore.api.events import EventDispatch
-from XBotv2.agentloop.api.events import Events, SessionLifecycle
+from XBotv2.agentloop.api.events import SessionLifecycle
 from XBotv2.core.api.domain import InboxTarget
 from XBotv2.core.api.prompts import prompt_container, prompt_element
+from XBotv2.coretools.api.execution import SELECT_SHELL_EXECUTOR, SelectShellExecutor
 from XBotv2.jobs.impl.commands import build_jobs_commands
 from XBotv2.jobs.api.contracts import (
     JOBS,
     JOB_COMPLETED,
-    JOB_HISTORY,
     JOB_UPDATED,
     JobsConfig,
     LIST_JOBS,
@@ -38,13 +38,19 @@ from XBotv2.jobs.api.contracts import (
 )
 from XBotv2.jobs.impl.protocol import build_jobs_router
 from XBotv2.jobs.impl.tools import build_job_tool
+from XBotv2.jobs.impl.shell import shell_job_tools
 from XBotv2.jobs.api.protocol import job_completed_event, job_updated_event
 from XBotv2.jobs.impl.registry import JobRegistry
+from XBotv2.jobs.impl.history import JobHistory, SCHEMA
+from XBotv2.persistence.api.contracts import Domain, PERSISTENCE, ThreadScope
+from XBotv2.session.api.storage import COPY_SESSION, SESSION_LEASE, THREAD_REPOSITORY
 from xcore.api.services import ServiceKey
 
 JOB_REGISTRY = ServiceKey[JobRegistry]("jobs.registry")
+_HISTORY = ServiceKey[Domain]("jobs.storage")
 from XBotv2.core.api.operations import EmptyRequest
 from XBotv2.session.api.contracts import PREPARE_FORK, PrepareFork
+from XBotv2.session.api.events import DEFER_IDLE_UNLOAD
 from XBotv2.agentloop.api.state import LOOP_STATE
 from XBotv2.server.api.contracts import contribute_router
 
@@ -58,33 +64,40 @@ async def mount_http(ctx: Context) -> None:
 
 
 class JobsRuntimeComponent:
+    """Bind job lifecycle and tools to one thread."""
+
     inject = {
-        "required": [COMMANDS, "agent_loop", JOB_REGISTRY, LOOP_STATE],
-        "optional": [JOB_HISTORY, "artifacts", TOOLS],
+        "required": [
+            AGENT_LOOP,
+            JOB_REGISTRY,
+            LOOP_STATE,
+            _HISTORY,
+            SESSION_LEASE,
+            THREAD_REPOSITORY,
+            "artifacts",
+            "workspace_root",
+            TOOLS,
+        ],
+        "optional": [COMMANDS],
     }
-    """Register the job registry as ``ctx.jobs``."""
 
     name = "xbot.jobs"
     Config = JobsConfig
 
     def apply(self, ctx: Context, config: JobsConfig) -> None:
-        # The registry publishes lifecycle transitions on the bus; this
-        # component subscribes with fiber-owned listeners, so notifications
-        # are delivered whenever the registry runs — never by assignment
-        # order inside apply.
         scope = ctx.require(LOOP_STATE).session.key
-
-        def history():
-            journal = ctx.get(JOB_HISTORY, strict=False)
-            return (
-                journal
-                if journal is not None and journal.scope == (scope.session_id, scope.thread_id)
-                else None
-            )
-
-        def recorder():
-            journal = history()
-            return partial(journal.record, artifacts=ctx.artifacts) if journal is not None else None
+        history = JobHistory(
+            ctx.require(_HISTORY).at(
+                ThreadScope(scope.session_id, scope.thread_id), ctx.require(SESSION_LEASE)
+            ),
+            ctx.require(THREAD_REPOSITORY),
+        )
+        registry = ctx.require(JOB_REGISTRY).bind(
+            scope, ctx, ctx.require(AGENT_LOOP).inbox, history=history
+        )
+        ctx.set(JOBS, registry)
+        artifacts = ctx.require("artifacts")
+        review = partial(history.review, live=registry, artifacts=artifacts)
 
         async def job_history(id: str = "", offset: int = 0) -> ToolOutcome:
             """Inspect saved background jobs in this shared thread.
@@ -94,32 +107,30 @@ class JobsRuntimeComponent:
             A job interrupted while running can have unknown side effects.
             Check its workspace evidence before retrying.
             """
-            journal = history()
-            if journal is None:
-                return failed_text("job_history_unavailable", "Job history is unavailable here")
             if not 0 <= offset < 2**63 or (offset and not id):
                 return failed_text(
                     "invalid_arguments",
                     "Use a non-negative byte offset; offsets above zero require a job ID",
                 )
-            result = await journal.review(id, offset)
-            if not result.ok:
-                return failed_text("job_history_unavailable", result.message)
-            return succeeded_text(result.message)
+            message, ok = await review(id, offset)
+            return succeeded_text(message) if ok else failed_text("job_not_found", message)
 
-        registry = ctx.require(JOB_REGISTRY).bind(
-            scope, ctx, ctx.require(AGENT_LOOP).inbox, recorder
+        if commands := ctx.get(COMMANDS, strict=False):
+            for command in build_jobs_commands(registry, review):
+                commands.register(command)
+
+        async def select_shell_executor():
+            return await ctx.serial(SELECT_SHELL_EXECUTOR, SelectShellExecutor())
+
+        tools = ctx.require(TOOLS)
+        tools.register(build_job_tool(registry))
+        for tool in shell_job_tools(
+            registry, str(ctx.workspace_root), artifacts, select_shell_executor
+        ):
+            tools.register(tool)
+        tools.register(
+            replace(Tool.from_function(job_history), kind="read", disclosure_group="planning")
         )
-        ctx.set(JOBS, registry)
-        for command in build_jobs_commands(registry, history):
-            ctx.require(COMMANDS).register(command)
-        tools = ctx.get(TOOLS, strict=False)
-        if tools is not None:
-            tools.register(build_job_tool(registry))
-            if history() is not None:
-                tools.register(
-                    replace(Tool.from_function(job_history), kind="read", disclosure_group="planning")
-                )
         handlers = JobHandlers(registry, ctx.require(AGENT_LOOP), ctx)
         ctx.on(JOB_UPDATED, handlers.publish_update)
         ctx.on(JOB_COMPLETED, handlers.publish_completion)
@@ -127,6 +138,7 @@ class JobsRuntimeComponent:
         ctx.on(STOP_JOB.name, handlers.stop_job)
         ctx.on(STOP_ALL_JOBS.name, handlers.stop_all)
         ctx.on(PREPARE_FORK, handlers.prepare_fork)
+        ctx.on(DEFER_IDLE_UNLOAD, handlers.defer_idle_unload)
         ctx.pre_stop(registry.shutdown)
 
 
@@ -158,11 +170,13 @@ class JobHandlers:
                     event="job/completed",
                     content=prompt_container(
                         "runtime_event",
-                        [prompt_element(
-                            "payload",
-                            json.dumps(payload, ensure_ascii=False, sort_keys=True),
-                            attributes={"encoding": "json"},
-                        )],
+                        [
+                            prompt_element(
+                                "payload",
+                                json.dumps(payload, ensure_ascii=False, sort_keys=True),
+                                attributes={"encoding": "json"},
+                            )
+                        ],
                         attributes={"source": "jobs", "event": "completed"},
                     ),
                 ),
@@ -195,6 +209,9 @@ class JobHandlers:
                 retryable=True,
             )
 
+    def defer_idle_unload(self, _key) -> str | None:
+        return "background work is still active" if self._registry.is_busy() else None
+
     async def close(self, _event: SessionLifecycle) -> None:
         await self._registry.shutdown()
 
@@ -207,6 +224,7 @@ async def mount_thread(ctx, config):
     await ctx.plugin(JobsRuntimeComponent(), config)
 
 
+mount_thread.supports_subagents = True
 mount_thread.inject = (JOB_REGISTRY,)
 mount_thread.provide = (JOBS,)
 mount_thread.Config = JobsConfig
@@ -214,13 +232,16 @@ mount_thread.Config = JobsConfig
 
 def mount_process(ctx, config):
     registry = JobRegistry(
-        completed_limit=config.completed_limit, completed_bytes=config.completed_bytes,
+        completed_limit=config.completed_limit,
+        completed_bytes=config.completed_bytes,
     )
     ctx.provide(JOB_REGISTRY, registry)
+    ctx.provide(_HISTORY, ctx.require(PERSISTENCE).bind(SCHEMA))
+    ctx.on(COPY_SESSION, lambda event: event.completed.add(SCHEMA.owner))
     ctx.dispose(registry.shutdown)
     ctx.inject(["server", "sessions"], mount_http)
 
 
-mount_process.inject = ()
-mount_process.provide = (JOB_REGISTRY,)
+mount_process.inject = (PERSISTENCE,)
+mount_process.provide = (JOB_REGISTRY, _HISTORY)
 mount_process.Config = JobsConfig

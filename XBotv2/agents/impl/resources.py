@@ -10,7 +10,7 @@ from XBotv2.agents.api.contracts import AGENT_CATALOG
 from XBotv2.agents.api.protocol import WORKSPACE_AGENT_RESOURCE
 from XBotv2.agents.impl.loader import parse_definition
 from XBotv2.config.api.resources import ConfigurationDocument, ConfigurationResource
-from XBotv2.persistence.api.files import lock_text_document, read_text_document, write_text_atomic
+from XBotv2.core.api.file_io import lock_text_document, read_text_document, write_text_atomic
 
 
 def agent_path(ctx, scope, name):

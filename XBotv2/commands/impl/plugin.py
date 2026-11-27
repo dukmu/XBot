@@ -156,7 +156,31 @@ class CommandsComponent:
 
 def mount_thread(ctx, config):
     CommandsComponent().apply(ctx, config)
+    from XBotv2.agentloop.api.contracts import AGENT_LOOP
+    from XBotv2.agents.api.contracts import AGENT_RUNTIME
+    from XBotv2.llm.api.contracts import LLM
+    from XBotv2.session.api.contracts import SESSIONS, THREAD_INFO
+    from XBotv2.commands.impl.agentloop_commands import build_loop_commands
+    from XBotv2.commands.impl.llm_commands import build_llm_commands
+    from XBotv2.commands.impl.session_commands import build_session_commands
 
+    def register_loop_commands(scope):
+        for command in build_loop_commands(scope.require(AGENT_LOOP)):
+            scope.require(COMMANDS).register(command)
+
+    def register_llm_commands(scope):
+        for command in build_llm_commands(scope.require(AGENT_RUNTIME), scope.require(LLM)):
+            scope.require(COMMANDS).register(command)
+
+    def register_session_commands(scope):
+        for command in build_session_commands(scope.require(SESSIONS), scope.require(THREAD_INFO)):
+            scope.require(COMMANDS).register(command)
+
+    ctx.inject([SESSIONS, THREAD_INFO], register_session_commands)
+    ctx.inject([AGENT_LOOP], register_loop_commands)
+    ctx.inject([AGENT_RUNTIME, LLM], register_llm_commands)
+
+mount_thread.supports_subagents = True
 mount_thread.inject = ()
 mount_thread.provide = (COMMANDS,)
 

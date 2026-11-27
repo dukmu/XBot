@@ -4,7 +4,30 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-from XBotv2.core.api.task_board import DependencyEdge, Task, TaskStatus
+from typing import Literal
+
+TaskStatus = Literal["pending", "in_progress", "completed"]
+
+
+class Task(BaseModel):
+    id: str = Field(min_length=1)
+    subject: str = Field(min_length=1)
+    description: str = ""
+    active_form: str = Field(default="", alias="activeForm")
+    owner: str = ""
+    status: TaskStatus = "pending"
+    model_config = ConfigDict(extra="forbid", frozen=True, populate_by_name=True)
+
+    def display_label(self) -> str:
+        return (
+            self.active_form if self.status == "in_progress" and self.active_form else self.subject
+        )
+
+
+class DependencyEdge(BaseModel):
+    prerequisite: str = Field(min_length=1)
+    dependent: str = Field(min_length=1)
+    model_config = ConfigDict(extra="forbid", frozen=True)
 
 
 TaskStatusInput = TaskStatus
@@ -48,9 +71,7 @@ class TaskList(BaseModel):
         if len(ids) != len(set(ids)):
             raise ValueError("Task ids must be unique")
         known = set(ids) | set(self.completed_prerequisites)
-        edge_keys = {
-            (edge.prerequisite, edge.dependent) for edge in self.edges
-        }
+        edge_keys = {(edge.prerequisite, edge.dependent) for edge in self.edges}
         if len(edge_keys) != len(self.edges):
             raise ValueError("Dependency edges must be unique")
         for edge in self.edges:
@@ -87,32 +108,34 @@ class TaskList(BaseModel):
     def replace(self, task: Task) -> "TaskList":
         if self.find(task.id) is None:
             raise ValueError(f"Unknown task: {task.id}")
-        tasks = tuple(
-            task if existing.id == task.id else existing
-            for existing in self.tasks
-        )
+        tasks = tuple(task if existing.id == task.id else existing for existing in self.tasks)
         return self.model_copy(update={"version": self.version + 1, "tasks": tasks})
 
     def append(self, task: Task) -> "TaskList":
         if self.find(task.id) is not None:
             raise ValueError(f"Duplicate task: {task.id}")
-        return self.model_copy(update={
-            "version": self.version + 1,
-            "next_id": self.next_id + 1,
-            "tasks": (*self.tasks, task),
-        })
+        return self.model_copy(
+            update={
+                "version": self.version + 1,
+                "next_id": self.next_id + 1,
+                "tasks": (*self.tasks, task),
+            }
+        )
 
     def remove(self, task_id: str) -> "TaskList":
         if self.find(task_id) is None:
             raise ValueError(f"Unknown task: {task_id}")
-        return self.model_copy(update={
-            "version": self.version + 1,
-            "tasks": tuple(task for task in self.tasks if task.id != task_id),
-            "edges": tuple(
-                edge for edge in self.edges
-                if task_id not in {edge.prerequisite, edge.dependent}
-            ),
-        })
+        return self.model_copy(
+            update={
+                "version": self.version + 1,
+                "tasks": tuple(task for task in self.tasks if task.id != task_id),
+                "edges": tuple(
+                    edge
+                    for edge in self.edges
+                    if task_id not in {edge.prerequisite, edge.dependent}
+                ),
+            }
+        )
 
     def add_edge(self, edge: DependencyEdge) -> "TaskList":
         if edge in self.edges:
@@ -127,18 +150,10 @@ class TaskList(BaseModel):
         )
 
     def prerequisites(self, task_id: str) -> tuple[str, ...]:
-        return _sort_ids(
-            edge.prerequisite
-            for edge in self.edges
-            if edge.dependent == task_id
-        )
+        return _sort_ids(edge.prerequisite for edge in self.edges if edge.dependent == task_id)
 
     def dependents(self, task_id: str) -> tuple[str, ...]:
-        return _sort_ids(
-            edge.dependent
-            for edge in self.edges
-            if edge.prerequisite == task_id
-        )
+        return _sort_ids(edge.dependent for edge in self.edges if edge.prerequisite == task_id)
 
 
 def _has_cycle(edges: Sequence[DependencyEdge]) -> bool:
@@ -164,7 +179,12 @@ def _has_cycle(edges: Sequence[DependencyEdge]) -> bool:
 
 
 def _sort_ids(values: Iterable[str]) -> tuple[str, ...]:
-    return tuple(sorted(set(values), key=lambda value: (not value.isdigit(), int(value) if value.isdigit() else value)))
+    return tuple(
+        sorted(
+            set(values),
+            key=lambda value: (not value.isdigit(), int(value) if value.isdigit() else value),
+        )
+    )
 
 
 def _numeric_id(task_id: str) -> int:

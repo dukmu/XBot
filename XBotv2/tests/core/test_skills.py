@@ -3,6 +3,7 @@
 from XBotv2.agentloop.api.contracts import TOOLS
 import pytest
 from XBotv2.tests.runtime import thread_scope
+from XBotv2.core.api.parts import TextPart
 from XBotv2.core.api.paths import RuntimePaths
 from XBotv2.core.api.tools import Tool, ToolCall, ToolDenied, ToolSucceeded
 from XBotv2.llm.impl.mock import MockLLM
@@ -56,7 +57,11 @@ async def test_active_skill_scope_keeps_other_skill_tools_callable(tmp_path):
             ToolCall(id="mutate", name="mutate_workspace", args={}),
         ])
 
-        assert isinstance(first[0].message.outcome, ToolSucceeded)
+        loaded = first[0].message.outcome
+        assert isinstance(loaded, ToolSucceeded)
+        body = loaded.output.parts[0]
+        assert isinstance(body, TextPart)
+        assert str(workspace / ".agents" / "skills" / "review") in body.text
         assert isinstance(second[0].message.outcome, ToolSucceeded)
         assert isinstance(ordinary[0].message.outcome, ToolDenied)
     finally:

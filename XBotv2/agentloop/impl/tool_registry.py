@@ -22,11 +22,12 @@ from XBotv2.core.api.provider import ToolSchema
 
 
 class ToolRegistry:
-    def __init__(self) -> None:
+    def __init__(self, parent_allows=None) -> None:
         self._entries: dict[str, ToolRegistration] = {}
         self._selection: ToolSelection = AllTools()
         self._schemas: dict[str, ToolSchema] = {}
         self._enabled_schemas: tuple[ToolSchema, ...] | None = None
+        self._parent_allows = parent_allows
 
     def register(
         self,
@@ -103,7 +104,7 @@ class ToolRegistry:
         ]
 
     def schemas(self) -> tuple[ToolSchema, ...]:
-        if self._enabled_schemas is None:
+        if self._enabled_schemas is None or self._parent_allows is not None:
             self._enabled_schemas = tuple(
                 self._schemas[name]
                 for name, entry in self._entries.items()
@@ -145,11 +146,23 @@ class ToolRegistry:
             for selector in tool_names
             for name in self._expand_selector(selector)
         }
-        selected = tuple(name for name in self.names() if name not in disabled)
+        selected = tuple(
+            name for name in self._entries
+            if name not in disabled and (isinstance(self._selection, AllTools) or name in self._selection)
+        )
         if selected != self._selection:
             self._enabled_schemas = None
         self._selection = selected
         return self.names()
+
+    def narrow(self, selectors: tuple[str, ...]) -> tuple[str, ...]:
+        allowed = {name for selector in selectors for name in self._expand_selector(selector)}
+        self._selection = tuple(
+            name for name in self._entries
+            if name in allowed and (isinstance(self._selection, AllTools) or name in self._selection)
+        )
+        self._enabled_schemas = None
+        return tuple(self.names())
 
     def __len__(self) -> int:
         return len(self.names())
@@ -178,7 +191,8 @@ class ToolRegistry:
         return sorted(n for n in self._entries if n.endswith(f":{selector}"))
 
     def _is_enabled(self, name: str) -> bool:
-        return isinstance(self._selection, AllTools) or name in self._selection
+        selected = isinstance(self._selection, AllTools) or name in self._selection
+        return selected and (self._parent_allows is None or self._parent_allows(name))
 
     def _matches(self, name: str) -> Iterator[ToolRegistration]:
         exact = self._entries.get(name)

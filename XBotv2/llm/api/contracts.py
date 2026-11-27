@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
+from xcore.api.events import EventKey
 from xcore.api.services import ServiceKey
 from typing import Literal, Protocol
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
@@ -11,6 +12,16 @@ from XBotv2.core.api.provider import ModelRequest, ProviderMessage, ToolSchema
 from XBotv2.core.api.stream import ModelStreamEvent
 from XBotv2.core.api.operations import EmptyRequest, Operation
 from XBotv2.core.api.providers import Provider
+from XBotv2.core.api.domain import RequestObservation, UsageDelta
+
+
+@dataclass(frozen=True, slots=True)
+class AuxiliaryUsageObserved:
+    observation: RequestObservation
+    usage: UsageDelta
+
+
+AUXILIARY_USAGE_OBSERVED = EventKey[AuxiliaryUsageObserved]("llm/auxiliary-usage-observed")
 
 
 class ModelConfig(BaseModel):

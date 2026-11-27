@@ -5,8 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-from contextlib import AsyncExitStack, nullcontext
-from XBotv2.persistence.api.models import CommitUncertain
+from contextlib import AsyncExitStack
 from collections import deque
 from collections.abc import Iterable, Iterator, Sequence
 from XBotv2.agentloop.api.contracts import (
@@ -25,8 +24,8 @@ from XBotv2.agentloop.api.contracts import (
 )
 from xcore.api.events import EventDispatch
 from XBotv2.agentloop.api.events import Events, ObserveInbox, PrepareInput
-from XBotv2.core.api.artifacts import ArtifactStorePort
 from XBotv2.core.api.domain import InboxTarget
+from XBotv2.core.api.errors import OperationError
 
 
 class AgentInbox:
@@ -38,7 +37,6 @@ class AgentInbox:
         events: EventDispatch,
         sink: InboxSink,
         items: Iterable[InboxItem] = (),
-        artifacts: ArtifactStorePort | None = None,
     ) -> None:
         self._next_turn: deque[InboxItem] = deque()
         self._next_step: deque[InboxItem] = deque()
@@ -46,7 +44,7 @@ class AgentInbox:
         self._claimed_ids: set[str] = set()
         self._observers: set[asyncio.Event] = set()
         self._lock = asyncio.Lock()
-        self._artifacts = artifacts
+        self._needs_refresh = False
         self._sink = sink
         self._events = events
         for item in items:
@@ -55,10 +53,11 @@ class AgentInbox:
             self._queue(item.target).append(item)
             self._ids.add(item.id)
 
-    async def _synchronize(self):
-        # SQL recovery can complete a previously uncertain accept/edit before
-        # the next caller. Refresh only pending delivery state; claims still
-        # belong to their in-flight turn, including an already committed body.
+    async def _synchronize(self) -> set[str]:
+        if not self._needs_refresh:
+            return set()
+        # Refresh pending delivery after an uncertain write. Claims still
+        # belong to their turn, including an already committed body.
         pending = await self._sink.load()
         restored = {item.id for item in pending} - self._ids
         claimed = [item for item in self._items() if item.id in self._claimed_ids]
@@ -71,12 +70,25 @@ class AgentInbox:
         ]:
             self._queue(item.target).append(item)
             self._ids.add(item.id)
+        self._needs_refresh = False
         self._notify_observers()
         return restored
 
+    async def _persist(self, change: InboxMutation) -> bool:
+        try:
+            return await self._sink.append(change)
+        except asyncio.CancelledError:
+            self._needs_refresh = True
+            raise
+        except OperationError as error:
+            if error.code == "commit_unknown":
+                self._needs_refresh = True
+            raise
+
     async def _prepare(self, item, resources, *, editing=False):
         result = await self._events.serial(
-            Events.PREPARE_INPUT, PrepareInput(item, resources, editing=editing),
+            Events.PREPARE_INPUT,
+            PrepareInput(item, resources, editing=editing),
         )
         if result is None:
             return item
@@ -85,10 +97,12 @@ class AgentInbox:
         if result.resources is not resources:
             raise ValueError("PREPARE_INPUT cannot replace its resource scope")
         candidate = result.item
-        original_payload = candidate.input.model_copy(update={
-            "content": item.input.content,
-            "artifacts": item.input.artifacts,
-        })
+        original_payload = candidate.input.model_copy(
+            update={
+                "content": item.input.content,
+                "artifacts": item.input.artifacts,
+            }
+        )
         if (
             candidate.model_copy(update={"input": item.input}) != item
             or type(candidate.input) is not type(item.input)
@@ -98,32 +112,42 @@ class AgentInbox:
         return candidate
 
     async def submit(
-        self, item: InboxItem, *, wake: bool, resources: AsyncExitStack | None = None,
+        self,
+        item: InboxItem,
+        *,
+        wake: bool,
+        resources: AsyncExitStack | None = None,
     ) -> bool:
-        async with self._artifacts.publication() if self._artifacts else nullcontext():
-            return await self._submit(item, wake=wake, resources=resources)
+        return await self._submit(item, wake=wake, resources=resources)
 
     async def _submit(self, item, *, wake, resources):
         async with self._lock:
             restored = await self._synchronize()
             content_sha256 = content_digest(item.input.content)
             fingerprint = input_fingerprint(
-                item.input, content_sha256=content_sha256,
+                item.input,
+                content_sha256=content_sha256,
             )
             if await self._sink.accepted(item.id, fingerprint):
                 return item.id in restored
             uncertain = None
-            async with resources.pop_all() if resources is not None else AsyncExitStack() as resources:
+            async with (
+                resources.pop_all() if resources is not None else AsyncExitStack() as resources
+            ):
                 item = await self._prepare(item, resources)
                 change = Inserted(
-                    item=item, wake=wake, request_fingerprint=fingerprint,
+                    item=item,
+                    wake=wake,
+                    request_fingerprint=fingerprint,
                     content_sha256=content_sha256,
                 )
                 try:
-                    appended = await self._sink.append(change)
-                except CommitUncertain as error:
-                    # The durable log can already own this object. Finish the
-                    # publication scopes normally, then report the uncertainty.
+                    appended = await self._persist(change)
+                    self._needs_refresh = appended
+                except OperationError as error:
+                    if error.code != "commit_unknown":
+                        raise
+                    # The input may already own the prepared artifacts.
                     uncertain = error
             if uncertain is not None:
                 raise uncertain
@@ -131,6 +155,7 @@ class AgentInbox:
                 return item.id in restored
             self._queue(item.target).append(item)
             self._ids.add(item.id)
+            self._needs_refresh = False
             await self._record(change)
             return True
 
@@ -170,12 +195,10 @@ class AgentInbox:
         async with self._lock:
             unknown = committed - self._claimed_ids
             if unknown:
-                raise ValueError(
-                    "Cannot commit unclaimed inbox ids: " + ", ".join(sorted(unknown))
-                )
+                raise ValueError("Cannot commit unclaimed inbox ids: " + ", ".join(sorted(unknown)))
             items = [item for item in self._items() if item.id in committed]
             change = Consumed(ids=tuple(item.id for item in items))
-            await self._sink.append(change)
+            await self._persist(change)
             self._remove_ids(committed)
             self._claimed_ids.difference_update(committed)
             await self._record(change)
@@ -186,9 +209,7 @@ class AgentInbox:
             durable = self._claimed_ids & committed_ids
             consumed = tuple(item for item in self._items() if item.id in durable)
             if durable:
-                await self._sink.append(
-                    Consumed(ids=tuple(item.id for item in consumed))
-                )
+                await self._persist(Consumed(ids=tuple(item.id for item in consumed)))
                 self._remove_ids(durable)
             self._claimed_ids.clear()
             if consumed:
@@ -197,8 +218,7 @@ class AgentInbox:
     async def edit(self, input_id: str, content: str) -> InboxItem:
         if not content.strip():
             raise ValueError("Inbox input content cannot be empty")
-        async with self._artifacts.publication() if self._artifacts else nullcontext():
-            return await self._edit(input_id, content=content)
+        return await self._edit(input_id, content=content)
 
     async def replace(
         self,
@@ -214,8 +234,7 @@ class AgentInbox:
                 return self._pending_item(input_id)
         if not (payload.content.strip() or payload.media or payload.artifacts):
             raise ValueError("Inbox input requires content or media")
-        async with self._artifacts.publication() if self._artifacts else nullcontext():
-            return await self._edit(input_id, payload=payload, target=target)
+        return await self._edit(input_id, payload=payload, target=target)
 
     async def _edit(
         self,
@@ -253,8 +272,11 @@ class AgentInbox:
                     target=target if target != current.target else None,
                 )
                 try:
-                    await self._sink.append(change)
-                except CommitUncertain as error:
+                    await self._persist(change)
+                    self._needs_refresh = True
+                except OperationError as error:
+                    if error.code != "commit_unknown":
+                        raise
                     uncertain = error
             if uncertain is not None:
                 raise uncertain
@@ -264,6 +286,7 @@ class AgentInbox:
             else:
                 queue.remove(current)
                 self._queue(target).append(updated)
+            self._needs_refresh = False
             await self._record(change)
             return updated
 
@@ -272,7 +295,7 @@ class AgentInbox:
             await self._synchronize()
             current = self._pending_item(input_id)
             change = Removed(id=current.id)
-            await self._sink.append(change)
+            await self._persist(change)
             self._queue(current.target).remove(current)
             self._ids.remove(input_id)
             await self._record(change)
@@ -287,7 +310,7 @@ class AgentInbox:
                 return current
             updated = current.model_copy(update={"target": target})
             change = Retargeted(id=current.id, target=target)
-            await self._sink.append(change)
+            await self._persist(change)
             self._queue(current.target).remove(current)
             self._queue(target).append(updated)
             await self._record(change)
@@ -300,7 +323,7 @@ class AgentInbox:
             if not items:
                 return []
             change = Discarded(ids=tuple(item.id for item in items))
-            await self._sink.append(change)
+            await self._persist(change)
             self._next_step.clear()
             self._next_turn.clear()
             self._ids.clear()
@@ -326,12 +349,8 @@ class AgentInbox:
         return item
 
     def _remove_ids(self, input_ids: set[str]) -> None:
-        self._next_step = deque(
-            item for item in self._next_step if item.id not in input_ids
-        )
-        self._next_turn = deque(
-            item for item in self._next_turn if item.id not in input_ids
-        )
+        self._next_step = deque(item for item in self._next_step if item.id not in input_ids)
+        self._next_turn = deque(item for item in self._next_turn if item.id not in input_ids)
         self._ids.difference_update(input_ids)
 
     async def _record(self, change: InboxChange) -> None:
@@ -370,6 +389,9 @@ def input_fingerprint(payload, *, content_sha256=None):
     metadata = payload.model_dump(mode="json", exclude={"content"})
     metadata["content_sha256"] = content_sha256 or content_digest(payload.content)
     encoded = json.dumps(
-        metadata, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+        metadata,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
     ).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()

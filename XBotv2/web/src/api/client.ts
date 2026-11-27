@@ -16,8 +16,6 @@ import {
   type ProviderInfo,
   type RegenerateRequest,
   type SessionListData,
-  type SessionPolicy,
-  type SessionPolicyPatch,
   type SessionSummary,
   type JobData,
   type ThreadSummary,
@@ -166,14 +164,6 @@ export class XBotApi {
     if (options.kind) query.set("kind", options.kind);
     if (options.parentThreadId) query.set("parent_thread_id", options.parentThreadId);
     return this.request("GET", `/sessions/${segment(sessionId)}/threads?${query}`);
-  }
-
-  getSessionPolicy(sessionId: string): Promise<SessionPolicy> {
-    return this.request("GET", `/sessions/${segment(sessionId)}/policy`);
-  }
-
-  updateSessionPolicy(sessionId: string, patch: SessionPolicyPatch): Promise<SessionPolicy> {
-    return this.request("PATCH", `/sessions/${segment(sessionId)}/policy`, patch);
   }
 
   listPluginConfig(

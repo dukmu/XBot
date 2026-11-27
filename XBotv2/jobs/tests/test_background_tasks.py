@@ -409,3 +409,106 @@ async def test_failed_result_estimator_error_still_completes():
     assert job.error.message == "cannot measure result"
     assert job.result is None
     await registry.shutdown()
+
+
+async def test_shell_job_details_survive_runtime_restart(tmp_path):
+    from XBotv2.commands.api.contracts import COMMANDS
+    from XBotv2.core.api.paths import RuntimePaths
+    from XBotv2.jobs.api.contracts import JOBS
+    from XBotv2.jobs.impl.shell import start_shell
+    from XBotv2.runtime import open_runtime
+    from XBotv2.session.api.contracts import SESSIONS, OpenSession
+
+    paths = RuntimePaths.from_data_dir(tmp_path / "data")
+    root = await open_runtime(paths=paths)
+    try:
+        scope = await root.require(SESSIONS).open(OpenSession(
+            "job-history", "main", str(tmp_path), "mock", "new", True,
+            interactive=False,
+        ))
+        jobs = scope.require(JOBS)
+        await start_shell(
+            "printf saved-output", default_cwd=str(tmp_path),
+            artifacts=scope.artifacts, job_registry=jobs,
+        )
+        job = jobs.all()[0]
+        await jobs.wait([job.id], timeout=5)
+        assert job.status == "succeeded"
+    finally:
+        await root.close()
+
+    reopened = await open_runtime(paths=paths)
+    try:
+        scope = await reopened.require(SESSIONS).open(OpenSession(
+            "job-history", "main", None, None, "resume", True,
+            interactive=False,
+        ))
+        assert not scope.require(JOBS).all()
+        jobs_command = scope.require(COMMANDS).get("jobs")
+        listing = await jobs_command.handler("history")
+        assert f"{job.id}  succeeded" in listing.message
+        output = await jobs_command.handler(f"history {job.id} 6")
+        assert output.status == "ok"
+        assert output.message.endswith("output")
+    finally:
+        await reopened.close()
+
+
+async def test_idle_unload_defers_for_child_job_and_reopen_keeps_its_passive_notice(tmp_path):
+    from XBotv2.agentloop.api.contracts import AGENT_LOOP
+    from XBotv2.core.api.paths import RuntimePaths
+    from XBotv2.jobs.api.contracts import JOBS
+    from XBotv2.llm.impl.mock import MockLLM
+    from XBotv2.runtime import open_runtime
+    from XBotv2.session.api.contracts import SESSIONS, OpenSession, OpenThread, ThreadNotActive
+
+    paths = RuntimePaths.from_data_dir(tmp_path / "data")
+    root = await open_runtime(paths=paths)
+    try:
+        sessions = root.require(SESSIONS)
+        await sessions.open(OpenSession(
+            "idle-child", "main", str(tmp_path), "mock", "new", True, interactive=False,
+        ))
+        child = await sessions.open_thread(OpenThread(
+            session_id="idle-child", thread_id="child", parent_thread_id="main",
+            mode="new", workspace_root=None, provider_name="mock", no_plugins=True,
+        ))
+        jobs = child.require(JOBS)
+        job = await jobs.create(spec=_Spec(), owner="test")
+        runner = _Runner()
+        jobs.start(job.id, runner)
+        await asyncio.wait_for(runner.started.wait(), timeout=5)
+        sessions.idle_timeout = 0.001
+        await asyncio.sleep(0.01)
+        await sessions._reap_idle()
+        assert await sessions.locate("idle-child", "child") is child
+        await sessions.locate("idle-child", "main")
+
+        runner.release.set()
+        await jobs.wait([job.id], timeout=5)
+        async with asyncio.timeout(5):
+            while not child.require(AGENT_LOOP).pending_input_count:
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.01)
+            await sessions._reap_idle()
+        with pytest.raises(ThreadNotActive):
+            await sessions.locate("idle-child", "child")
+
+        model = MockLLM([{"content": "Ready."}])
+        reopened = await sessions.open_thread(OpenThread(
+            session_id="idle-child", thread_id="child", parent_thread_id="main",
+            mode="resume", workspace_root=None, provider_name=None,
+            no_plugins=True, model_override=model,
+        ))
+        loop = reopened.require(AGENT_LOOP)
+        assert loop.pending_input_count == 1
+        assert not loop.wakeup_pending
+        assert model.call_count == 0
+        await loop.send_message("Continue", "continue-input")
+        async with asyncio.timeout(5):
+            while loop.busy:
+                await asyncio.sleep(0.01)
+        assert model.call_count == 1
+        assert loop.pending_input_count == 0
+    finally:
+        await root.close()

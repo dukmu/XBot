@@ -3,7 +3,7 @@
 import pytest
 from XBotv2.config.api.tree import load_plugin_tree
 from XBotv2.core.api.paths import RuntimePaths
-from XBotv2.permissions.api.models import PermissionPolicy
+from XBotv2.permissions.api.models import PermissionConfig
 from XBotv2.permissions.impl.system import PermissionSystem
 from XBotv2.core.api.variables import RuntimeVariables, expand_env_refs
 
@@ -124,7 +124,7 @@ plugins:
     expanded_scope = entry.config["rules"][0]["path_scope"]
     assert expanded_scope == f"{workspace}/.*\\.md"
 
-    policy = PermissionPolicy.model_validate(entry.config)
+    policy = PermissionConfig.model_validate(entry.config)
     permissions = PermissionSystem(
         policy,
         variables=RuntimeVariables({"workspace": str(workspace)}),

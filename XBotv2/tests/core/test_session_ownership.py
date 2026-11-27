@@ -6,8 +6,8 @@ import sys
 import threading
 from pathlib import Path
 import pytest
-from xcore.api.errors import ServiceNotFoundError
-from XBotv2.persistence.impl.session_lock import acquire_session
+from XBotv2.persistence.api.contracts import SessionScope
+from XBotv2.persistence.impl.store import Store
 from XBotv2.core.api.errors import OperationError
 
 
@@ -16,23 +16,27 @@ _TRY_ACQUIRE = """
 import sys
 from pathlib import Path
 from XBotv2.core.api.errors import OperationError
-from XBotv2.persistence.impl.session_lock import acquire_session
+from XBotv2.persistence.api.contracts import SessionScope
+from XBotv2.persistence.impl.store import Store
 
-try:
-    ownership = acquire_session(Path(sys.argv[1]), label="child")
-except OperationError as exc:
-    print(exc.code)
-    raise SystemExit(3)
-ownership.release()
+with Store.open(Path(sys.argv[1])) as store:
+    try:
+        ownership = store.acquire(SessionScope(sys.argv[2]))
+    except OperationError as exc:
+        print(exc.code)
+        raise SystemExit(3)
+    ownership.release()
 print("acquired")
 """
 _DIE_WHILE_OWNING = """
 import os
 import sys
 from pathlib import Path
-from XBotv2.persistence.impl.session_lock import acquire_session
+from XBotv2.persistence.api.contracts import SessionScope
+from XBotv2.persistence.impl.store import Store
 
-acquire_session(Path(sys.argv[1]), label="crashed-runtime")
+store = Store.open(Path(sys.argv[1]))
+store.acquire(SessionScope("session"))
 os._exit(0)
 """
 
@@ -45,9 +49,9 @@ def _child_env() -> dict[str, str]:
     return {**os.environ, "PYTHONPATH": python_path}
 
 
-def _try_acquire(root: Path) -> subprocess.CompletedProcess[str]:
+def _try_acquire(root: Path, session_id="session") -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [sys.executable, "-c", _TRY_ACQUIRE, str(root)],
+        [sys.executable, "-c", _TRY_ACQUIRE, str(root), session_id],
         cwd=_REPOSITORY_ROOT,
         env=_child_env(),
         capture_output=True,
@@ -58,16 +62,12 @@ def _try_acquire(root: Path) -> subprocess.CompletedProcess[str]:
 
 
 def test_other_process_cannot_write_an_owned_session(tmp_path):
-    root = tmp_path / "session"
-    ownership = acquire_session(root, label="parent")
-    try:
-        refused = _try_acquire(root)
+    with Store.open(tmp_path) as store, store.acquire(SessionScope("session")):
+        refused = _try_acquire(tmp_path)
         assert refused.returncode == 3
-        assert refused.stdout.strip() == "session_in_use"
-    finally:
-        ownership.release()
+        assert refused.stdout.strip() == "busy"
 
-    allowed = _try_acquire(root)
+    allowed = _try_acquire(tmp_path)
     assert allowed.returncode == 0, allowed.stderr
     assert allowed.stdout.strip() == "acquired"
 
@@ -75,54 +75,43 @@ def test_other_process_cannot_write_an_owned_session(tmp_path):
 def test_ownership_does_not_materialize_a_session_directory(tmp_path):
     root = tmp_path / "sessions" / "unused"
 
-    ownership = acquire_session(root, label="empty-session")
-    try:
+    with Store.open(tmp_path) as store, store.acquire(SessionScope("unused")):
         assert not root.exists()
-    finally:
-        ownership.release()
 
 
 def test_independent_claims_in_one_process_conflict(tmp_path):
-    root = tmp_path / "session"
-    first = acquire_session(root, label="first-runtime")
-    try:
-        with pytest.raises(OperationError, match="already owned"):
-            acquire_session(root, label="second-runtime")
-        assert _try_acquire(root).returncode == 3
-    finally:
-        first.release()
-    second = acquire_session(root, label="second-runtime")
-    second.release()
-
+    scope = SessionScope("session")
+    with Store.open(tmp_path) as first, Store.open(tmp_path) as second:
+        with first.acquire(scope):
+            with pytest.raises(OperationError, match="already has a writer"):
+                second.acquire(scope)
+            assert _try_acquire(tmp_path).returncode == 3
+        second.acquire(scope).release()
 
 
 def test_concurrent_claims_have_one_runtime_owner(tmp_path):
-    root = tmp_path / "session"
     acquired, errors = [], []
-    def acquire():
+
+    def acquire(store):
         try:
-            acquired.append(acquire_session(root, label="runtime"))
+            acquired.append(store.acquire(SessionScope("session")))
         except OperationError as error:
             errors.append(error.code)
-    threads = [threading.Thread(target=acquire) for _ in range(8)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(timeout=5)
-    try:
+
+    with Store.open(tmp_path) as store:
+        threads = [threading.Thread(target=acquire, args=(store,)) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=5)
         assert all(not thread.is_alive() for thread in threads)
         assert len(acquired) == 1
-        assert errors == ["session_in_use"] * 7
-    finally:
-        for owner in acquired:
-            owner.release()
-
+        assert errors == ["busy"] * 7
 
 
 def test_process_exit_releases_its_session_lock(tmp_path):
-    root = tmp_path / "session"
     crashed = subprocess.run(
-        [sys.executable, "-c", _DIE_WHILE_OWNING, str(root)],
+        [sys.executable, "-c", _DIE_WHILE_OWNING, str(tmp_path)],
         cwd=_REPOSITORY_ROOT,
         env=_child_env(),
         capture_output=True,
@@ -132,8 +121,8 @@ def test_process_exit_releases_its_session_lock(tmp_path):
     )
     assert crashed.returncode == 0, crashed.stderr
 
-    owner = acquire_session(root, label="after-crash")
-    owner.release()
+    with Store.open(tmp_path) as store:
+        store.acquire(SessionScope("session")).release()
 
 
 async def test_failed_child_start_keeps_parent_session_exclusive(tmp_path):
@@ -142,15 +131,38 @@ async def test_failed_child_start_keeps_parent_session_exclusive(tmp_path):
     from XBotv2.llm.impl.mock import MockLLM
     from XBotv2.session.api.contracts import SESSIONS, OpenSession, OpenThread
     from XBotv2.loader.api.contracts import LoadError
+
     paths = RuntimePaths.from_data_dir(tmp_path / "data")
     root = await open_runtime(paths=paths)
     sessions = root.require(SESSIONS)
     try:
-        parent = await sessions.open(OpenSession("owned", "main", str(tmp_path), None, "new", True, model_override=MockLLM(responses=[])))
-        with pytest.raises(LoadError, match="Unknown primary agent: uninstalled-agent"):
-            await sessions.open_thread(OpenThread(session_id="owned", thread_id="child-1", parent_thread_id="main", workspace_root=str(tmp_path), provider_name=None, mode="new", no_plugins=True, selected_agent="uninstalled-agent", model_override=MockLLM(responses=[])))
+        parent = await sessions.open(
+            OpenSession(
+                "owned",
+                "main",
+                str(tmp_path),
+                None,
+                "new",
+                True,
+                model_override=MockLLM(responses=[]),
+            )
+        )
+        with pytest.raises(LoadError, match="Unknown subagent: uninstalled-agent"):
+            await sessions.open_thread(
+                OpenThread(
+                    session_id="owned",
+                    thread_id="child-1",
+                    parent_thread_id="main",
+                    workspace_root=str(tmp_path),
+                    provider_name=None,
+                    mode="new",
+                    no_plugins=True,
+                    selected_agent="uninstalled-agent",
+                    model_override=MockLLM(responses=[]),
+                )
+            )
         assert await sessions.locate("owned", "main") is parent
-        assert _try_acquire(paths.session("owned").root).returncode == 3
+        assert _try_acquire(paths.data_dir, "owned").returncode == 3
     finally:
         await root.close()
-    assert _try_acquire(paths.session("owned").root).returncode == 0
+    assert _try_acquire(paths.data_dir, "owned").returncode == 0

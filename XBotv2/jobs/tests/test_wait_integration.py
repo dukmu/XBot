@@ -11,7 +11,7 @@ from XBotv2.core.api.messages import HumanInputMessage, ToolMessage
 from XBotv2.core.api.parts import TextPart
 from XBotv2.core.api.paths import RuntimePaths
 from XBotv2.core.api.provider import ProviderUser
-from XBotv2.coretools.impl.shell import ShellJobSpec
+from XBotv2.jobs.impl.shell import ShellJobSpec
 from XBotv2.jobs.api.contracts import JOBS
 from XBotv2.llm.impl.mock import MockLLM
 from XBotv2.permissions.api.models import PermissionPolicy, PermissionRule

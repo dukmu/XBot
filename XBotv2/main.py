@@ -9,14 +9,13 @@ import os
 import subprocess
 import sys
 import webbrowser
-from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING
 from traceback import format_exception_only
 from uuid import uuid4
 from xcore.api.errors import ServiceNotFoundError
 from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.paths import RuntimePaths
+from XBotv2.runtime import compose_runtime, open_runtime
 from XBotv2.loader.api.contracts import LoadError
 from XBotv2.loader.api.tree import OverlayYamlError
 from XBotv2.agentloop.api.outputs import (
@@ -31,13 +30,10 @@ from XBotv2.core.api.parts import TextPart
 from XBotv2.core.api.tools import ToolCall, ToolCancelled, ToolDenied, ToolFailed, ToolSucceeded
 from XBotv2.interactions.api.models import ClientNotice
 
-if TYPE_CHECKING:
-    from XBotv2.persistence.api.shared_store import InterruptedInput
-
 __version__ = "0.2.0"
 
 
-_COMMANDS = {"serve", "tui", "web", "once", "acp", "session", "doctor"}
+_COMMANDS = {"serve", "tui", "web", "once", "acp", "session"}
 _WEB_STATIC_ROOT = Path(__file__).resolve().parent / "web_dist"
 # $HOME/.local/state/xbotv2 is the default state dir on Linux
 # on Windows, it will be %LOCALAPPDATA%\xbotv2\state
@@ -186,18 +182,9 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     once.add_argument("prompt", help="prompt to run")
 
-    doctor = commands.add_parser("doctor", parents=[common], help="check local Agent startup configuration")
-    doctor.add_argument("--json", action="store_true", help="emit the startup check as JSON")
-
-    session = commands.add_parser("session", parents=[common], help="manage a conversation store or portable workset")
-    session.add_argument(
-        "action",
-        choices=["init", "list", "backup", "upgrade", "verify", "export", "import", "migrate"],
-    )
-    session.add_argument("archive", nargs="?", type=Path, help="shared store directory or workset JSON file")
-    session.add_argument(
-        "destination", nargs="?", type=Path, help="new data directory for migrate plan/apply"
-    )
+    session = commands.add_parser("session", parents=[common], help="manage conversation sessions")
+    session.add_argument("action", choices=["list", "export", "import"])
+    session.add_argument("archive", nargs="?", type=Path, help="conversation ZIP package")
 
     acp = commands.add_parser(
         "acp", parents=[common], help="run the Agent Client Protocol adapter"
@@ -231,87 +218,28 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         data_root = RuntimePaths.from_data_dir(args.data_dir).data_dir
-        if args.command == "doctor":
-            from XBotv2.doctor import run_doctor
-
-            return run_doctor(args, data_root, _workspace_root(args), __version__)
-        shared = (data_root / "store.json").exists()
         if args.command == "session":
-            if args.action == "migrate":
-                from XBotv2.session_migrate import run_migration
-
-                return asyncio.run(run_migration(args, data_root, open_runtime))
-            if args.destination is not None:
-                raise ValueError("Unexpected second session argument")
             if args.action == "list":
                 if args.archive is not None:
                     raise ValueError("Use --data-dir with session list")
-                return asyncio.run(_list_sessions(data_root, shared=shared))
-            if args.action == "backup":
-                from XBotv2.persistence.api.migration import backup_shared_store
-
-                if args.archive is None or args.session:
-                    raise ValueError(
-                        "Use session backup DESTINATION --data-dir SOURCE for the whole store"
-                    )
-                report = backup_shared_store(data_root, args.archive)
-                print(
-                    f"Backup verified: {report.sessions} session(s), {report.records} record(s), "
-                    f"{report.objects} object(s)."
-                )
-                if report.pending:
-                    print(f"{report.pending} pending operation(s) will be recovered when opened.")
-                return 0
-            if args.action == "upgrade":
-                from XBotv2.persistence.api.shared_store import upgrade_store
-
-                if args.archive is not None:
-                    raise ValueError("Use --data-dir with session upgrade")
-                upgrade_store(data_root)
-                return 0
-            if args.action == "verify":
-                from XBotv2.persistence.api.shared_store import verify_store
-
-                if args.archive is not None:
-                    raise ValueError("Use --data-dir with session verify")
-                report = verify_store(data_root, args.session or None)
-                print(
-                    f"Verified {report.sessions} session(s), {report.records} record(s), {report.objects} object(s)."
-                )
-                if report.pending:
-                    print(f"{report.pending} pending operation(s) will be recovered when opened.")
-                return 0
+                return asyncio.run(_list_sessions(data_root))
             if args.archive is None:
                 raise ValueError(f"Session {args.action} requires a path")
-            if args.action == "init":
-                from XBotv2.persistence.api.shared_store import init_store
-
-                init_store(args.archive)
-                return 0
-            if shared and args.action == "import":
-                return asyncio.run(_import_shared_session(args, data_root))
-        if shared and args.command not in {"tui", "once", "serve"}:
-            raise ValueError(
-                "Use xbot tui, once, serve or session list with a shared conversation store"
-            )
         setup_logging(data_dir=data_root, level=args.log_level, log_file=args.log_file)
         if (
-            not shared
-            and args.command in {"tui", "once"}
+            args.command in {"tui", "once"}
             and args.session
             and not getattr(args, "server", None)
         ):
             _bind_native_workspace(args, data_root)
         if args.command == "serve":
-            _run_server(args, shared_root=data_root if shared else None)
+            _run_server(args)
         elif args.command == "tui":
-            if shared:
-                return asyncio.run(_run_shared_tui(args, data_root))
             _run_tui(args)
         elif args.command == "web":
             _run_web(args)
         elif args.command == "once":
-            return asyncio.run(_run_shared_once(args, data_root) if shared else _run_once(args))
+            return asyncio.run(_run_once(args))
         elif args.command == "acp":
             asyncio.run(_run_acp(args))
         elif args.command == "session":
@@ -336,7 +264,7 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
-def _run_server(args, *, shared_root: Path | None = None) -> None:
+def _run_server(args) -> None:
     """Run the HTTP/SSE server with uvicorn."""
 
     if not args.uds:
@@ -358,7 +286,7 @@ def _run_server(args, *, shared_root: Path | None = None) -> None:
         print(f"Error: uvicorn not installed: {exc}", file=sys.stderr)
         sys.exit(2)
 
-    asyncio.run(_serve(args) if shared_root is None else _serve_shared(args, shared_root))
+    asyncio.run(_serve(args))
 
 
 async def _serve(args) -> None:
@@ -393,29 +321,6 @@ async def _listen(args, host) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         uds = str(path)
     await host.require(HTTP_LISTENER).serve(host=args.bind, port=args.port, uds=uds)
-
-
-async def _serve_shared(args, root: Path) -> None:
-    async with _open_shared_interactive(args, root) as (
-        host,
-        key,
-        _,
-        _,
-        interrupted,
-        jobs,
-        interactions,
-        _,
-        shared,
-    ):
-        print(f"Session {key.session_id}", file=sys.stderr)
-        if notice := _recovery_notice(
-            interrupted,
-            jobs=jobs,
-            interactions=interactions,
-            children=shared.recovered_child_inputs,
-        ):
-            print(notice, file=sys.stderr)
-        await _listen(args, host)
 
 
 def _run_tui(args) -> None:
@@ -709,6 +614,7 @@ def _bind_native_workspace(args, data_root: Path) -> None:
 
 
 async def _run_session_exchange(args) -> int:
+    from zipfile import BadZipFile
     from XBotv2.agentloop.api.storage import ARCHIVE
 
     if args.action == "export" and not args.session:
@@ -722,26 +628,17 @@ async def _run_session_exchange(args) -> int:
         else:
             recovered = await archive.import_workset(args.archive, _workspace_root(args), args.provider)
             print(recovered)
-    except OSError as exc:
+    except (BadZipFile, KeyError, OSError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
     finally:
-        await host.stop()
+        await host.close()
     return 0
 
 
-async def _list_sessions(root: Path, *, shared: bool) -> int:
-    if shared:
-        from XBotv2.persistence.api.shared_store import list_sessions
-
-        for session_id in list_sessions(root):
-            print(session_id)
-        return 0
-
+async def _list_sessions(root: Path) -> int:
     from XBotv2.session.api.contracts import SESSIONS
 
-    if not (root / "sessions").is_dir():
-        return 0
     host = await open_runtime(paths=RuntimePaths(root))
     try:
         catalog = host.require(SESSIONS)
@@ -757,13 +654,11 @@ async def _list_sessions(root: Path, *, shared: bool) -> int:
         await host.stop()
 
 
-async def _open_conversation_runtime(args, paths, workspace, *, pinned=None, child_threads=False):
+async def _open_conversation_runtime(args, paths, workspace):
     from XBotv2.loader.api.contracts import PluginOverlay
 
     return await open_runtime(
         paths=paths,
-        pinned=pinned,
-        child_threads=child_threads,
         overrides=PluginOverlay.parse(
             [
                 {
@@ -791,476 +686,6 @@ async def _run_once(args) -> int:
         )
     finally:
         await host.stop()
-
-
-async def _run_shared_once(args, root: Path) -> int:
-    from XBotv2.agentloop.api.storage import ARCHIVE
-    from XBotv2.persistence.api.shared_store import open_session
-    from XBotv2.session.api.contracts import SessionKey
-    from XBotv2.shared_runtime import (
-        SharedChildren,
-        bind_goal_state,
-        bind_interaction_history,
-        bind_job_history,
-        bind_task_board,
-        bind_teams,
-        bind_thread_selection,
-        bind_tool_checkpoints,
-        bind_tool_recovery,
-        shared_open_selection,
-    )
-
-    if args.thread != "main":
-        raise ValueError("A shared text session uses thread main")
-    if args.prompt.lstrip().startswith("/"):
-        raise ValueError("A shared text session accepts conversation prompts")
-    with open_session(root, args.session) as shared:
-        if notice := _recovery_notice(
-            shared.interrupted,
-            jobs=shared.interrupted_jobs,
-            interactions=shared.interrupted_interactions,
-            children=shared.recovered_child_inputs,
-        ):
-            print(notice, file=sys.stderr)
-        workspace = Path(args.workspace or shared.workspace or Path.cwd()).expanduser().resolve()
-        if not workspace.is_dir():
-            raise ValueError(f"Workspace does not exist: {workspace}")
-        workset, agent, effort, rebuild = shared_open_selection(shared, args.provider, args.agent)
-        seed_selection = bool(args.agent or args.provider or args.workspace)
-        args = argparse.Namespace(**{**vars(args), "agent": agent})
-        projection, current = shared.projection(
-            "python",
-            rebuild=rebuild
-            or (
-                shared.selection_enabled
-                and bool(args.workspace)
-                and str(workspace) != shared.workspace
-            ),
-        )
-        host = await _open_conversation_runtime(
-            args,
-            RuntimePaths(projection, settings_root=root),
-            workspace,
-            pinned=SessionKey(shared.identity, "main"),
-            child_threads=shared.child_threads_enabled,
-        )
-        try:
-            bind_goal_state(host, shared)
-            bind_task_board(host, shared)
-            bind_teams(host, shared)
-            bind_interaction_history(host, shared)
-            bind_job_history(host, shared)
-            bind_tool_recovery(host, shared)
-            archive = host.require(ARCHIVE)
-            children = SharedChildren(shared, archive, workspace)
-            children.bind(host)
-            if not current and workset is not None:
-                await archive.install_workset(
-                    workset,
-                    workspace,
-                    args.provider,
-                    shared.identity,
-                    shared.objects,
-                    allow_empty=True,
-                    effort=effort,
-                )
-            shared.invalidate_projection(projection)
-            input_id = shared.accept(
-                args.prompt,
-                projection.name,
-                "python",
-                target="next-turn" if shared.tool_checkpoints else None,
-            )
-            shared.start_input(input_id)
-            bind_tool_checkpoints(host, shared)
-            if not args.session:
-                print(f"Session {shared.identity}", file=sys.stderr)
-            answers = []
-
-            async def prepare(thread):
-                await children.restore(thread, current=current)
-                bind_thread_selection(thread, shared, seed=seed_selection)
-
-            try:
-                result = await _run_once_input(
-                    host,
-                    args,
-                    shared.identity,
-                    str(workspace),
-                    current or workset is not None,
-                    input_id,
-                    answers.append,
-                    on_open=prepare,
-                )
-                if result == 0:
-                    workset = await archive.read_workset(shared.identity, "main", shared.objects)
-            except asyncio.CancelledError:
-                shared.finish(input_id, "cancelled")
-                raise
-            except Exception:
-                shared.finish(input_id, "failed")
-                raise
-            if result == 0:
-                shared.commit(input_id, workset, workspace)
-                if children.can_reuse_projection():
-                    shared.remember_projection(projection)
-                for answer in answers:
-                    print(answer)
-            else:
-                shared.finish(input_id, "cancelled" if result == 130 else "failed")
-            return result
-        finally:
-            await host.stop()
-
-
-@asynccontextmanager
-async def _open_shared_interactive(args, root: Path, *, repair_model: bool = False):
-    from XBotv2.agentloop.api.storage import ARCHIVE
-    from XBotv2.llm.api.contracts import model_selection_failure
-    from XBotv2.persistence.api.shared_store import INTERACTIVE_FEATURE, open_session, read_manifest
-    from XBotv2.session.api.contracts import OpenSession, SESSIONS, SessionKey
-    from XBotv2.shared_runtime import (
-        SharedChildren,
-        SharedConversation,
-        bind_goal_state,
-        bind_interaction_history,
-        bind_job_history,
-        bind_task_board,
-        bind_teams,
-        bind_thread_selection,
-        bind_tool_recovery,
-        shared_open_selection,
-    )
-
-    if args.thread != "main":
-        raise ValueError("A shared text session uses thread main")
-    if INTERACTIVE_FEATURE not in read_manifest(root):
-        raise ValueError("Enable interactive sessions with xbot session upgrade --data-dir PATH")
-    if args.workspace and not Path(args.workspace).expanduser().is_dir():
-        raise ValueError(f"Workspace does not exist: {args.workspace}")
-    with open_session(root, args.session) as shared:
-        workspace = Path(args.workspace or shared.workspace or Path.cwd()).expanduser().resolve()
-        if not workspace.is_dir():
-            raise ValueError(f"Workspace does not exist: {workspace}")
-        workset, agent, effort, rebuild = shared_open_selection(shared, args.provider, args.agent)
-        projection, current = shared.projection(
-            "python",
-            rebuild=rebuild
-            or (
-                shared.selection_enabled
-                and bool(args.workspace)
-                and str(workspace) != shared.workspace
-            ),
-        )
-        paths = RuntimePaths(projection, settings_root=root)
-        key = SessionKey(shared.identity, "main")
-        host = await _open_conversation_runtime(
-            args, paths, workspace, pinned=key, child_threads=shared.child_threads_enabled
-        )
-        adapter = None
-        try:
-            bind_goal_state(host, shared)
-            bind_task_board(host, shared)
-            bind_teams(host, shared)
-            bind_interaction_history(host, shared)
-            bind_job_history(host, shared)
-            bind_tool_recovery(host, shared)
-            archive = host.require(ARCHIVE)
-            children = SharedChildren(shared, archive, workspace)
-            children.bind(host)
-            model_warning = ""
-            try:
-                if not current and workset is not None:
-                    await archive.install_workset(
-                        workset,
-                        workspace,
-                        args.provider,
-                        key.session_id,
-                        shared.objects,
-                        allow_empty=True,
-                        effort=effort,
-                    )
-                thread = await host.require(SESSIONS).open(
-                    OpenSession(
-                        session_id=key.session_id,
-                        thread_id=key.thread_id,
-                        workspace_root=str(workspace),
-                        provider_name=args.provider,
-                        mode="resume" if current or workset is not None else "new",
-                        no_plugins=args.no_plugins,
-                        selected_agent=agent,
-                    )
-                )
-            except Exception as exc:
-                failure = model_selection_failure(exc) if repair_model else None
-                if failure is None:
-                    raise
-                model_warning = str(failure)
-                logging.getLogger("xbotv2.llm").warning("Session model unavailable: %s", failure)
-            else:
-                await children.restore(thread, current=current)
-                bind_thread_selection(
-                    thread, shared, seed=bool(args.agent or args.provider or args.workspace)
-                )
-                adapter = SharedConversation(shared, archive, workspace, projection, children)
-                adapter.bind(host, thread)
-            yield (
-                host,
-                key,
-                paths,
-                workspace,
-                shared.interrupted,
-                shared.interrupted_jobs,
-                shared.interrupted_interactions,
-                model_warning,
-                shared,
-            )
-        finally:
-            await host.close()
-            if adapter is not None:
-                adapter.close()
-
-
-async def _run_shared_tui(args, root: Path) -> int:
-    from XBotv2.tui.api.service import repair_overlay
-
-    launch = args
-    drafts = {}
-    previous = ""
-    notice = ""
-    while True:
-        try:
-            handoff = await _open_shared_terminal(args, root, drafts, notice)
-        except OverlayYamlError as exc:
-            if not previous:
-                raise
-            if not await repair_overlay(exc):
-                return 2
-            continue
-        except (ValueError, OSError, OperationError, LoadError) as exc:
-            if not previous:
-                raise
-            notice = f"Could not open the selected session: {exc}"
-            args = argparse.Namespace(
-                **{
-                    **vars(launch),
-                    "session": previous,
-                    "workspace": None,
-                    "provider": None,
-                    "agent": None,
-                }
-            )
-            previous = ""
-            continue
-        if handoff is None:
-            return 0
-        previous, workspace, target = handoff
-        reloading = target == previous
-        inherit = target is None or reloading
-        source = args if reloading else launch
-        notice = ""
-        args = argparse.Namespace(
-            **{
-                **vars(launch),
-                "session": target,
-                "workspace": workspace if inherit else None,
-                "provider": source.provider if inherit else None,
-                "agent": source.agent if inherit else None,
-            }
-        )
-
-
-async def _open_shared_terminal(args, root: Path, drafts, notice: str):
-    from tempfile import gettempdir
-
-    from XBotv2.persistence.api.shared_store import (
-        check_shared_session_switch,
-        shared_session_catalog,
-    )
-    from XBotv2.server.api.contracts import HTTP_LISTENER
-    from XBotv2.session.api.contracts import SessionSummary
-    from XBotv2.tui.api.service import LocalSessionNavigation, resolve_local_workspace
-
-    if args.server:
-        raise ValueError("Shared Textual sessions use a local server")
-    socket = Path(
-        args.uds or Path(gettempdir()) / f"xbot-shared-{os.getpid()}-{uuid4().hex[:8]}.sock"
-    ).resolve()
-    if os.path.lexists(socket):
-        raise ValueError(f"Local server socket already exists: {socket}")
-    socket.parent.mkdir(parents=True, exist_ok=True)
-    server = None
-    handoff = None
-    try:
-        async with _open_shared_interactive(args, root, repair_model=True) as (
-            host,
-            key,
-            paths,
-            workspace,
-            interrupted,
-            jobs,
-            interactions,
-            model_warning,
-            shared,
-        ):
-            server = asyncio.create_task(host.require(HTTP_LISTENER).serve(uds=str(socket)))
-            url = "http://localhost"
-            if not await asyncio.to_thread(
-                _wait_for_health, url, timeout=15.0, uds_path=str(socket)
-            ):
-                if server.done():
-                    await server
-                raise OperationError(
-                    "server_start_failed", f"Local server did not start at {socket}"
-                )
-            local_args = argparse.Namespace(
-                **{**vars(args), "session": key.session_id, "workspace": str(workspace)}
-            )
-            overrides = _terminal_overlay(
-                local_args,
-                url,
-                str(socket),
-                startup_notice=_recovery_notice(
-                    interrupted,
-                    previews=True,
-                    jobs=jobs,
-                    interactions=interactions,
-                    children=shared.recovered_child_inputs,
-                ),
-                model_warning=model_warning,
-            )
-
-            def catalog():
-                return tuple(
-                    SessionSummary(
-                        session_id=item.session_id,
-                        title=item.title,
-                        workspace_root=item.workspace,
-                        status="active" if item.session_id == key.session_id else "inactive",
-                        blank=not item.title,
-                    )
-                    for item in shared_session_catalog(root)
-                )
-
-            def request(target, draft, selected_workspace=None):
-                nonlocal handoff
-                if shared.has_live_work():
-                    raise OperationError("session_busy", "Finish or interrupt active work first.")
-                if target is not None and target != key.session_id:
-                    check_shared_session_switch(root, target)
-                workdir = (
-                    resolve_local_workspace(workspace, selected_workspace)
-                    if selected_workspace is not None
-                    else workspace
-                )
-                if draft.text or draft.attachments:
-                    drafts[key.session_id] = draft
-                else:
-                    drafts.pop(key.session_id, None)
-                handoff = (key.session_id, str(workdir), target)
-
-            await run_terminal(
-                paths=paths,
-                overrides=overrides,
-                local_navigation=LocalSessionNavigation(
-                    catalog=catalog,
-                    request=request,
-                    draft=drafts.get(key.session_id),
-                    notice=notice,
-                    reload=lambda _session, _thread, _workspace, draft, _unactivated: request(
-                        key.session_id, draft
-                    ),
-                ),
-            )
-    finally:
-        try:
-            if server is not None:
-                await server
-        finally:
-            _cleanup_socket(str(socket))
-    return handoff
-
-
-def _recovery_notice(
-    interrupted_inputs: tuple[InterruptedInput, ...],
-    *,
-    previews=False,
-    jobs: int = 0,
-    interactions: int = 0,
-    children: int = 0,
-) -> str:
-    job_notice = (
-        f"Recovered {jobs} interrupted background {'job' if jobs == 1 else 'jobs'}. Use /jobs history to review."
-        if jobs
-        else ""
-    )
-    interaction_notice = (
-        f"Closed {interactions} interrupted {'interaction' if interactions == 1 else 'interactions'}. "
-        "Use /recover-interactions to review."
-        if interactions
-        else ""
-    )
-    child_notice = (
-        f"Recovered {children} interrupted child {'input' if children == 1 else 'inputs'}. "
-        "Use /recover-children to review."
-        if children
-        else ""
-    )
-    extra = [notice for notice in (job_notice, interaction_notice, child_notice) if notice]
-    if not interrupted_inputs:
-        return " ".join(extra)
-    count = len(interrupted_inputs)
-    noun = "input" if count == 1 else "inputs"
-    lines = [f"Recovered {count} interrupted {noun}."]
-    queued = [item for item in interrupted_inputs if item.phase == "queued"]
-    started = sum(item.phase == "started" for item in interrupted_inputs)
-    unknown = count - len(queued) - started
-    if queued:
-        lines.append(f"Queued before interruption: {len(queued)}.")
-    if started:
-        lines.append(f"Entered a turn: {started}.")
-    if unknown:
-        lines.append(f"Execution phase unavailable: {unknown}.")
-    if started or unknown:
-        lines.append("Check previous tool effects before retrying.")
-    tools = sum(item.tool_count for item in interrupted_inputs)
-    if tools:
-        unresolved = sum(item.unresolved_tools for item in interrupted_inputs)
-        lines.append(f"Tool checkpoints: {tools}. Outcomes unavailable: {unresolved}.")
-        if previews:
-            lines.append("Use /recover-tools to review.")
-    lines.extend(extra)
-    summary = " ".join(lines)
-    if not previews:
-        return summary
-    drafts = [item for item in queued if item.plain_text and item.text.strip()]
-    if drafts:
-        summary += " Use /recover to recall queued text."
-    for item in drafts[:3]:
-        text = " ".join(item.text.split())
-        text = "".join(char for char in text if char.isprintable())
-        summary += "\nQueued: " + (text if len(text) <= 140 else text[:140] + "…")
-    return summary
-
-
-async def _import_shared_session(args, root: Path) -> int:
-    from XBotv2.agentloop.impl.workset_exchange import read_transfer_workset
-    from XBotv2.persistence.api.shared_store import HISTORY_FEATURE, open_session, read_manifest
-
-    if HISTORY_FEATURE not in read_manifest(root):
-        raise ValueError("Enable shared history with xbot session upgrade --data-dir PATH")
-    workspace = _workspace_root(args)
-    if not workspace.is_dir():
-        raise ValueError(f"Workspace does not exist: {workspace}")
-    source = await read_transfer_workset(args.archive.expanduser().resolve())
-    with open_session(root, None) as shared:
-        document = source.model_dump(mode="json")
-        document.update(source_session=shared.identity, source_thread="main")
-        if args.provider and args.provider != source.provider:
-            document.update(provider=args.provider, model="")
-        shared.replace_history("import", document, workspace)
-        print(shared.identity)
-    return 0
 
 
 async def _run_once_input(
@@ -1373,53 +798,15 @@ async def _run_acp(args):
         await root.close()
 
 
-async def open_runtime(
-    *,
-    paths: RuntimePaths,
-    profile: str = "server",
-    overrides=None,
-    plugin_dirs=(),
-    pinned=None,
-    child_threads=False,
-    local_navigation=None,
-):
-    """CLI composition: one XCore root, shared resources and loader."""
-    from xcore.api.context import Context
-    from XBotv2.loader.api.tree import load_process_tree
-    from XBotv2.loader.api.service import LOADER
-    from XBotv2.loader.api.service import create_loader
-    from XBotv2.core.api.runtime_logging import DEFAULT_RUNTIME_LOG
-    from XBotv2.session.api.contracts import PINNED_CHILD_THREADS, PINNED_SESSION
+async def run_terminal(*, paths, overrides, local_navigation=None):
+    from XBotv2.tui.api.service import TERMINAL_CLIENT
 
-    tree = load_process_tree(
-        paths=paths, profile=profile, overrides=overrides, plugin_dirs=plugin_dirs
-    )
-    ctx = Context(data_dir=paths.data_dir)
-    ctx.set("runtime_paths", paths)
-    ctx.set("runtime_log", DEFAULT_RUNTIME_LOG)
-    ctx.set("client_profile", profile == "client")
-    if pinned is not None:
-        ctx.provide(PINNED_SESSION, pinned)
-    if child_threads:
-        ctx.provide(PINNED_CHILD_THREADS, True)
+    ctx, loader, tree = compose_runtime(paths=paths, profile="client", overrides=overrides)
     if local_navigation is not None:
         from XBotv2.tui.api.service import LOCAL_SESSION_NAVIGATION
 
         ctx.provide(LOCAL_SESSION_NAVIGATION, local_navigation)
-    loader = create_loader(plugin_dirs=plugin_dirs)
-    ctx.dispose(loader.close)
-    ctx.set("plugin_dirs", tuple(plugin_dirs))
-    ctx.provide(LOADER, loader)
     await loader.mount(ctx, tree, kind="process")
-    return ctx
-
-
-async def run_terminal(*, paths, overrides, local_navigation=None):
-    from XBotv2.tui.api.service import TERMINAL_CLIENT
-
-    ctx = await open_runtime(
-        paths=paths, profile="client", overrides=overrides, local_navigation=local_navigation
-    )
     try:
         await ctx.require(TERMINAL_CLIENT).run()
     finally:

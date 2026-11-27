@@ -20,25 +20,25 @@ from functools import cached_property
 
 from pydantic import Field, JsonValue, SkipValidation, ValidationError
 
-from XBotv2.llm.api.contracts import LlmConfig, ProviderConfig
+from XBotv2.llm.api import contracts
 
 
-class MountLlmConfig(LlmConfig):
+class MountLlmConfig(contracts.LlmConfig):
     """Keep each declaration available to the owner even if a provider is invalid."""
 
-    providers: SkipValidation[dict[str, ProviderConfig]] = Field(default_factory=dict)
+    providers: SkipValidation[dict[str, contracts.ProviderConfig]] = Field(default_factory=dict)
 
     @cached_property
-    def validated_catalog(self) -> tuple[LlmConfig, dict[str, str], str]:
+    def validated_catalog(self) -> tuple[contracts.LlmConfig, dict[str, str], str]:
         invalid: dict[str, str] = {}
-        catalog = LlmConfig(default_provider=self.default_provider)
+        catalog = contracts.LlmConfig(default_provider=self.default_provider)
         if not isinstance(self.providers, dict):
             return catalog, invalid, "llm.providers must be a mapping."
         if not all(isinstance(name, str) and name for name in self.providers):
             return catalog, invalid, "llm.providers must use nonempty names."
         for name, raw in self.providers.items():
             try:
-                catalog.providers[name] = ProviderConfig.model_validate(raw)
+                catalog.providers[name] = contracts.ProviderConfig.model_validate(raw)
             except ValidationError as exc:
                 error = exc.errors(include_input=False, include_context=False, include_url=False)[0]
                 path = ".".join(str(part) for part in error["loc"])
@@ -70,11 +70,11 @@ def merge_request_extras(
 
 def parse_provider_config(
     raw: dict[str, JsonValue],
-) -> ProviderConfig:
+) -> contracts.ProviderConfig:
     """Validate one provider entry after configuration expansion."""
     # Environment references were expanded at the config-load boundary
     # (``expand_env_refs`` over the plugin tree); this parser validates only.
-    return ProviderConfig.model_validate(raw)
+    return contracts.ProviderConfig.model_validate(raw)
 
 
 __all__ = [

@@ -13,7 +13,7 @@ import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Literal
 from pydantic import JsonValue
 from XBotv2.core.api.variables import RuntimeVariables
 from XBotv2.core.api.tools import GuardDecision, ToolCall
@@ -51,17 +51,15 @@ class SandboxPolicy(SandboxPort):
         workspace_write: str = "allow",
         variables: RuntimeVariables | None = None,
         artifacts=None,
+        parent: SandboxPolicy | None = None,
     ) -> None:
         self.artifacts = artifacts
-        self.enabled = enabled
+        self._enabled = enabled
+        self._parent = parent
         self.data_root = Path(data_root).resolve()
         self.workspace_root = Path(workspace_root).resolve()
-        self.session_root = (
-            Path(session_root).resolve() if session_root is not None else None
-        )
-        self.artifacts_root = (
-            Path(artifacts_root).resolve() if artifacts_root is not None else None
-        )
+        self.session_root = Path(session_root).resolve() if session_root is not None else None
+        self.artifacts_root = Path(artifacts_root).resolve() if artifacts_root is not None else None
         self._network = network
         self.external_read = external_read
         self.external_write = external_write
@@ -73,14 +71,23 @@ class SandboxPolicy(SandboxPort):
             session_dir=self.session_root,
         )
         self._rules: list[SandboxResourceRule] = []
+        self._grants: list[SandboxResourceRule] = []
+        self._once: list[SandboxResourceRule] = []
 
         if config:
             self._load_config(config)
-        self._backend = BubblewrapBackend(self.workspace_root, network=self._network)
+
+    @property
+    def enabled(self) -> bool:
+        return self._enabled or (self._parent is not None and self._parent.enabled)
 
     @property
     def network(self) -> bool:
-        return self._network
+        return self._network and (self._parent is None or self._parent.network)
+
+    @property
+    def _backend(self) -> BubblewrapBackend:
+        return BubblewrapBackend(self.workspace_root, network=self.network)
 
     @property
     def backend_available(self) -> bool:
@@ -100,20 +107,44 @@ class SandboxPolicy(SandboxPort):
         """
         self._rules = []
         self._load_config(config)
-        self._backend = BubblewrapBackend(self.workspace_root, network=self._network)
+
+    def grant_resource(self, path: str, access: PathAccess, *, once: bool) -> bool:
+        target = self.resolve_read_path(path)
+        write = access in {"allow", "readwrite"}
+        if access != "deny" and self._parent is not None:
+            if self._parent._path_decision(target, write=write) != "allow":
+                return False
+        grants = self._once if once else self._grants
+        grants.insert(0, SandboxResourceRule(path=str(target), access=access))
+        return True
+
+    def _consume_grants(self) -> None:
+        self._once.clear()
+        if self._parent is not None:
+            self._parent._consume_grants()
 
     # ------------------------------------------------------------------
     # Sandbox capabilities (system I/O isolated via bwrap)
     # ------------------------------------------------------------------
 
     async def run_shell_to_file(
-        self, command: str, output: Path, *, shell=None, cwd=None,
+        self,
+        command: str,
+        output: Path,
+        *,
+        shell=None,
+        cwd=None,
     ) -> int:
         shell = shell or os.environ.get("SHELL")
         if not shell:
             raise RuntimeError("SHELL is not set in the XBot process environment")
+        mounts = self._mount_specs()
+        self._consume_grants()
         return await self._backend.run_to_file(
-            [shell, "-lc", command], self._mount_specs(), output, cwd=cwd,
+            [shell, "-lc", command],
+            mounts,
+            output,
+            cwd=cwd,
         )
 
     async def run_shell(
@@ -127,6 +158,7 @@ class SandboxPolicy(SandboxPort):
         if not shell:
             raise RuntimeError("SHELL is not set in the XBot process environment")
         spec = self._mount_specs()
+        self._consume_grants()
         return await self._backend.run(
             [shell, "-lc", command],
             spec,
@@ -135,12 +167,14 @@ class SandboxPolicy(SandboxPort):
 
     async def filesystem(self, operation: str, args: dict[str, JsonValue]) -> str:
         resolved = self.resolve_filesystem_args(operation, args)
-        request = json.dumps(
-            {"operation": operation, "args": resolved}, ensure_ascii=False
-        )
+        if self.check_filesystem_access(operation, resolved):
+            raise PermissionError("Sandbox access denied for filesystem operation")
+        request = json.dumps({"operation": operation, "args": resolved}, ensure_ascii=False)
+        mounts = self._filesystem_mount_specs(operation, resolved)
+        self._consume_grants()
         return await self._backend.run(
             ["python3", str(WORKER_PATH)],
-            self._filesystem_mount_specs(operation, resolved),
+            mounts,
             cwd="/",
             stdin=request,
         )
@@ -150,9 +184,13 @@ class SandboxPolicy(SandboxPort):
     # ------------------------------------------------------------------
 
     def _mount_specs(self) -> list[SandboxMountSpec]:
-        external_access = self._configured_mount_access(
-            self.external_read, self.external_write
-        )
+        mounts = self._local_mount_specs()
+        if self._parent is not None and self._parent.enabled:
+            return _intersect_mounts(mounts, self._parent._mount_specs())
+        return mounts
+
+    def _local_mount_specs(self) -> list[SandboxMountSpec]:
+        external_access = self._configured_mount_access(self.external_read, self.external_write)
         mounts = [
             SandboxMountSpec(
                 Path("/"),
@@ -180,9 +218,7 @@ class SandboxPolicy(SandboxPort):
                 source = Path(path).resolve()
                 if source.exists():
                     mounts.append(
-                        SandboxMountSpec(
-                            source, Path(path), "readonly", _path_kind(str(source))
-                        )
+                        SandboxMountSpec(source, Path(path), "readonly", _path_kind(str(source)))
                     )
         mounts.append(
             SandboxMountSpec(
@@ -236,30 +272,20 @@ class SandboxPolicy(SandboxPort):
                 )
             )
 
-        for rule in reversed(self._rules):
+        for rule in reversed((*self._once, *self._grants, *self._rules)):
             resolved = self.resolve_resource_path(rule.path)
-            if self.session_root is not None and Path(resolved).is_relative_to(
-                self.session_root
-            ):
+            if self.session_root is not None and Path(resolved).is_relative_to(self.session_root):
                 continue
             kind = _path_kind(resolved)
             if rule.access == "readwrite":
-                mounts.append(
-                    SandboxMountSpec(Path(resolved), Path(resolved), "readwrite", kind)
-                )
+                mounts.append(SandboxMountSpec(Path(resolved), Path(resolved), "readwrite", kind))
             elif rule.access == "readonly":
-                mounts.append(
-                    SandboxMountSpec(Path(resolved), Path(resolved), "readonly", kind)
-                )
+                mounts.append(SandboxMountSpec(Path(resolved), Path(resolved), "readonly", kind))
             elif rule.access == "allow":
-                mounts.append(
-                    SandboxMountSpec(Path(resolved), Path(resolved), "readwrite", kind)
-                )
+                mounts.append(SandboxMountSpec(Path(resolved), Path(resolved), "readwrite", kind))
             elif rule.access == "deny":
                 mounts.append(
-                    SandboxMountSpec(
-                        Path(resolved), Path(resolved), "readonly", kind, mask=True
-                    )
+                    SandboxMountSpec(Path(resolved), Path(resolved), "readonly", kind, mask=True)
                 )
 
         worker = WORKER_PATH
@@ -286,7 +312,7 @@ class SandboxPolicy(SandboxPort):
         delete operate on directory entries. These mounts exist only for the
         trusted filesystem worker and do not expand shell access.
         """
-        mounts = self._mount_specs()
+        mounts = self._local_mount_specs()
         for field, access in PATH_ACCESS.get(operation, ()):
             value = args.get(field)
             if not isinstance(value, str):
@@ -296,8 +322,7 @@ class SandboxPolicy(SandboxPort):
             if self._path_decision(target, write=write) != "allow":
                 continue
             if target.is_relative_to(self.workspace_root) or (
-                self.session_root is not None
-                and target.is_relative_to(self.session_root)
+                self.session_root is not None and target.is_relative_to(self.session_root)
             ):
                 continue
             parent = _nearest_existing_parent(target)
@@ -306,9 +331,7 @@ class SandboxPolicy(SandboxPort):
             if write:
                 resolved_target = target.resolve()
                 mounts = [
-                    mount
-                    for mount in mounts
-                    if mount.target not in {target, resolved_target}
+                    mount for mount in mounts if mount.target not in {target, resolved_target}
                 ]
             required_access = "readwrite" if write else "readonly"
             if not _mount_covers(mounts, parent, write=write):
@@ -320,6 +343,8 @@ class SandboxPolicy(SandboxPort):
                         kind="dir",
                     )
                 )
+        if self._parent is not None and self._parent.enabled:
+            return _intersect_mounts(mounts, self._parent._filesystem_mount_specs(operation, args))
         return mounts
 
     # ------------------------------------------------------------------
@@ -355,11 +380,7 @@ class SandboxPolicy(SandboxPort):
             if self.artifacts is not None:
                 value = self.artifacts.resolve_model_path(value)
             write = access == "write"
-            path = (
-                self.resolve_write_path(value)
-                if write
-                else self.resolve_read_path(value)
-            )
+            path = self.resolve_write_path(value) if write else self.resolve_read_path(value)
             resolved[field] = str(path)
         return resolved
 
@@ -409,9 +430,7 @@ class SandboxPolicy(SandboxPort):
 
         return self._guard
 
-    def _guard(
-        self, tool_call: ToolCall, entry: ToolRegistration
-    ) -> GuardDecision | None:
+    def _guard(self, tool_call: ToolCall, entry: ToolRegistration) -> GuardDecision | None:
         args = dict(tool_call.args or {})
         # Escalation is a declared capability of the tool (owner = coretools),
         # not a hard-coded tool name. The tool refuses to discharge it without
@@ -422,17 +441,23 @@ class SandboxPolicy(SandboxPort):
         tool = entry.tool
         escape = tool.sandbox_escape(args) if tool.sandbox_escape is not None else None
         if escape is not None:
+            if self._parent is not None and self._parent.enabled:
+                return GuardDecision(
+                    "deny", "This thread is bounded by its parent sandbox. Request access to a specific resource.",
+                    source="sandbox",
+                )
             return None
         issues = self.check_tool_access(tool_call.name, args)
         if not issues:
             return None
         details = "; ".join(
-            f"{'write' if issue['write'] else 'read'} access: {issue['path']}"
-            for issue in issues
+            f"{'write' if issue['write'] else 'read'} access: {issue['path']}" for issue in issues
         )
         return GuardDecision("deny", f"Sandbox denied {details}", source="sandbox")
 
     def _path_decision(self, path: Path, *, write: bool) -> str:
+        if self._parent is not None and self._parent._path_decision(path, write=write) != "allow":
+            return "deny"
         lexical = _absolute_path(path)
         target = path.resolve()
         if write and any(
@@ -441,11 +466,7 @@ class SandboxPolicy(SandboxPort):
             for root in (self.data_root, self.workspace_root / ".xbot")
         ):
             return "deny"
-        if (
-            write
-            and self.session_root is not None
-            and lexical.is_relative_to(self.session_root)
-        ):
+        if write and self.session_root is not None and lexical.is_relative_to(self.session_root):
             return "deny"
         if self.artifacts is not None and any(
             target.is_relative_to(Path(root)) for root in self.artifacts.managed_roots()
@@ -453,23 +474,33 @@ class SandboxPolicy(SandboxPort):
             return "deny" if write else "allow"
         if self.session_root is not None and target.is_relative_to(self.session_root):
             return "deny" if write else "allow"
-        if self.artifacts_root is not None and target.is_relative_to(
-            self.artifacts_root
-        ):
+        if self.artifacts_root is not None and target.is_relative_to(self.artifacts_root):
             return "deny" if write else "allow"
         for rule in sorted(
-            self._rules,
+            (*self._once, *self._grants, *self._rules),
             key=lambda rule: len(Path(self.resolve_resource_path(rule.path)).parts),
             reverse=True,
         ):
             rule_path = Path(self.resolve_resource_path(rule.path))
             if target.is_relative_to(rule_path):
                 return _access_decision(rule.access, write=write)
-        if target.is_relative_to(self.workspace_root):
-            configured = self.workspace_write if write else self.workspace_read
-        else:
-            configured = self.external_write if write else self.external_read
-        return _access_decision(configured, write=write)
+        return _access_decision(self._configured_access(target, write=write), write=write)
+
+    def _configured_access(self, path: Path | None, *, write: bool) -> str:
+        if path is not None and path.is_relative_to(self.workspace_root):
+            return self.workspace_write if write else self.workspace_read
+        return self.external_write if write else self.external_read
+
+    def default_access(self, *, workspace: bool, write: bool) -> str:
+        path = self.workspace_root if workspace else None
+        return self._inherited_default_access(path, write=write)
+
+    def _inherited_default_access(self, path: Path | None, *, write: bool) -> str:
+        access = self._configured_access(path, write=write)
+        if self._parent is None or _access_decision(access, write=write) == "deny":
+            return access
+        inherited = self._parent._inherited_default_access(path, write=write)
+        return inherited if _access_decision(inherited, write=write) == "deny" else access
 
     @staticmethod
     def _configured_mount_access(
@@ -487,9 +518,11 @@ class SandboxPolicy(SandboxPort):
             available = "available" if self.backend_available else "unavailable"
             return (
                 f"Sandbox enabled (bwrap: {available}). Workspace: {self.workspace_root}. "
-                f"Workspace access: read={self.workspace_read}, "
-                f"write={self.workspace_write}. External access: "
-                f"read={self.external_read}, write={self.external_write}. "
+                f"Workspace access: read={self.default_access(workspace=True, write=False)}, "
+                f"write={self.default_access(workspace=True, write=True)}. External access: "
+                f"read={self.default_access(workspace=False, write=False)}, "
+                f"write={self.default_access(workspace=False, write=True)}. "
+                f"Network access: {'enabled' if self.network else 'disabled'}. "
                 "Readable paths may be visible without being writable. "
                 "All file I/O and shell commands run inside bubblewrap."
             )
@@ -500,22 +533,20 @@ class SandboxPolicy(SandboxPort):
     # ------------------------------------------------------------------
 
     def _load_config(self, config: SandboxConfig) -> None:
-        self.enabled = config.enabled
+        self._enabled = config.enabled
         self._network = config.network
         self.external_read = config.external_read
         self.external_write = config.external_write
         self.workspace_read = config.workspace_read
         self.workspace_write = config.workspace_write
         for resource in config.resources:
-            self._rules.append(
-                SandboxResourceRule(path=resource.path, access=resource.access)
-            )
+            self._rules.append(SandboxResourceRule(path=resource.path, access=resource.access))
 
     def export_config(self) -> dict[str, JsonValue]:
         """Serialize the live sandbox config back to the format
         used by global, session, and workspace configuration."""
         d: dict[str, JsonValue] = {
-            "enabled": self.enabled,
+            "enabled": self._enabled,
             "network": self._network,
             "external_read": self.external_read,
             "external_write": self.external_write,
@@ -550,9 +581,7 @@ class SandboxPolicy(SandboxPort):
             sort_keys=False,
             default_flow_style=False,
         )
-        fd, tmp = tempfile.mkstemp(
-            dir=str(target.parent), prefix=".sandbox-", suffix=".tmp"
-        )
+        fd, tmp = tempfile.mkstemp(dir=str(target.parent), prefix=".sandbox-", suffix=".tmp")
         try:
             os.write(fd, content.encode("utf-8"))
             os.fsync(fd)
@@ -566,6 +595,38 @@ def _path_kind(path_str: str) -> Literal["file", "dir"]:
     if p.exists() and p.is_file():
         return "file"
     return "dir"
+
+
+def _intersect_mounts(
+    local: list[SandboxMountSpec], ceiling: list[SandboxMountSpec],
+) -> list[SandboxMountSpec]:
+    """Intersect the actual bind/mask trees at every mount boundary."""
+    def index(specs):
+        result = {}
+        for spec in specs:
+            if spec.target != Path("/") or spec.target not in result:
+                result[spec.target] = spec
+        return result
+
+    def binding(specs, path):
+        for target in (path, *path.parents):
+            spec = specs.get(target)
+            if spec is not None:
+                return spec, spec.source / path.relative_to(target)
+        raise ValueError(f"No sandbox root covers {path}")
+
+    own, parent = index(local), index(ceiling)
+    mounts = []
+    for target in sorted(own.keys() | parent.keys(), key=lambda path: (len(path.parts), str(path))):
+        left, source = binding(own, target)
+        right, parent_source = binding(parent, target)
+        access = "readonly" if "readonly" in (left.access, right.access) else "readwrite"
+        exact = own.get(target) or parent[target]
+        mounts.append(SandboxMountSpec(
+            source, target, access, exact.kind,
+            mask=left.mask or right.mask or source != parent_source,
+        ))
+    return mounts
 
 
 def _nearest_existing_parent(path: Path) -> Path:

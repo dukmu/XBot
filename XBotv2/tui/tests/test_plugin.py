@@ -31,7 +31,8 @@ async def test_client_profile_provides_one_api_client_and_textual_terminal(
             self.closed = True
             identities.append(("close", asyncio.get_running_loop(), threading.get_ident()))
 
-    async def run_app(self) -> None:
+    async def run_app(self, *, inline: bool, inline_no_clear: bool) -> None:
+        assert inline == inline_no_clear
         identities.append(("run", asyncio.get_running_loop(), threading.get_ident()))
 
     monkeypatch.setattr(TuiApp, "run_async", run_app)
@@ -64,16 +65,14 @@ async def test_client_profile_provides_one_api_client_and_textual_terminal(
         assert isinstance(api, FakeClient)
         assert isinstance(terminal, TextualTerminalClient)
         commands = context.require("commands")
-        assert {command.name for command in commands.all()} >= {
+        local_commands = {command.name for command in commands.all()}
+        assert local_commands >= {
             "help",
-            "status",
             "session",
             "thread",
-            "provider",
-            "model",
-            "agent",
             "thinking",
         }
+        assert local_commands.isdisjoint({"status", "provider", "model", "agent"})
         assert api.base_url == "http://127.0.0.1:4096"
         assert api.uds_path is None
         assert terminal.app.transport_config.history_window == 17
@@ -82,7 +81,7 @@ async def test_client_profile_provides_one_api_client_and_textual_terminal(
         assert not api.closed
         await terminal.run()
     finally:
-        await context.destroy()
+        await context.close()
 
     assert api.closed
     assert identities == [

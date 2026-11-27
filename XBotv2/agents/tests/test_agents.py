@@ -9,12 +9,11 @@ from XBotv2.agents.api.protocol import WORKSPACE_AGENT_RESOURCE, WORKSPACE_AGENT
 from XBotv2.agentloop.api.contracts import AllTools
 from XBotv2.core.api.variables import RuntimeVariables
 from XBotv2.agents.impl.catalog import AgentCatalog
-from XBotv2.permissions.impl.system import PermissionSystem
 from XBotv2.agents.impl.loader import load_definition
 from XBotv2.config.api.resources import CONFIG_RESOURCES
 from XBotv2.core.api.paths import RuntimePaths
 from XBotv2.llm.impl.mock import MockLLM
-from XBotv2.persistence.api.files import lock_text_document
+from XBotv2.core.api.file_io import lock_text_document
 from XBotv2.tests.runtime import thread_scope
 
 
@@ -158,14 +157,7 @@ def test_builtin_explorer_definition_is_read_only():
     )
 
     assert definition.mode == "all"
-    assert definition.tool_policy.enabled == ("read", "search", "ask_user")
-    permissions = PermissionSystem(definition.permission_policy)
-    assert permissions.check("edit") == "deny"
-    assert permissions.check("path") == "deny"
-    assert permissions.check("shell") == "deny"
-    assert permissions.check("spawn_subagent") == "deny"
-    assert permissions.check("wait_subagent") == "deny"
-    assert permissions.check("read") == "allow"
+    assert definition.tool_policy.enabled == ("read", "search")
 
 
 def test_builtin_default_definition_is_primary_capable():
@@ -178,16 +170,17 @@ def test_builtin_default_definition_is_primary_capable():
     assert isinstance(definition.tool_policy.enabled, AllTools)
 
 
-def test_agent_frontmatter_expands_permission_config_before_typed_loading(tmp_path):
+def test_agent_frontmatter_expands_plugin_config_before_owner_validation(tmp_path):
     path = tmp_path / "reviewer.md"
     path.write_text(
         "---\n"
         "description: Reviewer\n"
-        "permission_policy:\n"
-        "  rules:\n"
-        "    - tool_pattern: filesystem_read\n"
-        "      path_scope: '$${workspace}/.*\\.md'\n"
-        "      decision: allow\n"
+        "plugin_config:\n"
+        "  permissions:\n"
+        "    rules:\n"
+        "      - tool_pattern: read\n"
+        "        path_scope: '$${workspace}/.*\\.md'\n"
+        "        decision: allow\n"
         "---\n"
         "```var\n"
         "${tool_results}\n"
@@ -202,7 +195,8 @@ def test_agent_frontmatter_expands_permission_config_before_typed_loading(tmp_pa
     definition = load_definition(path, variables)
 
     assert definition.prompt == str(tmp_path / "state/artifacts/tool_results")
-    assert definition.permission_policy.rules[0].path_scope == f"{tmp_path}/workspace/.*\\.md"
+    rules = definition.plugin_config["permissions"]["rules"]
+    assert rules[0]["path_scope"] == f"{tmp_path}/workspace/.*\\.md"
 
 
 def test_sources_share_unexpanded_data_and_invalidate(tmp_path, monkeypatch):

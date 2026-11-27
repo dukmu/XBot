@@ -4,19 +4,19 @@ from typing import Literal
 
 from pydantic import Field
 
-from XBotv2.protocol.api.models import OperationThreadScope, WireModel
+from XBotv2.core.api.domain import OperationThreadScope, StrictModel
 
 CAPABILITY = "teams"
 VERSION = 1
 
 
-class Error(WireModel):
+class Error(StrictModel):
     status: int = 400
     code: str
     message: str
 
 
-class Team(WireModel):
+class Team(StrictModel):
     team_id: str
     session_id: str
     name: str
@@ -25,7 +25,7 @@ class Team(WireModel):
     revision: int
 
 
-class ManageRequest(WireModel):
+class ManageRequest(StrictModel):
     actor: OperationThreadScope
     action: Literal["create", "update", "dissolve"] = "create"
     team_id: str = ""
@@ -35,15 +35,15 @@ class ManageRequest(WireModel):
     operation_id: str | None = None
 
 
-class Dissolved(WireModel):
+class Dissolved(StrictModel):
     dissolved: str
 
 
-class Listing(WireModel):
+class Listing(StrictModel):
     teams: tuple[Team, ...] = ()
 
 
-class Message(WireModel):
+class Message(StrictModel):
     message_id: str
     team_id: str
     author: str
@@ -52,7 +52,7 @@ class Message(WireModel):
     mentions: tuple[str, ...] = ()
 
 
-class PublishRequest(WireModel):
+class PublishRequest(StrictModel):
     actor: OperationThreadScope
     team_id: str = ""
     text: str = ""
@@ -62,30 +62,30 @@ class PublishRequest(WireModel):
     operation_id: str | None = None
 
 
-class DeliveryResult(WireModel):
+class DeliveryResult(StrictModel):
     thread_id: str
     accepted: bool = False
     error: str | None = None
 
 
-class Published(WireModel):
+class Published(StrictModel):
     message: Message
     deliveries: tuple[DeliveryResult, ...] = ()
 
 
-class Count(WireModel):
+class Count(StrictModel):
     total: Literal[True]
 
 
-class Latest(WireModel):
+class Latest(StrictModel):
     latest: int = Field(ge=0)
 
 
-class ByIds(WireModel):
+class ByIds(StrictModel):
     ids: tuple[str, ...]
 
 
-class After(WireModel):
+class After(StrictModel):
     after: str
     count: int | None = Field(default=None, ge=0)
 
@@ -93,13 +93,13 @@ class After(WireModel):
 Selection = Count | Latest | ByIds | After
 
 
-class ReadRequest(WireModel):
+class ReadRequest(StrictModel):
     actor: OperationThreadScope
     team_id: str = ""
     selection: Selection = Latest(latest=10)
 
 
-class Page(WireModel):
+class Page(StrictModel):
     total: int
     messages: tuple[Message, ...] = ()
     missing_ids: tuple[str, ...] = ()

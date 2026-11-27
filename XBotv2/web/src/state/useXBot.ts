@@ -2,7 +2,7 @@ import { projectEvent, projectOpened, projectTrajectory } from "./wireProjection
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore } from "react";
 import { clearOpenSession, readOpenSession, writeOpenSession } from "./openSession";
 import { XBotApi, XBotApiError, isMissingSessionError } from "../api/client";
-import type { SessionPolicy, SessionPolicyPatch } from "../api/types";
+import type { JsonObject } from "../api/types";
 import type { CommandInfo, CommandResultData, InteractionRequest, SessionView, PluginConfigScope, ViewEvent, JobData, ThreadSummary } from "../api/types";
 import type { PendingAttachment } from "../components/Composer";
 import { WorkspaceManager } from "../client/WorkspaceManager";
@@ -138,7 +138,6 @@ export function useXBot() {
       }
     },
     onThread: (thread) => dispatch({ type: "thread_observed", thread }),
-    onJobExpired: (jobId) => dispatch({ type: "remove_job", jobId }),
     onConnection: (connected) => dispatch({ type: "event_stream", value: connected }),
     onError: reportError,
     onResetRequired: () => {
@@ -1232,7 +1231,7 @@ export function useXBot() {
     try {
       const result = await api.stopJob(state.current.session_id, state.current.thread_id, jobId);
       if (generation !== navigationGeneration.current) return;
-      dispatch({ type: "jobs", jobs: result.jobs });
+      for (const job of result.jobs) dispatch({ type: "remove_job", jobId: job.id });
     } catch (error) {
       if (generation === navigationGeneration.current) reportError(error);
     }
@@ -1244,7 +1243,7 @@ export function useXBot() {
     try {
       const result = await api.stopAllJobs(state.current.session_id, state.current.thread_id);
       if (generation !== navigationGeneration.current) return;
-      dispatch({ type: "jobs", jobs: result.jobs });
+      for (const job of result.jobs) dispatch({ type: "remove_job", jobId: job.id });
     } catch (error) {
       if (generation === navigationGeneration.current) reportError(error);
     }
@@ -1258,37 +1257,26 @@ export function useXBot() {
     : state.windowAnchor > 1 ? String(state.windowAnchor) : null;
   const hasNewer = !state.atTail || state.pendingNewer > 0;
 
-  // Session policy (sandbox + permissions).  The WebUI had no surface for it at
-  // all; the composer's access-mode control is the first one.
-  const [sessionPolicy, setSessionPolicy] = useState<SessionPolicy | null>(null);
-  const loadSessionPolicy = useCallback(async () => {
+  const updateSessionSandbox = useCallback(async (patch: JsonObject) => {
     const current = liveStateRef.current.current;
-    if (!current) return;
+    if (!current?.status_slots.sandbox) return;
+    const generation = navigationGeneration.current;
+    const { session_id: sessionId, thread_id: threadId } = current;
     try {
-      setSessionPolicy(await api.getSessionPolicy(current.session_id));
-    } catch (error) {
-      recoverMissingSession(error);
-    }
-  }, [api, recoverMissingSession]);
-  const updateSessionPolicy = useCallback(async (patch: SessionPolicyPatch) => {
-    const current = liveStateRef.current.current;
-    if (!current) return;
-    try {
-      setSessionPolicy(
-        await api.updateSessionPolicy(current.session_id, patch),
+      const config = await api.listPluginConfig(sessionId, threadId, "session");
+      if (generation !== navigationGeneration.current) return;
+      const sandbox = config.plugins.find((plugin) => plugin.plugin_id === "sandbox");
+      if (!sandbox?.editable) throw new Error("Sandbox settings are unavailable");
+      await api.updatePluginConfig(
+        sessionId, threadId, "sandbox", "session",
+        config.revision, { ...sandbox.scope_config, ...patch },
       );
+      const thread = await api.getThread(sessionId, threadId);
+      if (generation === navigationGeneration.current) dispatch({ type: "thread_observed", thread });
     } catch (error) {
-      reportOrRecover(error);
+      if (generation === navigationGeneration.current) reportOrRecover(error);
     }
   }, [api, reportOrRecover]);
-
-  useEffect(() => {
-    if (!state.current) {
-      setSessionPolicy(null);
-      return;
-    }
-    void loadSessionPolicy();
-  }, [loadSessionPolicy, state.current?.session_id]);
 
   // Skill tool names: the transcript renders a skill call with the ported row,
   // and the tool catalog's namespace is the only thing that identifies one.
@@ -1313,10 +1301,8 @@ export function useXBot() {
 
   return {
     state,
-    sessionPolicy,
     skillTools,
-    loadSessionPolicy,
-    updateSessionPolicy,
+    updateSessionSandbox,
     olderCursor,
     hasNewer,
     sessions: sessions.items,

@@ -5,7 +5,7 @@ Wraps context-builder registration behind fiber-scoped ownership cleanup.
 
 from __future__ import annotations
 
-from XBotv2.context_builder.api.contracts import (
+from XBotv2.agentloop.api.context import (
     CONTEXT_BUILDER,
     PromptComponent,
     PromptComponentRegistry,
@@ -60,6 +60,7 @@ def mount_thread(ctx, config):
     PromptsComponent().apply(ctx, config)
 
 
+mount_thread.supports_subagents = True
 mount_thread.inject = getattr(PromptsComponent, "inject", ())
 mount_thread.provide = ('prompts',)
 mount_thread.Config = getattr(PromptsComponent, "Config", None)

@@ -1,1 +1,1 @@
-"""Persistence owner; consume its api modules."""
+"""Storage for owner-defined models and scoped transactions."""

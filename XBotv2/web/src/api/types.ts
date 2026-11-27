@@ -188,24 +188,6 @@ export interface PendingInput {
   artifact_count: number;
 }
 
-export type PermissionDecision = "allow" | "deny" | "ask";
-export type SandboxAccess = "allow" | "deny" | "readonly" | "readwrite";
-
-export interface SessionPolicy {
-  session_id: string;
-  permissions: Record<string, JsonObject[]>;
-  effective_permissions: Record<string, JsonObject[]>;
-  sandbox: JsonObject;
-  effective_sandbox: JsonObject;
-}
-
-export interface SessionPolicyPatch {
-  permissions?: Record<string, PermissionDecision>;
-  remove_permissions?: string[];
-  sandbox?: JsonObject;
-  remove_sandbox?: string[];
-}
-
 export type PluginConfigScope = "global" | "workspace" | "session";
 
 export interface PluginConfigDescriptor {
@@ -363,6 +345,7 @@ export interface PermissionRequest {
   reason: string;
   tool_call: ToolCall;
   resume_supported: boolean;
+  session_scope_label?: string;
 }
 
 export interface UserInputRequest {

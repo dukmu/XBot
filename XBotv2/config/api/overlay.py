@@ -8,8 +8,8 @@ from pathlib import Path
 import yaml
 
 from XBotv2.config.api.contracts import PluginConfigConflict, PluginConfigScope
-from XBotv2.loader.api.contracts import load_plugin_yaml
-from XBotv2.persistence.api.files import lock_text_document, read_text_document, write_text_atomic
+from XBotv2.loader.api.contracts import load_plugin_yaml, plugin_document_entries
+from XBotv2.core.api.file_io import lock_text_document, read_text_document, write_text_atomic
 
 
 @dataclass(frozen=True)
@@ -43,9 +43,9 @@ def write_overlay_file(path: Path, document: PluginOverlayDocument) -> PluginOve
 
 def validate_overlay_document(text: str) -> None:
     try:
-        document = load_plugin_yaml(text)
-        if document is not None and not isinstance(document, (dict, list)):
-            raise ValueError("Plugin YAML must contain a mapping or a list")
+        entries = plugin_document_entries(load_plugin_yaml(text))
+        if any(not isinstance(entry, dict) for entry in entries):
+            raise TypeError("Plugin overlay entries must be mappings")
     except yaml.MarkedYAMLError as exc:
         mark = exc.problem_mark
         location = f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""

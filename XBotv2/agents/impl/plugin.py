@@ -1,9 +1,7 @@
 """Compose Agent catalog, runtime, and HTTP integration."""
 
 from __future__ import annotations
-from XBotv2.commands.api.contracts import COMMANDS
 from XBotv2.session.api.storage import THREAD_REPOSITORY
-from XBotv2.permissions.api.models import PERMISSIONS
 
 from XBotv2.agentloop.api.contracts import INBOX, TOOLS
 from XBotv2.agentloop.api.state import LOOP_STATE
@@ -13,7 +11,6 @@ from xcore.api.context import Context
 from xcore.api.services import ServiceKey
 from XBotv2.agents.impl.builtins import BUILTIN_AGENT_DEFINITIONS
 from XBotv2.agents.impl.catalog import AgentCatalog
-from XBotv2.agents.impl.commands import build_agent_commands
 from XBotv2.agents.api.contracts import (
     AGENT_CATALOG,
     AGENT_RUNTIME,
@@ -54,9 +51,6 @@ _CATALOG_DEPENDENCIES = [
 _RUNTIME_DEPENDENCIES = [
     AGENT_CATALOG,
     SETTINGS,
-    # A conversational runtime must not become usable before its tool policy
-    # guard is installed; a failed policy plugin is not an allow-all mode.
-    PERMISSIONS,
     LLM,
     MODEL,
     TOOLS,
@@ -67,7 +61,6 @@ _RUNTIME_DEPENDENCIES = [
     # reliance on plugin-tree order.
     INBOX,
     THREAD_REPOSITORY,
-    COMMANDS,
     "agent_options",
     "thread_info",
     "runtime_log",
@@ -156,8 +149,6 @@ class AgentRuntimeOperations:
         return await self._service.select_effort(request.effort)
 
     def register(self, ctx: Context) -> None:
-        for command in build_agent_commands(self._service, self._catalog):
-            ctx.require(COMMANDS).register(command)
         ctx.on(LIST_AGENTS.name, self.list_agents)
         ctx.on(SELECT_AGENT.name, self.select_agent)
         ctx.on(SELECT_PROVIDER.name, self.select_provider)
@@ -169,6 +160,7 @@ def mount_thread(ctx, config):
     ctx.inject(_RUNTIME_DEPENDENCIES, mount_runtime)
 
 
+mount_thread.supports_subagents = True
 mount_thread.inject = tuple(_CATALOG_DEPENDENCIES)
 mount_thread.provide = (AGENT_CATALOG, AGENT_RUNTIME)
 

@@ -22,6 +22,17 @@ HistoryRevision = NewType("HistoryRevision", str)
 Cursor = NewType("Cursor", str)
 
 
+class StrictModel(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class OperationThreadScope(StrictModel):
+    """Session and thread targets for an operation with optional default scope."""
+
+    session_id: str = ""
+    thread_id: str = ""
+
+
 class UserContext(BaseModel):
     user_id: str = "default-user"
     user_name: str = "User"

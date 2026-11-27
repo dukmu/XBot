@@ -1,6 +1,7 @@
 """Acceptance through the production loader and session lifecycle API."""
 import asyncio
 import json
+import os
 import threading
 from pathlib import Path
 
@@ -8,16 +9,16 @@ import pytest
 from xcore.api.context import Context
 from xcore.api.services import ServiceKey
 from XBotv2.main import open_runtime
-from XBotv2.loader.api.contracts import LoadError, PluginEntry, PluginTree
+from XBotv2.loader.api.contracts import LoadError, PluginEntry, PluginOverlay, PluginTree
+from XBotv2.config.api.contracts import SETTINGS
 from XBotv2.loader.impl.runtime import Loader
-from XBotv2.session.api.contracts import OpenSession, SESSIONS
+from XBotv2.session.api.contracts import OpenSession, OpenThread, SESSIONS, THREAD_EVENTS
 from XBotv2.agentloop.api.contracts import TOOLS, AGENT_LOOP
 from XBotv2.core.api.paths import RuntimePaths
 from XBotv2.core.api.tools import Tool, ToolCall
 from XBotv2.core.api.errors import OperationError
 from XBotv2.llm.api.contracts import MODEL, LLM
 from XBotv2.llm.impl.mock import MockLLM
-from XBotv2.permissions.api.models import PERMISSIONS, PermissionPolicy
 from XBotv2.jobs.api.contracts import JOBS, JobNotFound
 
 
@@ -31,6 +32,21 @@ def request(sid, workspace, *, mode="new", plugins=True, configs=None):
     return OpenSession(sid, "main", str(workspace), "minimax", mode, not plugins, model_override=MockLLM(), plugin_configs=configs)
 
 
+async def test_runtime_plugin_overrides_are_shared_by_process_and_thread(tmp_path):
+    root = await open_runtime(
+        paths=RuntimePaths.from_data_dir(tmp_path / "data"),
+        overrides=PluginOverlay.parse([{"id": "jobs", "disabled": True}]),
+    )
+    try:
+        scope = await root.require(SESSIONS).open(request("without-jobs", tmp_path))
+        assert scope.get(JOBS, strict=False) is None
+        assert scope.require(TOOLS).resolve("start_shell") is None
+        entry = scope.require(SETTINGS).load_plugin_tree(tmp_path, "without-jobs").entry("jobs")
+        assert entry is not None and entry.disabled
+    finally:
+        await root.close()
+
+
 async def test_shared_root_isolation_and_repeated_close(tmp_path):
     paths = RuntimePaths.from_data_dir(tmp_path / "data")
     root = await open_runtime(paths=paths)
@@ -38,10 +54,21 @@ async def test_shared_root_isolation_and_repeated_close(tmp_path):
     baseline = len(root.registry.handles())
     baseline_tasks = asyncio.all_tasks()
     descriptors = Path("/proc/self/fd")
-    baseline_fds = len(list(descriptors.iterdir())) if descriptors.exists() else None
+
+    def runtime_fds(directory):
+        matches = []
+        for descriptor in descriptors.iterdir():
+            try:
+                target = Path(os.readlink(descriptor))
+            except FileNotFoundError:
+                continue
+            if target.is_relative_to(directory):
+                matches.append(target)
+        return matches
+
     assert not paths.sessions_dir.exists()
     try:
-        for index in range(3):
+        for index in range(8):
             a, b = await asyncio.gather(sessions.open(request(f"a{index}", tmp_path, plugins=False)), sessions.open(request(f"b{index}", tmp_path, plugins=False)))
             assert a.root is b.root is root
             assert a is not b
@@ -58,12 +85,14 @@ async def test_shared_root_isolation_and_repeated_close(tmp_path):
             assert len(root.registry.handles()) == baseline
             await asyncio.sleep(0)
             assert asyncio.all_tasks() == {task for task in baseline_tasks if not task.done()}
-            if baseline_fds is not None:
-                assert len(list(descriptors.iterdir())) == baseline_fds
+            if descriptors.exists():
+                assert not runtime_fds(paths.data_dir / "locks")
             assert not list(paths.sessions_dir.glob("*"))
     finally:
         await root.close()
     assert not root.registry.handles()
+    if descriptors.exists():
+        assert not runtime_fds(paths.data_dir)
 
 
 async def test_concurrent_open_shields_cancelled_waiter(tmp_path, monkeypatch):
@@ -114,8 +143,9 @@ async def test_independent_runtime_cannot_share_session_owner(tmp_path):
     first, second = await open_runtime(paths=paths), await open_runtime(paths=paths)
     try:
         await first.require(SESSIONS).open(request("exclusive", tmp_path, plugins=False))
-        with pytest.raises(OperationError, match="already owned"):
+        with pytest.raises(OperationError) as conflict:
             await second.require(SESSIONS).open(request("exclusive", tmp_path, plugins=False))
+        assert conflict.value.code == "busy"
         await second.require(SESSIONS).open(request("different", tmp_path, plugins=False))
         await first.require(SESSIONS).close_session("exclusive")
         await second.require(SESSIONS).open(request("exclusive", tmp_path, plugins=False))
@@ -124,21 +154,114 @@ async def test_independent_runtime_cannot_share_session_owner(tmp_path):
         await second.close()
 
 
-async def test_required_guard_failure_rolls_back_only_new_owner(tmp_path):
+async def test_new_open_rechecks_durable_identity_after_acquiring_ownership(tmp_path, monkeypatch):
+    from XBotv2.agentloop.api.state import LOOP_STATE
+    from XBotv2.core.api.messages import HumanInputMessage
+    from XBotv2.core.api.parts import TextPart
+    from XBotv2.session.api.contracts import SessionExists
+
+    paths = RuntimePaths.from_data_dir(tmp_path / "data")
+    first, second = await open_runtime(paths=paths), await open_runtime(paths=paths)
+    first_sessions, second_sessions = first.require(SESSIONS), second.require(SESSIONS)
+    entering, release = asyncio.Event(), asyncio.Event()
+    acquire = first_sessions._session_owner
+
+    async def wait_to_acquire(*args):
+        entering.set()
+        await release.wait()
+        return await acquire(*args)
+
+    monkeypatch.setattr(first_sessions, "_session_owner", wait_to_acquire)
+    create = request("concurrent-create", tmp_path, plugins=False)
+    opening = asyncio.create_task(first_sessions.open(create))
+    try:
+        await asyncio.wait_for(entering.wait(), 5)
+        saved = await second_sessions.open(create)
+        await saved.require(LOOP_STATE).history.append(
+            HumanInputMessage(id="original", parts=(TextPart(text="already created"),))
+        )
+        await second_sessions.close_session("concurrent-create")
+        release.set()
+        with pytest.raises(SessionExists):
+            await opening
+        assert not await first_sessions.scopes("concurrent-create")
+        resumed = await first_sessions.open(request("concurrent-create", tmp_path, mode="resume", plugins=False))
+        assert resumed.require(LOOP_STATE).history.snapshot()[0].id == "original"
+    finally:
+        release.set()
+        await asyncio.gather(opening, return_exceptions=True)
+        await first.close()
+        await second.close()
+
+
+@pytest.mark.parametrize("module_name, facet", [
+    ("invalid_thread_facet", "mount_thread = 1"),
+    ("failing_thread_facet", '''def mount_thread(ctx, config):
+    raise RuntimeError("controlled thread activation failure")
+mount_thread.inject = ()
+mount_thread.provide = ()
+'''),
+])
+async def test_required_thread_facet_failure_rolls_back_only_new_owner(
+    tmp_path, monkeypatch, module_name, facet,
+):
     paths = RuntimePaths.from_data_dir(tmp_path / "data")
     root = await open_runtime(paths=paths)
     baseline = len(root.registry.handles())
     (tmp_path / ".xbot").mkdir()
-    (tmp_path / ".xbot/plugins.yaml").write_text("- id: permissions\n  disabled: true\n")
+    (tmp_path / ".xbot/plugins.yaml").write_text("- id: deliberate-failure\n  name: required_thread_failure\n")
+    (tmp_path / ".xbot/plugins.yaml").write_text(f"- id: deliberate-failure\n  name: {module_name}\n")
+    (tmp_path / f"{module_name}.py").write_text(facet)
+    monkeypatch.syspath_prepend(str(tmp_path))
     sentinel = paths.session("existing").root / "accepted-input.txt"
     sentinel.parent.mkdir(parents=True)
     sentinel.write_text("keep accepted input")
     try:
-        with pytest.raises(LoadError, match="permissions"):
-            await root.require(SESSIONS).open(request("existing", tmp_path, plugins=False))
+        sessions = root.require(SESSIONS)
+        with pytest.raises(LoadError, match="deliberate-failure"):
+            await sessions.open(request("existing", tmp_path))
         assert sentinel.read_text() == "keep accepted input"
         assert len(root.registry.handles()) == baseline
-        assert not await root.require(SESSIONS).scopes("existing")
+        assert not await sessions.scopes("existing")
+        await sessions.open(request("existing", tmp_path, plugins=False))
+    finally:
+        await root.close()
+
+
+async def test_resume_failure_releases_the_session_for_another_runtime(tmp_path, monkeypatch):
+    from XBotv2.agentloop.api.state import LOOP_STATE
+    from XBotv2.agentloop.impl.execution import AgentLoop
+    from XBotv2.core.api.messages import HumanInputMessage
+    from XBotv2.core.api.parts import TextPart
+
+    paths = RuntimePaths.from_data_dir(tmp_path / "data")
+    root = await open_runtime(paths=paths)
+    sessions = root.require(SESSIONS)
+    resume = request("resume-failure", tmp_path, mode="resume", plugins=False)
+
+    async def fail(_loop):
+        raise OperationError("busy", "Controlled failure reading the pending inbox.")
+
+    try:
+        original = await sessions.open(request("resume-failure", tmp_path, plugins=False))
+        await original.require(LOOP_STATE).history.append(
+            HumanInputMessage(id="retained", parts=(TextPart(text="retained"),))
+        )
+        await sessions.close_session("resume-failure")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(AgentLoop, "resume_pending_inputs", fail)
+            with pytest.raises(OperationError) as error:
+                await sessions.open(resume)
+            assert error.value.code == "busy"
+        assert not await sessions.scopes("resume-failure")
+
+        competitor = await open_runtime(paths=paths)
+        try:
+            recovered = await competitor.require(SESSIONS).open(resume)
+            assert recovered.require(LOOP_STATE).history.snapshot()[0].id == "retained"
+        finally:
+            await competitor.close()
     finally:
         await root.close()
 
@@ -166,11 +289,22 @@ mount_thread.provide = ()
 
 
 async def test_close_waits_for_real_tool_worker_and_lock(tmp_path):
+    from XBotv2.interactions.api.contracts import CLIENT_EVENTS
+    from XBotv2.permissions.api.models import Allowed, PermissionRequest
+
     paths = RuntimePaths.from_data_dir(tmp_path / "data")
     root = await open_runtime(paths=paths)
     competitor = await open_runtime(paths=paths)
     sessions = root.require(SESSIONS)
-    scope = await sessions.open(request("worker", tmp_path, plugins=False, configs={"permissions": {"default_decision": "ask", "rules": []}}))
+    provider = MockLLM([
+        {"tool_calls": [{"id": "worker-call", "name": "blocking_io"}]},
+        {"content": "finished"},
+    ])
+    scope = await sessions.open(OpenSession(
+        "worker", "main", str(tmp_path), "minimax", "new", True,
+        model_override=provider,
+        plugin_configs={"permissions": {"default_decision": "ask", "rules": []}},
+    ))
     started, release, finished = threading.Event(), threading.Event(), threading.Event()
     def blocking_io():
         started.set()
@@ -178,35 +312,33 @@ async def test_close_waits_for_real_tool_worker_and_lock(tmp_path):
         (tmp_path / "worker-result.txt").write_text("finished")
         finished.set()
         return "finished"
-    from XBotv2.interactions.api.contracts import CLIENT_EVENTS
-    from XBotv2.permissions.api.models import Allowed, PermissionRequest
-    approvals = []
-    async def approve(event):
-        assert isinstance(event, PermissionRequest)
-        approvals.append(event)
-        return Allowed(scope="once")
-    remove_sink = scope.require(CLIENT_EVENTS).install(approve)
+    events = scope.require(THREAD_EVENTS).subscribe()
     scope.require(TOOLS).register(Tool.from_function(blocking_io), owner=scope)
-    invocation = asyncio.create_task(scope.require(TOOLS).execute_all([ToolCall(id="worker-call", name="blocking_io", args={})]))
     try:
-        assert await asyncio.to_thread(started.wait, 10), await invocation if invocation.done() else "worker did not start"
-        assert len(approvals) == 1
+        await scope.require(AGENT_LOOP).send_message("Run the worker", "worker-input")
+        async with asyncio.timeout(5):
+            async for frame in events:
+                if isinstance(frame.event, PermissionRequest):
+                    assert frame.event.subject.tool_call.id == "worker-call"
+                    scope.require(CLIENT_EVENTS).resolve(frame.event.interaction_id, Allowed())
+                    break
+        assert await asyncio.to_thread(started.wait, 10)
         close = asyncio.create_task(sessions.close_session("worker"))
         async with asyncio.timeout(5):
             while scope.is_active:
                 await asyncio.sleep(0)
         assert not finished.is_set()
         assert not close.done()
-        with pytest.raises(OperationError, match="already owned"):
-            await competitor.require(SESSIONS).open(request("worker", tmp_path, plugins=False))
+        with pytest.raises(OperationError) as conflict:
+            await competitor.require(SESSIONS).open(request("worker", tmp_path, mode="resume", plugins=False))
+        assert conflict.value.code == "busy"
         release.set()
         await asyncio.wait_for(close, 10)
         assert finished.is_set()
         assert (tmp_path / "worker-result.txt").read_text() == "finished"
-        await competitor.require(SESSIONS).open(request("worker", tmp_path, plugins=False))
-        await asyncio.gather(invocation, return_exceptions=True)
+        await competitor.require(SESSIONS).open(request("worker", tmp_path, mode="resume", plugins=False))
     finally:
-        remove_sink()
+        await events.aclose()
         release.set()
         await root.close()
         await competitor.close()
@@ -214,7 +346,6 @@ async def test_close_waits_for_real_tool_worker_and_lock(tmp_path):
 
 async def test_jobs_share_registry_but_cannot_cross_thread_authority(tmp_path):
     from dataclasses import dataclass
-    from XBotv2.jobs.api.contracts import JobError
     @dataclass
     class Spec:
         kind: str = "acceptance"
@@ -254,7 +385,7 @@ async def test_jobs_share_registry_but_cannot_cross_thread_authority(tmp_path):
         from XBotv2.jobs.api.contracts import JobRegistryClosed
         with pytest.raises(JobRegistryClosed):
             await a_jobs.create(spec=Spec(), owner="stale")
-        reopened = await sessions.open(request("jobs-a", tmp_path, plugins=False))
+        reopened = await sessions.open(request("jobs-a", tmp_path, mode="resume", plugins=False))
         fresh_jobs = reopened.require(JOBS)
         fresh = await fresh_jobs.create(spec=Spec(), owner="fresh")
         assert not fresh_jobs.closing
@@ -325,9 +456,13 @@ async def test_workspace_provider_overlays_share_only_identical_configs(tmp_path
         await root.close()
 
 
-async def test_external_impl_plugin_is_discovered_and_mounted_in_both_scopes(tmp_path):
+@pytest.mark.parametrize("supports_subagents", [False, True])
+async def test_external_impl_plugin_is_discovered_and_mounted_in_its_declared_scopes(
+    tmp_path, supports_subagents,
+):
     plugins = tmp_path / "extensions"
-    implementation = plugins / "external_scope_contract" / "impl"
+    module_name = "external_scope_opt_in" if supports_subagents else "external_scope_default"
+    implementation = plugins / module_name / "impl"
     implementation.mkdir(parents=True)
     (implementation / "plugin.py").write_text('''def mount_process(ctx, config):
     ctx.set("extension.shared", object())
@@ -338,7 +473,7 @@ def mount_thread(ctx, config):
     ctx.set("extension.private", (ctx.require("extension.shared"), object()))
 mount_thread.inject = ("extension.shared",)
 mount_thread.provide = ("extension.private",)
-''')
+''' + ("mount_thread.supports_subagents = True\n" if supports_subagents else ""))
     root = await open_runtime(paths=RuntimePaths.from_data_dir(tmp_path / "data"), plugin_dirs=[plugins])
     try:
         sessions = root.require(SESSIONS)
@@ -346,6 +481,17 @@ mount_thread.provide = ("extension.private",)
         assert a.require("extension.private")[0] is b.require("extension.private")[0] is root.require("extension.shared")
         assert a.require("extension.private")[1] is not b.require("extension.private")[1]
         assert not root.has("extension.private")
+        child = await sessions.open_thread(OpenThread(
+            session_id="external-a",
+            thread_id="probe",
+            parent_thread_id="main",
+            workspace_root=str(tmp_path),
+            provider_name="minimax",
+            mode="new",
+            no_plugins=False,
+            selected_agent="Explorer",
+        ))
+        assert child.has("extension.private") == supports_subagents
     finally:
         await root.close()
 
@@ -404,8 +550,9 @@ async def test_failed_pre_stop_retains_scope_and_lock_until_retry(tmp_path):
         assert not scope.is_active
         with pytest.raises(OperationError, match="closing"):
             await sessions.open(request("retry-close", tmp_path, plugins=False))
-        with pytest.raises(OperationError, match="already owned"):
+        with pytest.raises(OperationError) as conflict:
             await competitor.require(SESSIONS).open(request("retry-close", tmp_path, plugins=False))
+        assert conflict.value.code == "busy"
         fail = False
         await sessions.close_session("retry-close")
         reopened = await sessions.open(request("retry-close", tmp_path, plugins=False))
@@ -489,10 +636,10 @@ async def test_disabled_thread_facet_retains_private_service_boundary(tmp_path):
     (tmp_path / ".xbot").mkdir()
     (tmp_path / ".xbot/plugins.yaml").write_text("- id: commands\n  disabled: true\n")
     try:
-        with pytest.raises(LoadError, match="commands"):
-            await root.require(SESSIONS).open(request("disabled-commands", tmp_path, plugins=False))
+        scope = await root.require(SESSIONS).open(request("disabled-commands", tmp_path, plugins=False))
+        assert not scope.has(COMMANDS)
+        assert scope.has(AGENT_LOOP)
         assert commands.all() == baseline
-        assert not await root.require(SESSIONS).scopes("disabled-commands")
     finally:
         await root.close()
 
@@ -533,7 +680,9 @@ async def test_resume_uses_saved_workspace_and_rejects_explicit_conflict(tmp_pat
 async def test_children_with_same_provider_call_id_have_independent_interactions(tmp_path):
     from XBotv2.core.api.stream import ModelCompleted
     from XBotv2.core.api.tools import ToolSucceeded, ToolDenied
-    from XBotv2.interactions.api.contracts import INTERACTIONS, CLIENT_EVENTS
+    from XBotv2.interactions.api.contracts import (
+        CLIENT_EVENTS, INTERACTIONS, InteractionNotPending,
+    )
     from XBotv2.interactions.api.models import UserInputRequest, Answered
     from XBotv2.permissions.api.models import PermissionRequest, Allowed, Denied
     from XBotv2.session.api.contracts import THREAD_EVENTS, OpenThread
@@ -548,48 +697,80 @@ async def test_children_with_same_provider_call_id_have_independent_interactions
             await self.release.wait()
             yield ModelCompleted(response=self.to_response({"content": "done"}))
 
-    provider = WaitingProvider()
+    providers = [WaitingProvider(), WaitingProvider()]
     root = await open_runtime(paths=RuntimePaths.from_data_dir(tmp_path / "data"))
     sessions = root.require(SESSIONS)
     tasks = []
+    streams = []
     try:
-        parent = await sessions.open(OpenSession("interactions", "main", str(tmp_path), None, "new", True, model_override=provider))
-        children = await asyncio.gather(*(sessions.open_thread(OpenThread("interactions", name, "main", None, None, "new", True, model_override=MockLLM())) for name in ("first", "second")))
+        parent = await sessions.open(request("interactions", tmp_path, plugins=False))
+        names = ("first", "second")
+        children = await asyncio.gather(*(
+            sessions.open_thread(OpenThread(
+                "interactions", name, "main", None, None, "new", True, model_override=provider,
+            ))
+            for name, provider in zip(names, providers, strict=True)
+        ))
+
         async def child_tool(value: str):
             return value
-        for child in children:
+
+        parent.require(TOOLS).register(Tool.from_function(child_tool), owner=parent)
+        for child, name in zip(children, names, strict=True):
             child.require(TOOLS).register(Tool.from_function(child_tool), owner=child)
-        events = parent.require(THREAD_EVENTS).subscribe()
-        await parent.require(AGENT_LOOP).send_message("wait for children", "parent-input")
-        await asyncio.wait_for(provider.started.wait(), 5)
-        for child, value in zip(children, ("first", "second")):
+            streams.append(child.require(THREAD_EVENTS).subscribe())
+            await child.require(AGENT_LOOP).send_message("open an interactive turn", f"{name}-input")
+        await asyncio.wait_for(asyncio.gather(*(provider.started.wait() for provider in providers)), 5)
+
+        for child, value in zip(children, names, strict=True):
             tasks.append(asyncio.create_task(child.require(TOOLS).execute_all([ToolCall(id="same-provider-call", name="child_tool", args={"value": value})])))
             tasks.append(asyncio.create_task(child.require(INTERACTIONS).request_user_input(value, tool_call_id="same-provider-call")))
-        pending = []
-        async with asyncio.timeout(5):
-            async for frame in events:
-                if isinstance(frame.event, (PermissionRequest, UserInputRequest)):
-                    pending.append(frame.event)
-                if len(pending) == 4:
-                    break
-        assert len({event.interaction_id for event in pending}) == 4
-        for event in pending:
-            if isinstance(event, PermissionRequest):
-                assert event.subject.tool_call.id == "same-provider-call"
-                value = event.subject.tool_call.args["value"]
-                resolution = Allowed(scope="once") if value == "first" else Denied(reason="second child denied")
-            else:
-                assert event.tool_call_id == "same-provider-call"
-                resolution = Answered(answer=event.question + " answer")
-            parent.require(CLIENT_EVENTS).resolve(event.interaction_id, resolution)
+        request_ids = set()
+        for index, (child, name, events) in enumerate(zip(children, names, streams, strict=True)):
+            pending = {}
+            async with asyncio.timeout(5):
+                async for frame in events:
+                    if isinstance(frame.event, (PermissionRequest, UserInputRequest)):
+                        pending[type(frame.event)] = frame.event
+                    if len(pending) == 2:
+                        break
+            for event in pending.values():
+                request_ids.add(event.interaction_id)
+                if isinstance(event, PermissionRequest):
+                    assert event.subject.tool_call.id == "same-provider-call"
+                    assert event.subject.tool_call.args["value"] == name
+                    resolution = Allowed() if name == "first" else Denied(reason="second child denied")
+                else:
+                    assert event.tool_call_id == "same-provider-call"
+                    resolution = Answered(answer=event.question + " answer")
+                for unrelated in (parent, children[1 - index]):
+                    with pytest.raises(InteractionNotPending):
+                        unrelated.require(CLIENT_EVENTS).resolve(event.interaction_id, resolution)
+                if isinstance(event, PermissionRequest):
+                    import httpx
+                    async with httpx.AsyncClient(
+                        transport=httpx.ASGITransport(app=root.require("server")),
+                        base_url="http://test",
+                    ) as client:
+                        snapshot = await client.get("/sessions/interactions/interactions/pending")
+                    assert snapshot.status_code == 200
+                    assert any(
+                        item["thread_id"] == name and item["request"]["interaction_id"] == event.interaction_id
+                        for item in snapshot.json()["items"]
+                    )
+                    assert not parent.require(CLIENT_EVENTS).pending_interactions()
+                child.require(CLIENT_EVENTS).resolve(event.interaction_id, resolution)
+        assert len(request_ids) == 4
         results = await asyncio.wait_for(asyncio.gather(*tasks), 5)
         assert isinstance(results[0][0].message.outcome, ToolSucceeded)
         assert results[1] == Answered(answer="first answer")
         assert isinstance(results[2][0].message.outcome, ToolDenied)
         assert results[3] == Answered(answer="second answer")
-        await events.aclose()
     finally:
-        provider.release.set()
+        for stream in streams:
+            await stream.aclose()
+        for provider in providers:
+            provider.release.set()
         await root.close()
         await asyncio.gather(*tasks, return_exceptions=True)
 
@@ -619,8 +800,9 @@ mount_session.provide = ()
     opening = asyncio.create_task(sessions.open(request("initializing", tmp_path)))
     try:
         await asyncio.wait_for(module.entered.wait(), 5)
-        with pytest.raises(OperationError, match="already owned"):
+        with pytest.raises(OperationError) as conflict:
             await competitor.require(SESSIONS).open(request("initializing", tmp_path, plugins=False))
+        assert conflict.value.code == "busy"
         await asyncio.wait_for(sessions.close_session("initializing"), 5)
         with pytest.raises(asyncio.CancelledError):
             await opening

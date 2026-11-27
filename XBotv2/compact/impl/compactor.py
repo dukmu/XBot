@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 from contextlib import AsyncExitStack
-from XBotv2.context_builder.api.contracts import BuiltContext, HistoryComponent
-from XBotv2.context_builder.api.contracts import ContextCompiler
+from XBotv2.agentloop.api.context import BuiltContext, HistoryComponent
+from XBotv2.agentloop.api.context import ContextCompiler
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Sequence
@@ -60,33 +60,11 @@ UsageRecorder = Callable[[RequestObservation, UsageDelta], Awaitable[None]]
 TrajectoryRecorder = Callable[[TransactionStarted | TransactionEnded], Awaitable[None]]
 
 
-def _summary_input(
-    messages: Sequence[ConversationMessage],
-    split: int,
-    stable_prefix: Sequence[ConversationMessage],
-    summary_max_chars: int,
-    artifacts: ArtifactStorePort | None = None,
-    *,
-    compiler: ContextCompiler,
-) -> list:
-    prefix = list(messages[:split])
-    if stable_prefix:
-        prefix = list(prefix)
-    return summary_request(
-        prefix,
-        summary_max_chars,
-        stable_prefix=stable_prefix,
-        artifacts=artifacts,
-        compiler=compiler,
-    )
-
-
 def _fit_summary_prefix(
     messages: list[ConversationMessage],
     split: int,
     *,
     compiler: ContextCompiler,
-    stable_prefix: Sequence[ConversationMessage],
     summary_max_chars: int,
     max_context_tokens: int | None,
     output_reservation: int,
@@ -105,17 +83,14 @@ def _fit_summary_prefix(
     # The envelope is a fixed prefix plus a monotonic contribution from each
     # selected message.  Fold it once and remember the largest safe cut that
     # fits; repeatedly estimating every candidate made large histories O(n²).
-    base = estimate_messages_tokens(
-        _summary_input(
-            messages, 0, stable_prefix, summary_max_chars, artifacts, compiler=compiler
-        ),
+    request = summary_request(
+        messages[:split], summary_max_chars, artifacts=artifacts, compiler=compiler,
     )
     boundaries = tool_pairing_boundaries(messages)
-    estimate = base
+    estimate = estimate_messages_tokens((request[0], request[-1]))
     best = 0 if estimate <= available else None
-    for index, message in enumerate(messages[:split], start=1):
-        if not stable_prefix:
-            estimate += estimate_messages_tokens([message])
+    for index, message in enumerate(request[1:-1], start=1):
+        estimate += estimate_messages_tokens((message,))
         if estimate > available:
             break
         if boundaries[index]:
@@ -148,8 +123,6 @@ async def build_compaction_plan(
     context_limit: int | None = None,
     max_context_tokens: int | None = None,
     output_reservation: int | None = None,
-    stable_prefix: Sequence[ConversationMessage] = (),
-    removable_estimate: int | None = None,
     record_trajectory: TrajectoryRecorder | None = None,
     artifacts: ArtifactStorePort | None = None,
 ) -> CompactionPlan | None:
@@ -165,7 +138,6 @@ async def build_compaction_plan(
         split = _fit_summary_prefix(
             messages,
             split,
-            stable_prefix=stable_prefix,
             summary_max_chars=summary_max_chars,
             max_context_tokens=max_context_tokens,
             output_reservation=(
@@ -188,11 +160,7 @@ async def build_compaction_plan(
     transaction = TransactionRef(kind="compaction", id=compaction_id)
 
     prefix_messages = messages[:split]
-    removed_estimate = (
-        int(removable_estimate)
-        if removable_estimate is not None
-        else estimate_messages_tokens(prefix_messages)
-    )
+    removed_estimate = estimate_messages_tokens(prefix_messages)
 
     # Threshold compaction may be pointless; manual and context-overflow
     # compaction must still run even when the estimate says the summary will
@@ -232,20 +200,14 @@ async def build_compaction_plan(
 
     try:
         async with AsyncExitStack() as resources:
-            if artifacts is not None:
-                await resources.enter_async_context(artifacts.using())
             await compiler.pin_components(
                 BuiltContext([HistoryComponent(message) for message in prefix_messages]),
                 resources, artifacts=artifacts,
             )
             request_messages = tuple(
-                _summary_input(
-                    messages,
-                    split,
-                    stable_prefix,
-                    summary_max_chars,
-                    artifacts,
-                    compiler=compiler,
+                summary_request(
+                    prefix_messages, summary_max_chars,
+                    artifacts=artifacts, compiler=compiler,
                 )
             )
             auxiliary_selection = selection

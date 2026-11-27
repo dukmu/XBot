@@ -5,10 +5,12 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from fastapi import FastAPI
+from xcore.api.context import Context
 
 from XBotv2.session.api.contracts import SessionResourceChanged, SessionResourceRemoved
 from XBotv2.session.impl.protocol import build_session_router
 from XBotv2.session.api.contracts import SessionSummary
+from XBotv2.session.api.events import COLLECT_CATALOG_CURSOR
 from XBotv2.workspaces.api.events import WorkspaceCursorExpired
 from XBotv2.workspaces.impl.events import WorkspaceEventStream
 from XBotv2.session.impl.replay import ReplayPool
@@ -50,6 +52,13 @@ async def test_workspace_event_stream_rejects_an_expired_cursor():
 @pytest.mark.asyncio
 async def test_session_baseline_cursor_precedes_the_snapshot_read():
     workspace_events = SimpleNamespace(sequence=11)
+    owner = Context()
+    await owner.start()
+
+    def collect(event):
+        event.value = workspace_events.sequence
+
+    owner.on(COLLECT_CATALOG_CURSOR, collect)
 
     class RacingSessions:
         async def list_sessions(self, **kwargs):
@@ -61,13 +70,16 @@ async def test_session_baseline_cursor_precedes_the_snapshot_read():
         sessions=RacingSessions(),
         archive=None,
         options=SimpleNamespace(),
-        workspace_events=workspace_events,
+        events=owner,
     ))
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app),
-        base_url="http://test",
-    ) as client:
-        response = await client.get("/sessions")
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            response = await client.get("/sessions")
+    finally:
+        await owner.close()
 
     assert response.status_code == 200
     assert response.json()["event_cursor"] == 11

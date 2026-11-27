@@ -22,7 +22,7 @@ import yaml
 import httpx
 from XBotv2.core.api.paths import RuntimePaths
 from XBotv2.core.api.artifacts import ArtifactKind
-from XBotv2.coretools.impl.shell import ShellJobResult
+from XBotv2.jobs.impl.shell import ShellCommandError, ShellJobResult
 from XBotv2.agentloop.api.contracts import AGENT_LOOP, INBOX, TOOLS, AllTools
 from XBotv2.agentloop.api.state import LOOP_STATE
 from XBotv2.session.api.contracts import OpenSession, THREAD_EVENTS
@@ -466,8 +466,6 @@ async def test_background_task_completion_reaches_tui_job_panel(foldin_app) -> N
     completion notice the TUI never applies); no terminal ``job_updated``
     reached live clients, so tasks stayed "running" forever."""
 
-    from XBotv2.coretools.impl.shell import shell_tools
-
     ctx = await _open(foldin_app.state.manager,
         session_id="task-panel",
         thread_id="t",
@@ -480,27 +478,17 @@ async def test_background_task_completion_reaches_tui_job_panel(foldin_app) -> N
 
     registry = ctx.require(JOBS)
     assert registry is not None
-    tools = {
-        tool.name: tool
-        for tool in shell_tools(
-            None,
-            registry,
-            str(foldin_app.state.paths.data_dir),
-            ctx.require("artifacts"),
-        )
-    }
-    assert set(tools["shell"].parameters["properties"]) == {
+    start_shell = ctx.require(TOOLS).resolve("start_shell", include_disabled=True)
+    assert start_shell is not None
+    assert set(start_shell.parameters["properties"]) == {
         "command",
         "cwd",
-        "background",
         "name",
         "sandbox_permissions",
         "justification",
         "timeout_seconds",
     }
-    started = await invoke_tool_function(tools["shell"],
-        {"command": "echo done", "background": True},
-    )
+    started = await invoke_tool_function(start_shell, {"command": "echo done"})
     job_id = started.output.parts[0].text.removeprefix("Started ")
     await registry.wait([job_id])
 
@@ -522,9 +510,7 @@ async def test_background_job_failure_and_cancel_notices_are_consumed_once(
     foldin_app,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from XBotv2.coretools.impl.shell import ShellCommandError, shell_tools
-
-    llm = MockLLM(responses=[{"content": "acknowledged"}])
+    llm = MockLLM(responses=[{"content": "acknowledged"}, {"content": "done"}])
     ctx = await _open(foldin_app.state.manager,
         session_id="job-terminal-states",
         thread_id="t",
@@ -545,21 +531,12 @@ async def test_background_job_failure_and_cancel_notices_are_consumed_once(
         ref = await _kwargs["artifacts"].put(ArtifactKind.TOOL_RESULT, b"completed")
         return ShellJobResult(ref, 0)
 
-    monkeypatch.setattr("XBotv2.coretools.impl.shell.run_shell_command", run)
-    tools = {
-        tool.name: tool
-        for tool in shell_tools(
-            None,
-            ctx.require(JOBS),
-            str(foldin_app.state.paths.data_dir),
-            ctx.require("artifacts"),
-        )
-    }
+    monkeypatch.setattr("XBotv2.jobs.impl.shell.run_shell_command", run)
+    start_shell = ctx.require(TOOLS).resolve("start_shell", include_disabled=True)
+    assert start_shell is not None
 
     async def start(command: str) -> str:
-        result = await invoke_tool_function(tools["shell"],
-            {"command": command, "background": True},
-        )
+        result = await invoke_tool_function(start_shell, {"command": command})
         return result.output.parts[0].text.removeprefix("Started ")
 
     failed_id = await start("fail")
@@ -604,6 +581,17 @@ async def test_background_job_failure_and_cancel_notices_are_consumed_once(
     assert [message.kind for message in ctx.require(LOOP_STATE).messages] == [
         "runtime_notice", "runtime_notice", "human_input", "assistant",
     ]
+    await asyncio.wait_for(
+        _collect(_runtime_command(ctx, "next turn", "next-turn")),
+        timeout=3,
+    )
+    first, second = llm.request_history
+    assert second.messages[:len(first.messages)] == first.messages
+    assert len(ctx.require(INBOX)) == 0
+    assert [
+        message.source for message in ctx.require(LOOP_STATE).messages
+        if message.kind == "runtime_notice"
+    ] == [failed_id, cancelled_id]
 
 
 @pytest.mark.asyncio
@@ -611,8 +599,6 @@ async def test_shell_output_pages_are_continuable_through_shell_tools(
     foldin_app,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from XBotv2.coretools.impl.shell import shell_tools
-
     ctx = await _open(foldin_app.state.manager,
         session_id="shell-output-pages",
         thread_id="t",
@@ -629,23 +615,15 @@ async def test_shell_output_pages_are_continuable_through_shell_tools(
         ref = await _kwargs["artifacts"].put(ArtifactKind.TOOL_RESULT, payload)
         return ShellJobResult(ref, 0)
 
-    monkeypatch.setattr("XBotv2.coretools.impl.shell.run_shell_command", run)
-    tools = {
-        tool.name: tool
-        for tool in shell_tools(
-            None,
-            jobs,
-            str(foldin_app.state.paths.data_dir),
-            ctx.require("artifacts"),
-        )
-    }
-    started = await invoke_tool_function(tools["shell"],
-        {"command": "emit output", "background": True},
-    )
+    monkeypatch.setattr("XBotv2.jobs.impl.shell.run_shell_command", run)
+    tools = ctx.require(TOOLS)
+    start_shell = tools.resolve("start_shell", include_disabled=True)
+    read_shell = tools.resolve("read_shell", include_disabled=True)
+    assert start_shell is not None and read_shell is not None
+
+    started = await invoke_tool_function(start_shell, {"command": "emit output"})
     job_id = started.output.parts[0].text.removeprefix("Started ")
-    empty_started = await invoke_tool_function(tools["shell"],
-        {"command": "emit empty", "background": True},
-    )
+    empty_started = await invoke_tool_function(start_shell, {"command": "emit empty"})
     empty_id = empty_started.output.parts[0].text.removeprefix("Started ")
     waited = await jobs.wait([job_id, empty_id], mode="all", timeout=1)
     assert waited.reason == "ready" and not waited.pending
@@ -654,10 +632,10 @@ async def test_shell_output_pages_are_continuable_through_shell_tools(
     assert job.result.output_ref.kind.value == "tool_results"
     assert (await ctx.require("artifacts").read(job.result.output_ref)) == b"abcdef"
 
-    first = await invoke_tool_function(tools["read_shell"],
+    first = await invoke_tool_function(read_shell,
         {"id": job_id, "cursor": None, "max_bytes": 3},
     )
-    second = await invoke_tool_function(tools["read_shell"],
+    second = await invoke_tool_function(read_shell,
         {"id": job_id, "cursor": 3, "max_bytes": 3},
     )
     assert isinstance(first, ToolSucceeded)
@@ -675,7 +653,7 @@ async def test_shell_output_pages_are_continuable_through_shell_tools(
         "truncated": False,
     }
 
-    empty_page = await invoke_tool_function(tools["read_shell"], {"id": empty_id})
+    empty_page = await invoke_tool_function(read_shell, {"id": empty_id})
     assert isinstance(empty_page, ToolSucceeded)
     assert json.loads(empty_page.output.parts[0].text) == {
         "data": "",
@@ -690,8 +668,6 @@ async def test_session_close_cancels_and_removes_owned_background_job(
     foldin_app,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from XBotv2.coretools.impl.shell import shell_tools
-
     ctx = await _open(foldin_app.state.manager,
         session_id="job-session-close",
         thread_id="t",
@@ -713,21 +689,10 @@ async def test_session_close_cancels_and_removes_owned_background_job(
             command_cancelled.set()
             raise
 
-    monkeypatch.setattr("XBotv2.coretools.impl.shell.run_shell_command", run)
-    shell_tool = next(
-        tool
-        for tool in shell_tools(
-            None,
-            jobs,
-            str(foldin_app.state.paths.data_dir),
-            ctx.require("artifacts"),
-        )
-        if tool.name == "shell"
-    )
-    result = await invoke_tool_function(shell_tool,
-        {"command": "block", "background": True},
-    )
-    job_id = result.output.parts[0].text.removeprefix("Started ")
+    monkeypatch.setattr("XBotv2.jobs.impl.shell.run_shell_command", run)
+    start_shell = ctx.require(TOOLS).resolve("start_shell", include_disabled=True)
+    assert start_shell is not None
+    await invoke_tool_function(start_shell, {"command": "block"})
     await command_started.wait()
 
     await foldin_app.state.manager.close_session(
@@ -880,27 +845,22 @@ async def test_close_before_turn_start_preserves_runtime_input_without_terminal(
             id="runtime-before-start", target=InboxTarget.NEXT_STEP,
             input=RuntimeInput(source="test", event="notice", content="preserved"),
         ),
-        wake=False,
+        wake=True,
     )
-    assert runtime.require(AGENT_LOOP).resume_pending_inputs()
     await asyncio.wait_for(entered.wait(), 3)
     await manager.close_session("pre-start-close", reason="client_disconnected")
     events = await asyncio.wait_for(frames, 3)
     assert not any(isinstance(event, LoopTurnEnded) for event in events)
 
-    rollout = foldin_app.state.paths.session("pre-start-close").thread("t").rollout_file
-    records = [json.loads(line) for line in rollout.read_text(encoding="utf-8").splitlines()]
-    assert any(
-        record["kind"] == "input_accepted"
-        and record["data"]["item"]["id"] == "runtime-before-start"
-        for record in records
-    )
-    assert not any(record["kind"] == "input_committed" for record in records)
+    archive = runtime.root.require(ARCHIVE)
+    item, state = await archive.input_for_id("pre-start-close", "t", "runtime-before-start")
+    assert item.input.content == "preserved"
+    assert state.status == "pending"
 
     options["llm_override"] = MockLLM(responses=[{"content": "done"}])
     resumed = await _open(manager, mode="resume", **options)
     async with asyncio.timeout(5):
-        while resumed.require(AGENT_LOOP).busy or resumed.require(AGENT_LOOP).pending_input_count:
+        while resumed.require(AGENT_LOOP).busy or resumed.require(AGENT_LOOP).pending_inputs():
             await asyncio.sleep(0.001)
     messages = await resumed.require(ARCHIVE).surface("pre-start-close", "t")
     assert sum(

@@ -9,7 +9,7 @@ from XBotv2.core.api.tools import GuardDecision, ToolCall
 from XBotv2.permissions.api.models import Allowed, Approval, ApprovalPort, PermissionsPort
 from XBotv2.permissions.api.models import PermissionRequest, ToolPermission
 from XBotv2.permissions.api.events import PERMISSION_REQUESTED, PermissionRequested
-from XBotv2.permissions.impl.approval import request_decision
+from XBotv2.permissions.api.approvals import request_decision
 from XBotv2.core.api.runtime_logging import DEFAULT_RUNTIME_LOG
 
 
@@ -68,7 +68,6 @@ class PermissionGuard:
             source="permission_system",
             subject=ToolPermission(tool_call=tool_call),
             reason=reason,
-            resume_supported=True,
         )
         await self._emit(
             PERMISSION_REQUESTED,
@@ -83,4 +82,5 @@ class PermissionGuard:
                 reason or f"Permission denied for tool: {tool_call.name}",
                 source="permissions",
             )
+        self._permissions.consume_once(tool_call.name, args)
         return None

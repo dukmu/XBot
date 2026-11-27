@@ -3,8 +3,9 @@
 import asyncio
 import pytest
 from XBotv2.core.api.tools import ToolCall
+from XBotv2.permissions.api.approvals import request_decision
 from XBotv2.permissions.api.models import Allowed, Denied, PermissionRequest
-from XBotv2.permissions.impl.approval import ApprovalService, request_decision
+from XBotv2.permissions.impl.approval import ApprovalService
 from XBotv2.permissions.api.models import ToolPermission
 
 
@@ -16,16 +17,6 @@ class _Client:
         return self.response
 
 
-class _Events:
-    async def emit(self, *_args):
-        return None
-
-
-class _Waiter:
-    def cancel_all(self, _reason):
-        return []
-
-
 def _request() -> PermissionRequest:
     return PermissionRequest(
         interaction_id="permission:call-1",
@@ -34,26 +25,26 @@ def _request() -> PermissionRequest:
             tool_call=ToolCall(id="call-1", name="shell", args={"command": "pwd"}),
         ),
         reason="inspect",
-        resume_supported=True,
     )
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("approval", [Allowed(scope="once"), Denied(reason="no")])
 async def test_approval_service_returns_only_owned_resolution_types(approval):
-    service = ApprovalService(_Events(), _Client(approval), _Waiter())
+    service = ApprovalService(_Client(approval))
     assert await service.request(_request()) == approval
 
 
 @pytest.mark.asyncio
-async def test_unavailable_approval_fails_closed():
-    service = ApprovalService(_Events(), _Client(None), _Waiter())
+@pytest.mark.parametrize("client", [None, _Client(None)])
+async def test_unavailable_approval_fails_closed(client):
+    service = ApprovalService(client)
     assert await service.request(_request()) == Denied(reason="unavailable")
 
 
 @pytest.mark.asyncio
 async def test_wrong_interaction_resolution_is_rejected():
-    service = ApprovalService(_Events(), _Client(object()), _Waiter())
+    service = ApprovalService(_Client(object()))
     with pytest.raises(TypeError, match="resolution"):
         await service.request(_request())
 

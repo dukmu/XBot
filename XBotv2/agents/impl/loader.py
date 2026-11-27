@@ -11,7 +11,6 @@ from pydantic import JsonValue, TypeAdapter
 from XBotv2.agents.api.contracts import AgentDefinition, AgentModelPolicy, AgentToolPolicy
 from XBotv2.core.api.domain import AgentExecutionLimits
 from XBotv2.core.api.variables import RuntimeVariables
-from XBotv2.permissions.api.models import PermissionPolicy
 
 _FRONTMATTER = "---"
 _FIELDS = {
@@ -19,7 +18,7 @@ _FIELDS = {
     "mode",
     "model_policy",
     "limits",
-    "permission_policy",
+    "plugin_config",
     "tool_policy",
     "hidden",
 }
@@ -82,9 +81,7 @@ def _build_definition(path, variables, raw_metadata, prompt_text) -> AgentDefini
             metadata.get("model_policy") or {}
         ),
         limits=AgentExecutionLimits.model_validate(metadata.get("limits") or {}),
-        permission_policy=PermissionPolicy.model_validate(
-            metadata.get("permission_policy") or {"default_decision": "allow"}
-        ),
+        plugin_config=metadata.get("plugin_config", {}),
         tool_policy=AgentToolPolicy.model_validate(
             metadata.get("tool_policy") or {}
         ),

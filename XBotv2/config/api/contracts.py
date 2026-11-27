@@ -1,21 +1,16 @@
-"""Typed policy operations owned by Settings."""
+"""Configuration contracts shared with plugin owners."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from xcore.api.services import ServiceKey
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Protocol
-from pydantic import BaseModel, ConfigDict, Field, JsonValue
-from XBotv2.core.api.operations import EmptyRequest, Operation
+from pydantic import Field, JsonValue
 import XBotv2.core.api.domain as domain
+from XBotv2.core.api.domain import StrictModel
 from XBotv2.loader.api.contracts import PluginTree
-from XBotv2.permissions.api.models import PermissionPolicy
 from XBotv2.agentloop.api.contracts import AllTools, ToolSelection
-
-
-class StrictModel(BaseModel):
-    model_config = ConfigDict(extra="forbid")
 
 
 class ConfigPluginConfig(StrictModel):
@@ -35,13 +30,6 @@ class RuntimeConfig(StrictModel):
 
     enabled_tools: ToolSelection = Field(default_factory=AllTools)
     instructions: str = ""
-
-
-@dataclass(frozen=True, slots=True)
-class PolicySnapshot:
-    policy: dict[str, JsonValue]
-    effective_permissions: dict[str, JsonValue]
-    effective_sandbox: dict[str, JsonValue]
 
 
 PluginConfigScope = Literal["global", "workspace", "session"]
@@ -82,16 +70,10 @@ class PatchPluginConfig(StrictModel):
 
 
 @dataclass(frozen=True, slots=True)
-class PatchPolicy:
-    replace_permissions: dict[str, JsonValue] | None = None
-    replace_sandbox: dict[str, JsonValue] | None = None
-    permissions: dict[str, str] | None = None
-    remove_permissions: tuple[str, ...] = ()
-    sandbox: dict[str, JsonValue] | None = None
-    remove_sandbox: tuple[str, ...] = ()
-    reset: Literal["permissions", "sandbox"] | None = None
-    revision_key: Literal["permissions", "sandbox"] | None = None
-    expected_revision: str | None = None
+class SessionPluginConfig:
+    effective: dict[str, JsonValue]
+    overrides: dict[str, JsonValue]
+    revision: str
 
 
 class SettingsPort(Protocol):
@@ -105,34 +87,23 @@ class SettingsPort(Protocol):
         thread_id: str | None = None,
     ) -> PluginTree: ...
     def memory(self) -> str: ...
-    def permission_policies(self) -> tuple[PermissionPolicy, ...]: ...
-    def policy(self) -> PolicySnapshot: ...
-    async def update_policy(self, patch: PatchPolicy) -> PolicySnapshot: ...
-
-
-GET_POLICY = Operation("config/policy/get", EmptyRequest, PolicySnapshot)
-UPDATE_POLICY = Operation(
-    "config/policy/update",
-    PatchPolicy,
-    PolicySnapshot,
-    exclusive=True,
-)
+    def plugin_config(self, plugin_id: str) -> SessionPluginConfig: ...
+    async def replace_plugin_config(
+        self, plugin_id: str, revision: str, overrides: dict[str, JsonValue]
+    ) -> None: ...
 
 
 __all__ = [
-    "GET_POLICY",
     "ConfigPluginConfig",
     "PluginConfig",
-    "UPDATE_POLICY",
-    "PatchPolicy",
     "PatchPluginConfig",
-    "PolicySnapshot",
     "PluginConfigCatalog",
     "PluginConfigConflict",
     "PluginConfigDescriptor",
     "PluginConfigScope",
     "PluginConfigUnavailable",
     "RuntimeConfig",
+    "SessionPluginConfig",
     "SettingsPort",
 ]
 

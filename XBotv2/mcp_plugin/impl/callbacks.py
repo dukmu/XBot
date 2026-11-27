@@ -10,6 +10,7 @@ from typing import Any
 from uuid import uuid4
 from mcp import types
 from mcp.shared.context import RequestContext
+from xcore.api.events import EventEmitter
 from XBotv2.core.api.parts import ReasoningPart, TextPart
 from XBotv2.core.api.provider import (
     ModelRequest,
@@ -25,18 +26,17 @@ from XBotv2.core.api.tokens import estimate_request_tokens
 from XBotv2.interactions.api.contracts import InteractionsPort
 from XBotv2.interactions.api.models import Answered
 from XBotv2.llm.api.invoke import invoke_llm
-from XBotv2.llm.api.contracts import ModelPort
+from XBotv2.llm.api.contracts import AUXILIARY_USAGE_OBSERVED, AuxiliaryUsageObserved, ModelPort
 from XBotv2.session.api.contracts import ThreadInfo
-from XBotv2.usage.api.service import UsagePort
 
 logger = logging.getLogger("xbotv2.mcp")
 
 
 def client_callbacks(
     model: ModelPort,
-    interactions: InteractionsPort,
+    interactions: InteractionsPort | None,
     session: ThreadInfo,
-    usage: UsagePort,
+    events: EventEmitter,
     model_selection: Callable[[], ResolvedModelSelection],
 ) -> dict[str, Any]:
     async def sample(request_context: Any, params: Any) -> Any:
@@ -95,20 +95,22 @@ def client_callbacks(
                 code=-32603,
                 message="Unbound XBot sampling cannot execute tool calls",
             )
-        await usage.record(
-            RequestObservation(
-                selection=selection,
-                purpose=AuxiliaryRequest(
-                    owner="mcp_sampling",
-                    operation_id=str(request_context.request_id) or uuid4().hex,
+        await events.emit(
+            AUXILIARY_USAGE_OBSERVED,
+            AuxiliaryUsageObserved(
+                observation=RequestObservation(
+                    selection=selection,
+                    purpose=AuxiliaryRequest(
+                        owner="mcp_sampling",
+                        operation_id=str(request_context.request_id) or uuid4().hex,
+                    ),
+                    estimated_input_tokens=estimate_request_tokens(
+                        model_request.messages, model_request.tools,
+                    ),
+                    observed_context=aggregate.observed_context,
                 ),
-                estimated_input_tokens=estimate_request_tokens(
-                    model_request.messages,
-                    model_request.tools,
-                ),
-                observed_context=aggregate.observed_context,
+                usage=aggregate.usage,
             ),
-            aggregate.usage,
         )
         content = "".join(
             part.text
@@ -123,6 +125,7 @@ def client_callbacks(
         )
 
     async def elicit(request_context: RequestContext, params: Any) -> Any:
+        assert interactions is not None
         tool_call_id = str(request_context.request_id)
         if not tool_call_id:
             logger.error("MCP elicitation request has no request id")
@@ -157,7 +160,7 @@ def client_callbacks(
 
     return {
         "sampling_callback": sample,
-        "elicitation_callback": elicit,
+        **({"elicitation_callback": elicit} if interactions is not None else {}),
         "list_roots_callback": roots,
         "logging_callback": log_message,
     }

@@ -1642,6 +1642,7 @@ details[open] > summary .summary-chevron {
 .connection-state.connecting { background: var(--muted); }
 .status-model { color: var(--green); }
 .status-slot { color: var(--purple); }
+.status-slot.runtime-warning { display: inline; color: var(--amber); }
 .status-spacer { flex: 1; }
 
 /* The tool row the details column is showing. */

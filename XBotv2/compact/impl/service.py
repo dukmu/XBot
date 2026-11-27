@@ -1,13 +1,12 @@
 """Compact plugin runtime service and history-commit ownership."""
 
 from __future__ import annotations
-from XBotv2.context_builder.api.contracts import ContextCompiler
+from XBotv2.agentloop.api.context import ContextCompiler
 from xcore.api.events import EventDispatch
 import asyncio
 import logging
 from collections.abc import Callable
 from dataclasses import replace
-from typing import Protocol, Sequence
 from pydantic import JsonValue
 from XBotv2.agentloop.api.events import RUNTIME_EVENT
 from XBotv2.agentloop.api.events import RuntimeEvent
@@ -43,7 +42,7 @@ from XBotv2.agentloop.api.events import (
 from XBotv2.agentloop.api.state import LoopState, ThreadExecution
 from XBotv2.core.api.artifacts import ArtifactStorePort
 from XBotv2.commands.api.contracts import CommandResult
-from XBotv2.llm.api.contracts import ModelPort
+from XBotv2.llm.api.contracts import AUXILIARY_USAGE_OBSERVED, AuxiliaryUsageObserved, ModelPort
 from XBotv2.session.api.contracts import HISTORY_CHANGED, HistoryChanged
 from XBotv2.compact.impl.commands import run_compact_command
 from XBotv2.compact.impl.compactor import build_compaction_plan
@@ -61,17 +60,9 @@ from XBotv2.compact.api.events import (
     AfterCompact,
     BeforeCompact,
 )
-from XBotv2.compact.impl.history import history_chars, leading_system_messages
+from XBotv2.compact.impl.history import history_chars
 
 logger = logging.getLogger("xbotv2.compact")
-
-
-class UsagePort(Protocol):
-    async def record(
-        self,
-        observation: RequestObservation,
-        usage: UsageDelta,
-    ): ...
 
 
 class CompactService:
@@ -83,7 +74,6 @@ class CompactService:
         events: EventDispatch,
         model: ModelPort,
         state: LoopState,
-        usage: UsagePort,
         config: CompactConfig,
         artifacts: ArtifactStorePort,
         compiler: ContextCompiler,
@@ -91,7 +81,6 @@ class CompactService:
         self._events = events
         self.model = model
         self.state = state
-        self._usage = usage
         self._artifacts = artifacts
         self._compiler = compiler
         self._automatic = config.automatic
@@ -158,7 +147,6 @@ class CompactService:
             context_tokens_before=estimate_messages_tokens(messages),
             estimate_source="estimated_history",
             request_estimate=estimate_request_tokens(messages, ()),
-            stable_prefix=leading_system_messages(messages),
         )
         committed = await self._commit(proposal)
         if not committed:
@@ -236,7 +224,6 @@ class CompactService:
                 context_limit=max_context,
                 max_context_tokens=max_context,
                 output_reservation=request.selection.generation.max_output_tokens,
-                stable_prefix=leading_system_messages(request.messages),
             )
             if proposal is None:
                 return None
@@ -413,14 +400,8 @@ class CompactService:
         context_limit: int | None = None,
         max_context_tokens: int | None = None,
         output_reservation: int | None = None,
-        stable_prefix: Sequence[ConversationMessage] | None = None,
-        removable_estimate: int | None = None,
     ) -> CompactionPlan | None:
         await self._close_stale_compactions()
-        if stable_prefix is None:
-            stable: Sequence[ConversationMessage] = ()
-        else:
-            stable = tuple(stable_prefix)
         source_ids = self.state.history.ids()
         proposal = await build_compaction_plan(
             model=self.model,
@@ -440,8 +421,6 @@ class CompactService:
             context_limit=context_limit,
             max_context_tokens=max_context_tokens,
             output_reservation=output_reservation,
-            stable_prefix=stable,
-            removable_estimate=removable_estimate,
             artifacts=self._artifacts,
             compiler=self._compiler,
             record_trajectory=lambda event: self.state.history.record(
@@ -455,7 +434,7 @@ class CompactService:
         observation: RequestObservation,
         usage: UsageDelta,
     ) -> None:
-        await self._usage.record(observation, usage)
+        await self._events.emit(AUXILIARY_USAGE_OBSERVED, AuxiliaryUsageObserved(observation, usage))
 
     async def _publish_runtime_event(self, event) -> None:
         await self._events.emit(

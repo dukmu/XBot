@@ -11,7 +11,7 @@ from XBotv2.core.api.paths import RuntimePaths
 from XBotv2.core.api.tools import ToolCall
 from XBotv2.llm.impl.mock import MockLLM
 from XBotv2.permissions.api.models import PermissionPolicy
-from XBotv2.protocol.api.models import OperationThreadScope
+from XBotv2.core.api.domain import OperationThreadScope
 from XBotv2.session.api.contracts import SESSIONS, OpenThread
 from XBotv2.team.api.service import TEAM
 from XBotv2.tests.runtime import thread_scope

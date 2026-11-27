@@ -24,7 +24,6 @@ from XBotv2.jobs.api.contracts import (
     JobIdentity,
     JobNotFound,
     JobRegistryClosed,
-    JobRecorder,
     JobRunner,
     JobStateName,
     JobSpec,
@@ -39,6 +38,7 @@ from XBotv2.jobs.api.contracts import (
 )
 from xcore.api.events import EventEmitter
 from XBotv2.agentloop.api.wait import wait_for_targets
+from XBotv2.jobs.impl.history import JobHistory
 
 logger = logging.getLogger("xbotv2.jobs")
 _ALL_SCOPES = object()
@@ -77,7 +77,7 @@ class JobRegistry(JobsPort):
         self._cancel_pending = set()
         self._runners: dict[JobId, JobRunner] = {}
         self._tasks: dict[JobId, asyncio.Task[None]] = {}
-        self._recorders: dict[JobId, JobRecorder] = {}
+        self._histories: dict[_Binding, JobHistory] = {}
         self._next_id = 1
         self._prefix = prefix
         self._limits = {
@@ -90,13 +90,15 @@ class JobRegistry(JobsPort):
         self._publishers = {}
         self._closing_scopes = set()
 
-    def bind(self, key, publisher, inbox=None, recorder=None):
+    def bind(self, key, publisher, inbox=None, *, history: JobHistory | None = None):
         if self._closing or key in self._bindings:
             raise JobRegistryClosed("job owner is already bound or closing")
         binding = _Binding(key)
         self._bindings[key] = binding
         self._publishers[binding] = publisher
-        return ThreadJobs(self, binding, inbox, recorder)
+        if history is not None:
+            self._histories[binding] = history
+        return ThreadJobs(self, binding, inbox)
 
     def _authorize(self, scope):
         if scope is _ALL_SCOPES or scope is None:
@@ -116,7 +118,6 @@ class JobRegistry(JobsPort):
         parent_job_id: JobId | None = None,
         name: str | None = None,
         scope=None,
-        recorder: JobRecorder | None = None,
     ) -> Job:
         self._authorize(scope)
         if self._closing or scope in self._closing_scopes:
@@ -125,7 +126,7 @@ class JobRegistry(JobsPort):
             raise ValueError("job owner, kind, and label are required")
         job = Job(
             identity=JobIdentity(
-                id=uuid4().hex if recorder is not None else self._next_job_id(spec.kind),
+                id=uuid4().hex if scope in self._histories else self._next_job_id(spec.kind),
                 owner=owner,
                 parent=parent_job_id,
                 name=name,
@@ -133,9 +134,11 @@ class JobRegistry(JobsPort):
             ),
             spec=spec,
         )
-        if recorder is not None:
-            await recorder(job)
-            self._recorders[job.id] = recorder
+        if history := self._histories.get(scope):
+            await history.record(job, self._view(job))
+        if self._closing or scope in self._closing_scopes:
+            raise JobRegistryClosed("thread_closing")
+        self._authorize(scope)
         self._jobs[job.id] = job
         self._scopes[job.id] = scope
         self._completion_events[job.id] = asyncio.Event()
@@ -171,7 +174,10 @@ class JobRegistry(JobsPort):
         return [self.view(job, scope=scope) for job in self.all(scope=scope)]
 
     def is_busy(self, *, scope=_ALL_SCOPES) -> bool:
-        return any(not job.terminal for job in self.all(scope=scope))
+        return any(
+            job.id in self._completion_events or job.id in self._tasks
+            for job in self.all(scope=scope)
+        )
 
     def list(
         self,
@@ -210,7 +216,10 @@ class JobRegistry(JobsPort):
         if mode not in {"any", "all"}:
             raise ValueError("mode must be 'any' or 'all'")
         if not ids:
-            ids = [job.id for job in self.all(scope=scope) if not job.terminal and (kind is None or job.kind == kind)]
+            ids = [
+                job.id for job in self.all(scope=scope)
+                if job.id in self._completion_events and (kind is None or job.kind == kind)
+            ]
         jobs = [self._require(job_id, scope=scope) for job_id in dict.fromkeys(ids)]
         if kind is not None and any(job.kind != kind for job in jobs):
             raise JobNotFound("Job is not a " + kind)
@@ -218,18 +227,22 @@ class JobRegistry(JobsPort):
             self._waiters[job.id] = self._waiters.get(job.id, 0) + 1
         try:
             targets = {
-                job.id: (lambda job=job: job.terminal, self._completion_events.get(job.id) or asyncio.Event())
+                job.id: (
+                    lambda job_id=job.id: job_id not in self._completion_events,
+                    self._completion_events.get(job.id) or asyncio.Event(),
+                )
                 for job in jobs
             }
             reason = await wait_for_targets(
                 targets, mode=mode, timeout=timeout, inbox=inbox,
                 completion_event="job/completed",
             )
+            ready = [job for job in jobs if job.id not in self._completion_events]
             return WaitResult(
-                ready=tuple(self.view(job) for job in jobs if job.terminal),
-                pending=tuple(job.id for job in jobs if not job.terminal),
+                ready=tuple(self.view(job) for job in ready),
+                pending=tuple(job.id for job in jobs if job.id in self._completion_events),
                 timed_out=reason == "timeout",
-                results=tuple((job.id, job.result) for job in jobs if job.terminal),
+                results=tuple((job.id, job.result) for job in ready),
                 reason=reason,
             )
         finally:
@@ -281,6 +294,7 @@ class JobRegistry(JobsPort):
         self.remove_all()
         self._bindings.clear()
         self._publishers.clear()
+        self._histories.clear()
         return views
 
     def remove(self, job_id: JobId, *, scope=_ALL_SCOPES) -> None:
@@ -291,7 +305,6 @@ class JobRegistry(JobsPort):
         self._completion_events.pop(job_id, None)
         self._runners.pop(job_id, None)
         self._tasks.pop(job_id, None)
-        self._recorders.pop(job_id, None)
         self._completed_size -= self._completed.pop(job_id, 0)
 
     def remove_all(self, *, scope=_ALL_SCOPES) -> None:
@@ -306,6 +319,7 @@ class JobRegistry(JobsPort):
         await self._join_tasks(scope)
         self.remove_all(scope=scope)
         self._publishers.pop(scope, None)
+        self._histories.pop(scope, None)
         self._bindings.pop(scope.key, None)
         self._closing_scopes.discard(scope)
         return views
@@ -330,10 +344,9 @@ class JobRegistry(JobsPort):
             if job.terminal:
                 return
             started = time.time()
-            running = Running(started)
-            if recorder := self._recorders.get(job.id):
-                await recorder(Job(job.identity, job.spec, running))
-            job.state = running
+            job.state = Running(started)
+            if history := self._histories.get(self._scopes[job.id]):
+                await history.record(job, self._view(job))
             await self._notify(job)
             result = await runner.run(job)
             result_bytes = _result_bytes(result)
@@ -369,9 +382,9 @@ class JobRegistry(JobsPort):
                 await self._complete(job, result_bytes=result_bytes)
 
     async def _complete(self, job: Job, *, result_bytes: int = 0) -> None:
-        if recorder := self._recorders.pop(job.id, None):
+        if history := self._histories.get(self._scopes[job.id]):
             try:
-                await recorder(job)
+                await history.record(job, self._view(job))
             except Exception:
                 logger.exception("job result could not be saved for %s", job.id)
         await self._notify(job)
@@ -414,6 +427,10 @@ class JobRegistry(JobsPort):
 
     def view(self, job: Job, *, scope=_ALL_SCOPES) -> JobView:
         self._require(job.id, scope=scope)
+        return self._view(job)
+
+    @staticmethod
+    def _view(job: Job) -> JobView:
         summary = job.error.message if job.error is not None else None
         return JobView(
             id=job.id,
@@ -490,11 +507,10 @@ __all__ = ["JobRegistry", "normalize_error"]
 class ThreadJobs:
     """Bind thread authority; all state and operations belong to the registry."""
 
-    def __init__(self, registry: JobRegistry, key, inbox=None, recorder=None):
+    def __init__(self, registry: JobRegistry, key, inbox=None):
         self._registry = registry
         self._key = key
         self._inbox = inbox
-        self._recorder = recorder
 
     @property
     def closing(self):
@@ -511,7 +527,6 @@ class ThreadJobs:
             parent_job_id=parent_job_id,
             name=name,
             scope=self._key,
-            recorder=self._recorder() if self._recorder is not None else None,
         )
 
     def start(self, job_id, runner):

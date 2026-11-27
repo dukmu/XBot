@@ -22,6 +22,8 @@ class PluginFacet(Generic[ConfigT]):
     apply: Callable[[Context, ConfigT], object]
     inject: tuple[ServiceKey[Any], ...] = ()
     provide: tuple[ServiceKey[Any], ...] = ()
+    supports_subagents: bool = False
+    required_in_subagents: bool = False
 
 
 __all__ = [

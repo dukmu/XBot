@@ -48,7 +48,7 @@ from XBotv2.session.api.records import AssistantRecord, HumanInputRecord, ToolRe
 from XBotv2.tui.tests.factories import PNG_BYTES, tui_app
 from XBotv2.tui.impl.app import TuiApp
 from XBotv2.tui.impl.transport import TransportConfig
-from XBotv2.tui.impl.view.composer import Composer, composer_can_submit
+from XBotv2.tui.impl.view.composer import Composer, ComposerInput, composer_can_submit
 from XBotv2.tui.impl.view.jobs import JobPanel
 from XBotv2.tui.impl.view.status_bar import StatusBar
 from XBotv2.tui.impl.view.transcript import TranscriptScroll
@@ -256,6 +256,8 @@ async def base_url(
                 )
             )
         )
+    if scenario == "caption_retry":
+        plugin_entries.append({"id": "caption", "config": {"model_caption": True}})
     if scenario == "compact":
         plugin_entries.append({
             "id": "compact",
@@ -282,8 +284,10 @@ async def base_url(
         }}]),
     )
     if scenario == "existing_state":
-        from XBotv2.persistence.api.contracts import PERSISTENCE
-        await server.require(PERSISTENCE).state().set("unrelated.setting", "preserved")
+        from XBotv2.workspaces.api.contracts import WORKSPACES
+        existing = tmp_path / "registered-workspace"
+        existing.mkdir()
+        await server.require(WORKSPACES).create(str(existing))
     answer = {
         "content": REPLY,
         "reasoning": "I am checking the request before answering.",
@@ -295,9 +299,7 @@ async def base_url(
     }
     model_responses = [answer] * 6
     model_factory = MockLLM
-    if scenario == "caption":
-        model_responses.insert(0, {"content": CAPTION})
-    elif scenario == "caption_retry":
+    if scenario == "caption_retry":
         model_responses = [answer, {"content": CAPTION}, answer, *([answer] * 3)]
 
         class FailureOnceMockLLM(MockLLM):
@@ -438,36 +440,32 @@ async def base_url(
                 self._state.request_history.append(model_request)
                 call = self._state.call_count
                 self._state.call_count += 1
-                if call == 0:
-                    response = {
-                        "content": "First execution finished; continuing to verify.",
-                        "usage_metadata": {"input_tokens": 11, "output_tokens": 4},
-                    }
-                elif call == 1:
-                    response = {"tool_calls": [{
-                        "id": "read-current-goal",
-                        "name": "get_goal",
-                        "args": {},
-                    }]}
-                elif call == 2:
+                if call in {0, 2}:
                     visible = "\n".join(
                         part.text
                         for message in model_request.messages
                         for part in message.parts
                         if hasattr(part, "text")
                     )
-                    match = re.search(r"Goal: ([^\s]+) revision (\d+)", visible)
-                    assert match is not None, visible
+                    goal_id, revision = re.findall(
+                        r'goal_id="([a-f0-9]+)", revision=(\d+)', visible,
+                    )[-1]
+                    action = (
+                        {"action": "checkpoint", "progress": "Release notes checked.",
+                         "next_action": "Verify the deliverable."}
+                        if call == 0
+                        else {"action": "complete", "reason": "Verified through the real TUI flow."}
+                    )
                     response = {"tool_calls": [{
-                        "id": "complete-current-goal",
-                        "name": "update_goal",
-                        "args": {
-                            "goal_id": match.group(1),
-                            "revision": int(match.group(2)),
-                            "status": "complete",
-                            "reason": "Verified through the real TUI flow.",
-                        },
+                        "id": f"goal-{call}",
+                        "name": "goal",
+                        "args": {"goal_id": goal_id, "revision": int(revision), **action},
                     }]}
+                elif call == 1:
+                    response = {
+                        "content": "First execution finished; continuing to verify.",
+                        "usage_metadata": {"input_tokens": 11, "output_tokens": 4},
+                    }
                 else:
                     response = {
                         "content": "Goal verification complete.",
@@ -533,7 +531,6 @@ async def base_url(
         model_factory = GatedLongHistoryMockLLM
     elif scenario == "compact":
         model_responses = [
-            {"content": CAPTION},
             *[{'content': f'answer {index}'} for index in range(5)],
             {
                 "content": "summary of the earlier discussion",
@@ -551,7 +548,11 @@ async def base_url(
             def __init__(self, **kwargs):
                 super().__init__(responses=[])
                 self.parent_responses = [
-                    {"content": "Subagent review"},
+                    {"tool_calls": [{
+                        "id": "discover-reviewer-tools",
+                        "name": "discover_tools",
+                        "args": {"group": "subagents", "query": "spawn_subagent wait_subagent"},
+                    }]},
                     {"tool_calls": [{
                         "id": "spawn-reviewer",
                         "name": "spawn_subagent",
@@ -943,7 +944,6 @@ async def test_real_cli_tui_pty_completes_permission_and_user_input_round_trip(
         permission_screen = await _wait_for_tmux_screen(
             session_name,
             lambda screen: "ask_user" in screen
-            and "ID:" in screen
             and "Allow once" in screen
             and "Allow for this session" in screen
             and "Deny" in screen,
@@ -985,8 +985,6 @@ async def test_real_cli_tui_pty_completes_permission_and_user_input_round_trip(
                 and "Tool: ask_user" in screen
                 and "Allow for this session" in screen
                 and "Enter confirm · Esc deny" in screen
-                and "╮" in screen
-                and "╯" in screen
             ),
             description="the permission card after an 80x24 resize",
         )
@@ -1025,11 +1023,7 @@ async def test_real_cli_tui_pty_completes_permission_and_user_input_round_trip(
             thread_id=THREAD_ID,
             mode="resume",
         )
-        permission = next(
-            item
-            for item in opened.data.pending_interactions
-            if isinstance(item, PermissionRequest)
-        )
+        assert [item["kind"] for item in opened.data.pending_interactions] == ["permission_request"]
         _tmux("send-keys", "-t", session_name, "Enter")
         question_screen = await _wait_for_tmux_screen(
             session_name,
@@ -1082,11 +1076,7 @@ async def test_real_cli_tui_pty_completes_permission_and_user_input_round_trip(
             thread_id=THREAD_ID,
             mode="resume",
         )
-        question = next(
-            item
-            for item in opened.data.pending_interactions
-            if isinstance(item, UserInputRequest)
-        )
+        assert [item["kind"] for item in opened.data.pending_interactions] == ["user_input_required"]
         _tmux("send-keys", "-t", session_name, "Enter")
         answer_screen = await _wait_for_tmux_screen(
             session_name,
@@ -1127,7 +1117,7 @@ async def test_real_cli_tui_pty_completes_permission_and_user_input_round_trip(
         paste_screen = await _wait_for_tmux_screen(
             session_name,
             lambda screen: "long paste word" in screen
-            and "turn:1" in screen,
+            and pty_connected(screen),
             description="the bracketed paste to finish in the composer",
         )
         (captures / "paste-composer.txt").write_text(
@@ -1136,7 +1126,7 @@ async def test_real_cli_tui_pty_completes_permission_and_user_input_round_trip(
         _tmux("send-keys", "-t", session_name, "-l", "!")
         edited_screen = await _wait_for_tmux_screen(
             session_name,
-            lambda screen: "word!" in screen and "turn:1" in screen,
+            lambda screen: "word!" in screen and pty_connected(screen),
             description="continuing to edit after the paste",
         )
         (captures / "paste-edited.txt").write_text(
@@ -1272,7 +1262,7 @@ async def test_real_cli_tui_pty_shows_thinking_block_while_reasoning_streams(
             session_name,
             lambda screen: (
                 REPLY in screen
-                and "Think" in screen
+                and "▸ Think" in screen
                 and "the request before answering." in screen
                 and "show your reasoning" in screen
             ),
@@ -1284,7 +1274,7 @@ async def test_real_cli_tui_pty_shows_thinking_block_while_reasoning_streams(
         (captures / "thinking-completed.txt").write_text(
             completed, encoding="utf-8"
         )
-        assert completed.count("Think") == 1
+        assert completed.count("▸ Think") == 1
         assert "✳ Thinking…" not in completed
         assert "show your reasoning" in completed
         assert "▸ Think" in completed
@@ -1296,8 +1286,7 @@ async def test_real_cli_tui_pty_shows_thinking_block_while_reasoning_streams(
         follow_up = await _wait_for_tmux_screen(
             session_name,
             lambda screen: "follow-up after thinking" in screen
-            and REPLY in screen
-            and "turn:2" in screen,
+            and screen.count(REPLY) >= 2,
             description="a second turn following the streamed-thinking reply",
         )
         (captures / "follow-up-turn.txt").write_text(
@@ -1489,10 +1478,10 @@ async def test_minimax_thinking_runs_through_provider_server_and_textual_pty(
         completed = await _wait_for_tmux_screen(
             session_name,
             lambda screen: (
-                "Think" in screen
-                and "Checking the request." in screen
+                "▸ Think" in screen
                 and "MiniMax response." in screen
                 and "explain the next step" in screen
+                and "✳ Thinking" not in screen
             ),
             description="provider reasoning and final text in the completed turn",
         )
@@ -1501,7 +1490,7 @@ async def test_minimax_thinking_runs_through_provider_server_and_textual_pty(
         assert max(map(cell_len, streaming.splitlines()), default=0) <= width
         assert len(completed.splitlines()) == height
         assert max(map(cell_len, completed.splitlines()), default=0) <= width
-        assert completed.count("Think") == 1
+        assert completed.count("▸ Think") == 1
         assert "✳ Thinking…" not in completed
         assert "explain the next step" in completed
         assert "▸ Think" in completed
@@ -1870,7 +1859,11 @@ async def test_real_cli_pages_long_history_without_tail_stream_or_resize_jumps(
         )
         (captures / "tail.txt").write_text(tail, encoding="utf-8")
 
-        _tmux("send-keys", "-t", session_name, "PageUp")
+        for _ in range(10):
+            _tmux("send-keys", "-t", session_name, "PageUp")
+            await asyncio.sleep(0.12)
+            if "history turn 1" in _capture_tmux_screen(session_name):
+                break
         older = await _wait_for_tmux_screen(
             session_name,
             lambda screen: "history turn 1" in screen,
@@ -2212,19 +2205,23 @@ async def test_real_goal_runs_two_executions_and_completes_on_screen(
         composer = app.query_one("#composer", Composer)
         composer.load_text("/goal verify the release")
         await pilot.press("enter")
-        await wait_for(
-            pilot,
-            lambda: (
-                "complete · verify the release" in transcript_text(app)
-                and "Goal verification complete." in transcript_text(app)
-                # The model's closing line is the last thing to arrive; it
-                # doubles as the barrier that keeps this wait from returning
-                # before the second execution is fully rendered.
-                and "Verified through the real TUI flow." in transcript_text(app)
-                and connected_and_idle(app)
-            ),
-            description="the real goal to finish its second execution",
-        )
+        try:
+            await wait_for(
+                pilot,
+                lambda: (
+                    "complete · verify the release" in transcript_text(app)
+                    and "Goal verification complete." in transcript_text(app)
+                    # The model's closing line is the last thing to arrive; it
+                    # doubles as the barrier that keeps this wait from returning
+                    # before the second execution is fully rendered.
+                    and "Verified through the real TUI flow." in transcript_text(app)
+                    and connected_and_idle(app)
+                ),
+                description="the real goal to finish its second execution",
+            )
+        except AssertionError:
+            status = await real_client.get_thread(SESSION_ID, THREAD_ID)
+            pytest.fail(f"goal {status.status_slots!r}, transcript {transcript_text(app)!r}")
         rendered = transcript_text(app)
         assert "Verified through the real TUI flow." in rendered
         assert "Approval Req" not in rendered
@@ -2238,7 +2235,7 @@ async def test_real_goal_runs_two_executions_and_completes_on_screen(
 
         history = await real_client.list_messages(SESSION_ID, THREAD_ID, limit=50)
         tools = [item.call.name for item in history.items if isinstance(item, ToolRecord)]
-        assert tools == ["get_goal", "update_goal"]
+        assert tools == ["goal", "goal"]
 
 
 @pytest.mark.parametrize("base_url", ["partial_failure"], indirect=True)
@@ -2373,16 +2370,15 @@ async def test_failed_tool_output_remains_visible_and_follow_up_works(
 
 @pytest.mark.parametrize("base_url", ["caption"], indirect=True)
 async def test_caption_updates_the_real_tui_session(real_client: XBotClient) -> None:
+    title = "plan a trip to Kyoto"
     app = tui(real_client)
     async with app.run_test(size=(100, 24)) as pilot:
         await wait_for(pilot, lambda: connected_and_idle(app), description="Ready")
-        app.query_one("#composer", Composer).load_text("plan a trip to Kyoto")
+        app.query_one("#composer", Composer).load_text(title)
         await pilot.press("enter")
         await wait_for(
             pilot,
-            lambda: REPLY in transcript_text(app)
-            or CAPTION in transcript_text(app)
-            or "error" in status_text(app).lower(),
+            lambda: REPLY in transcript_text(app) and connected_and_idle(app),
             description="the model reply after captioning",
         )
         assert REPLY in transcript_text(app), (
@@ -2392,7 +2388,7 @@ async def test_caption_updates_the_real_tui_session(real_client: XBotClient) -> 
         assert await app.controller.transport.watchdog_once() is True
         await pilot.pause()
 
-        assert app.controller.state.title == CAPTION
+        assert app.controller.state.title == title
 
         # Switching away and back must adopt the persisted thread title.
         await real_client.open_session(
@@ -2415,19 +2411,19 @@ async def test_caption_updates_the_real_tui_session(real_client: XBotClient) -> 
             pilot,
             lambda: app.controller is not None
             and app.controller.state.session_id == SESSION_ID
-            and app.controller.state.title == CAPTION,
+            and app.controller.state.title == title,
             description="restore the persisted caption after switching back",
         )
 
     await real_client.close_session(SESSION_ID)
     stored = await real_client.get_session(SESSION_ID)
-    assert stored.title == CAPTION
+    assert stored.title == title
     resumed = await real_client.open_session(
         session_id=SESSION_ID,
         thread_id=THREAD_ID,
         mode="resume",
     )
-    assert resumed.data.metadata.title == CAPTION
+    assert resumed.data.metadata.title == title
 
 
 @pytest.mark.parametrize("base_url", ["caption_retry"], indirect=True)
@@ -2489,16 +2485,15 @@ async def test_real_permission_request_can_be_approved_from_the_tui(
         assert app.controller is not None
         request = next(iter(app.controller.state.pending_interactions.values()))
         assert isinstance(request, PermissionRequest)
-        assert f"ID: {request.interaction_id}" in transcript_text(app)
-        from XBotv2.tui.impl.view.selection import SelectionScreen
+        assert "Permission required · edit" in transcript_text(app)
+        from XBotv2.tui.impl.view.selection import SelectionPanel
 
         await wait_for(
             pilot,
-            lambda: isinstance(app.screen, SelectionScreen),
+            lambda: bool(app.query(SelectionPanel)),
             description="the permission chooser",
         )
-        chooser = app.screen
-        assert isinstance(chooser, SelectionScreen)
+        chooser = app.query_one(SelectionPanel)
         assert chooser.rendered_rows == (
             "▸ Allow once",
             "  Allow for this session",
@@ -2536,12 +2531,12 @@ async def test_real_permission_request_can_be_denied_from_the_tui(
         assert app.controller is not None
         request = next(iter(app.controller.state.pending_interactions.values()))
         assert isinstance(request, PermissionRequest)
-        assert f"ID: {request.interaction_id}" in transcript_text(app)
-        from XBotv2.tui.impl.view.selection import SelectionScreen
+        assert "Permission required · edit" in transcript_text(app)
+        from XBotv2.tui.impl.view.selection import SelectionPanel
 
         await wait_for(
             pilot,
-            lambda: isinstance(app.screen, SelectionScreen),
+            lambda: bool(app.query(SelectionPanel)),
             description="the permission chooser",
         )
         await pilot.press("down", "down", "enter")
@@ -2574,12 +2569,12 @@ async def test_real_user_input_request_can_be_answered_from_the_tui(
         assert app.controller is not None
         permission = next(iter(app.controller.state.pending_interactions.values()))
         assert isinstance(permission, PermissionRequest)
-        assert f"ID: {permission.interaction_id}" in transcript_text(app)
-        from XBotv2.tui.impl.view.selection import SelectionScreen
+        assert "Permission required · ask_user" in transcript_text(app)
+        from XBotv2.tui.impl.view.selection import SelectionPanel
 
         await wait_for(
             pilot,
-            lambda: isinstance(app.screen, SelectionScreen),
+            lambda: bool(app.query(SelectionPanel)),
             description="the permission chooser for ask_user",
         )
         assert any(child.has_class("user") for child in app.view.transcript.container.children), "prompt before resize"
@@ -2597,19 +2592,13 @@ async def test_real_user_input_request_can_be_answered_from_the_tui(
             ),
             description="the user-input question after approval",
         )
-        question = next(
-            request
-            for request in app.controller.state.pending_interactions.values()
-            if isinstance(request, UserInputRequest)
-        )
-        assert f"ID: {question.interaction_id}" in transcript_text(app)
+        assert "Question" in transcript_text(app)
         await wait_for(
             pilot,
-            lambda: isinstance(app.screen, SelectionScreen)
-            and app.screen.title_text == "Question",
+            lambda: any(panel.title_text == "Question" for panel in app.query(SelectionPanel)),
             description="the user-input option chooser",
         )
-        assert "Which deployment window?" in app.screen.description_text
+        assert "Which deployment window?" in app.query_one(SelectionPanel).description_text
         assert any(child.has_class("user") for child in app.view.transcript.container.children), "prompt before question resize"
         await pilot.resize_terminal(80, 24)
         await pilot.resize_terminal(120, 40)
@@ -2690,17 +2679,20 @@ async def test_real_tui_compact_command_renders_event_and_persists_summary_traje
                 ) from exc
 
         composer.load_text("/compact")
-        await pilot.press("enter")
-        await wait_for(
-            pilot,
-            lambda: "Compacting" in status_text(app)
-            and "Compacting" in composer.hint_text,
-            description="the server compaction state in status and composer",
-        )
-        assert app.controller is not None
-        assert not composer_can_submit(
-            app.controller.composer_model(), text="another turn"
-        )
+        submission = asyncio.create_task(composer.query_one(ComposerInput).submit(delivery="queue"))
+        try:
+            await wait_for(
+                pilot,
+                lambda: app.controller is not None
+                and app.controller.state.facts.compaction
+                and "Compacting" in status_text(app)
+                and "Compacting" in composer.hint_text,
+                description="the server compaction state in status and composer",
+            )
+            assert app.controller is not None
+            assert not composer_can_submit(app.controller.composer_model(), text="another turn")
+        finally:
+            await submission
         await wait_for(
             pilot,
             lambda: "Conversation compacted" in transcript_text(app)
@@ -3071,7 +3063,7 @@ async def screen_text(app: TuiApp) -> str:
 async def test_the_real_thread_picker_lists_the_sessions_threads(
     real_client: XBotClient,
 ) -> None:
-    from XBotv2.tui.impl.view.selection import SelectionScreen
+    from XBotv2.tui.impl.view.selection import SelectionPanel
 
     app = tui(real_client)
     async with app.run_test(size=(100, 24)) as pilot:
@@ -3081,7 +3073,7 @@ async def test_the_real_thread_picker_lists_the_sessions_threads(
         await pilot.press("enter")
         await wait_for(
             pilot,
-            lambda: isinstance(app.screen, SelectionScreen),
+            lambda: bool(app.query(SelectionPanel)),
             description="the thread picker",
         )
         assert THREAD_ID in await screen_text(app)
@@ -3117,7 +3109,7 @@ async def test_switching_to_the_real_main_thread_keeps_the_client_writable(
 async def test_real_subagent_can_be_inspected_read_only_and_returns_to_main(
     real_client: XBotClient,
 ) -> None:
-    from XBotv2.tui.impl.view.selection import SelectionScreen
+    from XBotv2.tui.impl.view.selection import SelectionPanel
 
     app = tui(real_client)
     async with app.run_test(size=(100, 28)) as pilot:
@@ -3158,7 +3150,7 @@ async def test_real_subagent_can_be_inspected_read_only_and_returns_to_main(
             widget = app.view.transcript.widget_for(notice.id)
             assert widget is not None
             block = widget.query_one(ClampedBlock)
-            assert f"Context · {notice.source} · {notice.event}" in block.head_text
+            assert f"context({notice.source}) · {notice.event}" in block.head_text
             assert block.shown_text == ""
             block.toggle()
             await pilot.pause()
@@ -3169,13 +3161,13 @@ async def test_real_subagent_can_be_inspected_read_only_and_returns_to_main(
         await pilot.press("ctrl+t")
         await wait_for(
             pilot,
-            lambda: isinstance(app.screen, SelectionScreen),
+            lambda: bool(app.query(SelectionPanel)),
             description="the agent thread picker",
         )
         assert child_id in await screen_text(app)
         child_index = next(
             index
-            for index, option in enumerate(app.screen.model.options)
+            for index, option in enumerate(app.query_one(SelectionPanel).model.options)
             if option.value == child_id
         )
         for _ in range(child_index):
@@ -3224,12 +3216,12 @@ async def test_real_subagent_can_be_inspected_read_only_and_returns_to_main(
         await pilot.press("ctrl+t")
         await wait_for(
             pilot,
-            lambda: isinstance(resumed.screen, SelectionScreen),
+            lambda: bool(resumed.query(SelectionPanel)),
             description="the resumed agent thread picker",
         )
         child_index = next(
             index
-            for index, option in enumerate(resumed.screen.model.options)
+            for index, option in enumerate(resumed.query_one(SelectionPanel).model.options)
             if option.value == child_id
         )
         for _ in range(child_index):
@@ -3249,7 +3241,7 @@ async def test_real_subagent_can_be_inspected_read_only_and_returns_to_main(
 async def test_second_real_tui_hydrates_an_already_running_subagent(
     real_client: XBotClient,
 ) -> None:
-    from XBotv2.tui.impl.view.selection import SelectionScreen
+    from XBotv2.tui.impl.view.selection import SelectionPanel
 
     first = tui(real_client)
     async with first.run_test(size=(100, 28)) as first_pilot:
@@ -3290,9 +3282,9 @@ async def test_second_real_tui_hydrates_an_already_running_subagent(
                            description="the second TUI to attach")
             assert second.controller is not None
             await second_pilot.press("ctrl+t")
-            await wait_for(second_pilot, lambda: isinstance(second.screen, SelectionScreen),
+            await wait_for(second_pilot, lambda: bool(second.query(SelectionPanel)),
                            description="the second TUI's thread picker")
-            options = second.screen.model.options
+            options = second.query_one(SelectionPanel).model.options
             index = next(index for index, option in enumerate(options) if option.value == running_id)
             assert "working" in options[index].detail
             for _ in range(index):
@@ -3495,7 +3487,8 @@ async def test_the_real_catalogue_is_discovered_not_hardcoded(
         assert app.controller is not None
         server_catalog = await app.controller.commands()
         assert any(spec.name == "status" for spec in server_catalog)
-        assert "status" not in app.commands.names()
+        assert app.commands.client_command("status") is None
+        assert app.commands.get("status") is not None
         composer = app.query_one("#composer", Composer)
         composer.load_text("/help")
         await pilot.press("enter")
@@ -3551,60 +3544,51 @@ async def test_status_is_rendered_from_server_command(real_client: XBotClient) -
         assert "State:" in rendered
 
 
-async def test_the_provider_picker_reads_the_real_catalogue(real_client: XBotClient) -> None:
-    from XBotv2.tui.impl.view.selection import SelectionScreen
-
+async def test_provider_commands_use_the_real_catalogue(real_client: XBotClient) -> None:
     app = tui(real_client)
     async with app.run_test(size=(100, 24)) as pilot:
         await wait_for(pilot, lambda: connected_and_idle(app), description="Ready")
+        assert app.controller is not None
+        provider = app.controller.state.provider
+        assert provider
         composer = app.query_one("#composer", Composer)
-        composer.load_text("/provider")
+        composer.load_text("/provider list")
         await pilot.press("enter")
         await wait_for(
             pilot,
-            lambda: isinstance(app.screen, SelectionScreen),
-            description="the provider picker",
+            lambda: "Providers:" in transcript_text(app) and provider in transcript_text(app),
+            description="the provider catalogue",
         )
-        assert app.controller is not None
-        current = app.controller.state.provider
-        assert current, "the thread read names the provider"
-        await pilot.press(*current)
-        await pilot.pause()
-        assert current in await screen_text(app), "the picker filters to it"
+        composer.load_text(f"/provider use {provider}")
         await pilot.press("enter")
-        for _ in range(60):
-            if f"Provider: {current}" in transcript_text(app):
-                break
-            await asyncio.sleep(0.05)
-            await pilot.pause()
-        assert f"Provider: {current}" in transcript_text(app), transcript_text(app)
+        await wait_for(
+            pilot,
+            lambda: f"Provider switched to {provider}" in transcript_text(app),
+            description="the provider selection",
+        )
 
 
-async def test_the_model_picker_reads_the_real_catalogue(real_client: XBotClient) -> None:
-    from XBotv2.tui.impl.view.selection import SelectionScreen
-
+async def test_model_commands_use_the_real_catalogue(real_client: XBotClient) -> None:
     app = tui(real_client)
     async with app.run_test(size=(100, 24)) as pilot:
         await wait_for(pilot, lambda: connected_and_idle(app), description="Ready")
-        composer = app.query_one("#composer", Composer)
-        composer.load_text("/model")
-        await pilot.press("enter")
-        await wait_for(
-            pilot,
-            lambda: isinstance(app.screen, SelectionScreen),
-            description="the model picker",
-        )
         assert app.controller is not None
-        current = app.controller.state.model
-        assert current, "the thread read names the model"
-        await pilot.press(*current)
-        await pilot.pause()
-        assert current in await screen_text(app), "the picker filters to it"
+        provider, model = app.controller.state.provider, app.controller.state.model
+        assert provider and model
+        composer = app.query_one("#composer", Composer)
+        composer.load_text("/model list")
         await pilot.press("enter")
         await wait_for(
             pilot,
-            lambda: f"Model: {current}" in transcript_text(app),
-            description="the selection applied",
+            lambda: "Models:" in transcript_text(app) and f"{provider}: {model}" in transcript_text(app),
+            description="the model catalogue",
+        )
+        composer.load_text(f"/model use {model}")
+        await pilot.press("enter")
+        await wait_for(
+            pilot,
+            lambda: f"Model switched to {provider} ({model})" in transcript_text(app),
+            description="the model selection",
         )
 
 

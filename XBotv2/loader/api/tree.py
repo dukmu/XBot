@@ -52,6 +52,7 @@ def resolve_agent_tree(
     include_global: bool = True,
     include_workspace: bool = True,
     include_session: bool = True,
+    runtime_overrides: PluginOverlay | None = None,
 ) -> PluginTree:
     """Resolve base, global, workspace, session, then memory overlays."""
     external_entries = _external_entries(plugin_dirs, frozenset())
@@ -82,6 +83,8 @@ def resolve_agent_tree(
             excluded=excluded,
             allow_new=False,
         )
+    if runtime_overrides is not None:
+        tree = tree.patched_with(runtime_overrides, excluded=excluded, allow_new=False)
     return tree.for_profile("agent")
 
 

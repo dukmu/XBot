@@ -7,7 +7,7 @@ import base64
 import binascii
 import time
 import uuid
-from contextlib import AsyncExitStack, aclosing, asynccontextmanager, nullcontext
+from contextlib import AsyncExitStack, aclosing, asynccontextmanager
 from dataclasses import dataclass, field
 from typing import AsyncIterator, Literal
 from XBotv2.agents.api.events import AGENT_CONFIGURED, AgentConfigured
@@ -34,8 +34,8 @@ from XBotv2.agentloop.impl.engine import Engine, RequestContext, _UNCHANGED, _Un
 from XBotv2.llm.api.contracts import ModelPort
 from XBotv2.core.api.operations import dispatch_operation
 from XBotv2.agentloop.api.state import LOOP_STATE
-from XBotv2.interactions.api.contracts import CLIENT_EVENTS
 from XBotv2.session.api.contracts import THREAD_EVENTS
+from XBotv2.session.api.storage import SESSION_LEASE
 from XBotv2.agentloop.api.events import RuntimeEvent
 from XBotv2.core.api.artifacts import ArtifactRef, ArtifactKind
 from XBotv2.core.api.errors import OperationError
@@ -54,7 +54,6 @@ from XBotv2.core.api.history import HistoryPage
 from XBotv2.agentloop.api.storage import ARCHIVE, ExecutionRecord
 from XBotv2.core.api.tools import ToolCall
 from XBotv2.core.api.messages import HumanInputMessage, RuntimeNoticeMessage
-from XBotv2.interactions.api.contracts import InteractionRequest, InteractionResolution
 from XBotv2.session.api.contracts import (
     HISTORY_CHANGED,
     HistoryChanged,
@@ -180,6 +179,10 @@ class AgentLoop:
     def pending_input_count(self) -> int:
         return self._engine.pending_input_count
 
+    @property
+    def wakeup_pending(self) -> bool:
+        return bool(self._wake_inputs) or self.wakeup_task is not None
+
     @asynccontextmanager
     async def idle(self, action):
         current = asyncio.current_task()
@@ -239,13 +242,15 @@ class AgentLoop:
         """Mark the runtime active; resets the idle-reaper deadline."""
         self.last_activity = time.monotonic()
 
-    def resume_pending_inputs(self) -> bool:
+    async def resume_pending_inputs(self) -> bool:
         """Resume durable inbox work after the runtime is fully registered."""
-        pending = self._engine.pending_inputs
+        pending = await self._context.require(ARCHIVE).pending_wake_ids(
+            self.session_id, self.thread_id
+        )
         if not pending:
             return False
         self._log.info("session.inbox.resuming", pending_inputs=len(pending))
-        self._request_wakeup(*(item.id for item in pending))
+        self._request_wakeup(*pending)
         return True
 
     async def _on_history_changed(self, event: HistoryChanged) -> None:
@@ -283,7 +288,7 @@ class AgentLoop:
     ) -> None:
         self._event_stream.publish(event, scope=scope)
 
-    def _on_inbox_changed(self, event: ObserveInbox) -> None:
+    async def _on_inbox_changed(self, event: ObserveInbox) -> None:
         self.touch()
         change = event.change
         if isinstance(change, Inserted) and change.wake:
@@ -306,21 +311,17 @@ class AgentLoop:
                 )
             )
         if isinstance(change, Claimed):
-            if self._active_router is not None:
-                self._active_router.input_ids.extend(change.ids)
-                self._active_router.final_message_id = None
             claimed = InputClaimedEvent(message_ids=change.ids)
-            if self._active_router is not None:
-                self._active_router.emit(claimed)
+            if router := self._active_router:
+                await router.claim(change.ids)
+                router.emit(claimed)
             else:
                 self.publish_event(claimed)
         if isinstance(change, Consumed):
-            consumed_ids = set(change.ids)
-            for message in self._context.require(LOOP_STATE).messages:
-                if (
-                    isinstance(message, (HumanInputMessage, RuntimeNoticeMessage))
-                    and message.id in consumed_ids
-                ):
+            history = self._context.require(LOOP_STATE).history
+            for identity in change.ids:
+                message = history.get(identity)
+                if isinstance(message, (HumanInputMessage, RuntimeNoticeMessage)):
                     self.publish_event(
                         MessagePublishedEvent(
                             record=InputRecordPayload(project_message(message))
@@ -334,7 +335,10 @@ class AgentLoop:
 
     def _on_runtime_event(self, event: RuntimeEvent) -> None:
         self.touch()
-        self.publish_event(event.event)
+        if event.turn_scoped and self._active_router is not None:
+            self._active_router.emit(event.event)
+        else:
+            self.publish_event(event.event)
 
     def pending_inputs(self) -> tuple[PendingInputData, ...]:
         return tuple(
@@ -471,7 +475,7 @@ class AgentLoop:
         ):
             raise OperationError("session_closing", "Thread is closing")
         async with self._submission_lock:
-            async with self._context.artifacts.publication(), AsyncExitStack() as resources:
+            async with AsyncExitStack() as resources:
                 media, attachments = [], []
                 for item in request.media:
                     async def chunks():
@@ -685,48 +689,28 @@ class TurnEventRouter:
         self._turn_id = turn_id
         self.input_ids: list[str] = []
         self.final_message_id: str | None = None
+        self.execution_started = False
+
+    async def claim(self, identities) -> None:
+        combined = list(dict.fromkeys((*self.input_ids, *identities)))
+        if self.execution_started and self.input_ids != combined:
+            await self.record_running(combined)
+        self.input_ids = combined
+        self.final_message_id = None
+
+    async def record_running(self, identities) -> None:
+        runtime = self._runtime
+        record = ExecutionRecord(turn_id=self._turn_id, input_ids=tuple(identities), status="running")
+        await runtime._context.require(ARCHIVE)._record_execution(
+            runtime.session_id, runtime.thread_id, record, lease=runtime._context.require(SESSION_LEASE)
+        )
+        self.execution_started = True
 
     def emit(self, event) -> None:
         self._runtime.publish_event(
             event,
             scope=TurnScope(self._turn_id),
         )
-
-    async def live_sink(
-        self,
-        client_event: InteractionRequest,
-    ) -> InteractionResolution:
-        request_id = client_event.interaction_id
-        waiter = self._runtime._context.require(CLIENT_EVENTS).waiter_for(client_event)
-        pending = waiter.register(request_id)
-        self.emit(client_event)
-        result = await waiter.wait_registered(
-            request_id,
-            pending,
-            self._runtime._context.require(CLIENT_EVENTS).timeout_for(client_event),
-        )
-        self.emit(
-            self._runtime._context.require(CLIENT_EVENTS).recorded_event(
-                client_event,
-                result,
-            )
-        )
-        return result
-
-
-@asynccontextmanager
-async def _live_interaction_sink(
-    runtime: AgentLoop,
-    router: TurnEventRouter,
-) -> AsyncIterator[None]:
-    # Installing the turn's live sink returns its disposer: the runtime owns
-    # release, so the shared router is never left swapped.
-    dispose = runtime._context.require(CLIENT_EVENTS).install(router.live_sink)
-    try:
-        yield
-    finally:
-        dispose()
-
 
 async def _execute_turn(
     runtime: AgentLoop,
@@ -740,48 +724,39 @@ async def _execute_turn(
     """Run one turn independently of any transport response consumer."""
     turn_open = False
     terminal = None
-    execution_started = False
     status = "failed"
     archive = runtime._context.require(ARCHIVE)
+    lease = runtime._context.require(SESSION_LEASE)
 
     async def on_claimed(claimed):
-        nonlocal execution_started
-        execution_started = True
-        await archive._execution_start(runtime.session_id, runtime.thread_id, ExecutionRecord(
-            turn_id=router._turn_id, input_ids=tuple(item.id for item in claimed), status="running"))
+        await router.record_running(item.id for item in claimed)
 
     try:
-        live_interactive = runtime.interactive if interactive is None else interactive
-        interaction_sink = (
-            _live_interaction_sink(runtime, router)
-            if live_interactive
-            else nullcontext()
-        )
-        async with interaction_sink:
-            turn_stream = (
-                runtime._engine.run_turn(
-                    item,
-                    request_id=request_id, on_claimed=on_claimed,
-                )
-                if item is not None
-                else runtime._engine.run_pending(request_id=request_id, on_claimed=on_claimed)
+        turn_stream = (
+            runtime._engine.run_turn(
+                item,
+                request_id=request_id, on_claimed=on_claimed,
+                interactive=runtime.interactive if interactive is None else interactive,
             )
-            async with aclosing(turn_stream):
-                async for event in turn_stream:
-                    if ready is not None:
-                        ready.set()
-                    if isinstance(event, AssistantCompleted):
-                        router.final_message_id = (None if any(isinstance(part, ToolCall) for part in event.message.parts) else event.message.id)
-                    if isinstance(event, LoopTurnEnded):
-                        terminal = event
-                        if event.outcome.kind == "cancelled":
-                            status = "cancelled"
-                        else:
-                            status = "completed" if event.outcome.completed else "failed"
+            if item is not None
+            else runtime._engine.run_pending(request_id=request_id, on_claimed=on_claimed, interactive=runtime.interactive if interactive is None else interactive)
+        )
+        async with aclosing(turn_stream):
+            async for event in turn_stream:
+                if ready is not None:
+                    ready.set()
+                if isinstance(event, AssistantCompleted):
+                    router.final_message_id = (None if any(isinstance(part, ToolCall) for part in event.message.parts) else event.message.id)
+                if isinstance(event, LoopTurnEnded):
+                    terminal = event
+                    if event.outcome.kind == "cancelled":
+                        status = "cancelled"
                     else:
-                        router.emit(event)
-                        if isinstance(event, LoopTurnStarted):
-                            turn_open = True
+                        status = "completed" if event.outcome.completed else "failed"
+                else:
+                    router.emit(event)
+                    if isinstance(event, LoopTurnStarted):
+                        turn_open = True
     except asyncio.CancelledError:
         status = "cancelled"
         runtime._log.info("session.turn.cancelled", request_id=request_id)
@@ -810,11 +785,13 @@ async def _execute_turn(
     finally:
         record = None
         try:
-            if execution_started:
+            if router.execution_started:
                 record = ExecutionRecord(turn_id=router._turn_id, input_ids=tuple(router.input_ids),
                     status=status, final_message_id=router.final_message_id if status == "completed" else None)
                 try:
-                    await archive._execution_end(runtime.session_id, runtime.thread_id, record)
+                    await archive._record_execution(
+                        runtime.session_id, runtime.thread_id, record, lease=lease
+                    )
                     await runtime._context.emit(Events.EXECUTION_STORED, record)
                 except Exception as exc:
                     status = "failed"
@@ -829,7 +806,9 @@ async def _execute_turn(
             runtime._turn_task = None
             runtime._turn_lock.release()
             runtime.touch()
-            if status == "failed":
+            if status == "failed" and not router.input_ids:
+                # No claim reached the engine, so another immediate wake could repeat
+                # the same storage failure. The durable queue still owns the inputs.
                 runtime._wake_inputs.clear()
             if terminal is not None:
                 router.emit(terminal)

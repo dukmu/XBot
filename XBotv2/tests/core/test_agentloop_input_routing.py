@@ -23,7 +23,8 @@ from XBotv2.session.api.records import conversation_replay
 from XBotv2.tests.runtime import thread_scope, engine_of
 from XBotv2.core.api.messages import AssistantMessage
 from XBotv2.core.api.paths import RuntimePaths
-from XBotv2.persistence.impl.session_lock import acquire_session
+from XBotv2.persistence.api.contracts import SessionScope
+from XBotv2.persistence.impl.store import Store
 from XBotv2.core.api.parts import TextPart
 from XBotv2.core.api.provider import ProviderUser
 from XBotv2.permissions.api.models import PermissionPolicy, PermissionRule
@@ -454,10 +455,7 @@ async def test_busy_user_input_is_claimed_from_next_step_without_content_side_qu
         await release.wait()
         return "done"
 
-    # The caption plugin auto-titles the first user message with its own
-    # model call, so the mock must serve that call plus the turn's two.
     provider = MockLLM(responses=[
-        {"content": "session title"},
         {"tool_calls": [{"id": "call-1", "name": "blocker", "args": {}}]},
         {"content": "merged reply"},
     ])
@@ -470,41 +468,35 @@ async def test_busy_user_input_is_claimed_from_next_step_without_content_side_qu
         plugin_dirs=[],
         llm_override=provider,
     )
+    events = services.require(THREAD_EVENTS).subscribe()
     try:
         engine = engine_of(services)
         services.permissions.replace_policies((PermissionPolicy(rules=(
             PermissionRule(tool_pattern=".*", decision="allow"),
         )),))
         engine.tools.register(Tool.from_function(blocker), cleanup="caller")
-        application = services
-        runtime = application.require(AGENT_LOOP)
-
-        async def collect(content: str, request_id: str):
-            events = application.require(THREAD_EVENTS).subscribe()
-            await runtime.send_message(content, request_id)
-            collected = []
+        runtime = services.require(AGENT_LOOP)
+        await runtime.send_message("first", "first-id")
+        await asyncio.wait_for(started.wait(), 5)
+        await runtime.send_message("steer", "steer-id")
+        release.set()
+        collected = []
+        async with asyncio.timeout(5):
             async for frame in events:
                 collected.append(frame.event)
                 if frame.event.kind == "turn_ended":
                     break
-            await events.aclose()
-            return collected
-
-        first = asyncio.create_task(collect("first", "first-id"))
-        await started.wait()
-        second = asyncio.create_task(collect("steer", "steer-id"))
-        await asyncio.sleep(0)
-        release.set()
-        first_events, second_events = await asyncio.gather(first, second)
 
         assert [_record_text(project_message(message)) for message in engine.messages] == [
             "first", "", "done", "steer", "merged reply",
         ]
         assert engine.pending_input_count == 0
-        assert any(event.kind == "message" for event in first_events)
-        assert second_events[-1].kind == "turn_ended"
+        assert any(event.kind == "message" for event in collected)
+        assert collected[-1].kind == "turn_ended"
 
     finally:
+        release.set()
+        await events.aclose()
         await services.root.close()
 
 @pytest.mark.asyncio
@@ -544,13 +536,18 @@ async def test_injected_notification_is_durable_and_does_not_wake(
         workspace_root=temp_workspace, llm_override=MockLLM([{"content": "observed"}]),
     )
     try:
+        runtime = resumed_services.require(AGENT_LOOP)
+        assert not runtime.busy
+        assert [item.id for item in resumed_services.require(INBOX).pending] == ["job-1"]
+        await runtime.send_message("what finished?", "ask-after-resume")
         events = await _finished_turn(resumed_services)
         messages = resumed_services.require(LOOP_STATE).history.snapshot()
-        assert [_record_text(project_message(message)) for message in messages] == ["job finished", "observed"]
-        replayed = conversation_replay(messages)
-        assert replayed[0].kind == "runtime_notice"
-        assert replayed[0].source == "job"
-        assert replayed[0].event == "completion"
+        notices = [record for record in conversation_replay(messages) if isinstance(record, RuntimeNoticeRecord)]
+        assert len(notices) == 1
+        assert (notices[0].content, notices[0].source, notices[0].event) == (
+            "job finished", "job", "completion",
+        )
+        assert _record_text(project_message(messages[-1])) == "observed"
         assert sum(event.kind == "turn_ended" for event in events) == 1
     finally:
         await resumed_services.root.close()
@@ -594,10 +591,7 @@ async def test_edited_pending_input_is_hydrated_and_consumed_after_reopen(
         await engine.retarget_input("keep", InboxTarget.NEXT_STEP)
         await engine.remove_input("remove")
 
-        restored_provider = MockLLM(responses=[
-            {"content": "session title"},
-            {"content": "response to restored input"},
-        ])
+        restored_provider = MockLLM(responses=[{"content": "response to restored input"}])
         await services.root.close()
         resumed_services = await thread_scope(
             mode="resume",
@@ -645,47 +639,31 @@ async def test_inflight_provider_stream_is_discarded_but_input_history_survives_
 import asyncio
 import sys
 from pathlib import Path
-from XBotv2.agentloop.api.contracts import HumanInput, InboxItem
-from XBotv2.tests.runtime import thread_scope, engine_of
-from XBotv2.core.api.domain import InboxTarget
+from XBotv2.agentloop.api.contracts import AGENT_LOOP
 from XBotv2.core.api.paths import RuntimePaths
 from XBotv2.llm.impl.mock import MockLLM
+from XBotv2.tests.runtime import thread_scope
 
-from XBotv2.session.api.records import project_message
-
-class BlockAfterCaption(MockLLM):
-    def __init__(self, marker):
-        super().__init__(responses=[{'content': 'crash recovery title'}])
-        self.marker = Path(marker)
-
+class BlockedProvider(MockLLM):
     async def _astream_once(self, request):
-        if self.call_count == 0:
-            async for event in super()._astream_once(request):
-                yield event
-            return
-        self._state.call_count += 1
-        self._state.request_history.append(request)
-        self.marker.write_text('started', encoding='utf-8')
+        Path(sys.argv[3]).write_text('started', encoding='utf-8')
         await asyncio.Event().wait()
+        async for event in super()._astream_once(request):
+            yield event
 
 async def main():
-    provider = BlockAfterCaption(sys.argv[3])
     app = await thread_scope(
         paths=RuntimePaths.from_data_dir(Path(sys.argv[1])),
         session_id='crashed-active-turn',
         thread_id='main',
         workspace_root=Path(sys.argv[2]),
         plugin_dirs=[],
-        llm_override=provider,
+        llm_override=BlockedProvider(),
     )
-    async for _event in engine_of(app).run_turn(
-        InboxItem(
-            target=InboxTarget.NEXT_TURN,
-            input=HumanInput(content='request interrupted by owner crash'),
-        ),
-        request_id='crashed-active-request',
-    ):
-        pass
+    await app.require(AGENT_LOOP).send_message(
+        'request interrupted by owner crash', 'crashed-active-request',
+    )
+    await asyncio.Event().wait()
 
 asyncio.run(main())
 """
@@ -746,14 +724,14 @@ asyncio.run(main())
         assert [record.kind for record in recovered] == ["human_input"]
         assert recovered[0].content == "request interrupted by owner crash"
         assert provider.call_count == 0
+        assert await resumed.root.require(ARCHIVE).recovery_text(
+            "crashed-active-turn", "main", "crashed-active-request",
+        ) == "request interrupted by owner crash"
 
-        events = [event async for event in engine_of(resumed).run_turn(
-            InboxItem(
-                target=InboxTarget.NEXT_TURN,
-                input=HumanInput(content="continue after interrupted turn"),
-            ),
-            request_id="after-crash-follow-up",
-        )]
+        await resumed.require(AGENT_LOOP).send_message(
+            "continue after interrupted turn", "after-crash-follow-up",
+        )
+        events = await _finished_turn(resumed)
         assert events[-1].kind == "turn_ended"
         assert provider.call_count == 1
         user_text = [
@@ -785,13 +763,14 @@ async def test_scope_close_retains_resources_after_engine_cleanup_failure(tmp_pa
             await scope.root.close()
         assert failure.value.subgroup(lambda error: isinstance(error, RuntimeError) and str(error) == "engine close failed") is not None
         assert scope.require(AGENT_LOOP) is not None
-        with pytest.raises(OperationError, match="already owned"):
-            acquire_session(paths.session("close-failure").root, label="competitor")
+        with Store.open(paths.data_dir) as competitor:
+            with pytest.raises(OperationError, match="already has a writer"):
+                competitor.acquire(SessionScope("close-failure"))
     finally:
         monkeypatch.setattr(engine, "close_session", original)
         await scope.root.close()
-    claim = acquire_session(paths.session("close-failure").root, label="after-close")
-    claim.release()
+    with Store.open(paths.data_dir) as competitor:
+        competitor.acquire(SessionScope("close-failure")).release()
 
 
 @pytest.mark.asyncio
@@ -809,19 +788,19 @@ async def test_scope_close_retries_failed_pre_stop_without_discarding_inbox(tmp_
         with pytest.raises(ExceptionGroup):
             await scope.root.close()
         assert [pending.id for pending in scope.require(INBOX).pending] == ["accepted"]
-        with pytest.raises(OperationError, match="already owned"):
-            acquire_session(paths.session("inbox-close-failure").root, label="competitor")
+        with Store.open(paths.data_dir) as competitor:
+            with pytest.raises(OperationError, match="already has a writer"):
+                competitor.acquire(SessionScope("inbox-close-failure"))
     finally:
         fault = False
         await scope.root.close()
     resumed = await thread_scope(paths=paths, session_id="inbox-close-failure", mode="resume", workspace_root=tmp_path, llm_override=MockLLM(responses=[{"content": "done"}]))
     try:
-        async with asyncio.timeout(5):
-            while True:
-                messages = await _surface(resumed)
-                if any(message.id == "accepted" for message in messages) and not resumed.require(AGENT_LOOP).busy:
-                    break
-                await asyncio.sleep(0.01)
+        assert not resumed.require(AGENT_LOOP).busy
+        assert [pending.id for pending in resumed.require(INBOX).pending] == ["accepted"]
+        await resumed.require(AGENT_LOOP).send_message("continue", "next-input")
+        await _finished_turn(resumed)
+        messages = await _surface(resumed)
         assert sum(message.id == "accepted" for message in messages) == 1
     finally:
         await resumed.root.close()

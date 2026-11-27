@@ -91,13 +91,14 @@ def test_web_server_duplicate_path_is_rejected() -> None:
 @pytest.mark.asyncio
 async def test_existing_process_state_keeps_tui_session_routes_available(tmp_path):
     from XBotv2.main import open_runtime
+    from XBotv2.workspaces.api.contracts import WORKSPACES
 
     paths = RuntimePaths.from_data_dir(tmp_path / "data")
-    from XBotv2.persistence.api.contracts import PERSISTENCE
-
     initial = await open_runtime(paths=paths)
-    await initial.require(PERSISTENCE).state().set("unrelated.setting", "preserved")
-    await initial.close()
+    try:
+        workspace, _created = await initial.require(WORKSPACES).create(str(tmp_path))
+    finally:
+        await initial.close()
     context = await open_runtime(paths=paths)
     try:
         async with httpx.AsyncClient(
@@ -105,7 +106,8 @@ async def test_existing_process_state_keeps_tui_session_routes_available(tmp_pat
         ) as client:
             assert (await client.get("/sessions")).status_code == 200
             assert (await client.get("/workspaces")).status_code == 200
-        assert await context.require(PERSISTENCE).state().get("unrelated.setting") == "preserved"
+        listing = await context.require(WORKSPACES).list()
+        assert workspace in listing.items
     finally:
         await context.destroy()
 

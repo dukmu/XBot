@@ -594,9 +594,9 @@ async def test_paging_older_moves_the_window_and_keeps_it_bounded() -> None:
         await app.view.render(state)
         assert app.view.mounted_ids == ("m6", "m7", "m8")
         assert await app.view.page_older(state) is True
-        assert app.view.mounted_ids == ("m3", "m4", "m5")
+        assert app.view.mounted_ids == ("m4", "m5", "m6")
         assert app.view.widget_count == 3
-        assert app.view.anchor == "m5"
+        assert app.view.anchor == "m6"
 
 
 async def test_paging_older_stops_at_the_oldest_entry() -> None:
@@ -612,11 +612,10 @@ async def test_paging_newer_returns_towards_the_tail() -> None:
         await app.view.render(state)
         await app.view.page_older(state)
         await app.view.page_older(state)
-        assert app.view.mounted_ids == ("m0", "m1", "m2")
-        assert await app.view.page_newer(state) is True
-        assert app.view.mounted_ids == ("m3", "m4", "m5")
-        assert await app.view.page_newer(state) is True
-        assert app.view.mounted_ids == ("m6", "m7", "m8")
+        assert app.view.mounted_ids == ("m2", "m3", "m4")
+        for first in range(3, 7):
+            assert await app.view.page_newer(state) is True
+            assert app.view.mounted_ids == tuple(f"m{index}" for index in range(first, first + 3))
         assert app.view.anchor is None, "reaching the newest window is the tail"
         assert await app.view.page_newer(state) is False
 
@@ -643,7 +642,7 @@ async def test_an_anchor_that_left_the_timeline_falls_back_to_the_tail() -> None
         state.timeline.remove(anchored)
         await app.view.render(state)
         assert app.view.anchor is None
-        assert app.view.mounted_ids == ("m6", "m7", "m8")
+        assert app.view.mounted_ids == ("m5", "m7", "m8")
 
 
 async def settle(pilot, rounds: int = 4) -> None:
@@ -854,7 +853,7 @@ def test_the_notice_says_what_the_client_knows_and_nothing_when_it_knows_all():
     from XBotv2.tui.impl.view.transcript import older_history_label
 
     assert older_history_label(HistoryComplete()) is None
-    assert "PageUp" in older_history_label(HistoryAvailable(cursor="c1"))
+    assert "Scroll up" in older_history_label(HistoryAvailable(cursor="c1"))
 
 
 def attached(*items: HumanInputRecord, cursor: str | None = None) -> SessionState:

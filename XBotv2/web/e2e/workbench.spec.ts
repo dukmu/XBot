@@ -95,9 +95,10 @@ test("renders an active workbench without overflow", async ({ page }, testInfo) 
   await argumentsDisclosure.getByText("Arguments", { exact: true }).click();
   await expect(argumentsDisclosure.getByText("path", { exact: true })).toBeVisible();
   await expect(argumentsDisclosure.getByText("docs/sdk.md", { exact: true })).toBeVisible();
-  await page.getByRole("button", { name: "Background jobs" }).click();
-  await expect(page.getByText("Explorer", { exact: true })).toBeVisible();
-  await page.getByRole("button", { name: "Background jobs" }).click();
+  const jobDock = page.getByRole("button", { name: "1 active background job" });
+  await jobDock.click();
+  await expect(page.getByText("Explorer: inspect protocol boundaries", { exact: true })).toBeVisible();
+  await jobDock.click();
   await page.getByRole("button", { name: /Context \d+% used/ }).click();
   await expect(page.getByRole("dialog", { name: "Context usage" })).toContainText("1.2k / 32k");
   await page.keyboard.press("Escape");

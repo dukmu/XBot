@@ -223,9 +223,16 @@ class MCPClient:
             )
             return read, write
 
-        command = list(cfg.get("command") or [])
-        if not command:
-            raise MCPConnectionError("MCP stdio transport requires a command")
+        command = cfg.get("command")
+        if (
+            not isinstance(command, list)
+            or not command
+            or not command[0]
+            or any(not isinstance(argument, str) for argument in command)
+        ):
+            raise MCPConnectionError(
+                'MCP stdio command must be a list of arguments, such as ["python", "server.py"]'
+            )
         params = StdioServerParameters(
             command=command[0],
             args=command[1:],

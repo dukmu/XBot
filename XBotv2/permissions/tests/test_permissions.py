@@ -48,6 +48,23 @@ def test_parent_and_child_policies_form_a_restrictive_intersection():
     assert child.check("shell") == "allow"
 
 
+def test_scoped_approval_satisfies_inherited_ask_and_consumes_both_once_grants():
+    parent = PermissionSystem(_policy(default="ask"))
+    child = PermissionSystem(_policy(default="allow"), parent=parent)
+    assert child.check("read") == "ask"
+    child.grant_once("read", {})
+    assert child.check("read") == "allow"
+    assert parent.check("read") == "ask"
+
+    parent.grant_once("read", {})
+    child.consume_once("read", {})
+    assert child.check("read") == parent.check("read") == "ask"
+
+    child.grant_once("read", {})
+    parent.replace_policies((_policy(_rule("read", "deny")),))
+    assert child.check("read") == "deny"
+
+
 def test_parameter_rules_require_every_declared_parameter():
     permissions = PermissionSystem(_policy(
         _rule("edit", "allow", path=r"notes\.md", mode="write"),

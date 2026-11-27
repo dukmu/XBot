@@ -4,9 +4,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
-from pydantic import BaseModel, ConfigDict, JsonValue
+from pydantic import BaseModel, ConfigDict
+from xcore.api.events import EventKey
 from xcore.api.services import ServiceKey
 from XBotv2.core.api.paths import SessionPaths
+from XBotv2.persistence.api.contracts import WriteLease
 
 
 class ThreadFacts(BaseModel):
@@ -31,6 +33,14 @@ class ThreadRepository(Protocol):
 
 
 THREAD_REPOSITORY: ServiceKey[ThreadRepository] = ServiceKey("thread_repository")
+SESSION_LEASE: ServiceKey[WriteLease] = ServiceKey("session_lease")
+
+
+@dataclass(frozen=True, slots=True)
+class StagedThread:
+    session_id: str
+    thread_id: str
+    lease: WriteLease
 
 
 def saved_workspace(session: SessionPaths) -> Path | None:
@@ -40,16 +50,15 @@ def saved_workspace(session: SessionPaths) -> Path | None:
     return read_saved_workspace(session)
 
 
-FORK_COPY_STATE = "session/fork-copy-state"
-FORK_COPY_THREAD = "session/fork-copy-thread"
-FORK_FINALIZE = "session/fork-finalize"
-
-
 @dataclass(slots=True)
-class ForkState:
+class CopySession:
     source_session_id: str
     target_session_id: str
-    thread_id: str = ""
-    cut: tuple[int, int] = (0, 0)
-    handled: set[str] = field(default_factory=set)
-    origins: dict[str, JsonValue] = field(default_factory=dict)
+    thread_ids: tuple[str, ...]
+    target_lease: WriteLease
+    owners: frozenset[str]
+    completed: set[str] = field(default_factory=set)
+
+
+COPY_SESSION: EventKey[CopySession] = EventKey("session/copy")
+SESSION_DISCARDING: EventKey[str] = EventKey("session/discarding")

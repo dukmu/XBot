@@ -10,26 +10,29 @@ import json
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import replace
-from typing import Literal, Protocol
+from typing import Literal
 from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, JsonValue
 from xcore.api.context import Context
-from XBotv2.persistence.api.contracts import StatePort
-from XBotv2.session.api.contracts import THREAD_INFO
+from XBotv2.persistence.api.contracts import (
+    PERSISTENCE, Field, Model, OwnerSchema, ScopedStore, ThreadScope, ValueType,
+)
+from XBotv2.session.api.storage import SESSION_LEASE
+from XBotv2.session.api.contracts import THREAD_INFO, SessionKey
 from XBotv2.session.api.storage import THREAD_REPOSITORY
 from XBotv2.agentloop.api.events import (
     Events,
-    AfterToolExecution,
     LoopFailure,
     OnTurnInput,
     RejectInput,
     SessionLifecycle,
+    ToolMessageObserved,
     TurnEnded,
 )
-from XBotv2.interactions.api.status import COLLECT_STATUS_SLOTS
+from XBotv2.session.api.events import COLLECT_STATUS_SLOTS, COLLECT_USAGE, CollectUsage, StatusSlots
+from XBotv2.core.api.file_io import run_file_io
 from XBotv2.agentloop.api.events import RUNTIME_EVENT
 from XBotv2.agentloop.api.events import RuntimeEvent
-from XBotv2.interactions.api.status import StatusSlots
 from XBotv2.commands.api.contracts import Command, CommandEffect, CommandResult
 from XBotv2.core.api.tools import (
     Tool,
@@ -39,13 +42,13 @@ from XBotv2.core.api.tools import (
     failed_text,
     succeeded_text,
 )
-from XBotv2.core.api.domain import InboxTarget, TokenCounters, UsageSnapshot
+from XBotv2.core.api.domain import InboxTarget, TokenCounters
 from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.parts import TextPart
 from XBotv2.core.api.providers import ProviderFailure
-from XBotv2.context_builder.api.contracts import BuiltContext, InlinePromptComponent
-from XBotv2.context_builder.api.events import CONTEXT_COMPONENTS_BUILT
-from XBotv2.goal.api.events import GoalChanged
+from XBotv2.agentloop.api.context import BuiltContext, RequestNote
+from XBotv2.agentloop.api.context_events import CONTEXT_COMPONENTS_BUILT
+from XBotv2.interactions.api.models import ClientNotice
 from XBotv2.goal.api.models import (
     ActiveGoal,
     BlockedGoal,
@@ -58,16 +61,15 @@ from XBotv2.goal.api.models import (
     MAX_GOAL_ROUNDS,
     NoGoal,
     PausedGoal,
-    SHARED_GOAL_STATE,
-    SharedGoalState,
 )
 from XBotv2.jobs.api.contracts import JOBS, JOB_COMPLETED, JobView, JobsCommandPort
 
+_GOAL_SNAPSHOT = Model(
+    "snapshots", "thread", (Field("id", ValueType.TEXT), Field("document", ValueType.TEXT)), ("id",)
+)
+_GOAL_SCHEMA = OwnerSchema("goal", 1, (_GOAL_SNAPSHOT,))
+
 _CLEAR_ALIASES = frozenset({"clear", "stop", "off", "reset", "none", "cancel"})
-
-
-class UsagePort(Protocol):
-    def snapshot(self) -> UsageSnapshot: ...
 
 
 class _StoredGoal(BaseModel):
@@ -81,14 +83,13 @@ class GoalService:
 
     def __init__(
         self,
-        store: StatePort,
+        store: ScopedStore,
         engine: AgentLoopPort,
         *,
         events: Context,
         thread_repository,
-        usage: UsagePort,
+        session: SessionKey,
         jobs: JobsCommandPort | None = None,
-        shared_state: SharedGoalState | None = None,
         interactive: bool = True,
         now: Callable[[], float] = time.time,
     ) -> None:
@@ -97,9 +98,7 @@ class GoalService:
         self._engine = engine
         self._events = events
         self._jobs = jobs
-        self._shared_state = shared_state
-        self._local_record: _StoredGoal | None = None
-        self._usage = usage
+        self._session = session
         self._interactive = interactive
         self._now = now
         self._armed = False
@@ -120,30 +119,23 @@ class GoalService:
         return (await self._read_record()).state
 
     async def _read_record(self) -> _StoredGoal:
-        if self._shared_state is not None:
-            if self._local_record is not None:
-                return self._local_record
-            if (state := self._shared_state.read()) is not None:
-                return _StoredGoal(state=state, usage_baseline=TokenCounters())
-        stored = await self._store.get("snapshot")
-        if stored is None:
+        row = await run_file_io(self._store.read, lambda tx: tx.get(_GOAL_SNAPSHOT, ("snapshot",)))
+        if row is None:
             return _StoredGoal(state=NoGoal(), usage_baseline=TokenCounters())
-        if not isinstance(stored, Mapping):
-            raise TypeError("Persisted Goal snapshot must be an object")
-        record = _StoredGoal.model_validate(stored)
-        if self._shared_state is not None and not isinstance(record.state, NoGoal):
-            self._shared_state.write(record.state)
-            self._local_record = record
-        return record
+        return _StoredGoal.model_validate_json(row["document"])
 
     async def _write(self, state: GoalState, *, usage_baseline: TokenCounters) -> None:
         record = _StoredGoal(state=state, usage_baseline=usage_baseline)
         await self._thread_repository.ensure()
-        if self._shared_state is not None:
-            self._shared_state.write(state)
-            self._local_record = record
-        else:
-            await self._store.set("snapshot", record.model_dump(mode="json"))
+        document = record.model_dump_json()
+
+        def save(tx):
+            if tx.get(_GOAL_SNAPSHOT, ("snapshot",)) is None:
+                tx.insert(_GOAL_SNAPSHOT, {"id": "snapshot", "document": document})
+            else:
+                tx.update(_GOAL_SNAPSHOT, ("snapshot",), {"document": document})
+
+        await run_file_io(self._store.write, save)
 
     async def create_goal(self, objective: str, round_limit: int | None = None) -> ToolOutcome:
         """Create a goal only for an explicitly requested persistent task.
@@ -260,7 +252,7 @@ class GoalService:
             current = await self._refresh_stats(current)
             updated = self._phase(current, status, text)
             await self._write(
-                updated, usage_baseline=self._usage_snapshot().total_counters
+                updated, usage_baseline=await self._usage_counters()
             )
             self._armed = False
             if isinstance(current, ActiveGoal):
@@ -368,7 +360,7 @@ class GoalService:
                 round_limit=round_limit,
             )
             await self._write(
-                state, usage_baseline=self._usage_snapshot().total_counters
+                state, usage_baseline=await self._usage_counters()
             )
             self._armed = True
             if isinstance(previous, ActiveGoal):
@@ -419,7 +411,7 @@ class GoalService:
                     round_limit=limit,
                 )
             await self._write(
-                updated, usage_baseline=self._usage_snapshot().total_counters
+                updated, usage_baseline=await self._usage_counters()
             )
             self._armed = True
             if isinstance(current, ActiveGoal):
@@ -451,6 +443,8 @@ class GoalService:
         if not human and not continuation:
             return None
         async with self._lock:
+            if human and not self._armed:
+                return None
             current = await self._read_state()
             if not isinstance(current, ActiveGoal) or not self._armed:
                 if human:
@@ -477,7 +471,6 @@ class GoalService:
             self._turn_goal_id = current.goal_id
             self._human_goal_turn = human
             await self._write(updated, usage_baseline=await self._read_usage_baseline())
-            await self._emit(updated)
         return None
 
     async def contribute_context(self, context: BuiltContext) -> None:
@@ -488,14 +481,17 @@ class GoalService:
             return
         text = (
             f"Active goal: {json.dumps(state.objective, ensure_ascii=False)}. "
-            "Follow the user's immediate direction. Use goal with action=snapshot before "
-            "recording a checkpoint or changing the phase."
+            "Follow the user's immediate direction. Verify the current checkpoint before "
+            "recording progress or changing the phase."
         )
-        context.components.append(InlinePromptComponent("context_suffix", "goal", text))
+        context.components.append(RequestNote(source="goal", text=text))
 
-    async def on_tool_call(self, _event: AfterToolExecution) -> None:
+    async def on_tool_message(self, _event: ToolMessageObserved) -> None:
         async with self._lock:
-            current = await self._read_state()
+            if self._turn_goal_id is None:
+                return
+            record = await self._read_record()
+            current = record.state
             if isinstance(current, NoGoal) or current.goal_id != self._turn_goal_id:
                 return
             updated = current.model_copy(
@@ -507,12 +503,13 @@ class GoalService:
                     ),
                 }
             )
-            await self._write(updated, usage_baseline=await self._read_usage_baseline())
-            await self._emit(updated)
+            await self._write(updated, usage_baseline=record.usage_baseline)
 
     async def on_turn_end(self, event: TurnEnded) -> None:
         async with self._lock:
             self._human_goal_turn = False
+            if self._turn_goal_id is None and not self._armed:
+                return
             current = await self._read_state()
             if isinstance(current, NoGoal):
                 self._turn_goal_id = None
@@ -549,9 +546,10 @@ class GoalService:
                     )
             self._turn_goal_id = None
             await self._write(
-                current, usage_baseline=self._usage_snapshot().total_counters
+                current, usage_baseline=await self._usage_counters()
             )
-            await self._emit(current)
+            if event.stop_reason != "completed" or isinstance(current, PausedGoal):
+                await self._emit(current)
             should_continue = (
                 isinstance(current, ActiveGoal)
                 and self._armed
@@ -568,6 +566,8 @@ class GoalService:
         async with self._lock:
             self._human_goal_turn = False
             owner, self._turn_goal_id = self._turn_goal_id, None
+            if owner is None:
+                return
             current = await self._read_state()
             if isinstance(current, NoGoal) or current.goal_id != owner:
                 return
@@ -580,7 +580,7 @@ class GoalService:
                 if isinstance(event.error, ProviderFailure):
                     reason = f"Model request failed ({event.error.error.category}). Check the provider before resuming."
                 current = self._phase(current, "blocked", reason)
-            await self._write(current, usage_baseline=self._usage_snapshot().total_counters)
+            await self._write(current, usage_baseline=await self._usage_counters())
             if pending_owner is not None:
                 await self._remove_pending(pending_owner)
             await self._emit(current)
@@ -665,14 +665,12 @@ class GoalService:
             await self._write(
                 reserved, usage_baseline=await self._read_usage_baseline()
             )
-            await self._emit(reserved)
             try:
                 await self._engine.submit_input(item, wake=True)
             except BaseException:
                 await self._write(
                     current, usage_baseline=await self._read_usage_baseline()
                 )
-                await self._emit(current)
                 raise
 
     async def _remove_pending(self, state: ActiveGoal) -> None:
@@ -693,8 +691,10 @@ class GoalService:
             return False
         return any(view.state in {"queued", "running"} for view in self._jobs.views())
 
-    def _usage_snapshot(self) -> UsageSnapshot:
-        return self._usage.snapshot()
+    async def _usage_counters(self) -> TokenCounters:
+        counter = CollectUsage(self._session.session_id, self._session.thread_id, live=True)
+        await self._events.emit(COLLECT_USAGE, counter)
+        return counter.value.total_counters
 
     async def _read_usage_baseline(self) -> TokenCounters:
         return (await self._read_record()).usage_baseline
@@ -705,7 +705,7 @@ class GoalService:
         if state.goal_id != self._turn_goal_id:
             return state
         baseline = await self._read_usage_baseline()
-        counters = self._usage_snapshot().total_counters
+        counters = await self._usage_counters()
         stats = state.stats.model_copy(
             update={
                 "input_tokens": state.stats.input_tokens
@@ -717,18 +717,16 @@ class GoalService:
         return state.model_copy(update={"stats": stats})
 
     async def _emit(self, state: GoalState) -> None:
-        activation = (
-            "armed"
-            if isinstance(state, ActiveGoal) and self._armed
-            else ("disarmed" if isinstance(state, ActiveGoal) else "none")
-        )
+        if isinstance(state, NoGoal):
+            message = "Goal cleared"
+        else:
+            status = "paused" if isinstance(state, ActiveGoal) and not self._armed else state.kind
+            message = f"Goal {status} · {state.objective}"
+            if reason := getattr(state, "reason", ""):
+                message += f" — {reason}"
         await self._events.emit(
             RUNTIME_EVENT,
-            RuntimeEvent(
-                event=GoalChanged(
-                    snapshot=GoalSnapshot(state=state, activation=activation)
-                )
-            ),
+            RuntimeEvent(event=ClientNotice(message=message, source="goal")),
         )
 
 
@@ -834,15 +832,14 @@ def _tool_outcome_text(result: ToolOutcome) -> str:
 class GoalPlugin:
     inject = {
         "required": [
-            COMMANDS,
-            "agent_loop",
-            "state",
+            AGENT_LOOP,
+            PERSISTENCE,
+            SESSION_LEASE,
             TOOLS,
-            "usage",
             THREAD_REPOSITORY,
             THREAD_INFO,
         ],
-        "optional": [JOBS, "interactive", SHARED_GOAL_STATE],
+        "optional": [COMMANDS, JOBS, "interactive"],
     }
     name = "goal"
 
@@ -850,23 +847,22 @@ class GoalPlugin:
         if config is not None and (not isinstance(config, Mapping) or bool(config)):
             raise ValueError("goal plugin does not accept configuration")
         info = ctx.require(THREAD_INFO)
-        shared_state = ctx.get(SHARED_GOAL_STATE, strict=False)
-        if shared_state is not None and shared_state.scope != (info.session_id, info.thread_id):
-            shared_state = None
+        store = ctx.require(PERSISTENCE).bind(_GOAL_SCHEMA).at(
+            ThreadScope(info.session_id, info.thread_id), ctx.require(SESSION_LEASE)
+        )
         service = GoalService(
-            ctx.state.namespace(self.name),
+            store,
             ctx.require(AGENT_LOOP),
             thread_repository=ctx.require(THREAD_REPOSITORY),
             events=ctx,
             jobs=ctx.get(JOBS, strict=False),
-            shared_state=shared_state,
-            usage=ctx.usage,
+            session=SessionKey(info.session_id, info.thread_id),
             interactive=ctx.get("interactive", strict=False) is not False,
         )
         ctx.set("goal", service)
         ctx.on(Events.ON_TURN_INPUT, service.on_turn_input)
         ctx.on(CONTEXT_COMPONENTS_BUILT, service.contribute_context)
-        ctx.on(Events.AFTER_TOOL_CALL, service.on_tool_call)
+        ctx.on(Events.TOOL_MESSAGE_OBSERVED, service.on_tool_message)
         ctx.on(Events.TURN_END, service.on_turn_end)
         ctx.on(JOB_COMPLETED, service.on_job_completed)
         ctx.on(Events.ON_ERROR, service.on_error)
@@ -879,23 +875,24 @@ class GoalPlugin:
             tools.register(
                 replace(Tool.from_function(function), kind="think", disclosure_group="goals")
             )
-        ctx.require(COMMANDS).register(
-            Command(
-                name="goal",
-                description="Manage an explicit same-session goal.",
-                handler=service.command,
-                effects=("thread",),
-                usage="/goal [status|start [--rounds N] <objective>|pause|resume [--rounds N]|complete|clear]",
-                examples=(
-                    "/goal start all tests pass",
-                    "/goal pause",
-                    "/goal resume",
-                    "/goal complete Verified the release checklist",
-                    "/goal clear",
-                ),
-                exclusive=False,
+        if commands := ctx.get(COMMANDS, strict=False):
+            commands.register(
+                Command(
+                    name="goal",
+                    description="Manage an explicit same-session goal.",
+                    handler=service.command,
+                    effects=("thread",),
+                    usage="/goal [status|start [--rounds N] <objective>|pause|resume [--rounds N]|complete|clear]",
+                    examples=(
+                        "/goal start all tests pass",
+                        "/goal pause",
+                        "/goal resume",
+                        "/goal complete Verified the release checklist",
+                        "/goal clear",
+                    ),
+                    exclusive=False,
+                )
             )
-        )
         ctx.dispose(service.dispose)
 
     def diagnostics(self) -> dict[str, JsonValue]:
@@ -919,15 +916,16 @@ def mount_thread(ctx, config):
     GoalPlugin().apply(ctx, config)
 
 
+mount_thread.supports_subagents = True
 mount_thread.inject = getattr(GoalPlugin, "inject", ())
 mount_thread.provide = ("goal",)
 mount_thread.Config = getattr(GoalPlugin, "Config", None)
 
 
 def mount_process(ctx, config):
-    from XBotv2.session.api.storage import FORK_COPY_STATE
+    from XBotv2.session.api.storage import COPY_SESSION
 
-    ctx.on(FORK_COPY_STATE, lambda event: event.handled.add("goal"))
+    ctx.on(COPY_SESSION, lambda event: event.completed.add(_GOAL_SCHEMA.owner))
 
 
 mount_process.inject = ()

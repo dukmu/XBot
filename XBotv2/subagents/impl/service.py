@@ -5,6 +5,7 @@ import asyncio
 import logging
 import json
 import uuid
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from weakref import WeakValueDictionary
 
@@ -12,7 +13,7 @@ from XBotv2.agentloop.api.contracts import AGENT_LOOP, InboxItem, RuntimeInput, 
 from XBotv2.agentloop.api.outputs import ExecutionEnded
 from XBotv2.agentloop.api.wait import wait_for_targets
 from XBotv2.agents.api.contracts import AgentDefinition, AgentCatalogPort
-from XBotv2.context_builder.api.contracts import BuiltContext, InlinePromptComponent
+from XBotv2.agentloop.api.context import BuiltContext, InlinePromptComponent
 from XBotv2.core.api.domain import InboxTarget
 from XBotv2.core.api.messages import AssistantMessage
 from XBotv2.core.api.parts import TextPart
@@ -54,7 +55,7 @@ class SubagentCoordinator:
 
 
 class SubagentLauncher:
-    def __init__(self, *, catalog, session, sessions, coordinator, provider_name, no_plugins, archive, inbox):
+    def __init__(self, *, catalog, session, sessions, coordinator, provider_name: Callable[[], str], no_plugins, archive, inbox):
         self._catalog = catalog
         self._session = session
         self._sessions = sessions
@@ -68,11 +69,25 @@ class SubagentLauncher:
     def parent_thread_id(self):
         return self._session.thread_id
 
-    def _definition(self, agent, *, allow_primary=False):
+    def _definition(self, agent):
         definition = self._catalog.get(agent)
-        if definition is None or (definition.mode == "primary" and not allow_primary):
+        if definition is None or not definition.supports_thread(subagent=True):
             raise SubagentAgentError(f"Unknown subagent: {agent}")
         return definition
+
+    def visible_roles(self) -> Iterator[AgentDefinition]:
+        return (
+            definition for definition in self._catalog.definitions()
+            if not definition.hidden and definition.supports_thread(subagent=True)
+        )
+
+    def default_child(self, preferred):
+        names = tuple(definition.name for definition in self.visible_roles())
+        if preferred in names:
+            return preferred
+        if names:
+            return names[0]
+        raise SubagentAgentError("No subagent role is available")
 
     async def resolve(self, thread_id):
         try:
@@ -89,8 +104,8 @@ class SubagentLauncher:
             )
         return summary
 
-    async def ensure_open(self, thread_id, agent, *, create=False, allow_primary=False):
-        definition = self._definition(agent, allow_primary=allow_primary)
+    async def ensure_open(self, thread_id, agent, *, create=False):
+        definition = self._definition(agent)
         if not create:
             summary = await self.resolve(thread_id)
             if summary.status == "active":
@@ -98,7 +113,7 @@ class SubagentLauncher:
         await self._sessions.open_thread(OpenThread(
             session_id=self._session.session_id, thread_id=thread_id,
             parent_thread_id=self.parent_thread_id, workspace_root=self._session.workspace_root,
-            provider_name=self._provider_name, mode="new" if create else "resume",
+            provider_name=self._provider_name(), mode="new" if create else "resume",
             no_plugins=self._no_plugins, selected_agent=definition.name,
         ))
 
@@ -113,13 +128,12 @@ class SubagentLauncher:
         message,
         *,
         create=False,
-        allow_primary=False,
         reopen=True,
         timeout_seconds=0,
     ):
         async with self._coordinator.lock(thread_id):
             if create or reopen:
-                await self.ensure_open(thread_id, agent, create=create, allow_primary=allow_primary)
+                await self.ensure_open(thread_id, agent, create=create)
             scope = await self._sessions.locate(self._session.session_id, thread_id)
             loop = scope.require(AGENT_LOOP)
             current = self._coordinator.turns.get(thread_id)
@@ -509,10 +523,11 @@ class SubagentCatalogPrompt:
         self._tools = tools
 
     def contribute(self, event: BuiltContext) -> None:
-        if (
-            self._tools.resolve("subagent") is None
-            and self._tools.resolve("spawn_subagent") is None
-        ):
+        launch_tool = next(
+            (name for name in ("subagent", "spawn_subagent") if self._tools.resolve(name)),
+            None,
+        )
+        if launch_tool is None:
             return
         visible = [
             definition
@@ -521,15 +536,13 @@ class SubagentCatalogPrompt:
         ]
         if not visible:
             return
-        lines = []
+        lines = [
+            "Delegate only when useful and allowed. Give each subagent a bounded task, "
+            "and review and integrate the result before relying on it.",
+        ]
         if self._tools.resolve("discover_tools") is not None:
             lines.append("Use discover_tools with group subagents to load delegation tools.")
-        if self._tools.resolve("subagent") is not None:
-            lines.append(
-                "Use subagent to start delegated work and interact with its thread ID to follow up."
-            )
-        else:
-            lines.append("Pass the thread ID from spawn_subagent to send_message or followup_task.")
+        lines.append(f"Use {launch_tool} to start delegated work and retain its thread ID for review.")
         lines.append("Available subagents:")
         lines.extend(
             f"- {definition.name}: {definition.description}" for definition in visible

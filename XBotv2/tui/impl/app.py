@@ -227,10 +227,11 @@ class TuiApp(App[None]):
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         if action == "reload_runtime":
             return self._active_panel is None and self._can_reload_runtime()
-        if self._active_panel is not None and action in {
-            "older", "newer", "live", "expand_blocks",
-        }:
-            return False
+        if self._active_panel is not None:
+            if action == "expand_blocks":
+                return self._active_panel is self._active_interaction_screen
+            if action in {"older", "newer", "live"}:
+                return False
         return super().check_action(action, parameters)
 
     @property
@@ -696,6 +697,10 @@ class TuiApp(App[None]):
             subject = request.subject.tool
             arguments = request.subject.params
         lines = [f"Tool: {subject}"]
+        if self.controller is not None:
+            origin = self.controller.state.delegated_approvals.get(request.interaction_id)
+            if origin is not None:
+                lines.insert(0, f"Requesting thread: {origin[0]}")
         if arguments:
             lines.append(f"Args: {arguments}")
         lines.append(f"Reason: {request.reason}")
@@ -703,7 +708,7 @@ class TuiApp(App[None]):
             "Permission required",
             (
                 Option("once", "Allow once"),
-                Option("session", "Allow for this session"),
+                Option("session", request.session_scope_label or "Allow for this session"),
                 Option("deny", "Deny"),
             ),
             searchable=False,
@@ -926,7 +931,7 @@ class TuiApp(App[None]):
             or state.pending_interactions
             or state.queue
             or self._queue_edit is not None
-            or any(job.state in {"queued", "running"} for job in state.jobs.values())
+            or bool(state.jobs)
         ):
             self._notify(
                 "session",
@@ -1274,29 +1279,34 @@ class TuiApp(App[None]):
         from XBotv2.tui.impl.timeline import AssistantEntry
 
         assert self.controller is not None
-        replies = [
+        reply = next((
             entry
-            for entry in self.controller.state.timeline
-            if isinstance(entry, AssistantEntry)
-        ]
-        if not replies:
-            self._notify("copy", "There is no reply to copy yet.")
+            for entry in reversed(self.controller.state.timeline)
+            if isinstance(entry, AssistantEntry) and entry.completed and entry.content
+        ), None)
+        if reply is None:
+            self._notify("copy", "There is no completed reply to copy yet.")
             return
-        reply = replies[-1]
         identity = (self.controller.state.session_id, self.controller.state.thread_id)
         text = reply.content
         if reply.body_ref is not None and reply.body_ref.length > len(text):
+            length = reply.body_ref.length
             pieces = []
             offset = 0
             try:
-                while True:
+                while offset < length:
                     page = await self._backend.read_display_body(
                         *identity, reply.id, field="content", offset=offset,
                     )
+                    end = offset + len(page.content)
+                    if (
+                        page.offset != offset or page.total != length
+                        or not offset < end <= length
+                        or page.next_offset != (end if end < length else None)
+                    ):
+                        raise ValueError("The server returned an incomplete reply.")
                     pieces.append(page.content)
-                    if page.next_offset is None:
-                        break
-                    offset = page.next_offset
+                    offset = end
                 text = "".join(pieces)
             except Exception as exc:  # noqa: BLE001 — clipboard failures must be visible
                 self._notify("copy", f"Could not read complete reply: {exc}")
@@ -1304,8 +1314,16 @@ class TuiApp(App[None]):
         if identity != (self.controller.state.session_id, self.controller.state.thread_id):
             self._notify("copy", "The session changed before the reply was copied.")
             return
-        self.copy_to_clipboard(text)
-        self._notify("copy", f"Copied {len(text)} characters.")
+        if self._send_terminal_clipboard(text):
+            self._notify("copy", f"Sent {len(text)} characters to the terminal clipboard.")
+
+    def _send_terminal_clipboard(self, text: str) -> bool:
+        try:
+            self.copy_to_clipboard(text)
+        except OSError as exc:
+            self._notify("copy", f"Could not send text to the terminal clipboard: {exc}", level="warning")
+            return False
+        return True
 
     async def _cmd_exit(self, _args: str) -> None:
         await self.action_quit()
@@ -1330,14 +1348,14 @@ class TuiApp(App[None]):
             else self.screen.get_selected_text()
         )
         if selected:
-            self.copy_to_clipboard(selected)
-            self.screen.clear_selection()
-            self.notify(
-                f"Copied {len(selected)} characters.",
-                title="Copied",
-                timeout=2,
-                markup=False,
-            )
+            if self._send_terminal_clipboard(selected):
+                self.screen.clear_selection()
+                self.notify(
+                    f"Sent {len(selected)} characters to the terminal clipboard.",
+                    title="Clipboard",
+                    timeout=2,
+                    markup=False,
+                )
             return
         await self.action_quit()
 
@@ -1424,7 +1442,7 @@ class TuiApp(App[None]):
             self._notify("recovery", "Thread changed. Open /recover again.")
             return
         if not items:
-            self._notify("recovery", "No interrupted queued messages in this thread.")
+            self._notify("recovery", "No recoverable messages in this thread.")
             return
 
         async def recall(message_id: str) -> None:
@@ -1451,7 +1469,7 @@ class TuiApp(App[None]):
         options = [Option(item.message_id, item.preview) for item in items]
         await self._show_panel(
             SelectionPanel(
-                "Interrupted queued messages", options, hint="Enter recalls as a draft · Esc cancel"
+                "Interrupted messages", options, hint="Enter recalls as a draft · Esc cancel"
             ),
             callback=lambda value: self._chosen(value, recall),
         )
@@ -1555,10 +1573,8 @@ class TuiApp(App[None]):
     async def action_expand_blocks(self) -> None:
         """Fold content open (or closed again) without leaving the composer.
 
-        One binding for the whole transcript: if anything folded is still shut,
-        open those; otherwise close what is open. Expanding one block at a time
-        from the keyboard would need focus moved into the transcript, which is
-        where the reader is not.
+        Close open blocks first when the transcript has mixed disclosure
+        states. The next press opens every block from the composer.
         """
         from XBotv2.tui.impl.view.blocks import ClampedBlock
 
@@ -1567,7 +1583,7 @@ class TuiApp(App[None]):
             return
         transcript = self.view.transcript if self.view is not None else None
         following = transcript.reader_at_end if transcript is not None else False
-        opening = any(not item.expanded for item in blocks)
+        opening = not any(item.expanded for item in blocks)
         for item in blocks:
             if item.expanded != opening:
                 item.toggle()

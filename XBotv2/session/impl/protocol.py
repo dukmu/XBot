@@ -38,7 +38,7 @@ from XBotv2.core.api.history import HistoryPage
 from XBotv2.llm.api.contracts import model_selection_failure
 from XBotv2.loader.api.tree import OverlayYamlError
 from XBotv2.session.impl.config import SessionConfig
-from XBotv2.session.api.events import MessagePublishedEvent
+from XBotv2.session.api.events import MessagePublishedEvent, COLLECT_CATALOG_CURSOR, CollectCatalogCursor
 from XBotv2.session.api.contracts import (
     SessionsPort,
     OpenedThread,
@@ -64,7 +64,6 @@ from XBotv2.session.api.protocol import (
     OpenSessionRequest,
     ThreadListResponse,
     SessionListResponse,
-    WorkspaceEventCursor,
     SessionUpdateRequest,
     OpenThreadRequest,
     UndoRequest,
@@ -223,10 +222,10 @@ def build_session_router(
     *,
     sessions: SessionsPort,
     options: SessionConfig,
-    workspace_events: WorkspaceEventCursor,
     archive,
+    events,
 ) -> APIRouter:
-    """Session, thread, message, history, fork, event, and policy routes."""
+    """Session and thread routes with history, events, and fork operations."""
 
     router = APIRouter()
 
@@ -274,7 +273,7 @@ def build_session_router(
                 exc.code,
                 exc.message,
                 status=409
-                if exc.code in {"session_in_use", "session_closing"}
+                if exc.code in {"session_busy", "session_in_use", "session_closing"}
                 else 404
                 if exc.code.endswith("_not_found")
                 else 400,
@@ -299,7 +298,8 @@ def build_session_router(
 
     @router.get("/sessions", operation_id="list_sessions")
     async def list_sessions_endpoint(limit: int = Query(default=100, ge=1, le=100), cursor: str | None = None, workspace_root: str | None = None) -> SessionListResponse:
-        event_cursor = workspace_events.sequence
+        catalog_cursor = CollectCatalogCursor()
+        await events.emit(COLLECT_CATALOG_CURSOR, catalog_cursor)
         try:
             page = await sessions.list_sessions(limit=limit, cursor=cursor, workspace_root=workspace_root)
         except ValueError as exc:
@@ -308,7 +308,7 @@ def build_session_router(
             sessions=list(page.items),
             next_cursor=page.next_cursor,
             previous_cursor=page.previous_cursor,
-            event_cursor=event_cursor,
+            event_cursor=catalog_cursor.value,
         )
 
     @router.get("/sessions/{session_id}", operation_id="get_session")

@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Literal, Protocol
 from XBotv2.core.api.operations import EmptyRequest, Operation
-from XBotv2.core.api.artifacts import ArtifactRef, ArtifactStorePort
+from XBotv2.core.api.artifacts import ArtifactRef
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 from xcore.api.services import ServiceKey
 from xcore.api.events import EventKey
@@ -183,25 +182,6 @@ class JobView(BaseModel):
     elapsed_ms: int = Field(ge=0)
     summary: str | None = None
     model_config = ConfigDict(extra="forbid", frozen=True)
-
-
-JobRecorder = Callable[[Job], Awaitable[None]]
-
-
-@dataclass(frozen=True, slots=True)
-class JobHistoryReply:
-    message: str
-    ok: bool = True
-
-
-@dataclass(frozen=True, slots=True)
-class JobHistoryJournal:
-    scope: tuple[str, str]
-    record: Callable[[Job, ArtifactStorePort], Awaitable[None]]
-    review: Callable[[str, int], Awaitable[JobHistoryReply]]
-
-
-JOB_HISTORY = ServiceKey[JobHistoryJournal]("jobs.history")
 
 
 @dataclass(frozen=True, slots=True)

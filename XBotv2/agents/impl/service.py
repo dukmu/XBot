@@ -12,7 +12,12 @@ from XBotv2.agents.api.contracts import (
     InheritGeneration,
     AgentCatalogPort,
 )
-from XBotv2.agents.api.events import AGENT_CONFIGURED, AgentConfigured
+from XBotv2.agents.api.events import (
+    AGENT_CONFIGURED,
+    COLLECT_AGENT_PLUGIN_SETTINGS,
+    AgentConfigured,
+    AgentPluginSettings,
+)
 from XBotv2.agentloop.api.events import THREAD_INITIALIZED
 from XBotv2.agentloop.api.events import ThreadInitialized
 from XBotv2.session.api.contracts import ThreadInfo
@@ -202,6 +207,7 @@ class AgentsService(AgentRuntimePort):
     async def announce_initialized(self) -> None:
         """Notify fully mounted plugins after the dependency graph is running."""
         definition = self.active_definition()
+        await self._validate_plugin_settings(definition)
         await self._events.emit(
             THREAD_INITIALIZED,
             ThreadInitialized(
@@ -221,6 +227,17 @@ class AgentsService(AgentRuntimePort):
 
     def definition(self, name: str) -> AgentDefinition | None:
         return self.catalog.get(name)
+
+    async def _validate_plugin_settings(self, definition: AgentDefinition | None) -> None:
+        if definition is None or not definition.plugin_config:
+            return
+        settings = AgentPluginSettings()
+        await self._events.emit(COLLECT_AGENT_PLUGIN_SETTINGS, settings)
+        for name, config in definition.plugin_config.items():
+            validator = settings.validators.get(name)
+            if validator is None:
+                raise ValueError(f"Agent {definition.name!r} declares unsupported settings for plugin {name!r}")
+            validator(config)
 
     def _require_engine(self) -> AgentLoopPort:
         return self._events.require(AGENT_LOOP)
@@ -302,8 +319,9 @@ class AgentsService(AgentRuntimePort):
     async def activate(self, name: str) -> AgentSelection:
         """Atomically apply a registered primary Agent to the live driver."""
         definition = self.catalog.get(name)
-        if definition is None or definition.mode == "subagent":
+        if definition is None or not definition.supports_thread(subagent=False):
             raise ValueError(f"Unknown primary Agent: {name}")
+        await self._validate_plugin_settings(definition)
 
         engine = self._require_engine()
         state = self._state
@@ -516,7 +534,7 @@ class AgentsService(AgentRuntimePort):
         ``OperationError("agent_not_found")``.
         """
         definition = self.definition(name)
-        if definition is None or definition.mode == "subagent":
+        if definition is None or not definition.supports_thread(subagent=False):
             raise OperationError("agent_not_found", f"Unknown primary Agent: {name}")
         engine = self._require_engine()
         if definition.name != self._state.metadata.value.runtime_selection.agent_name:
@@ -542,27 +560,24 @@ class AgentsService(AgentRuntimePort):
             selected = stored_name
         if selected is None and definition is None:
             default = self.catalog.get("default")
-            if default is not None and default.mode != "subagent":
+            if default is not None and default.supports_thread(subagent=launch.is_subagent):
                 selected = default.name
         if selected is not None:
             registered = self.catalog.get(selected)
             if definition is None:
-                if registered is None or (
-                    registered.mode == "subagent" and not launch.is_subagent
-                ):
-                    raise ValueError(f"Unknown primary agent: {selected}")
+                if registered is None:
+                    kind = "subagent" if launch.is_subagent else "primary agent"
+                    raise ValueError(f"Unknown {kind}: {selected}")
                 definition = registered
             elif definition.name != selected:
                 raise ValueError(
                     f"Stored Agent {definition.name!r} does not match {selected!r}"
                 )
-        if (
-            definition is not None
-            and definition.mode == "subagent"
-            and not launch.is_subagent
-        ):
+        if definition is None or definition.supports_thread(subagent=launch.is_subagent):
+            return definition
+        if not launch.is_subagent:
             raise ValueError(f"Unknown primary agent: {definition.name}")
-        return definition
+        raise ValueError(f"Agent {definition.name!r} is a primary-only role")
 
     def _resolve_provider(
         self,
@@ -707,13 +722,12 @@ class AgentsService(AgentRuntimePort):
         config: RuntimeConfig,
         definition: AgentDefinition | None,
     ) -> None:
-        selection = config.enabled_tools
+        tools.restrict(config.enabled_tools)
         if definition is not None and not isinstance(
             definition.tool_policy.enabled,
             AllTools,
         ):
-            selection = definition.tool_policy.enabled
-        tools.restrict(selection)
+            tools.narrow(definition.tool_policy.enabled)
         if definition is not None and definition.tool_policy.disabled:
             tools.exclude(list(definition.tool_policy.disabled))
 

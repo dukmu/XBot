@@ -6,6 +6,7 @@ import json
 
 import pytest
 
+from XBotv2.core.api.tools import ToolSucceeded
 from XBotv2.permissions.api.models import (
     Allowed,
     Denied,
@@ -152,121 +153,60 @@ class TestApprovalPath:
         assert "session" in text
 
     @pytest.mark.asyncio
-    async def test_grant_writes_session_resource_via_settings(self):
-        """On approval, ``update_policy`` is called with the new resource
-        list so the sandbox policy actually allows the path.
-        """
+    @pytest.mark.parametrize("existing", [
+        [],
+        [{"path": "/old", "access": "readonly"}, {"path": "/other", "access": "readonly"}],
+        [{"path": "/data", "access": "readonly"}],
+    ])
+    async def test_grant_prepends_to_session_overrides(self, existing):
+        from XBotv2.config.api.contracts import SessionPluginConfig
+        from XBotv2.sandbox.impl.policy import SandboxPolicy
         from XBotv2.sandbox.impl.tools import build_apply_sandbox_access
 
-        captured: dict[str, object] = {}
+        writes = []
 
-        from types import SimpleNamespace
-
-        class _FakeSettings:
-            def policy(self):
-                return SimpleNamespace(policy={"sandbox": {}})
-
-            async def update_policy(self, patch):
-                captured["patch"] = patch
-                return SimpleNamespace(policy={"sandbox": {"resources": patch.sandbox.get("resources", [])}})
-
-        tool = RequestSandboxAccessTool(
-            _FakeApproval(Allowed(scope="once")),
-            apply_decision=build_apply_sandbox_access(_FakeSettings()),
-        )
-        outcome = await tool.invoke(
-            path="/data", access="readwrite", reason="for foo",
-        )
-        assert not getattr(outcome, "error", None)
-        assert "patch" in captured
-        assert captured["patch"].sandbox == {
-            "resources": [{"path": "/data", "access": "readwrite"}],
-        }
-
-    @pytest.mark.asyncio
-    async def test_grant_inserts_new_rule_at_head_of_session_resources(self):
-        """The new rule is appended at the head of the session resources,
-        matching ``/sandbox add`` exactly. The tool never dedups or replaces
-        prior rules — that is left to ``/sandbox remove``.
-        """
-        from XBotv2.sandbox.impl.tools import build_apply_sandbox_access
-
-        from types import SimpleNamespace
-
-        class _FakeSettings:
-            def __init__(self):
-                self.updates: list[dict[str, object]] = []
-
-            def policy(self):
-                return SimpleNamespace(
-                    policy={
-                        "sandbox": {
-                            "resources": [
-                                {"path": "/old", "access": "readonly"},
-                                {"path": "/other", "access": "readonly"},
-                            ],
-                        },
-                    },
+        class Settings:
+            def plugin_config(self, plugin_id):
+                assert plugin_id == "sandbox"
+                return SessionPluginConfig(
+                    effective={"resources": [{"path": "/inherited", "access": "readonly"}, *existing]},
+                    overrides={"resources": existing},
+                    revision="sandbox-revision",
                 )
 
-            async def update_policy(self, patch):
-                self.updates.append(patch.sandbox)
-                return SimpleNamespace(policy=patch.sandbox)
+            async def replace_plugin_config(self, plugin_id, revision, overrides):
+                writes.append((plugin_id, revision, overrides))
 
-        settings = _FakeSettings()
         tool = RequestSandboxAccessTool(
-            _FakeApproval(Allowed(scope="once")),
-            apply_decision=build_apply_sandbox_access(settings),
+            _FakeApproval(Allowed(scope="session")),
+            apply_decision=build_apply_sandbox_access(Settings(), SandboxPolicy()),
         )
-        await tool.invoke(path="/data", access="readwrite", reason="upgrade")
-        assert len(settings.updates) == 1
-        new_resources = settings.updates[0]["resources"]
-        assert new_resources == [
-            {"path": "/data", "access": "readwrite"},
-            {"path": "/old", "access": "readonly"},
-            {"path": "/other", "access": "readonly"},
-        ]
+        outcome = await tool.invoke(path="/data", access="readwrite", reason="upgrade")
+
+        assert isinstance(outcome, ToolSucceeded)
+        assert writes == [("sandbox", "sandbox-revision", {
+            "resources": [{"path": "/data", "access": "readwrite"}, *existing],
+        })]
 
     @pytest.mark.asyncio
-    async def test_grant_does_not_silently_replace_prior_rule_for_same_path(self):
-        """If the operator already granted the same path with a different
-        access, the new rule is appended, not deduped. ``/sandbox remove``
-        is the only path that shrinks the list. (Test pinpoints the design
-        choice; flip it deliberately if the team wants replacement instead.)
-        """
+    async def test_main_thread_one_use_grant_stays_out_of_session_settings(self, tmp_path):
+        from XBotv2.sandbox.api.models import SandboxConfig
+        from XBotv2.sandbox.impl.policy import SandboxPolicy
         from XBotv2.sandbox.impl.tools import build_apply_sandbox_access
 
-        from types import SimpleNamespace
-
-        class _FakeSettings:
-            def __init__(self):
-                self.updates: list[dict[str, object]] = []
-
-            def policy(self):
-                return SimpleNamespace(
-                    policy={
-                        "sandbox": {
-                            "resources": [
-                                {"path": "/data", "access": "readonly"},
-                            ],
-                        },
-                    },
-                )
-
-            async def update_policy(self, patch):
-                self.updates.append(patch.sandbox)
-                return SimpleNamespace(policy=patch.sandbox)
-
-        settings = _FakeSettings()
+        policy = SandboxPolicy(SandboxConfig(workspace_write="deny"), workspace_root=tmp_path)
+        if not policy.backend_available:
+            pytest.skip("bubblewrap is required to verify the actual shell")
         tool = RequestSandboxAccessTool(
             _FakeApproval(Allowed(scope="once")),
-            apply_decision=build_apply_sandbox_access(settings),
+            apply_decision=build_apply_sandbox_access(object(), policy),
         )
-        await tool.invoke(path="/data", access="readwrite", reason="upgrade")
-        assert settings.updates[0]["resources"] == [
-            {"path": "/data", "access": "readwrite"},
-            {"path": "/data", "access": "readonly"},
-        ]
+        assert isinstance(await tool.invoke(".", "readwrite", "one write"), ToolSucceeded)
+        command = "if (touch test.txt) 2>/dev/null; then echo written; else echo blocked; fi"
+        assert await policy.run_shell(command, shell="/bin/sh", cwd=str(tmp_path)) == "written\n"
+        (tmp_path / "test.txt").unlink()
+        assert await policy.run_shell(command, shell="/bin/sh", cwd=str(tmp_path)) == "blocked\n"
+        assert not (tmp_path / "test.txt").exists()
 
     @pytest.mark.asyncio
     async def test_request_id_is_unique_and_prefixed(self):

@@ -15,7 +15,7 @@ from XBotv2.agentloop.api.contracts import (
 from XBotv2.core.api.domain import InboxTarget
 from XBotv2.agentloop.api.events import Events, ObserveInbox
 from XBotv2.agentloop.impl.inbox import AgentInbox, input_fingerprint, content_digest
-from XBotv2.persistence.api.models import CommitUncertain
+from XBotv2.core.api.errors import OperationError
 
 
 class MemoryInboxSink:
@@ -32,11 +32,16 @@ class MemoryInboxSink:
         previous = self.accepted_fingerprints.get(input_id)
         if previous is not None and previous != fingerprint:
             from XBotv2.core.api.errors import OperationError
-            raise OperationError("input_id_conflict", "Input ID was already accepted with different content")
+
+            raise OperationError(
+                "input_id_conflict", "Input ID was already accepted with different content"
+            )
         return previous is not None
 
     async def current_content_sha256(self, input_id):
-        return content_digest(next(item.input.content for item in self.items if item.id == input_id))
+        return content_digest(
+            next(item.input.content for item in self.items if item.id == input_id)
+        )
 
     async def append(self, change):
         if self.fail:
@@ -48,8 +53,14 @@ class MemoryInboxSink:
             self.accepted_fingerprints[change.item.id] = fingerprint
             self.items.append(change.item)
         elif isinstance(change, Edited):
-            self.items = [item.model_copy(update={"input": item.input.model_copy(update={"content": change.content})})
-                          if item.id == change.id else item for item in self.items]
+            self.items = [
+                item.model_copy(
+                    update={"input": item.input.model_copy(update={"content": change.content})}
+                )
+                if item.id == change.id
+                else item
+                for item in self.items
+            ]
         elif isinstance(change, Retargeted):
             item = next(item for item in self.items if item.id == change.id)
             self.items.remove(item)
@@ -89,16 +100,21 @@ async def test_typed_inputs_share_two_fifo_targets_and_wakeup_semantics():
     events = MemoryEvents()
     sink = MemoryInboxSink()
     inbox = AgentInbox(events=events, sink=sink)
-    await inbox.submit(InboxItem(
-        id="notice",
-        target=InboxTarget.NEXT_STEP,
-        input=RuntimeInput(source="jobs", event="completed", content="notice"),
-    ), wake=False)
+    await inbox.submit(
+        InboxItem(
+            id="notice",
+            target=InboxTarget.NEXT_STEP,
+            input=RuntimeInput(source="jobs", event="completed", content="notice"),
+        ),
+        wake=False,
+    )
     await inbox.submit(human_input("steer", "correction", InboxTarget.NEXT_STEP), wake=True)
     await inbox.submit(human_input("followup", "question"), wake=True)
 
     assert [change.wake for change in events.changes[:3] if isinstance(change, Inserted)] == [
-        False, True, True,
+        False,
+        True,
+        True,
     ]
     assert sink.sizes[:3] == [1, 2, 3]
 
@@ -134,6 +150,7 @@ async def test_item_ids_are_unique_across_both_targets():
     await inbox.submit(human_input("same", "one"), wake=True)
 
     from XBotv2.core.api.errors import OperationError
+
     assert not await inbox.submit(human_input("same", "one", InboxTarget.NEXT_STEP), wake=True)
     with pytest.raises(OperationError, match="different content"):
         await inbox.submit(human_input("same", "two", InboxTarget.NEXT_STEP), wake=True)
@@ -265,15 +282,15 @@ async def test_synchronizing_durable_recovery_wakes_observers_without_duplicate_
     class UncertainSink(MemoryInboxSink):
         async def append(self, change):
             result = await super().append(change)
-            if isinstance(change, Inserted):
-                raise CommitUncertain("index confirmation failed")
+            if isinstance(change, (Inserted, Retargeted)):
+                raise OperationError("commit_unknown", "Commit confirmation failed")
             return result
 
     sink = UncertainSink()
     events = MemoryEvents()
     inbox = AgentInbox(events=events, sink=sink)
     item = human_input("recovered", "steer", InboxTarget.NEXT_STEP)
-    with pytest.raises(CommitUncertain):
+    with pytest.raises(OperationError, match="Commit confirmation"):
         await inbox.submit(item, wake=False)
     observer = inbox.subscribe()
     assert not observer.is_set()
@@ -283,7 +300,8 @@ async def test_synchronizing_durable_recovery_wakes_observers_without_duplicate_
     assert events.changes == []
 
     observer.clear()
-    sink.items[0] = item.model_copy(update={"target": InboxTarget.NEXT_TURN})
+    with pytest.raises(OperationError, match="Commit confirmation"):
+        await inbox.retarget(item.id, InboxTarget.NEXT_TURN)
     await inbox.retarget(item.id, InboxTarget.NEXT_TURN)
     assert observer.is_set()
     assert inbox.pending[0].target is InboxTarget.NEXT_TURN

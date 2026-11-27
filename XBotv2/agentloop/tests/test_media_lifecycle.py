@@ -1,4 +1,5 @@
 """Media references remain complete across authorization, fork, and exchange."""
+
 from contextlib import aclosing
 
 from XBotv2.agentloop.api.state import LOOP_STATE
@@ -19,7 +20,9 @@ async def test_tool_media_authorization_fork_resume_and_exchange(tmp_path):
 
     async def opened(mode):
         return await thread_scope(
-            paths=paths, session_id="media", mode=mode,
+            paths=paths,
+            session_id="media",
+            mode=mode,
             llm_override=MockLLM([{"content": "done"}]),
             extra_plugins=[{"id": "caption", "config": {"auto": False}}],
         )
@@ -35,13 +38,16 @@ async def test_tool_media_authorization_fork_resume_and_exchange(tmp_path):
             ArtifactKind.MEDIA, b"media bytes", media_type="image/png", name="named.png"
         )
         message = ToolMessage(
-            id="media-tool", call=ToolCallRef(id=ToolCallId("call"), name="read"),
+            id="media-tool",
+            call=ToolCallRef(id=ToolCallId("call"), name="read"),
             outcome=ToolSucceeded(output=ToolOutput(parts=(MediaPart(artifact=ref),))),
             timing=ToolTiming(duration_ms=1),
         )
         await scope.require(LOOP_STATE).history.append(message)
         archive = scope.root.require(ARCHIVE)
         await assert_artifact(archive, "media", ref)
+        count, stats = await archive.surface_stats("media", "main")
+        assert count == 1 and stats.tool_ms == 1
         fork = await scope.root.require(SESSIONS).fork_session("media")
         package = tmp_path / "media.jsonl"
         await archive.export_rollout("media", "main", package)
@@ -49,6 +55,8 @@ async def test_tool_media_authorization_fork_resume_and_exchange(tmp_path):
         for session in (fork, imported):
             await assert_artifact(archive, session, ref)
             assert await archive.message(session, "main", "media-tool") == message
+            assert await archive.surface_stats(session, "main") == (count, stats)
+            assert await archive.session_has_messages(session)
     finally:
         await scope.root.close()
     resumed = await opened("resume")
@@ -56,5 +64,46 @@ async def test_tool_media_authorization_fork_resume_and_exchange(tmp_path):
         archive = resumed.root.require(ARCHIVE)
         await assert_artifact(archive, "media", ref)
         assert await archive.message("media", "main", "media-tool") == message
+        await resumed.root.require(SESSIONS).delete_session("media")
+        assert not paths.session("media").root.exists()
+        assert not resumed.root.require(SESSIONS).session_exists("media")
+        await assert_artifact(archive, fork, ref)
     finally:
         await resumed.root.close()
+
+
+async def test_staging_reaper_respects_another_runtime_writer(tmp_path):
+    from XBotv2.runtime import open_runtime
+    from XBotv2.session.api.storage import ThreadFacts
+
+    paths = RuntimePaths(tmp_path / "data", settings_root=tmp_path / "settings")
+    staging = paths.session("staged")
+    producer = await open_runtime(paths=paths, core_only=True)
+    consumer = await open_runtime(paths=paths, core_only=True)
+    try:
+        repository = producer.require(SESSIONS)._repository
+        lease = repository.claim("staged")
+        try:
+            await repository.stage_import(
+                "staged", "main", ThreadFacts(workspace_root=str(tmp_path))
+            )
+            objects = staging.thread("main").artifacts_dir
+            objects.mkdir(parents=True)
+            (objects / "partial").write_text("temporary")
+            staging.config_file.parent.mkdir(parents=True)
+            staging.config_file.write_text("{}")
+            sessions = consumer.require(SESSIONS)
+            assert not sessions.session_exists("staged")
+            await sessions._reap_unpublished()
+            assert objects.exists()
+            assert staging.config_file.exists()
+        finally:
+            repository.release("staged", lease)
+
+        await sessions._reap_unpublished()
+        assert not staging.root.exists()
+        assert not staging.config_file.exists()
+        assert not await repository.unpublished("")
+    finally:
+        await consumer.close()
+        await producer.close()

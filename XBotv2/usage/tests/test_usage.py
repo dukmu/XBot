@@ -2,11 +2,11 @@
 
 import pytest
 from xcore.api.context import Context
-from XBotv2.persistence.api.contracts import PERSISTENCE
-from XBotv2.session.api.storage import THREAD_REPOSITORY
-from XBotv2.core.api.paths import RuntimePaths
-from XBotv2.llm.impl.mock import MockLLM
-from XBotv2.tests.runtime import thread_scope
+from XBotv2.persistence.api.contracts import ThreadScope
+from XBotv2.persistence.impl.store import Store
+from XBotv2.session.api.storage import ThreadFacts
+from XBotv2.session.impl.storage import SessionRepository
+from XBotv2.usage.impl.storage import SCHEMA, UsageArchive
 from XBotv2.core.api.domain import (
     AuxiliaryRequest,
     GenerationSettings,
@@ -27,20 +27,22 @@ from XBotv2.usage.impl.plugin import UsageService
 
 @pytest.fixture
 async def usage_storage(tmp_path):
-    scope = await thread_scope(paths=RuntimePaths.from_data_dir(tmp_path / "data"),
-                               session_id="usage-test", llm_override=MockLLM())
-    try:
-        yield (scope.root.require(PERSISTENCE).state("usage-test", "main").namespace("usage"),
-               scope.require(THREAD_REPOSITORY))
-    finally:
-        await scope.root.close()
+    scope = ThreadScope("usage-test", "main")
+    with Store.open(tmp_path) as store:
+        sessions = SessionRepository(store)
+        lease = sessions.claim(scope.session_id)
+        thread = sessions.bind_thread(scope.session_id, scope.thread_id)
+        await thread.remember(ThreadFacts(workspace_root=str(tmp_path)))
+        archive = UsageArchive(store.bind(SCHEMA))
+        yield archive.repository(scope, lease, thread)
 
 
 def _selection() -> ResolvedModelSelection:
     return ResolvedModelSelection(
         route=ModelRoute(provider="mock", model="test"),
         generation=GenerationSettings(
-            mode=StandardGenerationMode(), max_output_tokens=128,
+            mode=StandardGenerationMode(),
+            max_output_tokens=128,
         ),
         context_window=4096,
     )
@@ -86,21 +88,22 @@ def test_token_counters_adds_each_domain_counter():
 
 
 @pytest.mark.asyncio
-async def test_usage_persists_only_counters_not_request_observations(usage_storage):
-    store, repository = usage_storage
-    usage = UsageService(store, Context(), thread_repository=repository)
-    await usage.initialize(())
+async def test_usage_persists_a_bounded_cold_snapshot(usage_storage):
+    store = usage_storage
+    usage = UsageService(store, Context(), await store.read())
     observation = _observation(TurnRequest(turn_id=TurnId("turn-1")), 24)
 
     snapshot = await usage.record(
         observation,
-        UsageDelta(counters=TokenCounters(
-            input=10,
-            output=4,
-            cache_read=2,
-            cache_create=3,
-            prompt_cache_write=1,
-        )),
+        UsageDelta(
+            counters=TokenCounters(
+                input=10,
+                output=4,
+                cache_read=2,
+                cache_create=3,
+                prompt_cache_write=1,
+            )
+        ),
     )
     assert snapshot.total_counters == TokenCounters(
         input=10,
@@ -112,33 +115,18 @@ async def test_usage_persists_only_counters_not_request_observations(usage_stora
     assert snapshot.latest_turn_observation == observation
     assert "requests" not in snapshot.model_dump(mode="json")
 
-    # Per-request observations already live canonically in AssistantMessage
-    # exchanges.  The usage state owns only the cumulative counters and must
-    # not grow another request ledger beside the canonical history.
-    assert await store.get("counters") == {
-        "total_counters": {
-            "input": 10,
-            "output": 4,
-            "cache_read": 2,
-            "cache_create": 3,
-            "prompt_cache_write": 1,
-        },
-    }
-
-    restored = UsageService(store, Context(), thread_repository=repository)
-    await restored.initialize(())
-    assert restored.snapshot().total_counters == snapshot.total_counters
-    assert restored.snapshot().latest_turn_observation is None
+    restored = UsageService(store, Context(), await store.read())
+    assert restored.snapshot() == snapshot
 
 
 @pytest.mark.asyncio
 async def test_auxiliary_request_accumulates_without_replacing_turn_context(usage_storage):
-    store, repository = usage_storage
-    usage = UsageService(store, Context(), thread_repository=repository)
-    await usage.initialize(())
+    store = usage_storage
+    usage = UsageService(store, Context(), await store.read())
     turn = _observation(TurnRequest(turn_id=TurnId("turn-1")), 100)
     auxiliary = _observation(
-        AuxiliaryRequest(owner="caption", operation_id="title-1"), None,
+        AuxiliaryRequest(owner="caption", operation_id="title-1"),
+        None,
     )
 
     await usage.record(turn, UsageDelta(counters=TokenCounters(input=100, output=10)))
@@ -150,18 +138,6 @@ async def test_auxiliary_request_accumulates_without_replacing_turn_context(usag
     assert snapshot.total_counters == TokenCounters(input=120, output=15)
     assert snapshot.latest_turn_observation == turn
     assert "requests" not in snapshot.model_dump(mode="json")
-
-
-@pytest.mark.asyncio
-async def test_usage_service_requires_initialization_before_recording(usage_storage):
-    store, repository = usage_storage
-    usage = UsageService(store, Context(), thread_repository=repository)
-    with pytest.raises(RuntimeError, match="initialized"):
-        await usage.record(
-            _observation(TurnRequest(turn_id=TurnId("turn-1"))), UsageDelta(
-                counters=TokenCounters(),
-            ),
-        )
 
 
 def test_usage_snapshot_starts_with_no_latest_turn_observation():

@@ -35,7 +35,6 @@ from XBotv2.agentloop.api.outputs import (
     ToolCallsStarted,
     TurnCancelled as CancelledOutcome,
 )
-from XBotv2.goal.api.events import GoalChanged
 from XBotv2.todolist.api.events import TaskChanged
 from XBotv2.jobs.api.protocol import JobCompletedEvent, JobListResponse, JobUpdatedEvent
 from XBotv2.usage.api.events import UsageUpdated
@@ -52,7 +51,6 @@ from XBotv2.core.api.domain import (
     ResolvedRuntimeSelection,
     UsageSnapshot,
 )
-from XBotv2.goal.api.models import NoGoal
 from XBotv2.jobs.api.contracts import JobView
 from XBotv2.permissions.api.models import NamedPermission, PermissionRequest, ToolPermission
 from XBotv2.permissions.api.protocol import PermissionResponseRecorded
@@ -73,6 +71,7 @@ from XBotv2.session.api.protocol import OpenSessionResponse
 from XBotv2.tui.impl.events import (
     ArchivedThreadOpened,
     DisplayHistoryLoaded,
+    DelegatedApprovals,
     ConnectionChanged,
     InteractionOpened,
     InteractionRequest,
@@ -155,6 +154,7 @@ class SessionState:
     # Unanswered prompts by request id. ``facts.interaction`` is derived from
     # this, so several concurrent prompts cannot lose one another.
     pending_interactions: dict[str, InteractionRequest] = field(default_factory=dict)
+    delegated_approvals: dict[str, tuple[str, PermissionRequest]] = field(default_factory=dict)
     status_slots: dict[str, str] = field(default_factory=dict)
     runtime_selection: ResolvedRuntimeSelection | None = None
     usage: UsageSnapshot = field(default_factory=UsageSnapshot)
@@ -334,38 +334,15 @@ def reduce(state: SessionState, event: UiEvent, *, now: float | None = None) -> 
         ))
 
     elif isinstance(event, JobCompletedEvent):
-        payload = event
-        text = f"{payload.view.id}: {payload.view.state}"
-        if payload.view.label:
-            text = f"{text} — {payload.view.label}"
+        view = event.view
+        _update_job(state, view)
+        text = f"{view.id}: {view.state}"
+        if view.label:
+            text = f"{text} — {view.label}"
         _append(state, NoticeEntry(
-            id=state.next_local_id("completion_notice"),
+            id=f"job:completed:{view.id}",
             notice_kind="completion_notice",
             text=text,
-        ))
-
-    elif isinstance(event, GoalChanged):
-        snapshot = event.snapshot
-        state_value = snapshot.state
-        if isinstance(state_value, NoGoal):
-            text = "Goal cleared"
-            detail = ""
-        else:
-            status = state_value.kind
-            if status == "active" and snapshot.activation == "disarmed":
-                # An armed goal the runtime is not driving: say so, because
-                # "active" would otherwise imply progress is happening.
-                status = "paused"
-            text = f"Goal {status} · {state_value.objective}"
-            # A finished or paused goal's reason explains *why* it stopped,
-            # which is part of the status. A running goal's counters are not.
-            # ``ActiveGoal`` has no reason field, so it reads as empty here.
-            detail = getattr(state_value, "reason", "")
-        _append(state, NoticeEntry(
-            id="goal:active",
-            notice_kind="goal",
-            text=text,
-            detail=detail,
         ))
 
     elif isinstance(event, TaskChanged):
@@ -376,6 +353,12 @@ def reduce(state: SessionState, event: UiEvent, *, now: float | None = None) -> 
             notice_kind="tasks",
             text=f"Tasks {completed}/{completed + len(tasks)} completed",
         ))
+
+    elif isinstance(event, DelegatedApprovals):
+        state.delegated_approvals = {
+            request.interaction_id: (thread_id, request) for thread_id, request in event.items
+        }
+        _refresh_interaction_facts(state)
 
     elif isinstance(event, InteractionOpened):
         state.pending_interactions[_request_id(event.request)] = event.request
@@ -566,31 +549,24 @@ def reduce(state: SessionState, event: UiEvent, *, now: float | None = None) -> 
         _append(state, _context_notice(event))
 
     elif isinstance(event, JobUpdatedEvent):
-        state.jobs[event.view.id] = event.view
-        state.facts = replace(
-            state.facts,
-            jobs_running=sum(
-                1
-                for job in state.jobs.values()
-                if job.state in _RUNNING_JOB_STATUSES
-            ),
-        )
+        _update_job(state, event.view)
 
     elif isinstance(event, JobListResponse):
-        state.jobs = {job.id: job for job in event.jobs}
-        state.facts = replace(
-            state.facts,
-            jobs_running=sum(
-                1
-                for job in event.jobs
-                if job.state in _RUNNING_JOB_STATUSES
-            ),
-        )
+        state.jobs = {job.id: job for job in event.jobs if job.state in _RUNNING_JOB_STATUSES}
+        state.facts = replace(state.facts, jobs_running=len(state.jobs))
 
     else:  # pragma: no cover - the union is closed
         raise TypeError(f"Unsupported UI event: {event!r}")
 
     return state
+
+
+def _update_job(state: SessionState, job: JobView) -> None:
+    if job.state in _RUNNING_JOB_STATUSES:
+        state.jobs[job.id] = job
+    else:
+        state.jobs.pop(job.id, None)
+    state.facts = replace(state.facts, jobs_running=len(state.jobs))
 
 
 # --- usage and compaction -------------------------------------------------
@@ -633,7 +609,7 @@ def _append_delta(state: SessionState, content: str, reasoning: str) -> None:
     if not isinstance(existing, AssistantEntry):
         entry_id = state.next_local_id("assistant")
         state.stream_entry_id = entry_id
-        existing = AssistantEntry(id=entry_id)
+        existing = AssistantEntry(id=entry_id, completed=False)
     _append(state, replace(
         existing,
         content=existing.content + content,
@@ -657,6 +633,7 @@ def _complete_assistant(state: SessionState, record: AssistantRecord) -> None:
             body_ref=None,
             reasoning_ref=None,
             streaming=False,
+            completed=True,
         )
         if stream_id != record.id:
             if record.id in state.timeline:
@@ -822,6 +799,7 @@ def _reset_thread(state: SessionState, session_id: str, thread_id: str) -> None:
     state.thread_id = thread_id
     state.pending_submissions.clear()
     state.pending_interactions.clear()
+    state.delegated_approvals.clear()
     state.facts = replace(state.facts, interaction=Interaction.NONE)
     if changed:
         state.jobs.clear()
@@ -1042,7 +1020,7 @@ def _interaction_text(
 def _refresh_interaction_facts(state: SessionState) -> None:
     """Derive the blocking-prompt fact from the prompts still unanswered."""
     kinds = {_interaction_kind(request) for request in state.pending_interactions.values()}
-    if "permission" in kinds:
+    if "permission" in kinds or state.delegated_approvals:
         interaction = Interaction.PERMISSION
     elif "user_input" in kinds:
         interaction = Interaction.USER_INPUT

@@ -82,7 +82,7 @@ export function PendingInteraction({
             disabled={submitting}
             onClick={() => void submit("allow", "session")}
           >
-            {ALLOW_SESSION}
+            {request.session_scope_label || ALLOW_SESSION}
           </button>
         </div>
       </div>

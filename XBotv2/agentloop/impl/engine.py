@@ -94,6 +94,7 @@ from XBotv2.core.api.domain import (
     ToolTiming,
 )
 from XBotv2.agentloop.impl.history import ConversationHistory
+from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.messages import (
     AssistantMessage,
     HumanInputMessage,
@@ -123,12 +124,12 @@ from XBotv2.core.api.runtime_logging import (
     push_log_context,
     reset_log_context,
 )
-from XBotv2.context_builder.api.events import (
+from XBotv2.agentloop.api.context_events import (
     BUILD_CONTEXT,
     CONTEXT_BUILD_INPUTS_READY,
     ContextBuildRequest,
 )
-from XBotv2.context_builder.api.contracts import CompiledContext
+from XBotv2.agentloop.api.context import CompiledContext
 from XBotv2.core.api.tokens import estimate_request_tokens
 from XBotv2.llm.api.contracts import ModelPort
 from XBotv2.core.api.tools import (
@@ -421,12 +422,13 @@ class Engine:
         *,
         request_id: str = "",
         on_claimed=None,
+        interactive: bool = True,
     ) -> AsyncIterator[LoopEvent]:
         if item.target is not InboxTarget.NEXT_TURN:
             raise ValueError("A direct turn input must target the next turn")
         if not await self.inbox.submit(item, wake=False):
             return
-        async for event in self.run_pending(request_id=request_id, on_claimed=on_claimed):
+        async for event in self.run_pending(request_id=request_id, on_claimed=on_claimed, interactive=interactive):
             yield event
 
     async def run_pending(
@@ -434,9 +436,17 @@ class Engine:
         *,
         request_id: str = "",
         on_claimed=None,
+        interactive: bool = True,
     ) -> AsyncIterator[LoopEvent]:
         """Run one turn claimed from the agent-owned inbox."""
-        claimed = await self.inbox.claim_turn()
+        for retry_delay in (0.02, 0.05, None):
+            try:
+                claimed = await self.inbox.claim_turn()
+                break
+            except OperationError as error:
+                if error.code != "busy" or retry_delay is None:
+                    raise
+                await asyncio.sleep(retry_delay)
         if not claimed:
             return
         request_token = self._request_id.set(request_id)
@@ -458,7 +468,7 @@ class Engine:
             if on_claimed is not None:
                 await on_claimed(claimed)
             async for event in self._run_turn_impl(
-                claimed,
+                claimed, interactive,
             ):
                 if event.kind == "turn_started":
                     turn_started = True
@@ -539,21 +549,22 @@ class Engine:
                 )
                 reset_log_context(log_token)
 
-    async def _run_turn_impl(self, claimed):
+    async def _run_turn_impl(self, claimed, interactive):
         async with AsyncExitStack() as resources:
-            async for event in self._run_turn_with_resources(claimed, resources):
+            async for event in self._run_turn_with_resources(claimed, resources, interactive):
                 yield event
 
     async def _run_turn_with_resources(
         self,
         claimed: list[InboxItem],
         resources: AsyncExitStack,
+        interactive: bool,
     ) -> AsyncIterator[LoopEvent]:
         """Execute one user turn through the ReAct loop.
 
         Yields event dicts: {"type": str, "data": {...}}
         """
-        turn_start = await self._start_claimed_turn(claimed)
+        turn_start = await self._start_claimed_turn(claimed, interactive)
         for event in turn_start.events:
             yield event
         if not turn_start.proceed:
@@ -565,6 +576,7 @@ class Engine:
         remaining_calls = self.max_tool_calls
         retrying_iteration = False
         retry_request: ModelRequest | None = None
+        model_request: ModelRequest | None = None
         provenance: CompiledContext | None = None
         context_messages: tuple[ProviderMessage, ...] = ()
 
@@ -595,8 +607,6 @@ class Engine:
             else:
                 while True:
                     await resources.aclose()
-                    if self.artifacts is not None:
-                        await resources.enter_async_context(self.artifacts.using())
                     context_build = await self._build_turn_context(resources)
                     if isinstance(context_build, _ContextCompleted):
                         yield context_build.event
@@ -902,6 +912,7 @@ class Engine:
             name = tool_names_by_id.get(call_id, "tool")
             await self.messages.append(message)
             await self._publish_state_change()
+            await self._dispatch(Events.TOOL_MESSAGE_OBSERVED, ToolMessageObserved(message))
             for client_event in execution.events:
                 yield client_event
             yield ToolCompleted(execution=execution)
@@ -928,13 +939,6 @@ class Engine:
                 for message in tool_messages
             ),
         )
-        for message in tool_messages:
-            await self._dispatch(
-                Events.TOOL_MESSAGE_OBSERVED,
-                ToolMessageObserved(message),
-                short_circuit=False,
-            )
-
         if any(
             isinstance(directive, CompleteTurnDirective) for directive in directives
         ):
@@ -946,6 +950,7 @@ class Engine:
     async def _start_turn(
         self,
         item: InboxItem,
+        interactive: bool,
     ) -> _TurnStartResult:
         accepted = await self._accept_user_message(
             item,
@@ -956,7 +961,7 @@ class Engine:
         user_input = accepted.user_input
         await self._dispatch(
             Events.TURN_START,
-            TurnStarted(tuple(self.messages)),
+            TurnStarted(tuple(self.messages), interactive=interactive),
             short_circuit=False,
         )
         accepted.events.append(LoopTurnStarted(turn=self.turn_count))
@@ -965,6 +970,7 @@ class Engine:
     async def _start_claimed_turn(
         self,
         claimed: list[InboxItem],
+        interactive: bool,
     ) -> _TurnStartResult:
         """Start a turn from one atomic DSH-style boundary claim."""
         primary_index = next(
@@ -987,7 +993,7 @@ class Engine:
                 )
                 return _TurnStartResult(item.input.content, events, False)
         primary = claimed[primary_index]
-        started = await self._start_turn(primary)
+        started = await self._start_turn(primary, interactive)
         await self.inbox.commit([item.id for item in claimed])
         started.events = [*events, *started.events]
         return started
@@ -1008,7 +1014,6 @@ class Engine:
             memory=self.memory,
             runtime_paths=self.state.variables,
             turn=self.turn_count,
-            sandbox_summary="",
             resources=resources,
         )
         before_context_result = await self._dispatch(
@@ -1402,9 +1407,8 @@ class Engine:
                 )
             message = replacement
 
-        await self.messages.append(message)
+        durable_count = await self.messages.append(message, starts_turn=new_turn)
         if new_turn:
-            durable_count = await self.messages.begin_turn(message.id)
             self.turn_count = (
                 durable_count if durable_count is not None else self.turn_count + 1
             )

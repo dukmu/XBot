@@ -103,6 +103,9 @@ def render_status_line(
         segments.append((f"subagent:{model.thread_id}", "bold", ""))
     if model.queue_depth:
         segments.append((f"queued:{model.queue_depth}", "dim", ""))
+    for name, value in model.status_slots.items():
+        if name.startswith("warning("):
+            segments.append((f"{name} {value}", "yellow", name))
     segments.extend(_optional_segments(model, items))
     rendered = Text()
     for text, style, compact in segments:
@@ -147,7 +150,8 @@ def _optional_segments(
                     )
             case "plugin":
                 for name, value in model.status_slots.items():
-                    yield f"{name}:{value}", "dim", ""
+                    if not name.startswith("warning("):
+                        yield f"{name}:{value}", "dim", ""
 
 
 def _context_segment(model: StatusLine) -> tuple[str, str, str] | None:

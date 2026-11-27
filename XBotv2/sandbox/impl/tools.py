@@ -2,18 +2,9 @@
 
 The ``request_sandbox_access`` tool is the agent-initiated counterpart to
 ``/sandbox add``: it presents a single sandbox resource rule to the human
-through the permission approval flow, and when the human grants it the
-requested rule is merged into the session-level sandbox policy.
-
-All policy mutations live here (in :func:`build_apply_sandbox_access`); the
-plugin only wires dependencies and registers the resulting Tool. State
-changes go through ``SettingsPort.update_policy`` so the same persistence
-and lifecycle guarantees apply as for ``/sandbox add`` (``POLICY_CHANGED``
-is emitted, the rule survives resume, ``/sandbox reset`` still removes it).
-
-The ``XBotv2.config`` import is deferred into the apply factory to dodge a
-package-level circular import (``config.contracts`` triggers
-``context_builder`` indirectly through ``agentloop``).
+through the permission approval flow. Session-wide grants and
+``/sandbox add`` share the same settings helper. One-use and child-thread
+grants are kept by the live sandbox policy.
 """
 
 from __future__ import annotations
@@ -22,14 +13,23 @@ import secrets
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from typing import TYPE_CHECKING, Literal
-from pydantic import JsonValue
 from XBotv2.core.api.parts import TextPart
 from XBotv2.core.api.tools import Tool, ToolError, ToolFailed, ToolOutput, ToolSucceeded
-from XBotv2.permissions.api.models import Allowed, Approval, ApprovalPort, NamedPermission, PermissionRequest
+from XBotv2.permissions.api.approvals import request_decision
+from XBotv2.permissions.api.models import (
+    Allowed,
+    Approval,
+    ApprovalPort,
+    Denied,
+    NamedPermission,
+    PermissionRequest,
+)
 from XBotv2.sandbox.api.models import PathAccess, SandboxResourceConfig
+from XBotv2.sandbox.impl.settings import add_resource
 
 if TYPE_CHECKING:
-    from XBotv2.config.api.contracts import PatchPolicy, SettingsPort
+    from XBotv2.config.api.contracts import SettingsPort
+    from XBotv2.sandbox.impl.policy import SandboxPolicy
 
 
 # Identifier used both as the request source (so the client UI can branch
@@ -50,9 +50,7 @@ _ACCESS_BY_NAME: dict[str, PathAccess] = {
 }
 
 # The apply callable passes the approval through after updating sandbox policy.
-ApplyDecision = Callable[
-    [PermissionRequest, Approval], Awaitable[Approval]
-]
+ApplyDecision = Callable[[PermissionRequest, Approval], Awaitable[Approval]]
 
 
 class RequestSandboxAccessTool:
@@ -63,9 +61,11 @@ class RequestSandboxAccessTool:
         approval: ApprovalPort,
         *,
         apply_decision: ApplyDecision,
+        session_scope_label: str = "",
     ) -> None:
         self._approval = approval
         self._apply_decision = apply_decision
+        self._session_scope_label = session_scope_label
 
     async def invoke(
         self,
@@ -73,21 +73,16 @@ class RequestSandboxAccessTool:
         access: AccessLiteral = "readonly",
         reason: str = "",
     ) -> ToolSucceeded | ToolFailed:
-        """Ask the human to widen the session sandbox for one resource.
+        """Ask the human for sandbox access to one resource.
 
         path: Absolute or workspace-relative path to grant access to.
         access: Required access level for the resource (``allow`` /
             ``readwrite`` / ``readonly`` / ``deny``).
         reason: Explain why the upcoming tool call needs this access.
 
-        The human approves the request through the permission UI. The
-        scope the human picks (once / session) is *ignored* — sandbox
-        rules have no "one-shot" model, so a granted rule is always
-        appended to the session-level sandbox ``resources`` list via
-        ``/sandbox add``. ``/sandbox resources`` lists it and
-        ``/sandbox remove <index>`` reverts it. Denial leaves the policy
-        untouched. The tool does not change sandbox enforcement paths
-        beyond the granted rule.
+        The human reviews the request. In a delegated thread, approvals
+        stay within the parent's sandbox. A one-use grant covers the next
+        sandboxed operation. A thread grant lasts until that thread closes.
         """
         try:
             normalized_path, access_value = _normalize_request(path, access)
@@ -117,23 +112,27 @@ class RequestSandboxAccessTool:
             ),
             reason=reason,
             resume_supported=False,
+            session_scope_label=self._session_scope_label,
         )
-        decision = await self._approval.request(request)
-        decision = await self._apply_decision(request, decision)
+        decision = await request_decision(self._approval, request, self._apply_decision)
         if not isinstance(decision, Allowed):
             return ToolFailed(
                 error=ToolError(
                     code="sandbox_access_denied",
-                    message="Sandbox access request was denied.",
+                    message=getattr(decision, "reason", "") or "Sandbox access request was denied.",
                 ),
                 output=ToolOutput(),
             )
         return ToolSucceeded(
             output=ToolOutput(
-                parts=(TextPart(text=(
-                    f"Sandbox access granted for {normalized_path} "
-                    f"({access_value}, scope={decision.scope})."
-                )),),
+                parts=(
+                    TextPart(
+                        text=(
+                            f"Sandbox access granted for {normalized_path} "
+                            f"({access_value}, scope={decision.scope})."
+                        )
+                    ),
+                ),
             ),
         )
 
@@ -156,80 +155,27 @@ def _normalize_request(path: str, access: str) -> tuple[str, PathAccess]:
     return cleaned, access_value
 
 
-def build_sandbox_resource(payload: dict[str, JsonValue]) -> SandboxResourceConfig:
-    """Coerce a serialised resource dict into a typed contract."""
-    return SandboxResourceConfig.model_validate(payload)
-
-
 def build_apply_sandbox_access(
-    settings: "SettingsPort",
+    settings: SettingsPort,
+    policy: SandboxPolicy,
+    *,
+    thread_scoped: bool = False,
 ) -> ApplyDecision:
-    """Build the ``apply_decision`` callable for the sandbox access tool.
-
-    On an ``Allowed`` decision the returned coroutine always appends the
-    rule to the session-level sandbox ``resources`` list via
-    ``SettingsPort.update_policy``. The ``decision.scope`` chosen by the
-    human in the permission UI is ignored: sandbox rules have no
-    "one-shot" model, so every grant is session-scoped. ``Denied``
-    short-circuits with no policy side effect. The decision is passed
-    through unchanged to the tool.
-
-    The ``XBotv2.config`` import is deferred into the helper to avoid a
-    package-level circular import (see the module docstring).
-    """
-
-    async def apply_decision(
-        request: PermissionRequest,
-        decision: Approval,
-    ) -> Approval:
-        if isinstance(decision, Allowed):
-            await _apply_to_session_policy(settings, request)
+    async def apply_decision(request: PermissionRequest, decision: Approval) -> Approval:
+        if not isinstance(decision, Allowed):
+            return decision
+        if not isinstance(request.subject, NamedPermission):
+            raise TypeError("Sandbox resource approvals require a named permission.")
+        resource = SandboxResourceConfig.model_validate(request.subject.params)
+        once = decision.scope == "once"
+        if once or thread_scoped:
+            if not policy.grant_resource(resource.path, resource.access, once=once):
+                return Denied(reason="The requested resource exceeds the parent thread's sandbox.")
+        else:
+            await add_resource(settings, resource.path, resource.access)
         return decision
 
     return apply_decision
-
-
-async def _apply_to_session_policy(
-    settings: "SettingsPort",
-    request: PermissionRequest,
-) -> None:
-    if not isinstance(request.subject, NamedPermission):
-        return
-    path_value = request.subject.params.get("path")
-    access_value = request.subject.params.get("access")
-    if not isinstance(path_value, str) or not isinstance(access_value, str):
-        return
-    if access_value not in {"allow", "readwrite", "readonly", "deny"}:
-        return
-    merged = _append_resource(settings, path_value, access_value)
-    # Deferred import: see module docstring.
-    from XBotv2.config.api.contracts import PatchPolicy
-
-    await settings.update_policy(
-        PatchPolicy(sandbox={"resources": merged}),
-    )
-
-
-def _append_resource(
-    settings: "SettingsPort",
-    path: str,
-    access: str,
-) -> list[dict[str, JsonValue]]:
-    """Return the session-level ``resources`` list with ``{path, access}``
-    inserted at the head, matching ``/sandbox add`` exactly.
-
-    The tool never dedups or replaces prior rules — operators clean up
-    with ``/sandbox remove <index>`` if they want a different access level
-    for an already-granted path. This keeps the tool's policy mutation
-    boringly identical to the human command.
-    """
-    snapshot = settings.policy()
-    session = snapshot.policy.get("sandbox", {})
-    existing = session.get("resources", [])
-    if not isinstance(existing, list):
-        existing = []
-    existing.insert(0, {"path": path, "access": access})
-    return existing
 
 
 __all__ = [
@@ -238,5 +184,4 @@ __all__ = [
     "RequestSandboxAccessTool",
     "Source",
     "build_apply_sandbox_access",
-    "build_sandbox_resource",
 ]

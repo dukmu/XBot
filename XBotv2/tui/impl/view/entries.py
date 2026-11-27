@@ -20,6 +20,7 @@ import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 import yaml
@@ -142,7 +143,11 @@ class TranscriptBody(Static):
         lines = content.lines_at(width)
         if not content.has_width(width) and self._preparing != (content, width):
             self._preparing = (content, width)
-            self.run_worker(self._prepare_width(content, width), group="markdown-width", exclusive=True)
+            self.run_worker(
+                partial(self._prepare_width, content, width),
+                group="markdown-width",
+                exclusive=True,
+            )
         return lines
 
     async def _prepare_width(self, content: _TranscriptMarkdown, width: int) -> None:
@@ -231,6 +236,8 @@ def entry_header(entry: Entry, *, assistant_label: str = "Assistant") -> str:
             return _interaction_summary(entry)
         if entry.level in {"warning", "error", "debug"}:
             return f"{entry.level}({entry.source or entry.notice_kind})"
+        if entry.notice_kind == "client_message":
+            return entry.source or "Notice"
         return _NOTICE_HEADERS.get(entry.notice_kind, entry.notice_kind)
     if isinstance(entry, ErrorEntry):
         return f"error({entry.source})"

@@ -208,10 +208,13 @@ def create_app(
             "event_stream_connected",
             "parent_thread_not_active",
             "session_in_use",
+            "session_busy",
             "task_not_background",
             "thread_busy",
         }:
             status = 409
+        elif exc.code == "configuration_refresh_failed":
+            status = 503
         elif exc.code == "session_locking_unavailable":
             status = 500
         else:

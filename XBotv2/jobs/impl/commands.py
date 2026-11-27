@@ -4,22 +4,23 @@ from __future__ import annotations
 
 from XBotv2.jobs.api.contracts import JobsCommandPort
 
-from XBotv2.commands.api.contracts import Command, CommandResult, command_usage, guard_command, split_command_args
+from XBotv2.commands.api.contracts import (
+    Command,
+    CommandResult,
+    command_usage,
+    guard_command,
+    split_command_args,
+)
 
 
 _USAGE = "/jobs [ps] | /jobs stop <id> | /jobs stopall | /jobs history [id [offset]]"
 _HISTORY_USAGE = "/jobs history [id [offset]]"
 
 
-def build_jobs_commands(jobs: JobsCommandPort, history=None) -> tuple[Command, ...]:
+def build_jobs_commands(jobs: JobsCommandPort, review) -> tuple[Command, ...]:
     async def jobs_command(raw_args: str) -> CommandResult:
         parts = split_command_args(raw_args)
-        journal = history() if history is not None else None
         if parts[:1] == ["history"]:
-            if journal is None:
-                return CommandResult(
-                    "Job history is available in upgraded shared sessions.", status="error"
-                )
             if len(parts) > 3:
                 return command_usage(_HISTORY_USAGE)
             job_id = parts[1] if len(parts) >= 2 else ""
@@ -32,17 +33,16 @@ def build_jobs_commands(jobs: JobsCommandPort, history=None) -> tuple[Command, .
                 or (not job_id and len(parts) == 3)
             ):
                 return command_usage(_HISTORY_USAGE)
-            result = await journal.review(job_id, int(offset_text))
-            return CommandResult(result.message, status="ok" if result.ok else "error")
+            message, ok = await review(job_id, int(offset_text))
+            return CommandResult(message, status="ok" if ok else "error")
         if parts in ([], ["ps"]):
-            views = jobs.views()
+            views = [job for job in jobs.views() if job.state in {"queued", "running"}]
             message = (
-                "No background jobs."
+                "No active background jobs."
                 if not views
                 else "\n".join(f"{job.kind}  {job.id}  {job.state}  {job.label}" for job in views)
             )
-            if journal is not None:
-                message += "\n/jobs history to review saved jobs."
+            message += "\n/jobs history to review saved jobs."
             return CommandResult(message)
         if len(parts) == 2 and parts[0] == "stop":
             if jobs.get_or_none(parts[1]) is None:

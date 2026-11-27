@@ -24,7 +24,6 @@ from XBotv2.agentloop.api.outputs import (
 )
 from XBotv2.compact.api.protocol import CompactionStarted, CompactionCompleted, CompactionFailed
 from XBotv2.core.api.tools import ToolCancelled, ToolDenied, ToolFailed, ToolSucceeded
-from XBotv2.goal.api.events import GoalChanged
 from XBotv2.interactions.api.models import ClientNotice
 from XBotv2.jobs.api.protocol import JobUpdatedEvent, JobListResponse, JobCompletedEvent
 from XBotv2.session.api.contracts import ThreadSummary
@@ -44,7 +43,9 @@ from XBotv2.session.api.records import (
 from XBotv2.todolist.api.events import TaskChanged
 from XBotv2.tui.impl import events, protocol
 from XBotv2.tui.impl.events import (
+    ArchivedThreadOpened,
     ConnectionChanged,
+    DelegatedApprovals,
     DisplayHistoryLoaded,
     InteractionOpened,
     InteractionResolved,
@@ -68,6 +69,7 @@ from XBotv2.usage.api.events import UsageUpdated
 # Events that carry a protocol payload, and events the client originates itself.
 # Every member of the union must be in exactly one of these sets.
 SERVER_SHAPED = {
+    ArchivedThreadOpened,
     DisplayHistoryLoaded,
     OpenSessionResponse,
     AgentConfiguredEvent,
@@ -93,7 +95,6 @@ SERVER_SHAPED = {
     InputConsumedEvent,
     HumanInputRecord,
     RuntimeNoticeRecord,
-    GoalChanged,
     TaskChanged,
     JobUpdatedEvent,
     JobListResponse,
@@ -102,6 +103,7 @@ SERVER_SHAPED = {
 
 CLIENT_SIDE = {
     ConnectionChanged,
+    DelegatedApprovals,
     LocalNotice,
     TranscriptCleared,
     StreamGapDetected,

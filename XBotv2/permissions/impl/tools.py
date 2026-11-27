@@ -8,7 +8,7 @@ import secrets
 from XBotv2.core.api.parts import TextPart
 from XBotv2.core.api.tools import Tool, ToolError, ToolFailed, ToolOutput, ToolSucceeded
 from XBotv2.permissions.api.models import Allowed, Approval, ApprovalPort, NamedPermission, PermissionRequest
-from XBotv2.permissions.impl.approval import request_decision
+from XBotv2.permissions.api.approvals import request_decision
 from XBotv2.permissions.impl.patterns import compile_pattern
 
 
@@ -36,7 +36,6 @@ async def request_tool_permission(
         source="request_permission",
         subject=NamedPermission(tool=tool, params=params),
         reason=reason,
-        resume_supported=True,
     )
     result = await request_decision(approval, payload, apply_permission_decision)
     if not isinstance(result, Allowed):
@@ -54,9 +53,12 @@ class RequestPermissionTool:
         apply_permission_decision: Callable[
             [PermissionRequest, Approval], Awaitable[Approval]
         ],
+        *,
+        tools=None,
     ) -> None:
         self._approval = approval
         self._apply_permission_decision = apply_permission_decision
+        self._tools = tools
 
     async def invoke(
         self,
@@ -77,6 +79,11 @@ class RequestPermissionTool:
         Session grants survive resume; once grants are not persisted.
         It does not change sandbox policy or override deny rules.
         """
+        if self._tools is not None and self._tools.resolve(tool) is None:
+            return ToolFailed(
+                error=ToolError(code="tool_unavailable", message=f"Tool {tool!r} is unavailable in this thread."),
+                output=ToolOutput(),
+            )
         return await request_tool_permission(
             tool,
             params,

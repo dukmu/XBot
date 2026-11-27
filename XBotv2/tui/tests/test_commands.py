@@ -40,6 +40,9 @@ def test_the_builtins_are_declared_in_their_search_order() -> None:
     assert registry().names() == (
         "help",
         "settings",
+        "agent-new",
+        "setup",
+        "debug",
         "session",
         "thread",
         "thinking",

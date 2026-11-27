@@ -34,7 +34,10 @@ async def test_interaction_transcript_stays_compact_and_keeps_outcome(kind, prom
         assert "1. main" not in shown
 
 
-def test_exit_hint_is_visible_for_idle_and_running():
-    for turn in (ServerTurn.IDLE, ServerTurn.RUNNING):
+def test_footer_hints_follow_the_turn_state():
+    for turn, hint in (
+        (ServerTurn.IDLE, "Ctrl+C copy/quit"),
+        (ServerTurn.RUNNING, "Esc interrupt"),
+    ):
         model = ComposerModel(facts=StatusFacts(connection=Connection.CONNECTED, server_turn=turn))
-        assert "Ctrl+C copy/quit" in render_footer_hints(model, width=60).plain
+        assert hint in render_footer_hints(model, width=60).plain

@@ -881,102 +881,34 @@ async def test_fork_copies_active_graph_and_completed_history(
 
 
 @pytest.mark.asyncio
-async def test_unsupported_counter_schema_fails_without_modifying_existing_rows(
-    temp_data_dir,
-    temp_workspace,
+async def test_incompatible_owner_schema_leaves_the_saved_board_readable(
+    temp_data_dir, temp_workspace, monkeypatch,
 ):
-    import sqlite3
-    from XBotv2.core.api.paths import RuntimePaths
+    from dataclasses import replace
 
-    application, _ = await _start(
-        temp_data_dir, temp_workspace, [], config={"max_tasks": 2}
-    )
+    from XBotv2.todolist.impl import plugin
+
+    config = {"max_tasks": 2}
+    application, _ = await _start(temp_data_dir, temp_workspace, [], config=config)
     try:
         service = application.require("todolist")
         await service.task_create("Old completed", "Original detail")
         await service.task_update("1", status="completed")
         await service.task_create("Old active")
-    finally:
-        await application.root.close()
-    database = (
-        RuntimePaths.from_data_dir(temp_data_dir)
-        .session("todolist-production")
-        .database_file
-    )
-    with sqlite3.connect(database) as connection:
-        connection.execute("ALTER TABLE todolist_counters DROP COLUMN completed_count")
-        connection.execute("ALTER TABLE todolist_counters DROP COLUMN active_count")
-        connection.execute("UPDATE todolist_tasks SET ordinal=0 WHERE task_id='1'")
-        connection.execute("DROP INDEX todolist_tasks_status_order")
-        connection.execute("DROP INDEX todolist_edges_dependent")
-
-    with sqlite3.connect(database) as connection:
-        original_rows = connection.execute(
-            "SELECT task_id,subject,description,status FROM todolist_tasks ORDER BY task_id"
-        ).fetchall()
-        original_columns = connection.execute(
-            "PRAGMA table_info(todolist_counters)"
-        ).fetchall()
-
-    resumed, _ = await _start(
-        temp_data_dir, temp_workspace, [], config={"max_tasks": 2}, mode="resume"
-    )
-    try:
-        service = resumed.require("todolist")
-        with pytest.raises(sqlite3.OperationalError, match="no such column"):
-            await service.snapshot()
-        with pytest.raises(sqlite3.OperationalError, match="no such column"):
-            await service.task_create("Must not be added")
-    finally:
-        await resumed.root.close()
-    with sqlite3.connect(database) as connection:
-        assert (
-            connection.execute(
-                "SELECT task_id,subject,description,status FROM todolist_tasks ORDER BY task_id"
-            ).fetchall()
-            == original_rows
-        )
-        assert (
-            connection.execute("PRAGMA table_info(todolist_counters)").fetchall()
-            == original_columns
-        )
-
-
-@pytest.mark.asyncio
-async def test_dependency_changes_obey_database_queue_byte_budget(
-    temp_data_dir,
-    temp_workspace,
-    monkeypatch,
-):
-    from dataclasses import replace
-    from XBotv2.persistence.api.contracts import PERSISTENCE
-
-    application, _ = await _start(temp_data_dir, temp_workspace, [])
-    try:
-        service = application.require("todolist")
-        await service.task_create("Anchor", description="中" * 950)
-        for number in range(2, 47):
-            assert (await service.task_create(f"Task {number}")).kind == "succeeded"
-        worker = application.root.require(PERSISTENCE).worker
-        original_limits = worker.limits
-        ids = list(range(2, 47))
         before = await service.snapshot()
-        monkeypatch.setattr(
-            worker, "limits", replace(original_limits, queue_bytes=4096)
-        )
-        with pytest.raises(ValueError, match="queue byte budget"):
-            await service.task_update("1", add_blocks=ids)
-        assert await service.snapshot() == before
-
-        monkeypatch.setattr(worker, "limits", original_limits)
-        assert (await service.task_update("1", add_blocks=ids)).kind == "succeeded"
-        with_edges = await service.snapshot()
-        monkeypatch.setattr(
-            worker, "limits", replace(original_limits, queue_bytes=4096)
-        )
-        with pytest.raises(ValueError, match="queue byte budget"):
-            await service.task_update("1", remove_blocks=ids)
-        assert await service.snapshot() == with_edges
-        monkeypatch.setattr(worker, "limits", original_limits)
     finally:
         await application.root.close()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(plugin, "SCHEMA", replace(plugin.SCHEMA, version=plugin.SCHEMA.version + 1))
+        resumed, _ = await _start(temp_data_dir, temp_workspace, [], config=config, mode="resume")
+        try:
+            assert not resumed.has("todolist")
+        finally:
+            await resumed.root.close()
+
+    restored, _ = await _start(temp_data_dir, temp_workspace, [], config=config, mode="resume")
+    try:
+        assert await restored.require("todolist").snapshot() == before
+    finally:
+        await restored.root.close()

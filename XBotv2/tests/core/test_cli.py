@@ -75,9 +75,11 @@ def test_once_resumes_a_mock_session_without_remote_credentials(monkeypatch, tmp
 
     assert cli.main([*args, "--provider", "mock", "first prompt"]) == 0
     assert "Mock: first prompt" in capsys.readouterr().out
-    session, = (data_dir / "sessions").iterdir()
+    assert cli.main(["session", "list", "--data-dir", str(data_dir)]) == 0
+    line, = capsys.readouterr().out.splitlines()
+    session_id, _title = line.split("\t", 1)
 
-    assert cli.main([*args, "--session", session.name, "next prompt"]) == 0
+    assert cli.main([*args, "--session", session_id, "next prompt"]) == 0
     assert "Mock: next prompt" in capsys.readouterr().out
 
 

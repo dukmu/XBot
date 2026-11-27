@@ -40,18 +40,18 @@ class SkillToolHandler:
         content = await load_skill(
             self._skill.name,
             skill_registry=self._runtime._registry,
-            sandbox=self._runtime._sandbox,
+            sandbox=self._runtime._owner.get(SANDBOX, strict=False),
             variables=self._runtime._variables,
         )
         self._runtime._activate_skill(self._skill)
         return succeeded_text(
             f"{content}\n\nSkill activated: {self._skill.name} "
-            f"({self._skill.scope})",
+            f"({self._skill.scope})\nSkill directory: {self._skill.path.parent}",
         )
 
 
 class SkillsPlugin:
-    inject = [TOOLS, COMMANDS, "variables", SANDBOX, "runtime_paths"]
+    inject = (TOOLS, "variables", "runtime_paths")
     name = "skills"
 
     def __init__(self) -> None:
@@ -70,9 +70,7 @@ class SkillsPlugin:
         del config
         self._owner = ctx
         self._tools: ToolsPort = ctx.require(TOOLS)
-        self._commands = ctx.require(COMMANDS)
         self._variables: RuntimeVariables = ctx.variables
-        self._sandbox = ctx.require(SANDBOX)
         self._runtime_paths: RuntimePaths = ctx.runtime_paths
         ctx.dispose(self._cleanup_runtime)
         ctx.on(THREAD_INITIALIZED, self._on_session_init)
@@ -105,14 +103,15 @@ class SkillsPlugin:
             )
         registered_tools: list[str] = []
         registered_commands: list[str] = []
+        commands = self._owner.get(COMMANDS, strict=False)
         try:
             for skill in self._registry.list_skills():
                 if not skill.disable_model_invocation:
                     registered_name = self._register_skill_tool(skill)
                     registered_tools.append(registered_name)
                     self._model_skill_names.add(skill.name)
-                if skill.user_invocable:
-                    command_name = self._commands.register(
+                if skill.user_invocable and commands is not None:
+                    command_name = commands.register(
                         Command(
                             name=skill.name,
                             kind="prompt",
@@ -123,8 +122,9 @@ class SkillsPlugin:
                     )
                     registered_commands.append(command_name)
         except Exception:
-            for name in reversed(registered_commands):
-                self._commands.unregister(name)
+            if commands is not None:
+                for name in reversed(registered_commands):
+                    commands.unregister(name)
             for name in reversed(registered_tools):
                 self._tools.unregister(name)
             self._cleanup_runtime()
@@ -216,7 +216,7 @@ class SkillsPlugin:
             skill_name,
             arguments=instructions,
             skill_registry=self._registry,
-            sandbox=self._sandbox,
+            sandbox=self._owner.get(SANDBOX, strict=False),
         )
         self._activate_skill(skill)
         expanded = prompt_container(
@@ -287,6 +287,7 @@ def mount_thread(ctx, config):
     SkillsPlugin().apply(ctx, config)
 
 
+mount_thread.supports_subagents = True
 mount_thread.inject = getattr(SkillsPlugin, "inject", ())
 mount_thread.provide = ()
 mount_thread.Config = getattr(SkillsPlugin, "Config", None)

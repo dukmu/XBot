@@ -164,9 +164,6 @@
   name: agentloop
   profiles: [agent, server]
 
-- id: context_builder
-  name: context_builder
-
 - id: prompts
   name: prompts
 
@@ -185,6 +182,11 @@
   name: permissions
   config:
     default_decision: ask
+    agent_policies:
+      Explorer:
+        default_decision: allow
+        rules:
+          - {tool_pattern: '(?:edit|path|shell|start_shell|.*subagent.*)', decision: deny}
     rules:
       - {tool_pattern: '(?:goal|create_goal|get_goal|update_goal)', decision: allow}
       - {tool_pattern: compact, decision: allow}
@@ -210,7 +212,7 @@
         param_patterns: {operation: copy, overwrite: '(?:false|False)'}
         path_scope: '$${workspace}/.*'
         decision: allow
-      - {tool_pattern: shell, decision: allow}
+      - {tool_pattern: '(?:shell|start_shell)', decision: allow}
       - {tool_pattern: '(?:browser_click|browser_fill|browser_press|browser_select)', decision: allow}
       - {tool_pattern: edit, decision: ask}
       - {tool_pattern: path, decision: ask}

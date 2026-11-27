@@ -2,8 +2,8 @@
  * host supplies kebab-case presets, the UI title-cases them, and Full access
  * sits behind an explicit confirmation. */
 import { ShieldCheck, TriangleAlert, X } from "lucide-react";
-import { useMemo, useState } from "react";
-import type { SessionPolicy, SessionPolicyPatch } from "../api/types";
+import { useState } from "react";
+import type { JsonObject } from "../api/types";
 
 export type AccessPreset = "readonly" | "workspace-write" | "danger-full-access";
 
@@ -22,13 +22,12 @@ export function displayAccessPreset(preset: AccessPreset): string {
     : preset.split("-").map((word) => word.charAt(0).toUpperCase() + word.slice(1)).join(" ");
 }
 
-/** Confirmation copy, taken from the same source as the preset names. */
+/** Confirmation for changes to the Sandbox policy. */
 export const FULL_ACCESS_CONFIRM = {
   title: "Enable Full access?",
   description:
-    "Full access reduces confirmation steps and lets the agent perform more actions directly, "
-    + "including sensitive operations, file changes, or external commands. Only use it when you "
-    + "trust the current task.",
+    "Full access lets tools write outside the workspace and use the network. "
+    + "Tool approvals still follow the session's permission settings.",
   enable: "Enable Full access",
   /** Ported acknowledgement gate: the primary action waits for this. */
   acknowledge: "I understand the risks and want to continue",
@@ -37,52 +36,33 @@ export const FULL_ACCESS_CONFIRM = {
 };
 
 
-type Sandbox = Record<string, unknown>;
-
-function sandboxOf(policy: SessionPolicy | null): Sandbox {
-  if (policy === null) return {};
-  const effective = policy.effective_sandbox;
-  return effective && typeof effective === "object" ? effective as Sandbox : {};
-}
-
-function allows(value: unknown): boolean {
-  return value === "allow" || value === "readwrite" || value === true;
-}
-
-/** Which preset the session's effective sandbox currently corresponds to. */
-export function presetFromPolicy(policy: SessionPolicy | null): AccessPreset {
-  const sandbox = sandboxOf(policy);
-  if (allows(sandbox.external_write)) return "danger-full-access";
-  if (allows(sandbox.workspace_write)) return "workspace-write";
-  return "readonly";
-}
-
-/** The policy patch a preset applies. */
-export function patchForPreset(preset: AccessPreset): SessionPolicyPatch {
+export function patchForPreset(preset: AccessPreset): JsonObject {
   switch (preset) {
     case "danger-full-access":
-      return { sandbox: { workspace_write: "allow", external_write: "allow", network: true } };
+      return { enabled: true, workspace_write: "allow", external_write: "allow", network: true };
     case "workspace-write":
-      return { sandbox: { workspace_write: "allow", external_write: "deny", network: true } };
+      return { enabled: true, workspace_write: "allow", external_write: "deny", network: true };
     default:
-      return { sandbox: { workspace_write: "readonly", external_write: "deny", network: false } };
+      return { enabled: true, workspace_write: "readonly", external_write: "deny", network: false };
   }
 }
 
 export function AccessModeButton({
-  policy,
+  mode,
   disabled,
   onSelect,
 }: {
-  policy: SessionPolicy | null;
+  mode: string | undefined;
   disabled?: boolean;
   onSelect: (preset: AccessPreset) => Promise<void>;
 }) {
   const [open, setOpen] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [acknowledged, setAcknowledged] = useState(false);
-  const current = useMemo(() => presetFromPolicy(policy), [policy]);
-  const label = displayAccessPreset(current);
+  const current = ACCESS_PRESETS.find((preset) => preset === mode);
+  const label = current ? displayAccessPreset(current)
+    : mode === "off" ? "Sandbox off"
+    : mode === "custom" ? "Custom" : "Unavailable";
 
   const choose = async (preset: AccessPreset) => {
     if (preset === FULL_ACCESS_PRESET && current !== FULL_ACCESS_PRESET) {
@@ -103,7 +83,7 @@ export function AccessModeButton({
         className="composer-tool access-mode-button"
         aria-label={`Access mode, current: ${label}`}
         title={`Access mode, current: ${label}`}
-        disabled={disabled}
+        disabled={disabled || label === "Unavailable"}
         onClick={() => {
           setConfirming(false);
           setOpen((value) => !value);

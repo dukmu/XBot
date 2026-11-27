@@ -392,6 +392,41 @@ async def test_attach_rebuilds_a_pending_interaction_from_the_server_snapshot() 
         }
 
 
+async def test_tui_routes_delegated_approval_to_the_origin_thread() -> None:
+    from XBotv2.interactions.api.protocol import PendingSessionInteractions, PendingThreadInteraction
+
+    backend = ScriptedBackend()
+    request = PermissionRequest(
+        interaction_id="worker-sandbox",
+        source="sandbox",
+        subject=NamedPermission(tool="sandbox.add_resource", params={"path": "report.txt"}),
+        reason="Read the report",
+        session_scope_label="Allow for this thread",
+    )
+
+    async def pending(session_id):
+        assert session_id == SESSION
+        return PendingSessionInteractions(items=(
+            PendingThreadInteraction(thread_id="worker", request=request.model_dump(mode="json")),
+        ))
+
+    backend.list_pending_interactions = pending
+    app = app_for(backend)
+    async with app.run_test(size=(100, 24)) as pilot:
+        await settle(pilot)
+        assert app.controller is not None
+        await app.controller.transport.watchdog_once()
+        await settle(pilot)
+        assert "Requesting thread: worker" in app.query_one(SelectionPanel).description_text
+        assert not app.controller.state.pending_interactions
+        await pilot.press("down", "enter")
+        await settle(pilot)
+        assert backend.interaction_responses[-1] == {
+            "kind": "permission", "session_id": SESSION, "thread_id": "worker",
+            "request_id": "worker-sandbox", "decision": "allow", "scope": "session",
+        }
+
+
 async def test_escape_denies_a_permission_instead_of_abandoning_it() -> None:
     backend = ScriptedBackend()
     app = app_for(backend)
@@ -1072,7 +1107,7 @@ async def test_copy_without_a_reply_says_so() -> None:
         composer.load_text("/copy")
         await pilot.press("enter")
         await settle(pilot)
-        assert "no reply" in transcript_text(app).lower()
+        assert "no completed reply" in transcript_text(app).lower()
 
 
 async def test_exit_quits_the_app() -> None:
@@ -2369,6 +2404,7 @@ async def test_media_only_history_and_nontext_tool_artifacts_are_visible() -> No
 
 
 async def test_copy_reads_complete_reply_instead_of_preview() -> None:
+    from XBotv2.agentloop.api.outputs import AssistantTextDelta
     from XBotv2.core.api.history import HistoryPage
     from XBotv2.session.api.records import DisplayBody, DisplayBodyPage, DisplayRecord
 
@@ -2387,6 +2423,8 @@ async def test_copy_reads_complete_reply_instead_of_preview() -> None:
     copied = []
     app.copy_to_clipboard = copied.append
     async with app.run_test(size=(80, 24)) as pilot:
+        await settle(pilot)
+        app.controller.dispatch(AssistantTextDelta(text="unfinished reply"))
         await settle(pilot)
         await app._cmd_copy("")
         assert copied == [text]

@@ -9,8 +9,6 @@ from XBotv2.core.api.artifacts import ArtifactKind
 from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.paths import RuntimePaths
 from XBotv2.llm.impl.mock import MockLLM
-from XBotv2.persistence.api.models import CommitUncertain
-from XBotv2.persistence.api.contracts import PERSISTENCE
 from XBotv2.tests.runtime import thread_scope
 
 
@@ -60,9 +58,9 @@ async def test_upload_acceptance_owns_objects(tmp_path, monkeypatch):
 
         async def uncertain(change):
             await original(change)
-            raise CommitUncertain("confirmation lost")
+            raise OperationError("commit_unknown", "confirmation lost")
         monkeypatch.setattr(inbox._sink, "append", uncertain)
-        with pytest.raises(CommitUncertain):
+        with pytest.raises(OperationError, match="confirmation lost"):
             await loop.submit_message(request("uncertain", upload(b"uncertain")))
         monkeypatch.setattr(inbox._sink, "append", original)
         await loop.submit_message(request("uncertain", upload(b"uncertain")))
@@ -86,15 +84,20 @@ async def test_upload_acceptance_owns_objects(tmp_path, monkeypatch):
 
 
 async def test_publications_allow_duplicate_and_reverse_order(tmp_path):
+    from XBotv2.session.api.contracts import SESSIONS, OpenThread
+
     paths = RuntimePaths.from_data_dir(tmp_path / "data")
     scope = await thread_scope(paths=paths, session_id="s", llm_override=MockLLM([]))
     store = scope.artifacts
-    other = scope.root.require(PERSISTENCE).artifacts("s", "other")
+    sibling = await scope.root.require(SESSIONS).open_thread(OpenThread(
+        "s", "other", "main", None, None, "new", False, model_override=MockLLM([]),
+    ))
+    other = sibling.artifacts
     async def chunks(data):
         yield data
     async def publish(target, values):
         from contextlib import AsyncExitStack
-        async with target.publication(), AsyncExitStack() as stack:
+        async with AsyncExitStack() as stack:
             refs = [await stack.enter_async_context(target.prepare_stream(ArtifactKind.ATTACHMENT, chunks(v))) for v in values]
             return refs
     try:
@@ -106,7 +109,6 @@ async def test_publications_allow_duplicate_and_reverse_order(tmp_path):
 
 
 async def test_observer_publication_and_direct_input_lock_order(tmp_path, monkeypatch):
-    from contextlib import asynccontextmanager
     from XBotv2.agentloop.api.contracts import HumanInput, InboxItem
     from XBotv2.core.api.domain import InboxTarget
 
@@ -117,16 +119,14 @@ async def test_observer_publication_and_direct_input_lock_order(tmp_path, monkey
     store = scope.artifacts
     entered, proceed = asyncio.Event(), asyncio.Event()
     attempted = {name: asyncio.Event() for name in ("direct", "cancelled")}
-    original_publication = store.publication
+    original_submit = loop._engine.submit_input
     original_record = inbox._record
 
-    @asynccontextmanager
-    async def tracked_publication():
+    async def tracked_submit(*args, **kwargs):
         name = asyncio.current_task().get_name()
         if name in attempted:
             attempted[name].set()
-        async with original_publication():
-            yield
+        return await original_submit(*args, **kwargs)
 
     async def observer(change):
         if getattr(getattr(change, "item", None), "id", None) == "upload":
@@ -136,7 +136,7 @@ async def test_observer_publication_and_direct_input_lock_order(tmp_path, monkey
             assert await store.read(ref) == b"observer"
         await original_record(change)
 
-    monkeypatch.setattr(store, "publication", tracked_publication)
+    monkeypatch.setattr(loop._engine, "submit_input", tracked_submit)
     monkeypatch.setattr(inbox, "_record", observer)
     await loop._turn_lock.acquire()
     tasks = []

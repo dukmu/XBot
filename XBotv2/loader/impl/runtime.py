@@ -5,13 +5,14 @@ from __future__ import annotations
 import importlib
 import inspect
 import logging
+from weakref import WeakKeyDictionary
 from importlib.metadata import entry_points
 from pathlib import Path
 from types import ModuleType
 from typing import Any
 from xcore.api.plugins import FiberState
 from xcore.api.plugins import resolve_plugin
-from XBotv2.loader.api.contracts import LoadError, PluginEntry
+from XBotv2.loader.api.contracts import LoadError, PluginEntry, PluginOverlay
 from XBotv2.sdk import PluginFacet
 
 logger = logging.getLogger("xbotv2.loader")
@@ -57,15 +58,22 @@ def _facet(module: ModuleType, kind: str) -> Any:
 class Loader:
     """Discover declared facets and mount them in independently owned scopes."""
 
-    def __init__(self, *, plugin_dirs=()):
+    def __init__(self, *, plugin_dirs=(), allowed=None, overrides: PluginOverlay | None = None):
         import sys
         self._import_paths = []
         self._modules: dict[str, ModuleType] = {}
+        self._allowed = dict(allowed) if allowed is not None else None
+        self._overrides = overrides
+        self._child_requirements = WeakKeyDictionary()
         for directory in plugin_dirs:
             path = str(Path(directory).resolve())
             if path not in sys.path:
                 sys.path.insert(0, path)
                 self._import_paths.append(path)
+
+    @property
+    def runtime_overrides(self) -> PluginOverlay | None:
+        return self._overrides
 
     def close(self):
         import sys
@@ -81,6 +89,8 @@ class Loader:
         return module
 
     def config_schema(self, entry):
+        if not self._permits(entry):
+            raise LoadError(f"Plugin {entry.id!r} is outside this runtime's composition")
         module = self._module(entry.name)
         for kind in ("thread", "session", "process"):
             facet = _facet(module, kind)
@@ -91,13 +101,19 @@ class Loader:
                 return definition.config_schema
         raise ImportError(f"plugin {entry.name!r} declares no mount_process/session/thread facet")
 
+    def _permits(self, entry):
+        return self._allowed is None or self._allowed.get(entry.id) == entry.name
+
     def scope(self, parent, name, *, kind, tree, provides=()):
         declared = list(provides)
         for entry in tree.entries:
-            if entry.disabled and entry.name.startswith("pip:"):
+            if not self._permits(entry):
                 continue
             try:
-                facet = _facet(self._module(entry.name), kind)
+                # Shadow parent services from already-discovered facets without
+                # importing a module that is disabled at every mounted scope.
+                module = self._modules.get(entry.name) if entry.disabled else self._module(entry.name)
+                facet = _facet(module, kind) if module is not None else None
             except Exception as error:
                 if not entry.optional:
                     raise LoadError(f"Cannot discover {entry.id} ({kind}): {error}") from error
@@ -107,19 +123,21 @@ class Loader:
                 declared.extend(getattr(facet, "provide", ()))
         return parent.scope(name, provides=tuple(declared))
 
-    async def mount(self, ctx, tree, *, kind, required=()):
+    async def mount(self, ctx, tree, *, kind, required=(), parent_thread=None):
         handles = {}
         try:
             for entry in tree.entries:
-                if entry.disabled:
+                if entry.disabled or not self._permits(entry):
                     continue
                 try:
                     facet = _facet(self._module(entry.name), kind)
                     if facet is None:
                         continue
+                    if parent_thread is not None and not getattr(facet, "supports_subagents", False):
+                        continue
                     if not hasattr(facet, "inject") or not hasattr(facet, "provide"):
                         raise TypeError("facets must declare inject and provide")
-                    handles[entry.id] = ctx.plugin(facet, entry.config), tuple(facet.provide)
+                    handles[entry.id] = ctx.plugin(facet, entry.config), facet
                 except Exception as error:
                     if not entry.optional:
                         raise LoadError(f"Cannot mount {entry.id} ({kind}): {error}") from error
@@ -127,14 +145,17 @@ class Loader:
             await ctx.start()
             failures = []
             errors = []
+            child_requirements = {}
             for entry in tree.entries:
                 installed = handles.get(entry.id)
                 if installed is None:
                     continue
-                handle, promised = installed
-                absent = [str(key) for key in promised if not ctx.has(key)]
+                handle, facet = installed
+                absent = [str(key) for key in facet.provide if not ctx.has(key)]
                 activation_errors = handle.activation_errors
                 if handle.state is FiberState.RUNNING and not absent and not activation_errors:
+                    if kind == "thread" and getattr(facet, "required_in_subagents", False):
+                        child_requirements[entry.id] = entry.name
                     continue
                 error = activation_errors[0][1] if activation_errors else handle.error
                 if error is not None and not isinstance(error, Exception):
@@ -153,8 +174,15 @@ class Loader:
                     if error is not None:
                         errors.append(error)
             missing = [str(key) for key in required if not ctx.has(key)]
+            if parent_thread is not None:
+                missing.extend(
+                    plugin_id for plugin_id, name in self._child_requirements.get(parent_thread, {}).items()
+                    if child_requirements.get(plugin_id) != name
+                )
             if failures or missing:
                 raise LoadError(f"Cannot open {kind} scope: " + "; ".join([*failures, *([f"missing required services: {missing}"] if missing else [])])) from (errors[0] if errors else None)
+            if child_requirements:
+                self._child_requirements[ctx] = child_requirements
         except BaseException:
             await ctx.close()
             raise

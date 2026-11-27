@@ -38,7 +38,6 @@ from XBotv2.compact.api.protocol import CompactionCompleted, CompactionFailed, C
 from XBotv2.usage.api.events import UsageUpdated
 from XBotv2.interactions.api.models import ClientNotice, UserInputRequest, UserInputRecorded
 from XBotv2.jobs.api.protocol import JobCompletedEvent, JobListResponse, JobUpdatedEvent
-from XBotv2.goal.api.events import GoalChanged
 from XBotv2.todolist.api.events import TaskChanged
 from XBotv2.session.api.contracts import ThreadSummary
 from XBotv2.permissions.api.models import PermissionRequest
@@ -142,6 +141,11 @@ class InteractionOpened:
 
 
 @dataclass(frozen=True)
+class DelegatedApprovals:
+    items: tuple[tuple[str, PermissionRequest], ...] = ()
+
+
+@dataclass(frozen=True)
 class InteractionResolved:
     payload: PermissionResponseRecorded | UserInputRecorded
 
@@ -188,7 +192,6 @@ UiEvent = Union[
     LoopError,
     ClientNotice,
     JobCompletedEvent,
-    GoalChanged,
     TaskChanged,
     LocalNotice,
     TranscriptCleared,
@@ -198,6 +201,7 @@ UiEvent = Union[
     CompactionFailed,
     QueueReplacedEvent,
     InteractionOpened,
+    DelegatedApprovals,
     InteractionResolved,
     UserInputSubmitted,
     UserInputAccepted,

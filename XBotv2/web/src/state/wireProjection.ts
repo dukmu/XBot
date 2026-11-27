@@ -162,7 +162,7 @@ export function projectEvent(event: import("../api/wire").ServerEvent, artifactU
     case "goal_changed":
       type = "goal_updated"; data = (event.payload.snapshot as JsonObject).state as JsonObject; break;
     case "job_updated": case "job_completed":
-      type = "job_updated"; data = event.payload.view as JsonObject; break;
+      data = event.payload.view as JsonObject; break;
     case "turn_ended":
       type = (event.payload.outcome as JsonObject).kind === "cancelled" ? "turn_cancelled" : "turn_finished"; break;
     case "usage_updated":

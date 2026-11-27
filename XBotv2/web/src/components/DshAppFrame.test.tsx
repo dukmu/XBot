@@ -84,6 +84,7 @@ describe("frame handles", () => {
   beforeEach(() => {
     captured.clear();
     window.localStorage.clear();
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 1440 });
   });
 
   // jsdom has no PointerEvent, so the pointer fields are assigned onto a plain

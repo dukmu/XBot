@@ -24,8 +24,7 @@ from XBotv2.core.api.metadata import Metadata
 from XBotv2.core.api.domain import AuxiliaryRequest, RequestObservation
 from XBotv2.core.api.tokens import estimate_request_tokens
 from XBotv2.llm.api.invoke import invoke_llm
-from XBotv2.llm.api.contracts import ModelPort
-from XBotv2.usage.api.service import UsagePort
+from XBotv2.llm.api.contracts import AUXILIARY_USAGE_OBSERVED, AuxiliaryUsageObserved, ModelPort
 
 logger = logging.getLogger("xbotv2.caption")
 
@@ -86,7 +85,6 @@ class CaptionService:
         model: ModelPort,
         state: Metadata,
         sessions,
-        usage: UsagePort,
         session_id: str,
         config: CaptionConfig,
         is_subagent: bool = False,
@@ -95,7 +93,6 @@ class CaptionService:
         self.model = model
         self.state = state
         self._sessions = sessions
-        self._usage = usage
         self._session_id = session_id
         self.config = config
         # Subagent threads are named by their parent session, never here.
@@ -158,20 +155,19 @@ class CaptionService:
         except Exception:  # noqa: BLE001 — a caption must never break the turn
             logger.exception("caption.request.failed")
             return
-        await self._usage.record(
-            RequestObservation(
-                selection=selection,
-                purpose=AuxiliaryRequest(
-                    owner="caption",
-                    operation_id=uuid4().hex,
+        await self._events.emit(
+            AUXILIARY_USAGE_OBSERVED,
+            AuxiliaryUsageObserved(
+                observation=RequestObservation(
+                    selection=selection,
+                    purpose=AuxiliaryRequest(owner="caption", operation_id=uuid4().hex),
+                    estimated_input_tokens=estimate_request_tokens(
+                        model_request.messages, model_request.tools,
+                    ),
+                    observed_context=response.observed_context,
                 ),
-                estimated_input_tokens=estimate_request_tokens(
-                    model_request.messages,
-                    model_request.tools,
-                ),
-                observed_context=response.observed_context,
+                usage=response.usage,
             ),
-            response.usage,
         )
         text = "".join(
             part.text for part in response.parts if isinstance(part, TextPart)

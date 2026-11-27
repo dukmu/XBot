@@ -27,6 +27,7 @@ from XBotv2.agentloop.api.models import PendingInputData, MediaInput
 from XBotv2.session.api.events import HistoryUpdatedEvent
 from XBotv2.session.api.protocol import OpenSessionResponse
 from XBotv2.tui.impl.events import (
+    DelegatedApprovals,
     ArchivedThreadOpened,
     InteractionRequest,
     LocalNotice,
@@ -50,7 +51,6 @@ _HISTORY_TEXT_BUDGET = 8 * 1024 * 1024
 
 if TYPE_CHECKING:
     from XBotv2.config.api.contracts import PatchPluginConfig, PluginConfigCatalog, PluginConfigScope
-    from XBotv2.config.api.protocol import SessionPolicyResponse
 
 
 class ViewPort(Protocol):
@@ -168,6 +168,8 @@ class TuiController:
         self._view.render_queue(self.state.queue)
         self._view.render_composer(self.composer_model())
         request = next(iter(self.state.pending_interactions.values()), None)
+        if request is None and self.state.delegated_approvals:
+            _, request = next(iter(self.state.delegated_approvals.values()))
         await self._view.render_interaction(request)
         return True
 
@@ -376,10 +378,6 @@ class TuiController:
         """The agents this thread can switch to."""
         return await self.transport.list_agents()
 
-    async def session_policy(self) -> SessionPolicyResponse:
-        """The authoritative policy projection for the current session."""
-        return await self.transport.get_session_policy()
-
     async def plugin_config(
         self, *, scope: PluginConfigScope = "workspace"
     ) -> PluginConfigCatalog:
@@ -427,13 +425,17 @@ class TuiController:
         scope: Literal["once", "session"] = "once",
     ) -> None:
         request = self.state.pending_interactions.get(request_id)
-        if not isinstance(request, PermissionRequest):
+        origin = self.state.delegated_approvals.get(request_id)
+        if origin is None and not isinstance(request, PermissionRequest):
             raise ValueError(f"No pending permission request {request_id!r}")
+        identity = self.state.session_id, self.state.thread_id
         await self.transport.respond_permission(
-            request_id,
-            decision,
-            scope,
+            request_id, decision, scope, thread_id=origin[0] if origin is not None else None,
         )
+        if origin is not None and identity == (self.state.session_id, self.state.thread_id):
+            self.dispatch(DelegatedApprovals(tuple(
+                value for key, value in self.state.delegated_approvals.items() if key != request_id
+            )))
 
     async def respond_user_input(self, request_id: str, answer: str) -> None:
         request = self.state.pending_interactions.get(request_id)

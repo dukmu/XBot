@@ -13,11 +13,21 @@ from XBotv2.tests.runtime import thread_scope
 from XBotv2.core.api.paths import RuntimePaths
 from XBotv2.core.api.tools import ToolSucceeded
 from XBotv2.llm.impl.mock import MockLLM
+from XBotv2.mcp_plugin.impl.mcp_client import MCPClient, MCPConnectionError
 from XBotv2.permissions.api.models import PermissionPolicy, PermissionRule
+from XBotv2.session.api.snapshot import thread_snapshot
+
+
+async def test_stdio_command_requires_an_argument_list():
+    with pytest.raises(MCPConnectionError, match="command must be a list of arguments"):
+        await MCPClient().connect_and_list("ledger", {"command": "/usr/bin/python"})
 
 
 @pytest.mark.asyncio
-async def test_stdio_server_tool_lifecycle_through_application_factory(tmp_path: Path):
+@pytest.mark.parametrize("enable_optional_services", [False, True])
+async def test_stdio_server_tool_lifecycle_through_application_factory(
+    tmp_path: Path, enable_optional_services: bool,
+):
     server_script = tmp_path / "mcp_server.py"
     pid_file = tmp_path / "mcp_server.pid"
     server_script.write_text(
@@ -39,7 +49,11 @@ server.run("stdio")
         encoding="utf-8",
     )
     provider = MockLLM(responses=[
-        {"content": "MCP test"},
+        {"tool_calls": [{
+            "id": "discover-echo",
+            "name": "discover_tools",
+            "args": {"group": "mcp", "query": "mcp__local__echo"},
+        }]},
         {"tool_calls": [{
             "id": "echo-1",
             "name": "mcp__local__echo",
@@ -53,18 +67,28 @@ server.run("stdio")
         thread_id="main",
         workspace_root=tmp_path,
         llm_override=provider,
-        extra_plugins=[{
-            "id": "mcp_plugin",
-            "config": {"servers": {"local": {
-                "required": True,
-                "command": [sys.executable, str(server_script)],
-                "env": {"XBOT_MCP_TEST_PID": str(pid_file)},
-            }}},
-        }],
+        extra_plugins=[
+            {"id": "interactions", "disabled": not enable_optional_services},
+            {"id": "usage", "disabled": not enable_optional_services},
+            {
+                "id": "mcp_plugin",
+                "config": {"servers": {
+                    "local": {
+                        "required": True,
+                        "command": [sys.executable, str(server_script)],
+                        "env": {"XBOT_MCP_TEST_PID": str(pid_file)},
+                    },
+                    "optional": {"command": "malformed"},
+                    "disabled": {"enabled": False, "command": "malformed"},
+                }},
+            },
+        ],
     )
     pid = int(pid_file.read_text(encoding="utf-8"))
     tools = context.require(TOOLS)
     try:
+        opened = await thread_snapshot(context, include_history=False)
+        assert opened.status_slots["warning(mcp)"] == "optional unavailable"
         context.permissions.replace_policies((PermissionPolicy(rules=(
             PermissionRule(tool_pattern=".*", decision="allow"),
         )),))
@@ -76,8 +100,10 @@ server.run("stdio")
             input=HumanInput(content="Call the local echo tool"),
         ))]
         completed = [event for event in events if isinstance(event, ToolCompleted)]
-        assert len(completed) == 1
-        outcome = completed[0].execution.message.outcome
+        assert [event.execution.message.call.name for event in completed] == [
+            "discover_tools", "mcp__local__echo",
+        ]
+        outcome = completed[1].execution.message.outcome
         assert isinstance(outcome, ToolSucceeded)
         assert outcome.output.parts[0].text == "echo:production-path"
     finally:

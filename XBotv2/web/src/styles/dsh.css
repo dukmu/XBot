@@ -461,6 +461,12 @@ body {
 
 .job-menu-list .job-item { border-radius: 8px; }
 .job-menu-list .job-item + .job-item { border-color: var(--dsw-alias-border-l1); }
+.job-menu-list .job-state {
+  max-width: 40%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .job-menu-list .job-item summary { color: var(--dsw-alias-label-secondary); }
 .job-menu-list .job-item summary:hover { background: var(--dsw-alias-interactive-bg-hover); }
 .job-menu-list .job-output { border-color: var(--dsw-alias-border-l1); }

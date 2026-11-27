@@ -4,8 +4,15 @@ from __future__ import annotations
 
 import json
 
-from XBotv2.config.api.contracts import PatchPolicy, SettingsPort
-from XBotv2.commands.api.contracts import Command, CommandResult, command_usage, guard_command, split_command_args
+from XBotv2.config.api.contracts import SettingsPort
+from XBotv2.sandbox.impl.settings import add_resource
+from XBotv2.commands.api.contracts import (
+    Command,
+    CommandResult,
+    command_usage,
+    guard_command,
+    split_command_args,
+)
 
 _SCALAR_KEYS = (
     "enabled",
@@ -22,9 +29,9 @@ def build_sandbox_commands(settings: SettingsPort) -> tuple[Command, ...]:
         parts = split_command_args(raw_args)
         action = parts[0].lower() if parts else "status"
         if action == "status" and len(parts) <= 1:
-            snapshot = settings.policy()
-            effective = snapshot.effective_sandbox
-            session = snapshot.policy.get("sandbox", {})
+            snapshot = settings.plugin_config("sandbox")
+            effective = snapshot.effective
+            session = snapshot.overrides
             resources = effective.get("resources", [])
             lines = [
                 "Sandbox policy",
@@ -42,9 +49,9 @@ def build_sandbox_commands(settings: SettingsPort) -> tuple[Command, ...]:
             ]
             return CommandResult("\n".join(lines))
         if action in {"list", "resources"} and len(parts) == 1:
-            snapshot = settings.policy()
-            session_resources = snapshot.policy.get("sandbox", {}).get("resources", [])
-            effective_resources = snapshot.effective_sandbox.get("resources", [])
+            snapshot = settings.plugin_config("sandbox")
+            session_resources = snapshot.overrides.get("resources", [])
+            effective_resources = snapshot.effective.get("resources", [])
             lines = ["Session sandbox resources (removable by index):"]
             lines.extend(
                 f"  {index}. {json.dumps(resource, ensure_ascii=False, sort_keys=True)}"
@@ -52,7 +59,7 @@ def build_sandbox_commands(settings: SettingsPort) -> tuple[Command, ...]:
             )
             if not session_resources:
                 lines.append("  none")
-            inherited = effective_resources[len(session_resources):]
+            inherited = effective_resources[len(session_resources) :]
             if inherited:
                 lines.append("Inherited resources:")
                 lines.extend(
@@ -66,7 +73,10 @@ def build_sandbox_commands(settings: SettingsPort) -> tuple[Command, ...]:
                 parsed = _sandbox_value(key, value)
             except ValueError as error:
                 return CommandResult(str(error), status="error")
-            await settings.update_policy(PatchPolicy(sandbox={key: parsed}))
+            snapshot = settings.plugin_config("sandbox")
+            await settings.replace_plugin_config(
+                "sandbox", snapshot.revision, {**snapshot.overrides, key: parsed}
+            )
             return CommandResult(f"sandbox policy set: {key}={value}")
         if action == "add" and len(parts) == 3:
             access, path = parts[1].lower(), parts[2]
@@ -75,15 +85,11 @@ def build_sandbox_commands(settings: SettingsPort) -> tuple[Command, ...]:
                     "Sandbox resource access must be allow, deny, readonly, or readwrite.",
                     status="error",
                 )
-            snapshot = settings.policy()
-            resources = list(snapshot.policy.get("sandbox", {}).get("resources", []))
-            resources.insert(0, {"path": path, "access": access})
-            await settings.update_policy(PatchPolicy(sandbox={"resources": resources}))
+            await add_resource(settings, path, access)
             return CommandResult(f"Added session sandbox resource: {access} {path}")
         if action == "remove" and len(parts) == 2:
-            resources = list(
-                settings.policy().policy.get("sandbox", {}).get("resources", [])
-            )
+            snapshot = settings.plugin_config("sandbox")
+            resources = list(snapshot.overrides.get("resources", []))
             try:
                 index = int(parts[1])
                 if index < 1 or index > len(resources):
@@ -94,18 +100,20 @@ def build_sandbox_commands(settings: SettingsPort) -> tuple[Command, ...]:
                     status="error",
                 )
             removed = resources.pop(index - 1)
-            await settings.update_policy(PatchPolicy(sandbox={"resources": resources}))
+            await settings.replace_plugin_config(
+                "sandbox", snapshot.revision, {**snapshot.overrides, "resources": resources}
+            )
             return CommandResult(
                 "Removed session sandbox resource: "
                 f"{removed.get('access', 'readonly')} {removed.get('path', '')}"
             )
         if action == "reset" and len(parts) <= 2:
             if len(parts) == 2 and parts[1] not in {*_SCALAR_KEYS, "resources"}:
-                return CommandResult(
-                    f"Unknown sandbox setting: {parts[1]}", status="error"
-                )
+                return CommandResult(f"Unknown sandbox setting: {parts[1]}", status="error")
             keys = (parts[1],) if len(parts) == 2 else (*_SCALAR_KEYS, "resources")
-            await settings.update_policy(PatchPolicy(remove_sandbox=keys))
+            snapshot = settings.plugin_config("sandbox")
+            overrides = {key: value for key, value in snapshot.overrides.items() if key not in keys}
+            await settings.replace_plugin_config("sandbox", snapshot.revision, overrides)
             return CommandResult("sandbox session policy reset.")
         return command_usage(
             "/sandbox [status|resources|set <key> <value>|reset [key]|"
@@ -115,7 +123,7 @@ def build_sandbox_commands(settings: SettingsPort) -> tuple[Command, ...]:
     return (
         Command(
             name="sandbox",
-            effects=('policy', 'commands'),
+            effects=("policy", "commands"),
             description="Inspect or update the session sandbox",
             handler=guard_command(sandbox_command),
             usage=(

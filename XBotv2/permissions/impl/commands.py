@@ -3,11 +3,18 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import TYPE_CHECKING
 
-from XBotv2.config.api.contracts import PatchPolicy, SettingsPort
-from XBotv2.permissions.api.models import PermissionRule
-from XBotv2.commands.api.contracts import Command, CommandResult, command_usage, guard_command, split_command_args
+from XBotv2.config.api.contracts import SettingsPort
+from XBotv2.permissions.api.models import PermissionConfig, PermissionRule
+from XBotv2.commands.api.contracts import (
+    Command,
+    CommandResult,
+    command_usage,
+    guard_command,
+    split_command_args,
+)
 
 if TYPE_CHECKING:
     from XBotv2.permissions.impl.plugin import PermissionsService
@@ -21,15 +28,16 @@ def build_permissions_commands(
         parts = split_command_args(raw_args)
         action = parts[0].lower() if parts else "status"
         if action == "status" and len(parts) <= 1:
-            snapshot = settings.policy()
-            policies = settings.permission_policies()
+            snapshot = settings.plugin_config("permissions")
+            policies = (PermissionConfig.model_validate(snapshot.effective),)
             effective = tuple(rule for policy in policies for rule in policy.rules)
-            session = snapshot.policy.get("permissions", {})
+            session = snapshot.overrides
             grants = permissions.session_grants()
             lines = [
                 "Permission policy",
                 "  Effective layers: " + str(len(policies)),
-                "  Effective rules: " + ", ".join(
+                "  Effective rules: "
+                + ", ".join(
                     f"{decision}={sum(rule.decision == decision for rule in effective)}"
                     for decision in ("deny", "allow", "ask")
                 ),
@@ -40,16 +48,15 @@ def build_permissions_commands(
             ]
             return CommandResult("\n".join(lines))
         if action in {"list", "rules"} and len(parts) == 1:
-            snapshot = settings.policy()
-            policies = settings.permission_policies()
-            session = snapshot.policy.get("permissions", {})
+            snapshot = settings.plugin_config("permissions")
+            policies = (PermissionConfig.model_validate(snapshot.effective),)
+            session = snapshot.overrides
             lines = ["Effective permission rules:"]
             for index, policy in enumerate(policies, 1):
-                lines.append(
-                    f"  layer {index} (default={policy.default_decision}):"
-                )
+                lines.append(f"  layer {index} (default={policy.default_decision}):")
                 lines.extend(
-                    "    - " + json.dumps(
+                    "    - "
+                    + json.dumps(
                         rule.model_dump(mode="json"),
                         ensure_ascii=False,
                         sort_keys=True,
@@ -59,9 +66,7 @@ def build_permissions_commands(
             lines.append("Session policy overrides:")
             if session:
                 for rule in session.get("rules", []):
-                    lines.append(
-                        "  " + json.dumps(rule, ensure_ascii=False, sort_keys=True)
-                    )
+                    lines.append("  " + json.dumps(rule, ensure_ascii=False, sort_keys=True))
             else:
                 lines.append("  none")
             if action == "rules":
@@ -79,12 +84,10 @@ def build_permissions_commands(
                     "Permission value must be allow, deny, or ask.",
                     status="error",
                 )
-            await settings.update_policy(PatchPolicy(permissions={tool: decision}))
+            await _set_rule(settings, tool, decision)
             return CommandResult(f"permission policy set: {tool}={decision}")
         if action == "reset" and len(parts) == 2:
-            await settings.update_policy(
-                PatchPolicy(remove_permissions=(parts[1],))
-            )
+            await _set_rule(settings, parts[1], None)
             return CommandResult("permission session policy reset.")
         if action == "revoke" and len(parts) == 2:
             try:
@@ -106,7 +109,7 @@ def build_permissions_commands(
     return (
         Command(
             name="permission",
-            effects=('policy', 'commands'),
+            effects=("policy", "commands"),
             description="Inspect or update session tool permissions",
             handler=guard_command(permission_command),
             usage=(
@@ -121,6 +124,20 @@ def build_permissions_commands(
             ),
         ),
     )
+
+
+async def _set_rule(settings: SettingsPort, tool: str, decision: str | None) -> None:
+    snapshot = settings.plugin_config("permissions")
+    overrides = dict(snapshot.overrides)
+    pattern = re.escape(tool)
+    rules = [rule for rule in overrides.get("rules", []) if rule.get("tool_pattern") != pattern]
+    if decision is not None:
+        rules.insert(0, {"tool_pattern": pattern, "decision": decision})
+    if rules or ("rules" in overrides and not overrides["rules"]):
+        overrides["rules"] = rules
+    else:
+        overrides.pop("rules", None)
+    await settings.replace_plugin_config("permissions", snapshot.revision, overrides)
 
 
 def _grant_lines(grants: tuple[PermissionRule, ...]) -> list[str]:

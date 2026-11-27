@@ -14,7 +14,7 @@ from XBotv2.agentloop.api.wait import wait_for_targets
 from XBotv2.core.api.domain import InboxTarget
 from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.tools import failed_text, succeeded_text
-from XBotv2.protocol.api.models import OperationThreadScope
+from XBotv2.core.api.domain import OperationThreadScope
 from XBotv2.server.api.contracts import contribute_operations, operation
 from XBotv2.session.api.contracts import (
     SESSIONS,
@@ -138,7 +138,7 @@ class ChildControl:
         identity = request.thread_id
         try:
             agent = self._launcher._definition(
-                request.agent or self._agent(), allow_primary=True
+                request.agent or self._launcher.default_child(self._agent())
             ).name
             if identity:
                 try:
@@ -158,7 +158,6 @@ class ChildControl:
                 agent,
                 request.prompt,
                 create=True,
-                allow_primary=True,
                 timeout_seconds=timeout,
             )
             if not request.background:
@@ -196,7 +195,7 @@ class ChildControl:
                     thread_id=identity,
                 )
             if request.action == "resume":
-                await self._launcher.ensure_open(identity, summary.agent, allow_primary=True)
+                await self._launcher.ensure_open(identity, summary.agent)
             elif request.action == "close":
                 if summary.status == "active":
                     await self._launcher.close_thread(identity)
@@ -307,8 +306,7 @@ class ChildControl:
             return _tool_json(
                 [
                     {"name": item.name, "description": item.description, "mode": item.mode}
-                    for item in self._launcher._catalog.definitions()
-                    if not item.hidden
+                    for item in self._launcher.visible_roles()
                 ]
             )
         if action == "list":

@@ -1,50 +1,86 @@
 """Permission decisions use the same resolved tree as the policy API."""
 
+import pytest
 import yaml
 
-from XBotv2.config.api.contracts import PatchPolicy
+from XBotv2.config.api.events import PLUGIN_CONFIG_CHANGED
+from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.paths import RuntimePaths
 from XBotv2.llm.impl.mock import MockLLM
+from XBotv2.permissions.impl.commands import _set_rule
 from XBotv2.main import open_runtime
 from XBotv2.session.api.contracts import OpenSession, OpenThread, SESSIONS
 
 
 def write_policy(path, *, rules, default="ask"):
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(yaml.safe_dump([{
-        "id": "permissions",
-        "config": {"default_decision": default, "rules": [
-            {"tool_pattern": tool, "decision": decision}
-            for tool, decision in rules
-        ]},
-    }]), encoding="utf-8")
+    path.write_text(
+        yaml.safe_dump(
+            [
+                {
+                    "id": "permissions",
+                    "config": {
+                        "default_decision": default,
+                        "rules": [
+                            {"tool_pattern": tool, "decision": decision} for tool, decision in rules
+                        ],
+                    },
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
 
 
 async def test_resolved_policy_and_agent_boundaries_through_loader(tmp_path, monkeypatch):
     monkeypatch.setenv("MINIMAX_API_TOKEN", "test")
     monkeypatch.setenv("DEEPSEEK_API_KEY", "test")
     paths = RuntimePaths.from_data_dir(tmp_path / "data")
-    write_policy(paths.config_dir / "plugins.yaml", rules=[
-        ("new_tool", "allow"), ("blocked", "deny"), ("edit", "allow"),
-    ])
+    write_policy(
+        paths.config_dir / "plugins.yaml",
+        rules=[
+            ("new_tool", "allow"),
+            ("blocked", "deny"),
+            ("edit", "allow"),
+        ],
+    )
     plain = tmp_path / "plain"
     workspace = tmp_path / "workspace"
     plain.mkdir()
     workspace.mkdir()
-    write_policy(workspace / ".xbot" / "plugins.yaml", rules=[
-        ("new_tool", "deny"), ("blocked", "allow"), ("edit", "allow"),
-    ])
-    write_policy(paths.session("session-policy").config_file, rules=[
-        ("new_tool", "allow"), ("blocked", "deny"), ("edit", "allow"),
-    ], default="deny")
+    write_policy(
+        workspace / ".xbot" / "plugins.yaml",
+        rules=[
+            ("new_tool", "deny"),
+            ("blocked", "allow"),
+            ("edit", "allow"),
+        ],
+    )
+    write_policy(
+        paths.session("session-policy").config_file,
+        rules=[
+            ("new_tool", "allow"),
+            ("blocked", "deny"),
+            ("edit", "allow"),
+        ],
+        default="deny",
+    )
     root = await open_runtime(paths=paths)
     manager = root.require(SESSIONS)
 
     async def open_session(sid, directory, agent=None):
-        return await manager.open(OpenSession(
-            sid, "main", str(directory), None, "new", False,
-            selected_agent=agent, model_override=MockLLM(),
-        ))
+        return await manager.open(
+            OpenSession(
+                sid,
+                "main",
+                str(directory),
+                None,
+                "new",
+                False,
+                selected_agent=agent,
+                model_override=MockLLM(),
+            )
+        )
 
     try:
         global_scope = await open_session("global", plain)
@@ -62,59 +98,101 @@ async def test_resolved_policy_and_agent_boundaries_through_loader(tmp_path, mon
         assert session_scope.permissions.check("new_tool") == "allow"
         assert session_scope.permissions.check("blocked") == "deny"
         assert session_scope.permissions.check("unknown") == "deny"
-        policy = session_scope.settings.policy().effective_permissions
+        policy = session_scope.settings.plugin_config("permissions").effective
         assert policy["default_decision"] == "deny"
-        assert len(session_scope.settings.permission_policies()) == 1
 
-        await session_scope.settings.update_policy(PatchPolicy(permissions={"new_tool": "ask"}))
+        await _set_rule(session_scope.settings, "new_tool", "ask")
         assert session_scope.permissions.check("new_tool") == "ask"
         session_scope.permissions.grant_once("new_tool", {})
         assert session_scope.permissions.check("new_tool") == "allow"
         session_scope.permissions.consume_once("new_tool", {})
         assert session_scope.permissions.check("new_tool") == "ask"
-        assert session_scope.settings.policy().effective_permissions["default_decision"] == "deny"
+        assert (
+            session_scope.settings.plugin_config("permissions").effective["default_decision"]
+            == "deny"
+        )
 
         parent = await open_session("parent", plain, "Explorer")
         assert parent.permissions.check("edit") == "deny"
-        child = await manager.open_thread(OpenThread(
-            "parent", "child", "main", str(plain), None, "new", False,
-            selected_agent="default", model_override=MockLLM(),
-        ))
+        child = await manager.open_thread(
+            OpenThread(
+                "parent",
+                "child",
+                "main",
+                str(plain),
+                None,
+                "new",
+                False,
+                selected_agent="default",
+                model_override=MockLLM(),
+            )
+        )
         child.permissions.grant_once("edit", {})
         assert child.permissions.check("edit") == "deny"
     finally:
         await root.close()
 
 
-async def test_session_policy_updates_each_live_thread_with_its_own_variables(tmp_path, monkeypatch):
+async def test_session_policy_updates_each_live_thread_with_its_own_variables(
+    tmp_path, monkeypatch
+):
     monkeypatch.setenv("MINIMAX_API_TOKEN", "test")
     monkeypatch.setenv("DEEPSEEK_API_KEY", "test")
     paths = RuntimePaths.from_data_dir(tmp_path / "data")
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    write_policy(paths.session("shared").config_file, rules=[
-        ("tool_$${thread_id}", "deny"), ("edit", "allow"), ("target", "ask"),
-    ], default="allow")
+    write_policy(
+        paths.session("shared").config_file,
+        rules=[
+            ("tool_$${thread_id}", "deny"),
+            ("edit", "allow"),
+            ("target", "ask"),
+        ],
+        default="allow",
+    )
     root = await open_runtime(paths=paths)
     manager = root.require(SESSIONS)
     try:
-        main = await manager.open(OpenSession(
-            "shared", "main", str(workspace), None, "new", False,
-            model_override=MockLLM(),
-        ))
+        main = await manager.open(
+            OpenSession(
+                "shared",
+                "main",
+                str(workspace),
+                None,
+                "new",
+                False,
+                model_override=MockLLM(),
+            )
+        )
 
         async def child(name, agent="default"):
-            return await manager.open_thread(OpenThread(
-                "shared", name, "main", str(workspace), None, "new", False,
-                selected_agent=agent, model_override=MockLLM(),
-            ))
+            return await manager.open_thread(
+                OpenThread(
+                    "shared",
+                    name,
+                    "main",
+                    str(workspace),
+                    None,
+                    "new",
+                    False,
+                    selected_agent=agent,
+                    model_override=MockLLM(),
+                )
+            )
 
         first = await child("first")
         second = await child("second", "Explorer")
-        other = await manager.open(OpenSession(
-            "other", "main", str(workspace), None, "new", False,
-            model_override=MockLLM(),
-        ))
+        other = await manager.open(
+            OpenSession(
+                "other",
+                "main",
+                str(workspace),
+                None,
+                "new",
+                False,
+                model_override=MockLLM(),
+            )
+        )
         assert first.permissions.check("tool_first") == "deny"
         assert first.permissions.check("tool_second") == "allow"
         assert second.permissions.check("tool_second") == "deny"
@@ -123,15 +201,38 @@ async def test_session_policy_updates_each_live_thread_with_its_own_variables(tm
         first.permissions.grant_once("tool_main", {})
         assert first.permissions.check("tool_main") == "deny"
 
-        await first.settings.update_policy(PatchPolicy(
-            permissions={"target": "deny"},
-            sandbox={"external_read": "deny", "resources": [{
-                "path": "/tmp/$${thread_id}", "access": "readonly",
-            }]},
-        ))
+        await _set_rule(first.settings, "target", "deny")
+        sandbox_settings = first.settings.plugin_config("sandbox")
+        overrides = {
+            "external_read": "deny",
+            "resources": [{"path": "/tmp/$${thread_id}", "access": "readonly"}],
+        }
+
+        def broken_listener(_event):
+            raise RuntimeError("temporary listener failure")
+
+        remove_listener = main.on(PLUGIN_CONFIG_CHANGED, broken_listener, prepend=True)
+        try:
+            with pytest.raises(OperationError) as failure:
+                await first.settings.replace_plugin_config(
+                    "sandbox", sandbox_settings.revision, overrides,
+                )
+            assert failure.value.code == "configuration_refresh_failed"
+            assert failure.value.retryable
+            assert main.sandbox.external_read == "readonly"
+            assert second.sandbox.external_read == "deny"
+        finally:
+            remove_listener()
+
+        saved = first.settings.plugin_config("sandbox")
+        assert saved.overrides == overrides
+        await first.settings.replace_plugin_config("sandbox", saved.revision, overrides)
         for scope, thread in ((main, "main"), (first, "first"), (second, "second")):
             assert scope.permissions.check("target") == "deny"
-            assert scope.settings.policy().effective_permissions["rules"][1]["tool_pattern"] == f"tool_{thread}"
+            assert (
+                scope.settings.plugin_config("permissions").effective["rules"][1]["tool_pattern"]
+                == f"tool_{thread}"
+            )
             sandbox = scope.sandbox.export_config()
             assert sandbox["external_read"] == "deny"
             assert {resource["path"] for resource in sandbox["resources"]} == {f"/tmp/{thread}"}

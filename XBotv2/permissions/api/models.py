@@ -27,6 +27,10 @@ class PermissionPolicy(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
+class PermissionConfig(PermissionPolicy):
+    agent_policies: dict[str, PermissionPolicy] = Field(default_factory=dict)
+
+
 class ToolPermission(BaseModel):
     kind: Literal["tool"] = "tool"
     tool_call: ToolCall
@@ -50,6 +54,7 @@ class PermissionRequest(BaseModel):
     subject: PermissionSubject
     reason: str
     resume_supported: bool = False
+    session_scope_label: str = ""
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 

@@ -8,7 +8,6 @@ type SessionAddress = Pick<SessionView, "session_id" | "thread_id" | "event_curs
 export interface RuntimeEventListener {
   onEvents(events: ViewEvent[]): void;
   onThread(thread: ThreadSummary): void;
-  onJobExpired(jobId: string): void;
   onConnection(connected: boolean): void;
   onError(error: unknown): void;
   onResetRequired(): void;
@@ -20,7 +19,6 @@ export class RuntimeEventController {
   private flushTimer: number | null = null;
   private liveRefreshTimer: number | null = null;
   private liveRefreshGeneration: number | null = null;
-  private readonly jobTimers = new Map<string, number>();
   private generation: number | null = null;
   private address: SessionAddress | null = null;
 
@@ -59,12 +57,10 @@ export class RuntimeEventController {
     this.connection.stop();
     if (this.flushTimer !== null) window.clearTimeout(this.flushTimer);
     if (this.liveRefreshTimer !== null) window.clearTimeout(this.liveRefreshTimer);
-    for (const timer of this.jobTimers.values()) window.clearTimeout(timer);
     this.events = [];
     this.flushTimer = null;
     this.liveRefreshTimer = null;
     this.liveRefreshGeneration = null;
-    this.jobTimers.clear();
   }
 
   /** Update the refresh loop after a stream was attached before catalogs loaded. */
@@ -90,7 +86,6 @@ export class RuntimeEventController {
       this.stopLiveRefresh();
       this.refreshThread(generation);
     }
-    if (event.type === "job_updated") this.handleJob(event, generation);
   }
 
   private startLiveRefresh(generation: number): void {
@@ -131,19 +126,6 @@ export class RuntimeEventController {
     const events = this.events;
     this.events = [];
     if (this.isCurrent(generation)) this.listener.onEvents(events);
-  }
-
-  private handleJob(event: ViewEvent, generation: number): void {
-    const jobId = String(event.data.id || "");
-    const status = String(event.data.state || "");
-    const existing = this.jobTimers.get(jobId);
-    if (existing !== undefined) window.clearTimeout(existing);
-    if (jobId && status !== "queued" && status !== "running") {
-      this.jobTimers.set(jobId, window.setTimeout(() => {
-        if (this.isCurrent(generation)) this.listener.onJobExpired(jobId);
-        this.jobTimers.delete(jobId);
-      }, 4000));
-    }
   }
 
   private isCurrent(generation: number): boolean {

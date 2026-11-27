@@ -13,13 +13,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from XBotv2.commands.api.contracts import COMMANDS
 
 from xcore.api.context import Context
 from xcore.api.services import ServiceKey
-from XBotv2.agents.api.contracts import AGENT_RUNTIME
 from XBotv2.llm.impl.service import LlmService, ModelService
-from XBotv2.llm.impl.commands import build_llm_commands
 from XBotv2.llm.impl.config import MountLlmConfig
 from XBotv2.core.api.operations import EmptyRequest
 from XBotv2.llm.api.contracts import LlmConfig, LIST_PROVIDERS, ProviderCatalog, LLM, MODEL
@@ -35,11 +32,6 @@ async def mount_http(ctx: Context) -> None:
         owner="xbot.llm.http",
         router=build_router(events=ctx, sessions=ctx.sessions),
     )
-
-
-def mount_commands(ctx: Context) -> None:
-    for command in build_llm_commands(ctx.require(AGENT_RUNTIME), ctx.require(LLM)):
-        ctx.require(COMMANDS).register(command)
 
 
 def build_llm_service(
@@ -180,8 +172,8 @@ def mount_thread(ctx, config):
     ctx.provide(LLM, service)
     ctx.provide(MODEL, model)
     ctx.on(LIST_PROVIDERS.name, ProviderCatalogHandler(service).list_providers)
-    ctx.inject([LLM, AGENT_RUNTIME, COMMANDS], mount_commands)
 
+mount_thread.supports_subagents = True
 mount_thread.inject = (PROVIDER_DIRECTORY,)
 mount_thread.provide = (LLM, MODEL)
 mount_thread.Config = MountLlmConfig

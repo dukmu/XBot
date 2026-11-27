@@ -18,7 +18,18 @@ class InteractionResponse(WireModel):
     pending_interactions: list[str] = Field(default_factory=list)
 
 
+class PendingThreadInteraction(WireModel):
+    thread_id: str
+    request: dict[str, JsonValue]
+
+
+class PendingSessionInteractions(WireModel):
+    items: tuple[PendingThreadInteraction, ...] = ()
+
+
 __all__ = [
     "InteractionResponse",
+    "PendingSessionInteractions",
+    "PendingThreadInteraction",
     "UserInputResponseRequest",
 ]

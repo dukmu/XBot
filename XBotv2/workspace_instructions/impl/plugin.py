@@ -5,8 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 from pydantic import JsonValue
 from xcore.api.context import Context
-from XBotv2.context_builder.api.events import CONTEXT_COMPONENTS_BUILT
-from XBotv2.context_builder.api.contracts import BuiltContext, FilePromptComponent
+from XBotv2.agentloop.api.context_events import CONTEXT_COMPONENTS_BUILT
+from XBotv2.agentloop.api.context import BuiltContext, FilePromptComponent
 from XBotv2.core.api.variables import RuntimeVariables
 
 
@@ -58,6 +58,7 @@ def mount_thread(ctx, config):
     WorkspaceInstructionsPlugin().apply(ctx, config)
 
 
+mount_thread.supports_subagents = True
 mount_thread.inject = getattr(WorkspaceInstructionsPlugin, "inject", ())
 mount_thread.provide = ()
 mount_thread.Config = getattr(WorkspaceInstructionsPlugin, "Config", None)

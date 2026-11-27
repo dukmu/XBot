@@ -1,295 +1,221 @@
-"""Explicit canonical rollout exchange owned by the conversation domain."""
+"""Portable conversation packages with streamed records and immutable objects."""
 
 from __future__ import annotations
-import json
+
+import hashlib
 import os
-import shutil
 from pathlib import Path
-from uuid import uuid4
-from XBotv2.agentloop.api.contracts import InboxItem
-from XBotv2.agentloop.impl.storage import input_message
-from XBotv2.agentloop.impl.storage_projection import MESSAGE
-from XBotv2.session.api.storage import ThreadFacts
-from XBotv2.session.api.contracts import new_session_id
+from tempfile import mkstemp
+from typing import Literal
+from zipfile import ZIP_DEFLATED, ZipFile
+
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
+
+from XBotv2.agentloop.impl.artifacts import ArtifactStore, CHUNK_BYTES
 from XBotv2.core.api.artifacts import ArtifactRef
-from XBotv2.core.api.messages import message_artifacts
-from XBotv2.persistence.api.files import run_file_io as io
+from XBotv2.core.api.history import MessageAppended, SurfaceReplaced, DurableEventRecorded
+from XBotv2.core.api.messages import ConversationMessage, message_artifacts
+from XBotv2.core.api.file_io import run_file_io
+from XBotv2.session.api.storage import ThreadFacts
+
+_MANIFEST = "manifest.json"
+_RECORDS = "records.jsonl"
+_MAX_RECORD_BYTES = 32 * 1024 * 1024
+_MESSAGE = TypeAdapter(ConversationMessage)
+_TRAJECTORY = TypeAdapter(MessageAppended | SurfaceReplaced | DurableEventRecorded)
 
 
-def encoded(value):
-    return (json.dumps(value, ensure_ascii=False, separators=(",", ":")) + "\n").encode(
-        "utf-8"
-    )
+class Manifest(BaseModel):
+    format: Literal["xbot-python-conversation-v1"] = "xbot-python-conversation-v1"
+    kind: Literal["workset", "trajectory"]
+    thread: ThreadFacts
+    turns: int = Field(ge=0)
+    artifacts: tuple[ArtifactRef, ...]
+    model_config = ConfigDict(extra="forbid")
 
 
-def _write(path, value):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("ab") as output:
-        output.write(encoded(value))
-        output.flush()
-        os.fsync(output.fileno())
-
-
-def _publish(source, target):
-    if target.exists():
-        raise FileExistsError(target)
-    os.rename(source, target)
-    descriptor = os.open(target.parent, os.O_RDONLY)
+def _publish(source: Path, destination: Path) -> None:
+    with source.open("rb") as stream:
+        os.fsync(stream.fileno())
+    os.link(source, destination)
+    fd = os.open(destination.parent, os.O_RDONLY)
     try:
-        os.fsync(descriptor)
+        os.fsync(fd)
     finally:
-        os.close(descriptor)
+        os.close(fd)
 
 
-async def _record_refs(store, record):
-    if record["kind"] == "artifact_referenced":
-        return (ArtifactRef.model_validate(record["data"]["artifact"]),)
-    return tuple(
-        ref for message in await _messages(store, record) for ref in message_artifacts(message)
-    )
+def _object_key(ref: ArtifactRef) -> str:
+    return f"objects/{ref.sha256}"
 
 
-async def _messages(store, record):
-    kind, data = record["kind"], record["data"]
-    if kind == "input_accepted":
-        return (input_message(InboxItem.model_validate(data["item"]), {}),)
-    if kind == "message":
-        return (MESSAGE.validate_python(data["message"]),)
-    if kind == "surface_replaced":
-        return tuple(MESSAGE.validate_python(value) for value in data["messages"])
-    if kind == "input_edited":
-        return (input_message(await store.input(record["id"]), {}),)
-    if kind == "input_committed":
-        return (await store.message(data["input_id"]),)
-    return ()
-
-
-async def _export_artifact(archive, session_id, thread_id, ref, objects):
-    from XBotv2.persistence.api.files import write_text_atomic
-    target = objects / ref.id
-    if target.exists():
-        return
-    artifacts = archive.backend.artifacts(session_id, thread_id)
-    await artifacts.export_reference(ref, target, supplied_streams=(thread_id,))
-    source = await artifacts.selection_stream(ref)
-    if source is None:
-        return
-    dependencies = target / "agentloop-refs.jsonl"
-    await io(write_text_atomic, dependencies, "")
-    owner = archive._store(session_id, source)
-    if await owner.thread_repository.load() is None:
-        return
-    async for record in artifacts.read_records(ref):
-        for nested in await _record_refs(owner, record):
-            await io(_write, dependencies, nested.model_dump(mode="json"))
-            await _export_artifact(archive, session_id, thread_id, nested, objects)
-
-
-def _dependency(path, offset, budget):
-    with path.open("rb") as reader:
-        reader.seek(offset)
-        return _next(reader, budget), reader.tell()
-
-
-async def _import_artifact(archive, session_id, thread_id, ref, objects):
-    artifacts = archive.backend.artifacts(session_id, thread_id)
-    await artifacts.import_reference(objects / ref.id, ref)
-    if await artifacts.selection_stream(ref) is None:
-        return
-    offset = 0
-    while True:
-        value, offset = await io(
-            _dependency, objects / ref.id / "agentloop-refs.jsonl", offset,
-            archive.backend.record_bytes,
+def _object_suffix(ref: ArtifactRef) -> str:
+    prefix = f"{ref.kind.value}/{ref.sha256}"
+    if (
+        len(ref.sha256) != 64
+        or any(ch not in "0123456789abcdef" for ch in ref.sha256)
+        or not ref.id.startswith(prefix)
+    ):
+        raise ValueError(f"Invalid artifact reference: {ref.id}")
+    suffix = ref.id[len(prefix) :]
+    if suffix and (
+        not suffix.startswith(".")
+        or any(
+            ch not in ".-_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+            for ch in suffix
         )
-        if value is None:
-            break
-        nested = ArtifactRef.model_validate(value)
-        await _import_artifact(archive, session_id, thread_id, nested, objects)
-        owner = archive._store(session_id, thread_id)
-        await owner.sql(lambda sql: sql.execute(
-            "INSERT OR REPLACE INTO conversation_artifacts VALUES(?,?,?)",
-            (thread_id, nested.id, nested.model_dump_json()),
-        ), write=True, size=len(nested.model_dump_json().encode("utf-8")))
+    ):
+        raise ValueError(f"Invalid artifact extension: {ref.id}")
+    return suffix
 
 
-async def export_rollout(archive, session_id, thread_id, destination):
-    destination = Path(destination).expanduser().resolve()
-    objects = destination.with_name(destination.name + ".objects")
-    if destination.exists() or objects.exists():
-        raise FileExistsError(destination)
-    store = archive._store(session_id, thread_id)
-    facts = await store.thread_repository.load()
-    if facts is None:
-        raise ValueError("Cannot export an unknown thread")
-    temporary = destination.with_name("." + destination.name + "." + uuid4().hex)
-    temp_objects = temporary.with_name(temporary.name + ".objects")
-    copied = False
+async def export_package(
+    archive, session_id: str, thread_id: str, destination: Path, *, trajectory: bool
+) -> Path:
+    facts = await archive.sessions.thread_repository(session_id, thread_id).load()
+    if (
+        facts is None
+        or not await archive.sessions.thread_repository(session_id, thread_id).persisted()
+    ):
+        raise FileNotFoundError(f"Unknown thread {session_id}/{thread_id}")
+    history = archive._store(session_id, thread_id).history
+    artifacts = archive._artifacts(session_id, thread_id)
+    destination = Path(destination).expanduser().absolute()
+    descriptor, temporary_name = mkstemp(prefix=f".{destination.name}.", dir=destination.parent)
+    os.close(descriptor)
+    temporary = Path(temporary_name)
     try:
-        cut = (await archive.flush(session_id, thread_id))[0]
-        await io(
-            _write,
-            temporary,
-            {
-                "kind": "thread_facts",
-                "facts": facts.model_dump(mode="json"),
-                "source_session": session_id,
-                "source_stream": thread_id,
-                "cut_seq": cut,
-                "objects": objects.name,
-            },
-        )
-        offset = 0
-        while offset < cut:
-            async with store.operation():
-                page, last, _ = await store.stream.read_range(
-                    after_seq=offset,
-                    through_seq=cut,
-                    limit=16,
-                    max_bytes=archive.backend.record_bytes,
-                )
-                if not page:
-                    raise ValueError("Export prefix has a missing record")
-                for record in page:
-                    for ref in await _record_refs(store, record):
-                        await _export_artifact(
-                            archive, session_id, thread_id, ref, temp_objects,
-                        )
-                    await io(
-                        _write, temporary, {"kind": "rollout_record", "record": record}
-                    )
-                offset = last
-        if temp_objects.exists():
-            await io(_publish, temp_objects, objects)
-            copied = True
-        await io(_publish, temporary, destination)
-        return destination
-    except BaseException:
-        if copied:
-            await io(shutil.rmtree, objects, True)
-        raise
-    finally:
-        await io(temporary.unlink, True)
-        await io(shutil.rmtree, temp_objects, True)
-
-
-def _next(reader, limit):
-    data = reader.readline(limit + 1)
-    if not data:
-        return None
-    if len(data) > limit or not data.endswith(b"\n"):
-        raise ValueError("Incomplete or oversized canonical JSONL entry")
-    try:
-        value = json.loads(data)
-    except (ValueError, UnicodeDecodeError) as error:
-        raise ValueError("Invalid canonical JSONL entry") from error
-    if not isinstance(value, dict):
-        raise ValueError("Canonical JSONL entry must be an object")
-    return value
-
-
-async def import_rollout(archive, source, *, workspace_root=None, artifact_source=None):
-    source = Path(source).expanduser().resolve()
-    target_id = new_session_id()
-    async with archive.backend.prepare_session(target_id) as prepared:
-        reader = await io(source.open, "rb")
-        try:
-            header = await io(_next, reader, archive.backend.record_bytes)
-            if (
-                header is None
-                or set(header)
-                != {
-                    "kind",
-                    "facts",
-                    "source_session",
-                    "source_stream",
-                    "cut_seq",
-                    "objects",
-                }
-                or header["kind"] != "thread_facts"
-            ):
-                raise ValueError("Expected canonical thread_facts header")
-            facts = ThreadFacts.model_validate(header["facts"])
-            if facts.parent_thread_id:
-                raise ValueError(
-                    "A single-thread import cannot reference an absent parent"
-                )
-            if workspace_root is not None:
-                facts = facts.model_copy(
-                    update={
-                        "workspace_root": str(
-                            Path(workspace_root).expanduser().resolve()
-                        )
-                    }
-                )
-            if not Path(facts.workspace_root).is_dir():
-                raise ValueError("Import requires an existing workspace")
-            name = header["objects"]
-            if not isinstance(name, str) or Path(name).name != name:
-                raise ValueError("Artifact directory must be a basename")
-            objects = (
-                Path(artifact_source).resolve()
-                if artifact_source is not None
-                else source.parent / name
+        with ZipFile(temporary, "w", compression=ZIP_DEFLATED, compresslevel=1) as package:
+            with package.open(_RECORDS, "w", force_zip64=True) as records:
+                turns, refs = await history.export_snapshot(records, trajectory=trajectory)
+            manifest = Manifest(
+                kind="trajectory" if trajectory else "workset",
+                thread=facts,
+                turns=turns,
+                artifacts=refs,
             )
-            thread_id = header["source_stream"]
-            repository = archive.sessions.thread_repository(target_id, thread_id)
-            await repository.remember(facts)
-            await repository.ensure()
-            store = archive._store(target_id, thread_id)
-            seq = 0
-            while (
-                value := await io(_next, reader, archive.backend.record_bytes)
-            ) is not None:
-                if (
-                    set(value) != {"kind", "record"}
-                    or value["kind"] != "rollout_record"
-                ):
-                    raise ValueError("Expected canonical rollout record")
-                record = value["record"]
-                seq += 1
-                if (
-                    set(record) != {"seq", "id", "kind", "data"}
-                    or type(record["seq"]) is not int
-                    or record["seq"] != seq
-                ):
-                    raise ValueError("Non-contiguous canonical record sequence")
-                async with store.operation(write=True):
-                    await store.stream.append(
-                        record["kind"], record["data"], identity=record["id"]
-                    )
-                    for ref in await _record_refs(store, record):
-                        await _import_artifact(
-                            archive, target_id, thread_id, ref, objects,
+            package.writestr(_MANIFEST, manifest.model_dump_json())
+            sent = set()
+            for ref in refs:
+                _object_suffix(ref)
+                if ref.sha256 in sent:
+                    continue
+                digest, length = hashlib.sha256(), 0
+                with package.open(_object_key(ref), "w", force_zip64=True) as output:
+                    async for chunk in artifacts.read_chunks(ref):
+                        digest.update(chunk)
+                        length += len(chunk)
+                        await run_file_io(output.write, chunk)
+                if digest.hexdigest() != ref.sha256 or length != ref.size:
+                    raise ValueError(f"Artifact content does not match {ref.id}")
+                sent.add(ref.sha256)
+        await run_file_io(_publish, temporary, destination)
+        return destination
+    finally:
+        await run_file_io(temporary.unlink, True)
+
+
+async def _import_objects(
+    package: ZipFile, refs: tuple[ArtifactRef, ...], artifacts: ArtifactStore
+):
+    for ref in refs:
+        suffix = _object_suffix(ref)
+        location = _object_key(ref)
+        if package.getinfo(location).file_size != ref.size:
+            raise ValueError(f"Artifact size does not match {ref.id}")
+
+        async def chunks():
+            with package.open(location, "r") as stream:
+                while chunk := await run_file_io(stream.read, CHUNK_BYTES):
+                    yield chunk
+
+        async with artifacts.prepare_stream(
+            ref.kind, chunks(), media_type=ref.media_type, name=ref.name, suffix=suffix
+        ) as imported:
+            if (imported.id, imported.size, imported.sha256) != (ref.id, ref.size, ref.sha256):
+                raise ValueError(f"Artifact content does not match {ref.id}")
+
+
+async def _import_records(package: ZipFile, manifest: Manifest, history) -> None:
+    refs = {ref.id: (ref.sha256, ref.size) for ref in manifest.artifacts}
+    records = []
+    pending_bytes = 0
+    trajectory = manifest.kind == "trajectory"
+
+    def checked(message):
+        for ref in message_artifacts(message):
+            if refs.get(ref.id) != (ref.sha256, ref.size):
+                raise ValueError(f"Record refers to an unavailable artifact: {ref.id}")
+        return message
+
+    async def flush():
+        nonlocal pending_bytes
+        if records:
+            await history.append(tuple(records))
+            records.clear()
+            pending_bytes = 0
+
+    with package.open(_RECORDS, "r") as stream:
+        position = 0
+        while line := await run_file_io(stream.readline, _MAX_RECORD_BYTES + 1):
+            position += 1
+            if len(line) > _MAX_RECORD_BYTES or not line.endswith(b"\n"):
+                raise ValueError(f"Invalid conversation record at line {position}")
+            if pending_bytes + len(line) > _MAX_RECORD_BYTES:
+                await flush()
+            if not trajectory:
+                records.append(checked(_MESSAGE.validate_json(line)))
+                pending_bytes += len(line)
+            else:
+                entry = _TRAJECTORY.validate_json(line)
+                if entry.position != position:
+                    raise ValueError(f"Invalid trajectory position at line {position}")
+                if isinstance(entry, MessageAppended):
+                    records.append(checked(entry.message))
+                    pending_bytes += len(line)
+                else:
+                    await flush()
+                    if isinstance(entry, SurfaceReplaced):
+                        await history.replace_surface(
+                            entry.source_ids,
+                            tuple(checked(message) for message in entry.replacements),
+                            operation=entry.operation,
+                            preserve_transcript=entry.transcript_policy == "preserve",
                         )
-            if seq != header["cut_seq"]:
-                raise ValueError("Export prefix is incomplete")
-            async with store.operation(write=True):
-                # Dependency metadata was staged in this unpublished target.
-                # Back it with owner facts after the original prefix so every
-                # source sequence/offset selection keeps its original meaning.
-                after_artifact = ""
-                while True:
-                    references = await store.sql(lambda sql: sql.execute(
-                        "SELECT artifact_id,metadata FROM conversation_artifacts WHERE thread_id=? AND artifact_id>? ORDER BY artifact_id LIMIT 128",
-                        (thread_id, after_artifact),
-                    ))
-                    if not references:
-                        break
-                    for _, metadata in references:
-                        await store.stream.append("artifact_referenced", {"artifact": json.loads(metadata)})
-                    after_artifact = references[-1][0]
-                pending = await store.pending_ids()
-                await store.stream.append(
-                    "import_boundary",
-                    {
-                        "source_session": header["source_session"],
-                        "source_stream": header["source_stream"],
-                        "source_seq": seq,
-                        "input_ids": pending,
-                    },
-                )
-        finally:
-            await io(reader.close)
-        await prepared.publish()
-        return target_id
+                    else:
+                        await history.record(entry.event, timestamp=entry.timestamp)
+            if len(records) == 64:
+                await flush()
+        await flush()
+    await history.restore_turns(manifest.turns)
+
+
+async def import_package(
+    archive, source: Path, workspace: Path | None, provider: str | None, *, trajectory: bool
+) -> str:
+    with ZipFile(source, "r") as package:
+        paths = package.namelist()
+        if len(paths) != len(set(paths)):
+            raise ValueError("The conversation package contains duplicate paths")
+        if package.getinfo(_MANIFEST).file_size > _MAX_RECORD_BYTES:
+            raise ValueError("The conversation package manifest is too large")
+        manifest = Manifest.model_validate_json(await run_file_io(package.read, _MANIFEST))
+        expected = "trajectory" if trajectory else "workset"
+        if manifest.kind != expected:
+            raise ValueError(f"Expected a {expected} package")
+        if len({ref.id for ref in manifest.artifacts}) != len(manifest.artifacts):
+            raise ValueError("The package has duplicate artifact references")
+        updates = {"parent_thread_id": ""}
+        if workspace is not None:
+            updates["workspace_root"] = str(workspace)
+        if provider is not None:
+            updates.update(provider_override=provider, model_override=None, effort_override=None)
+        facts = manifest.thread.model_copy(update=updates)
+        async with archive.sessions.stage_import(facts) as stage:
+            thread = archive.sessions.thread_repository(stage.session_id, stage.thread_id)
+            store = archive._store(stage.session_id, stage.thread_id, lease=stage.lease)
+            store_paths = archive.paths.session(stage.session_id).thread(stage.thread_id)
+            artifacts = ArtifactStore(store_paths, store.data, thread)
+            await _import_objects(package, manifest.artifacts, artifacts)
+            await _import_records(package, manifest, store.history)
+        return stage.session_id

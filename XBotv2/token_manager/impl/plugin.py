@@ -149,6 +149,7 @@ def mount_thread(ctx, config):
     TokenManagerPlugin().apply(ctx, config)
 
 
+mount_thread.supports_subagents = True
 mount_thread.inject = getattr(TokenManagerPlugin, "inject", ())
 mount_thread.provide = ('token_manager',)
 mount_thread.Config = getattr(TokenManagerPlugin, "Config", None)

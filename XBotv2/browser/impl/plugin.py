@@ -1,16 +1,18 @@
 """Browser plugin: live search, page retrieval, and isolated browser control."""
 
 from __future__ import annotations
-from XBotv2.sandbox.api.models import SANDBOX
-
 from XBotv2.agentloop.api.contracts import TOOLS
 from dataclasses import replace
+from functools import partial
 from importlib.util import find_spec
+from pathlib import Path
 from typing import Literal
 from pydantic import JsonValue
 from XBotv2.core.api.artifacts import ArtifactStorePort
 from XBotv2.core.api.tools import Tool, ToolOutcome
-from XBotv2.sandbox.api.models import SandboxPort
+from XBotv2.coretools.api.execution import (
+    SELECT_FILESYSTEM_EXECUTOR, SelectFilesystemExecutor, check_network_access,
+)
 from xcore.api.context import Context
 from .browser import BrowserSession
 from XBotv2.browser.api.models import BrowserConfig
@@ -18,7 +20,7 @@ from .network import WebAccess, network_disabled
 
 
 class BrowserPlugin:
-    inject = [TOOLS, 'thread_info', SANDBOX, 'artifacts']
+    inject = (TOOLS, "artifacts")
     name = "browser"
     Config = BrowserConfig
 
@@ -27,13 +29,13 @@ class BrowserPlugin:
         self._web: WebAccess | None = None
         self._browser: BrowserSession | None = None
         self._artifacts: ArtifactStorePort
-        self._sandbox: SandboxPort
+        self._context: Context
 
     def apply(self, ctx: Context, config: BrowserConfig) -> None:
         self._config = config
         ctx.pre_stop(self._dispose)
         self._artifacts = ctx.artifacts
-        self._sandbox = ctx.require(SANDBOX)
+        self._context = ctx
         functions = (self.web_search, self.web_fetch)
         if find_spec("playwright") is not None:
             functions += (
@@ -69,8 +71,8 @@ class BrowserPlugin:
             max_results: Number of results from 1 to 10; defaults to 5.
             freshness: Optional day, week, month, or year recency filter.
         """
-        if not self._sandbox.network:
-            return network_disabled()
+        if denial := await self._network_denial(None):
+            return network_disabled(denial)
         return await self._web_access().search(
             query,
             max_results=max_results,
@@ -90,9 +92,9 @@ class BrowserPlugin:
         Args:
             url: Absolute public http or https URL without embedded credentials.
         """
-        if not self._sandbox.network:
-            return network_disabled()
-        return await self._web_access().fetch(url)
+        if denial := await self._network_denial(url):
+            return network_disabled(denial)
+        return await self._web_access().fetch(url, authorize_redirect=self._network_denial)
 
     async def browser_open(self, url: str) -> ToolOutcome:
         """Open a public or sandbox-approved local URL in the browser.
@@ -119,8 +121,8 @@ class BrowserPlugin:
         Args:
             ref: Element identifier such as e1 from browser_snapshot.
         """
-        if not self._sandbox.network:
-            return network_disabled()
+        if denial := await self._network_denial(None):
+            return network_disabled(denial)
         return await self._browser_session().click(ref)
 
     async def browser_fill(self, ref: str, text: str) -> ToolOutcome:
@@ -133,8 +135,8 @@ class BrowserPlugin:
             ref: Editable element identifier from browser_snapshot.
             text: Exact text to place in the element.
         """
-        if not self._sandbox.network:
-            return network_disabled()
+        if denial := await self._network_denial(None):
+            return network_disabled(denial)
         return await self._browser_session().fill(ref, text)
 
     async def browser_press(self, key: str) -> ToolOutcome:
@@ -143,8 +145,8 @@ class BrowserPlugin:
         Args:
             key: Key name or chord such as Enter or Control+A.
         """
-        if not self._sandbox.network:
-            return network_disabled()
+        if denial := await self._network_denial(None):
+            return network_disabled(denial)
         return await self._browser_session().press(key)
 
     async def browser_select(self, ref: str, value: str) -> ToolOutcome:
@@ -154,8 +156,8 @@ class BrowserPlugin:
             ref: Select element identifier from browser_snapshot.
             value: Exact option value to select.
         """
-        if not self._sandbox.network:
-            return network_disabled()
+        if denial := await self._network_denial(None):
+            return network_disabled(denial)
         return await self._browser_session().select(ref, value)
 
     async def browser_screenshot(self) -> ToolOutcome:
@@ -166,13 +168,29 @@ class BrowserPlugin:
         """Close the active isolated browser and discard its temporary state."""
         return await self._browser_session().close()
 
+    async def _network_denial(self, url: str | None) -> str | None:
+        return await check_network_access(self._context, url)
+
+    async def _resolve_file(self, raw: str) -> Path:
+        executor = await self._context.serial(SELECT_FILESYSTEM_EXECUTOR, SelectFilesystemExecutor())
+        if executor is None:
+            raise ValueError("File URL is outside the approved filesystem scope")
+        args = executor.resolve_filesystem_args("read_bytes", {"path": raw})
+        if any(
+            issue.get("decision") != "allow"
+            for issue in executor.check_filesystem_access("read_bytes", args)
+        ):
+            raise ValueError("File URL is outside the approved filesystem scope")
+        return Path(str(args["path"]))
+
     def _browser_session(self) -> BrowserSession:
         if self._browser is None:
             self._browser = BrowserSession(
                 network_policy=self._config.network,
                 session_policy=self._config.session,
                 artifacts=self._artifacts,
-                sandbox=self._sandbox,
+                authorize_network=partial(self._network_denial, None),
+                resolve_file=self._resolve_file,
             )
         return self._browser
 
@@ -202,6 +220,7 @@ def mount_thread(ctx, config):
     BrowserPlugin().apply(ctx, config)
 
 
+mount_thread.supports_subagents = True
 mount_thread.inject = getattr(BrowserPlugin, "inject", ())
 mount_thread.provide = ()
 mount_thread.Config = getattr(BrowserPlugin, "Config", None)

@@ -15,7 +15,7 @@ from XBotv2.caption.impl.service import (
     _local_title,
     caption_request,
 )
-from XBotv2.context_builder.api.events import ContextBuildRequest
+from XBotv2.agentloop.api.context_events import ContextBuildRequest
 from XBotv2.core.api.domain import (
     AgentExecutionLimits,
     GenerationSettings,
@@ -189,7 +189,7 @@ async def test_caption_auto_and_tool_access_are_independent_application_options(
     allow_access,
     model_caption,
 ):
-    from XBotv2.agentloop.api.contracts import HumanInput, InboxItem
+    from XBotv2.agentloop.api.contracts import HumanInput, InboxItem, TOOLS
     from XBotv2.core.api.domain import InboxTarget
     from XBotv2.tests.runtime import thread_scope
     from XBotv2.core.api.paths import RuntimePaths
@@ -231,6 +231,7 @@ async def test_caption_auto_and_tool_access_are_independent_application_options(
         events = [event async for event in engine_of(application).run_turn(item)]
         title = application.loop_state.metadata.value.title
         requests = llm.request_history
+        caption_registered = application.require(TOOLS).resolve("caption") is not None
     finally:
         await application.stop()
 
@@ -238,10 +239,7 @@ async def test_caption_auto_and_tool_access_are_independent_application_options(
     expected = "Automatically titled" if model_caption else "Explain the option matrix."
     assert title == (expected if auto else "caption-config-matrix")
     assert len(requests) == 1 + int(auto and model_caption) + int(allow_access)
-    exposed_tools = {
-        tool.name for request in requests for tool in request.tools
-    }
-    assert ("caption" in exposed_tools) is allow_access
+    assert caption_registered is allow_access
 
 
 @pytest.mark.asyncio
@@ -386,10 +384,6 @@ def test_auto_caption_retries_after_provider_failure_on_a_later_turn():
                 async for event in self.success.astream(request):
                     yield event
 
-        class UsageRecorder:
-            async def record(self, *_args) -> None:
-                return None
-
         class Sessions:
             async def rename_session(self, session_id, title):
                 assert session_id == "session-1"
@@ -401,7 +395,6 @@ def test_auto_caption_retries_after_provider_failure_on_a_later_turn():
             model=model,
             state=state,
             sessions=Sessions(),
-            usage=UsageRecorder(),
             session_id="session-1",
             config=CaptionConfig(auto=True, model_caption=True, allow_access=False),
         )
@@ -412,7 +405,6 @@ def test_auto_caption_retries_after_provider_failure_on_a_later_turn():
                 runtime_selection=selection,
                 user_identity=None,
                 memory="",
-                sandbox_summary="",
                 runtime_paths=None,
                 turn=turn,
                 resources=AsyncExitStack(),
@@ -435,7 +427,6 @@ def test_auto_caption_retries_after_provider_failure_on_a_later_turn():
             model=untouched_model,
             state=state,
             sessions=Sessions(),
-            usage=UsageRecorder(),
             session_id="session-1",
             config=CaptionConfig(auto=True, model_caption=True, allow_access=False),
         )

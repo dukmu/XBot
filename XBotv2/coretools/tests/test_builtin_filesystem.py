@@ -11,9 +11,7 @@ import pytest
 from XBotv2.coretools.impl import filesystem as filesystem_module
 from XBotv2.coretools.impl.filesystem import edit, path as manage_path, read, search
 from XBotv2.sandbox.impl.policy import SandboxPolicy
-from XBotv2.persistence.impl.artifacts import ArtifactStore
 from XBotv2.core.filesystem import operations as filesystem_operations
-from XBotv2.core.api.paths import RuntimePaths
 from XBotv2.core.api.parts import MediaPart, TextPart
 from XBotv2.core.api.tools import ToolFailed, ToolOutcome, ToolSucceeded
 
@@ -40,13 +38,6 @@ def _images(result: ToolOutcome):
         part.artifact for part in _success(result).output.parts
         if isinstance(part, MediaPart)
     )
-
-
-def _artifact_store(tmp_path: Path) -> ArtifactStore:
-    paths = RuntimePaths.from_data_dir(tmp_path / "data")
-    return ArtifactStore(paths.session("test").thread("agent"))
-
-
 
 
 # Test-call adapters keep each assertion focused while exercising only the
@@ -141,7 +132,7 @@ async def find_files(pattern: str, path: str, **kwargs):
 
 class TestReadImage:
     @pytest.mark.asyncio
-    async def test_read_image_path_returns_image_part(self, tmp_path):
+    async def test_read_image_path_returns_image_part(self, tmp_path, artifact_store):
         payload = base64.b64decode(
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwC"
             "AAAAC0lEQVR42mP8/x8AAusB9Y9ZQmcAAAAASUVORK5CYII="
@@ -157,7 +148,7 @@ class TestReadImage:
             def resolve_filesystem_args(self, _operation, args):
                 return args
 
-        artifacts = _artifact_store(tmp_path)
+        artifacts = artifact_store
         result = await read(
             path=str(path), mode="media", sandbox=Sandbox(), artifacts=artifacts
         )
@@ -168,7 +159,7 @@ class TestReadImage:
         assert (await artifacts.read(image.id)) == payload
 
     @pytest.mark.asyncio
-    async def test_read_image_accepts_base64_and_data_url(self, tmp_path):
+    async def test_read_image_accepts_base64_and_data_url(self, tmp_path, artifact_store):
         payload = base64.b64decode(
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwC"
             "AAAAC0lEQVR42mP8/x8AAusB9Y9ZQmcAAAAASUVORK5CYII="
@@ -180,7 +171,7 @@ class TestReadImage:
             enabled = False
             network = True
 
-        artifacts = _artifact_store(tmp_path)
+        artifacts = artifact_store
         raw = await read(
             path="", mode="media", data=encoded,
             sandbox=Sandbox(), artifacts=artifacts,
@@ -197,54 +188,49 @@ class TestReadImage:
         assert _images(data_url)[0].size == len(payload)
 
     @pytest.mark.asyncio
-    async def test_read_image_url_uses_http_response(self, tmp_path, monkeypatch):
+    @pytest.mark.parametrize("allowed_redirect", (False, True))
+    async def test_read_image_url_authorizes_redirects(self, monkeypatch, artifact_store, allowed_redirect):
+        import httpx
+
         payload = base64.b64decode(
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwC"
             "AAAAC0lEQVR42mP8/x8AAusB9Y9ZQmcAAAAASUVORK5CYII="
         )
+        initial = "https://example.com/cat.png"
+        redirected = "https://images.example.com/cat.png"
+        checked = []
+        served = []
 
-        class Response:
-            status_code = 200
-            headers = {"content-type": "image/png"}
+        def serve(request):
+            url = str(request.url)
+            served.append(url)
+            if url == initial:
+                return httpx.Response(302, headers={"location": redirected})
+            assert url == redirected
+            return httpx.Response(200, headers={"content-type": "image/png"}, content=payload)
 
-            async def __aenter__(self):
-                return self
+        client_type = httpx.AsyncClient
+        monkeypatch.setattr(filesystem_module.httpx, "AsyncClient", lambda **kwargs: client_type(
+            transport=httpx.MockTransport(serve), **kwargs
+        ))
 
-            async def __aexit__(self, *_args):
-                return False
-
-            async def aiter_bytes(self):
-                yield payload
-
-        class Client:
-            def __init__(self, **_kwargs):
-                pass
-
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *_args):
-                return False
-
-            def stream(self, _method, _url, **_kwargs):
-                return Response()
-
-        monkeypatch.setattr(filesystem_module.httpx, "AsyncClient", Client)
-
-        class Sandbox:
-            session_root = tmp_path / "session"
-            enabled = False
-            network = True
+        async def authorize(url):
+            checked.append(url)
+            if url == redirected and not allowed_redirect:
+                return "Redirect forbidden by the thread's network policy"
+            return None
 
         result = await read(
-            path="",
-            mode="media",
-            url="https://example.com/cat.png",
-            sandbox=Sandbox(),
-            artifacts=_artifact_store(tmp_path),
+            path="", mode="media", url=initial, artifacts=artifact_store, authorize_media_url=authorize,
         )
 
-        assert _images(result)[0].media_type == "image/png"
+        assert checked == [initial, redirected]
+        if allowed_redirect:
+            assert served == [initial, redirected]
+            assert _images(result)[0].media_type == "image/png"
+        else:
+            assert served == [initial]
+            assert _failure(result).error.code == "network_disabled"
 
     @pytest.mark.asyncio
     async def test_read_image_rejects_unsupported_content(self, tmp_path):

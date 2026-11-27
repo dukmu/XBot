@@ -6,7 +6,7 @@ import shlex
 import sys
 from pathlib import Path
 import pytest
-from XBotv2.coretools.impl.shell import run_shell_command
+from XBotv2.jobs.impl.shell import run_shell_command
 from XBotv2.sandbox.impl.policy import SandboxPolicy
 from XBotv2.sandbox.api.models import SandboxConfig, SandboxResourceConfig
 from XBotv2.sandbox.impl.bwrap import _build_args
@@ -33,6 +33,38 @@ class TestSandboxPolicyBasics:
         assert "Workspace access: read=allow, write=allow" in description
         assert "External access: read=readonly, write=deny" in description
         assert "visible without being writable" in description
+
+
+async def test_delegated_shell_inherits_parent_masks_and_write_ceiling(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    hidden = workspace / "private.txt"
+    hidden.write_text("fixture", encoding="utf-8")
+    parent = SandboxPolicy(
+        SandboxConfig(workspace_write="readonly", network=False, resources=[
+            SandboxResourceConfig(path=str(hidden), access="deny"),
+        ]),
+        workspace_root=workspace, data_root=tmp_path / "data",
+    )
+    child = SandboxPolicy(
+        SandboxConfig(enabled=False, workspace_write="allow", network=True),
+        workspace_root=workspace, data_root=tmp_path / "data", parent=parent,
+    )
+    assert child.enabled and not child.network
+    assert "Workspace access: read=allow, write=readonly" in child.describe()
+    assert not child.grant_resource(str(hidden), "readonly", once=True)
+    assert not child.grant_resource(str(workspace / "other.txt"), "readwrite", once=False)
+
+    if not child.backend_available:
+        pytest.skip("bubblewrap is required to verify the actual shell")
+    output = await child.run_shell(
+        "if test -s private.txt; then echo exposed; fi; "
+        "if (printf changed > other.txt) 2>/dev/null; then echo writable; fi; "
+        "echo bounded",
+        shell="/bin/sh", cwd=str(workspace),
+    )
+    assert output == "bounded\n"
+    assert not (workspace / "other.txt").exists()
 
 
 class TestResourcePathResolution:
@@ -149,7 +181,7 @@ class TestBubblewrapBuildArgs:
 
 class TestBubblewrapCapabilities:
     @pytest.mark.asyncio
-    async def test_real_session_mount_and_shell(self, tmp_path, monkeypatch):
+    async def test_real_session_mount_and_shell(self, tmp_path, monkeypatch, artifact_store):
         monkeypatch.setenv("XBOT_SANDBOX_TEST_ENV", "from-host")
         workspace = tmp_path / "workspace"
         workspace.mkdir()
@@ -194,9 +226,7 @@ class TestBubblewrapCapabilities:
             )
             == "from-host"
         )
-        from XBotv2.persistence.impl.artifacts import ArtifactStore
-        from XBotv2.core.api.paths import RuntimePaths
-        artifacts = ArtifactStore(RuntimePaths.from_data_dir(tmp_path / ".data").session("shell").thread("main"))
+        artifacts = artifact_store
         capture = await run_shell_command('printf %s "$0"', artifacts=artifacts)
         host_shell = (await artifacts.read(capture.output_ref)).decode("utf-8")
         sandbox_shell = await policy.run_shell('printf %s "$0"', shell=shell)

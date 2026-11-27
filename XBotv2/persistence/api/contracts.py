@@ -1,132 +1,211 @@
-"""Physical SQL, rollout, artifact and lifetime capabilities."""
+"""Types shared by the storage service and its callers."""
 
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator, Callable, Iterable, Sequence
-from contextlib import AbstractAsyncContextManager
-from typing import Protocol, TypeVar
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from enum import StrEnum
+from pathlib import Path
+from typing import Literal, Protocol, Self, TypeAlias, TypeVar
 
-from pydantic import JsonValue
 from xcore.api.services import ServiceKey
 
-from XBotv2.core.api.artifacts import ArtifactStorePort
+
+Value: TypeAlias = None | bool | int | float | str | bytes
+Row: TypeAlias = dict[str, Value]
+Key: TypeAlias = tuple[Value, ...]
+Level: TypeAlias = Literal["global", "session", "thread"]
+
+
+@dataclass(frozen=True, slots=True)
+class Global:
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class SessionScope:
+    session_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class ThreadScope:
+    session_id: str
+    thread_id: str
+
+
+Scope: TypeAlias = Global | SessionScope | ThreadScope
+
+
+class ValueType(StrEnum):
+    BOOL = "bool"
+    INT = "int"
+    FLOAT = "float"
+    TEXT = "text"
+    BYTES = "bytes"
+
+
+@dataclass(frozen=True, slots=True)
+class Field:
+    name: str
+    type: ValueType
+    nullable: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class Index:
+    columns: tuple[str, ...]
+    unique: bool = False
+    across_scopes: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class Reference:
+    columns: tuple[str, ...]
+    model: str
+    on_delete: Literal["restrict", "cascade"] = "restrict"
+
+
+@dataclass(frozen=True, slots=True)
+class Model:
+    name: str
+    level: Level
+    fields: tuple[Field, ...]
+    primary_key: tuple[str, ...]
+    indexes: tuple[Index, ...] = ()
+    references: tuple[Reference, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class Query:
+    name: str
+    level: Level
+    sql: str
+    fields: tuple[Field, ...]
+    order: tuple[str, ...] = ()
+    descending: bool = False
+    all_scopes: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class Mutation:
+    name: str
+    model: str
+    where: tuple[str, ...]
+    set_fields: tuple[str, ...] = ()
+    match_any: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class OwnerSchema:
+    owner: str
+    version: int
+    models: tuple[Model, ...]
+    queries: tuple[Query, ...] = ()
+    mutations: tuple[Mutation, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class Cursor:
+    domain: str
+    query: str
+    scope: Scope
+    params: tuple[tuple[str, Value], ...]
+    key: Key
+
+
+@dataclass(frozen=True, slots=True)
+class PageRequest:
+    rows: int
+    bytes: int
+    after: Cursor | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Page:
+    rows: tuple[Row, ...]
+    next: Cursor | None
+
+
+class Change(StrEnum):
+    CHANGED = "changed"
+    MISSING = "missing"
+    CONFLICT = "conflict"
+
+
+@dataclass(frozen=True, slots=True)
+class IntegrityReport:
+    issues: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class BackupInfo:
+    database_bytes: int
+
+
+class Removal(StrEnum):
+    REMOVED = "removed"
+    MISSING = "missing"
+
 
 T = TypeVar("T")
+Params: TypeAlias = Mapping[str, Value]
+OpenMode: TypeAlias = Literal["read_only", "read_write"]
 
 
-class SqlTransaction(Protocol):
-    changed: int
+class ReadTx(Protocol):
+    """One read snapshot, valid for the enclosing callback."""
 
-    def execute(
-        self, sql: str, parameters: Sequence[object] = ()
-    ) -> tuple[tuple[object, ...], ...]: ...
-
-
-class DomainStore(Protocol):
-    async def exists(self) -> bool: ...
-    async def transaction(
-        self,
-        callback: Callable[[SqlTransaction], T],
-        *,
-        size: int = 0,
-        write: bool = True,
-    ) -> T: ...
+    def get(self, model: Model, key: Key) -> Row | None: ...
+    def one(self, query: Query, params: Params) -> Row | None: ...
+    def page(self, query: Query, params: Params, request: PageRequest) -> Page: ...
 
 
-class StatePort(Protocol):
-    async def get(self, key: str, default: JsonValue = None) -> JsonValue: ...
-    async def set(self, key: str, value: JsonValue) -> None: ...
-    async def delete(self, key: str) -> None: ...
-    async def clear(self) -> None: ...
-    async def keys(self) -> list[str]: ...
-    def namespace(self, prefix: str) -> StatePort: ...
-    def domain(self, owner: str, tables: Sequence[str]) -> DomainStore: ...
+class WriteTx(ReadTx, Protocol):
+    """Atomic reads and mutations within one owner and scope."""
+
+    def insert(self, model: Model, row: Row) -> None: ...
+    def update(self, model: Model, key: Key, changes: Params, match: Params | None = None) -> Change: ...
+    def delete(self, model: Model, key: Key, match: Params | None = None) -> Change: ...
+    def execute(self, mutation: Mutation, params: Params) -> int: ...
 
 
-class Ownership(Protocol):
+class WriteLease(Protocol):
+    """Exclusive session writer ownership. Release is idempotent."""
+
     def release(self) -> None: ...
 
 
-class RolloutPort(Protocol):
-    def bind_projection(self, domain: DomainStore) -> None: ...
-    def lease(self, *, write: bool = False) -> AbstractAsyncContextManager[None]: ...
-    def reading(self) -> AbstractAsyncContextManager[None]: ...
-    async def initialize(self) -> None: ...
-    async def reset(self) -> None: ...
-    async def recover(self) -> None: ...
-    async def append(
-        self, kind: str, data: dict, *, identity: str | None = None
-    ) -> dict: ...
-    async def append_many(
-        self, entries: Iterable[tuple[str, dict]], *, staged: bool = False
-    ) -> None:
-        """Append bounded batches. Staged owners publish the rollout only after success."""
-        ...
+class ScopedStore(Protocol):
+    """An owner store bound to one storage scope."""
 
-    async def record(self, identity: str) -> dict: ...
-    def records(self, identities: Sequence[str]) -> AsyncGenerator[dict, None]: ...
-    async def present(self) -> bool: ...
-    async def head(self) -> tuple[int, int, int]: ...
-    async def flush(self) -> tuple[int, int, int]: ...
-    async def records_page(
-        self, *, before: int | None = None, limit: int = 128, kinds: Sequence[str] = ()
-    ) -> tuple[int, list[tuple[str, int]]]: ...
-    async def read_range(
-        self,
-        *,
-        after_seq: int = 0,
-        through_seq: int | None = None,
-        limit: int = 128,
-        max_bytes: int = 1048576,
-    ) -> tuple[tuple[dict, ...], int, int]: ...
+    def read(self, callback: Callable[[ReadTx], T]) -> T: ...
+    def write(self, callback: Callable[[WriteTx], T]) -> T: ...
 
 
-class PreparedCopy(Protocol):
-    session_id: str
+class Domain(Protocol):
+    """An owner's registration in one open store."""
 
-    async def cut(self, stream_id: str) -> tuple[int, int]: ...
-    async def publish(self) -> None: ...
-
-
-class Persistence(Protocol):
-    record_bytes: int
-
-    @property
-    def record_cache_stats(self) -> dict[str, int]: ...
-
-    def use(
-        self, session_id: str | None = None
-    ) -> AbstractAsyncContextManager[None]: ...
-    def database(
-        self, session_id: str, *, owner: str, tables: Sequence[str]
-    ) -> DomainStore: ...
-    async def database_exists(self, session_id: str) -> bool: ...
-    def state(
-        self, session_id: str | None = None, thread_id: str = ""
-    ) -> StatePort: ...
-    def rollout(
-        self,
-        session_id: str,
-        thread_id: str,
-        *,
-        domain: DomainStore,
-        project: Callable[[SqlTransaction, str, Sequence[tuple[dict, int, int]]], None],
-    ) -> RolloutPort: ...
-    def acquire(self, session_id: str) -> Ownership: ...
-    def owns(self, session_id: str) -> bool: ...
-    def artifacts(self, session_id: str, thread_id: str) -> ArtifactStorePort: ...
-    async def owners(self, session_id: str) -> frozenset[str]: ...
-    def copy_session(
-        self, source_id: str, target_id: str
-    ) -> AbstractAsyncContextManager[PreparedCopy]: ...
-    def prepare_session(
-        self, target_id: str
-    ) -> AbstractAsyncContextManager[PreparedCopy]: ...
-    async def copy_document(
-        self, source_id: str, target_id: str, name: str
-    ) -> None: ...
-    async def drain(self, session_id: str | None = None) -> None: ...
-    async def delete_session(self, session_id: str) -> None: ...
+    def at(self, scope: Scope, lease: WriteLease | None = None) -> ScopedStore: ...
 
 
-PERSISTENCE: ServiceKey[Persistence] = ServiceKey("persistence")
+class Store(Protocol):
+    """Process-owned access to a data root. Plugins consume a bound Domain."""
+
+    @classmethod
+    def open(cls, data_root: Path, mode: OpenMode) -> Self: ...
+    def bind(self, schema: OwnerSchema) -> Domain: ...
+    def acquire(self, session: SessionScope) -> WriteLease: ...
+    def owners(self, scope: SessionScope | ThreadScope) -> frozenset[str]: ...
+    def remove_scope(self, scope: SessionScope | ThreadScope, lease: WriteLease) -> Removal: ...
+    def check(self) -> IntegrityReport: ...
+    def backup(self, destination: Path) -> BackupInfo: ...
+    def close(self) -> None: ...
+
+
+PERSISTENCE = ServiceKey[Store]("persistence")
+
+
+def open_store(data_root: Path, mode: OpenMode = "read_write") -> Store:
+    from XBotv2.persistence.impl.store import Store as SQLiteStore
+
+    return SQLiteStore.open(data_root, mode)

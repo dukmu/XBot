@@ -42,6 +42,7 @@ async def test_unpersisted_active_threads_are_listed_and_addressable(tmp_path):
 @pytest.mark.asyncio
 async def test_thread_pages_beyond_500_and_parent_filter(tmp_path, monkeypatch):
     from XBotv2.session.impl import manager as module
+    from XBotv2.session.impl.storage import THREAD
     root = await open_runtime(paths=RuntimePaths.from_data_dir(tmp_path / "data"))
     try:
         manager = root.require(SESSIONS)
@@ -51,13 +52,20 @@ async def test_thread_pages_beyond_500_and_parent_filter(tmp_path, monkeypatch):
         await scope.require(LOOP_STATE).history.append(
             HumanInputMessage(id="one", parts=(TextPart(text="hello"),))
         )
-        def seed(sql):
+        repository = manager._repository.domain("s")
+
+        def seed(tx):
             for index in range(550):
                 parent = "zzmain" if index % 2 == 0 else "other"
-                sql.execute("INSERT INTO threads VALUES(?,?,?,?,?)", (
-                    f"child-{index:04}", parent, "agent", "{}", "now",
-                ))
-        await manager._repository.domain("s").transaction(seed)
+                tx.insert(THREAD, {
+                    "thread_id": f"child-{index:04}",
+                    "parent_thread_id": parent,
+                    "agent_ref": "agent",
+                    "selection": "{}",
+                    "created_at": "2026-01-01T00:00:00+00:00",
+                })
+
+        repository.write(seed)
         built = []
         async def summary(_manager, session_id, thread_id, active):
             built.append(thread_id)
@@ -78,10 +86,11 @@ async def test_thread_pages_beyond_500_and_parent_filter(tmp_path, monkeypatch):
         exact = await manager.thread_summary("s", "child-0549")
         assert exact.thread_id == "child-0549" and exact.status == "inactive"
         assert exact.parent_thread_id == "other"
-        await manager._repository.domain("s").transaction(lambda sql: sql.execute(
-            "DELETE FROM threads WHERE parent_thread_id=? AND thread_id>?",
-            ("zzmain", "child-0198"),
-        ))
+        def delete_after_first_page(tx):
+            for index in range(200, 550, 2):
+                tx.delete(THREAD, (f"child-{index:04}",))
+
+        repository.write(delete_after_first_page)
         empty = await manager.list_threads(
             "s", limit=100, cursor=selected.next_cursor,
             parent_thread_id="zzmain", kind="subagent",

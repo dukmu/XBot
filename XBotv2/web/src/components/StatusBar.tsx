@@ -33,7 +33,7 @@ export function StatusBar({ state }: { state: RuntimeState }) {
       <span className="status-agent">{current.agent_name}</span>
       <span className="status-model" title={model}>{model}</span>
       {Object.entries(current.status_slots).map(([name, value]) => (
-        <span className="status-slot" key={name}>{name}:{value}</span>
+        <span className={name.startsWith("warning(") ? "status-slot runtime-warning" : "status-slot"} key={name} title={value}>{name}:{value}</span>
       ))}
       <span className="status-spacer" />
     </footer>

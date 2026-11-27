@@ -21,7 +21,7 @@ from XBotv2.agentloop.api.contracts import InboxChange, InboxItem
 from XBotv2.core.api.provider import ModelRequest, ProviderMessage
 from XBotv2.agentloop.api.outputs import LoopEvent
 from XBotv2.agentloop.api.storage import ExecutionRecord
-from XBotv2.context_builder.api.events import ContextBuildRequest
+from XBotv2.agentloop.api.context_events import ContextBuildRequest
 from XBotv2.core.api.domain import ModelExchange
 from XBotv2.core.api.messages import ConversationMessage
 from XBotv2.core.api.stream import ModelResponse
@@ -79,6 +79,7 @@ class SessionLifecycle:
 @dataclass(frozen=True, slots=True)
 class TurnStarted:
     history: tuple[ConversationMessage, ...]
+    interactive: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -318,10 +319,6 @@ SHORT_CIRCUIT_EVENTS = frozenset({
     Events.AFTER_TOOL_CALL,
 })
 
-THREAD_INITIALIZED = "session/init"
-RUNTIME_EVENT = "runtime/event"
-
-
 @dataclass(frozen=True, slots=True)
 class ThreadInitialized:
     session: ThreadExecution
@@ -331,3 +328,8 @@ class ThreadInitialized:
 @dataclass(frozen=True, slots=True)
 class RuntimeEvent:
     event: BaseModel
+    turn_scoped: bool = False
+
+
+THREAD_INITIALIZED = EventKey[ThreadInitialized]("session/init")
+RUNTIME_EVENT = EventKey[RuntimeEvent]("runtime/event")

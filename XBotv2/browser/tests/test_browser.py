@@ -63,39 +63,59 @@ def _text(result: ToolOutcome) -> str:
     return "".join(part.text for part in result.output.parts)
 
 
-class FakeBrowserSandbox:
-    network = True
+def _browser_access(workspace: Path, *, network: bool = True):
+    async def authorize_network():
+        return None if network else "Network disabled for this test"
 
-    def __init__(self, workspace: Path) -> None:
-        self.workspace = workspace
+    async def resolve_file(raw):
+        path = Path(raw)
+        if not path.is_relative_to(workspace):
+            raise ValueError("File URL is outside the approved filesystem scope")
+        return path
 
-    def resolve_read_path(self, path: str) -> Path:
-        candidate = Path(path)
-        return candidate if candidate.is_absolute() else self.workspace / candidate
-
-    def check_filesystem_access(self, _operation, args):
-        path = Path(str(args["path"]))
-        if path.is_relative_to(self.workspace):
-            return []
-        return [{"field": "path", "path": str(path), "write": False, "decision": "deny"}]
+    return {"authorize_network": authorize_network, "resolve_file": resolve_file}
 
 
-class NoNetworkSandbox(FakeBrowserSandbox):
-    network = False
+async def test_cancelled_browser_start_releases_the_proxy(tmp_path, artifact_store, monkeypatch):
+    fake_started = asyncio.Event()
+    finish_start = asyncio.Event()
+    stopped = asyncio.Event()
 
+    class Playwright:
+        async def start(self):
+            fake_started.set()
+            await finish_start.wait()
+            return self
 
+        async def stop(self):
+            stopped.set()
 
-
-
-
-
-
-
-
-
-
-
-
+    monkeypatch.setattr("playwright.async_api.async_playwright", Playwright)
+    browser = BrowserSession(
+        network_policy=NetworkPolicy(),
+        session_policy=BrowserSessionPolicy(timeout=5),
+        artifacts=artifact_store,
+        **_browser_access(tmp_path),
+    )
+    starting = asyncio.create_task(browser._ensure_page())
+    try:
+        await asyncio.wait_for(fake_started.wait(), 5)
+        proxy = browser._proxy
+        assert proxy._server.is_serving()
+        starting.cancel()
+        await asyncio.sleep(0)
+        assert not starting.done()
+        finish_start.set()
+        with pytest.raises(asyncio.CancelledError):
+            await starting
+        assert stopped.is_set()
+        assert proxy._server is None
+        assert browser._proxy is None
+    finally:
+        starting.cancel()
+        finish_start.set()
+        await asyncio.gather(starting, return_exceptions=True)
+        await browser.shutdown()
 
 
 @pytest.mark.asyncio
@@ -104,7 +124,7 @@ async def test_browser_open_http_uses_unified_network_guard(tmp_path, artifact_s
         network_policy=NetworkPolicy(),
         session_policy=BrowserSessionPolicy(timeout=5),
         artifacts=artifact_store,
-        sandbox=NoNetworkSandbox(tmp_path),
+        **_browser_access(tmp_path, network=False),
     )
 
     result = await browser.open("https://example.com/page")
@@ -130,7 +150,7 @@ async def test_browser_route_blocks_remote_subresources_when_sandbox_network_is_
         network_policy=NetworkPolicy(private_access=True),
         session_policy=BrowserSessionPolicy(timeout=5),
         artifacts=artifact_store,
-        sandbox=NoNetworkSandbox(tmp_path),
+        **_browser_access(tmp_path, network=False),
     )
     route = Route()
 
@@ -176,7 +196,7 @@ async def test_real_chromium_interaction_and_screenshot_artifact_lifecycle(
         network_policy=NetworkPolicy(private_access=True),
         session_policy=BrowserSessionPolicy(timeout=10),
         artifacts=artifact_store,
-        sandbox=FakeBrowserSandbox(tmp_path),
+        **_browser_access(tmp_path),
     )
 
     try:
@@ -205,7 +225,7 @@ async def test_real_chromium_interaction_and_screenshot_artifact_lifecycle(
         assert isinstance(screenshot, ToolSucceeded), _text(screenshot)
         assert len(screenshot.output.artifacts) == 1
         artifact = screenshot.output.artifacts[0]
-        assert artifact.kind is ArtifactKind.BROWSER
+        assert artifact.kind is ArtifactKind.MEDIA
         assert artifact.media_type == "image/png"
         assert artifact.name.endswith(".png")
 
@@ -256,7 +276,7 @@ async def test_real_chromium_blocks_private_subresource_from_sandboxed_file(
         network_policy=NetworkPolicy(),
         session_policy=BrowserSessionPolicy(timeout=10),
         artifacts=artifact_store,
-        sandbox=FakeBrowserSandbox(tmp_path),
+        **_browser_access(tmp_path),
     )
 
     try:
@@ -305,7 +325,7 @@ async def test_browser_close_reports_failure_after_attempting_all_resource_clean
         network_policy=NetworkPolicy(),
         session_policy=BrowserSessionPolicy(timeout=5),
         artifacts=artifact_store,
-        sandbox=FakeBrowserSandbox(tmp_path),
+        **_browser_access(tmp_path),
     )
     browser._page = Page()
     browser._context = Resource("context", fails=failed_resource == "context")
@@ -362,7 +382,7 @@ async def test_browser_actions_call_their_typed_locator_operations(
                 network_policy=NetworkPolicy(),
                 session_policy=BrowserSessionPolicy(timeout=5),
                 artifacts=artifact_store,
-                sandbox=FakeBrowserSandbox(tmp_path),
+                **_browser_access(tmp_path),
             )
             self._page = Page()
 
@@ -408,7 +428,7 @@ async def test_browser_actions_reject_invalid_and_stale_refs(
                 network_policy=NetworkPolicy(),
                 session_policy=BrowserSessionPolicy(timeout=5),
                 artifacts=artifact_store,
-                sandbox=FakeBrowserSandbox(tmp_path),
+                **_browser_access(tmp_path),
             )
             self._page = Page()
 
@@ -502,12 +522,11 @@ async def test_web_search_reports_ddgs_failure(monkeypatch):
 async def test_browser_file_url_resolves_inside_sandbox(tmp_path, artifact_store):
     page = tmp_path / "page.html"
     page.write_text("<h1>local</h1>", encoding="utf-8")
-    sandbox = FakeBrowserSandbox(tmp_path)
     browser = BrowserSession(
         network_policy=NetworkPolicy(),
         session_policy=BrowserSessionPolicy(timeout=5),
         artifacts=artifact_store,
-        sandbox=sandbox,
+        **_browser_access(tmp_path),
     )
 
     target = await browser._target_url(page.as_uri())
@@ -520,15 +539,14 @@ async def test_browser_file_url_rejects_path_outside_sandbox(
     tmp_path, artifact_store
 ):
     outside = tmp_path.parent / "outside.html"
-    sandbox = FakeBrowserSandbox(tmp_path)
     browser = BrowserSession(
         network_policy=NetworkPolicy(),
         session_policy=BrowserSessionPolicy(timeout=5),
         artifacts=artifact_store,
-        sandbox=sandbox,
+        **_browser_access(tmp_path),
     )
 
-    with pytest.raises(ValueError, match="outside the sandbox"):
+    with pytest.raises(ValueError, match="outside the approved filesystem scope"):
         await browser._target_url(outside.as_uri())
 
 
@@ -554,7 +572,7 @@ async def test_browser_open_accepts_file_url_with_sandbox(tmp_path, artifact_sto
         network_policy=NetworkPolicy(),
         session_policy=BrowserSessionPolicy(timeout=5),
         artifacts=artifact_store,
-        sandbox=FakeBrowserSandbox(tmp_path),
+        **_browser_access(tmp_path),
     )
 
     result = await browser.open(page.as_uri())
@@ -670,8 +688,11 @@ async def test_web_fetch_extracts_readable_html():
 
 @pytest.mark.asyncio
 async def test_web_fetch_follows_redirects_and_limits_response_size():
+    requested = []
+
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
+            requested.append(self.path)
             if self.path == "/redirect":
                 self.send_response(302)
                 self.send_header("Location", "/final")
@@ -692,9 +713,15 @@ async def test_web_fetch_follows_redirects_and_limits_response_size():
     thread.start()
     access = WebAccess(NetworkPolicy(max_bytes=64, private_access=True))
     base_url = f"http://127.0.0.1:{server.server_port}"
+
+    async def deny_redirect(url):
+        assert url == f"{base_url}/final"
+        return "Redirect denied by thread policy"
+
     try:
         redirected = await access.fetch(f"{base_url}/redirect")
         oversized = await access.fetch(f"{base_url}/large")
+        blocked = await access.fetch(f"{base_url}/redirect", authorize_redirect=deny_redirect)
     finally:
         await access.close()
         server.shutdown()
@@ -708,6 +735,9 @@ async def test_web_fetch_follows_redirects_and_limits_response_size():
     assert isinstance(oversized, ToolFailed)
     assert oversized.error.code == "fetch_failed"
     assert "size limit" in oversized.error.message
+    assert isinstance(blocked, ToolFailed)
+    assert "Redirect denied by thread policy" in blocked.error.message
+    assert requested == ["/redirect", "/final", "/large", "/redirect"]
 
 
 @pytest.mark.asyncio
@@ -863,7 +893,7 @@ async def test_chromium_proxy_rejects_dns_rebinding_at_connection_boundary(
         network_policy=NetworkPolicy(timeout=5),
         session_policy=BrowserSessionPolicy(timeout=5),
         artifacts=artifact_store,
-        sandbox=FakeBrowserSandbox(tmp_path),
+        **_browser_access(tmp_path),
     )
     try:
         result = await browser.open(
@@ -879,9 +909,9 @@ async def test_chromium_proxy_rejects_dns_rebinding_at_connection_boundary(
         server.server_close()
 
 
-def test_browser_requires_sandbox_policy_at_construction(artifact_store):
-    """A browser cannot be constructed without its required policy owner."""
-    with pytest.raises(TypeError, match="sandbox"):
+def test_browser_requires_access_policy_at_construction(artifact_store):
+    """The browser needs explicit access checks before it can be used."""
+    with pytest.raises(TypeError, match="authorize_network"):
         BrowserSession(
             network_policy=NetworkPolicy(),
             session_policy=BrowserSessionPolicy(timeout=5),
@@ -891,7 +921,10 @@ def test_browser_requires_sandbox_policy_at_construction(artifact_store):
 
 @pytest.mark.asyncio
 async def test_browser_proxy_rejects_a_connection_to_its_own_listener():
-    proxy = BrowserProxy(NetworkPolicy(private_access=True), network_enabled=True)
+    async def allow_network():
+        return None
+
+    proxy = BrowserProxy(NetworkPolicy(private_access=True), authorize_network=allow_network)
     server = await proxy.start()
     proxy_port = int(server.rsplit(":", 1)[1])
     try:

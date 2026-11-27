@@ -14,7 +14,7 @@ from XBotv2.caption.impl.tools import build_caption_tool
 
 
 class CaptionPlugin:
-    inject = [TOOLS, MODEL, LOOP_STATE, "thread_info", "usage", SESSIONS]
+    inject = (TOOLS, MODEL, LOOP_STATE, "thread_info", SESSIONS)
     name = "caption"
     Config = CaptionConfig
 
@@ -25,7 +25,6 @@ class CaptionPlugin:
             model=ctx.require(MODEL),
             state=ctx.require(LOOP_STATE).metadata,
             sessions=ctx.require(SESSIONS),
-            usage=ctx.usage,
             session_id=ctx.thread_info.session_id,
             config=config,
             is_subagent=is_subagent,
@@ -42,6 +41,7 @@ def mount_thread(ctx, config):
     CaptionPlugin().apply(ctx, config)
 
 
+mount_thread.supports_subagents = False
 mount_thread.inject = getattr(CaptionPlugin, "inject", ())
 mount_thread.provide = ("caption",)
 mount_thread.Config = getattr(CaptionPlugin, "Config", None)

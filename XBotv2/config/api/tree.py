@@ -14,7 +14,7 @@ from pydantic import JsonValue
 from XBotv2.core.api.paths import RuntimePaths
 from XBotv2.core.api.variables import RuntimeVariables
 from XBotv2.loader.api.tree import resolve_agent_tree
-from XBotv2.loader.api.contracts import PluginTree
+from XBotv2.loader.api.contracts import PluginOverlay, PluginTree
 
 
 def load_plugin_tree(
@@ -28,6 +28,7 @@ def load_plugin_tree(
     include_global: bool = True,
     include_workspace: bool = True,
     include_session: bool = True,
+    runtime_overrides: PluginOverlay | None = None,
 ) -> PluginTree:
     """Return the one resolved tree shared by startup and configuration.
 
@@ -54,6 +55,7 @@ def load_plugin_tree(
         include_global=include_global,
         include_workspace=include_workspace,
         include_session=include_session,
+        runtime_overrides=runtime_overrides,
     )
     if session_id is not None:
         variables = RuntimeVariables.for_thread(

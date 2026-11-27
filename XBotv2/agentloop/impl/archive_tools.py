@@ -18,7 +18,7 @@ class ArchiveTools:
         Sequence selection returns all records after after_seq through a fixed
         confirmed upper bound (inclusive); omit through_seq to capture the
         current durable head. Later writes do not extend the selection.
-        Alternatively record_ids selects exactly those IDs in caller order,
+        Alternatively record_ids takes decimal trajectory positions in caller order,
         including duplicates. Missing IDs fail; an empty selection is an empty
         file. Use read(path="artifact:<artifact_id>") or the attachment's
         absolute path to inspect it. Raw record payloads retain logical refs.

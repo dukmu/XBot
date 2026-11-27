@@ -215,9 +215,9 @@ export function App() {
   );
   const accessMode = (
     <AccessModeButton
-      policy={runtime.sessionPolicy}
+      mode={state.current?.status_slots.sandbox}
       disabled={state.loading || runtime.commandRunning || !state.current}
-      onSelect={(preset) => runtime.updateSessionPolicy(patchForPreset(preset))}
+      onSelect={(preset) => runtime.updateSessionSandbox(patchForPreset(preset))}
     />
   );
   // Pending steering renders in the transcript, so its identity is memoized:
@@ -331,7 +331,7 @@ export function App() {
           onClear={async () => setClearConfirmOpen(true)}
           surface={surface}
           onSurface={setSurface}
-          utilities={(
+          utilities={Object.keys(state.jobs).length > 0 && (
             <JobDock
               jobs={Object.values(state.jobs)}
               onStop={runtime.stopJob}

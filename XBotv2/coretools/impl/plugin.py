@@ -8,28 +8,51 @@ to the content_cache plugin.
 
 from __future__ import annotations
 
-from XBotv2.jobs.api.contracts import JOBS
-from XBotv2.permissions.api.models import PERMISSIONS
-from XBotv2.sandbox.api.models import SANDBOX
-
 from XBotv2.agentloop.api.contracts import TOOLS
-from XBotv2.agentloop.api.storage import FILE_CHANGE_SCOPE, TOOL_RECOVERY
-from dataclasses import dataclass, replace
+from XBotv2.agentloop.api.context_events import (
+    BUILD_CONTEXT,
+    CONTEXT_BUILD_INPUTS_READY,
+    CONTEXT_COMPONENTS_BUILT,
+)
+from XBotv2.agentloop.api.events import Events, RUNTIME_EVENT, THREAD_INITIALIZED
+from dataclasses import dataclass
 from collections.abc import Callable
 from pathlib import Path
 from xcore.api.context import Context
-from XBotv2.agentloop.api.events import Events
-from XBotv2.core.api.tools import Tool, ToolOutcome, failed_text, succeeded_text
+from xcore.api.events import EventKey
+from XBotv2.core.api.tools import Tool
 from XBotv2.coretools.api.models import CoreToolsConfig, HookConfig, WorkspaceToolConfig
+from XBotv2.coretools.api.execution import (
+    CHECK_NETWORK_ACCESS,
+    SELECT_FILESYSTEM_EXECUTOR,
+    SELECT_SHELL_EXECUTOR,
+    SelectFilesystemExecutor,
+    SelectShellExecutor,
+    check_network_access,
+)
+from XBotv2.coretools.impl.shell import shell_tool
+
+_HOOK_EVENTS = {
+    event.name: event
+    for event in (
+        *vars(Events).values(),
+        THREAD_INITIALIZED,
+        RUNTIME_EVENT,
+        BUILD_CONTEXT,
+        CONTEXT_BUILD_INPUTS_READY,
+        CONTEXT_COMPONENTS_BUILT,
+        SELECT_FILESYSTEM_EXECUTOR,
+        SELECT_SHELL_EXECUTOR,
+        CHECK_NETWORK_ACCESS,
+    )
+    if isinstance(event, EventKey)
+}
+
 
 class CoreToolsComponent:
-    inject = {
-        "required": [TOOLS, "thread_info", "artifacts", SANDBOX, JOBS, "workspace_root"],
-        # The approval layer is optional: without it, escalating shell calls
-        # fail closed at call time instead of running unsandboxed.
-        "optional": [PERMISSIONS, FILE_CHANGE_SCOPE, TOOL_RECOVERY],
-    }
-    """Register base tools and core event listeners (mounted after tools)."""
+    """Register base tools and workspace extensions at thread scope."""
+
+    inject = {"required": [TOOLS, "artifacts", "workspace_root"]}
 
     name = "xbot.coretools"
 
@@ -54,27 +77,27 @@ class CoreToolsComponent:
             for item in config.workspace_tools
         ]
         from XBotv2.coretools.impl.filesystem import filesystem_tools
-        from XBotv2.coretools.impl.shell import shell_tools
 
-        def review_workspace() -> Path | None:
-            info = ctx.thread_info
-            accepts = ctx.get(FILE_CHANGE_SCOPE, strict=False)
-            if accepts is not None and accepts(info.session_id, info.thread_id):
-                return Path(info.workspace_root)
-            return None
+        async def select_executor():
+            return await ctx.serial(SELECT_FILESYSTEM_EXECUTOR, SelectFilesystemExecutor())
 
-        # ``read(mode=media)`` is the single model-facing content tool; it
-        # covers path, URL, and base64 media input (images today).
-        tools = (
-            *filesystem_tools(ctx.require(SANDBOX), artifacts, review_workspace=review_workspace),
-            *shell_tools(
-                ctx.require(SANDBOX),
-                ctx.require(JOBS),
-                str(ctx.workspace_root),
-                artifacts,
-                # Resolved lazily per call: order-independent whether or not
-                # the permissions plugin mounts.
-                approval_layer=lambda: ctx.get(PERMISSIONS, strict=False),
+        async def select_shell_executor():
+            return await ctx.serial(SELECT_SHELL_EXECUTOR, SelectShellExecutor())
+
+        async def authorize_media_url(url: str) -> str | None:
+            return await check_network_access(ctx, url)
+
+        tools = filesystem_tools(
+            None,
+            artifacts,
+            workspace=Path(ctx.workspace_root),
+            select_executor=select_executor,
+            authorize_media_url=authorize_media_url,
+        ) + (
+            shell_tool(
+                default_cwd=str(ctx.workspace_root),
+                artifacts=artifacts,
+                select_executor=select_shell_executor,
                 max_timeout_seconds=config.shell_max_timeout_seconds,
             ),
         )
@@ -88,47 +111,22 @@ class CoreToolsComponent:
             ctx.require(TOOLS).register(
                 tool,
                 timeout_seconds=(
-                    None if tool.name == "shell"
+                    None
+                    if tool.name == "shell"
                     else config.tool_timeouts.get(tool.name, config.tool_timeout_seconds)
                 ),
             )
 
-        recovery = ctx.get(TOOL_RECOVERY, strict=False)
-        info = ctx.thread_info
-        if recovery is not None and recovery.accepts(info.session_id, info.thread_id):
-
-            async def recover_tools(id: str = "", offset: int = 0) -> ToolOutcome:
-                """Review saved tool results from stopped turns in this shared thread.
-
-                Omit id to list executions. Specify an execution id to read its
-                saved result from a byte offset. Check the workspace before
-                retrying any execution with an unknown outcome.
-                """
-                if not 0 <= offset < 2**63 or (offset and not id):
-                    return failed_text(
-                        "invalid_arguments", "Use a non-negative byte offset and an execution ID"
-                    )
-                result = await recovery.review(info.thread_id, id, offset)
-                if not result.ok:
-                    return failed_text("tool_recovery_unavailable", result.message)
-                return succeeded_text(result.message)
-
-            ctx.require(TOOLS).register(
-                replace(Tool.from_function(recover_tools), kind="read", disclosure_group="planning")
-            )
-
         for declaration in hooks:
             ctx.on(
-                declaration.stage,
+                _HOOK_EVENTS.get(declaration.stage, declaration.stage),
                 _resolve_hook_target(declaration),
             )
         for declaration in workspace_tools:
             exported = _resolve_workspace_target(declaration, directory="tools")
             tools = exported if isinstance(exported, (list, tuple)) else (exported,)
             if not tools:
-                raise ValueError(
-                    f"Workspace Tool export is empty: {declaration.target}"
-                )
+                raise ValueError(f"Workspace Tool export is empty: {declaration.target}")
             for tool in tools:
                 if not isinstance(tool, Tool):
                     raise TypeError(
@@ -174,9 +172,7 @@ def _resolve_hook_target(declaration: _Declaration) -> Callable[..., object]:
         try:
             callback = getattr(module, attr_name)
         except AttributeError as exc:
-            raise ImportError(
-                f"Hook target {declaration.target!r} does not exist"
-            ) from exc
+            raise ImportError(f"Hook target {declaration.target!r} does not exist") from exc
     if not callable(callback):
         raise TypeError(f"Hook target {declaration.target!r} is not callable")
     return callback
@@ -213,15 +209,14 @@ def _resolve_workspace_target(
     try:
         return getattr(module, attr_name)
     except AttributeError as exc:
-        raise ImportError(
-            f"Workspace target {declaration.target!r} does not exist"
-        ) from exc
+        raise ImportError(f"Workspace target {declaration.target!r} does not exist") from exc
 
 
 def mount_thread(ctx, config):
     CoreToolsComponent().apply(ctx, config)
 
 
+mount_thread.supports_subagents = True
 mount_thread.inject = getattr(CoreToolsComponent, "inject", ())
 mount_thread.provide = ()
 mount_thread.Config = getattr(CoreToolsComponent, "Config", None)

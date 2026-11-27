@@ -63,7 +63,6 @@ function listener(overrides: Partial<RuntimeEventListener>): RuntimeEventListene
   return {
     onEvents: () => undefined,
     onThread: () => undefined,
-    onJobExpired: () => undefined,
     onConnection: () => undefined,
     onError: () => undefined,
     onResetRequired: () => undefined,

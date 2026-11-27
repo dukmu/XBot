@@ -8,7 +8,7 @@ from XBotv2.agentloop.api.contracts import TOOLS, INBOX
 from XBotv2.agentloop.api.storage import ARCHIVE
 from xcore.api.context import Context
 from XBotv2.subagents.impl.service import SubagentCatalogPrompt, SubagentLauncher, SubagentTools
-from XBotv2.context_builder.api.events import CONTEXT_COMPONENTS_BUILT
+from XBotv2.agentloop.api.context_events import CONTEXT_COMPONENTS_BUILT
 from XBotv2.core.api.tools import Tool
 from XBotv2.subagents.api.contracts import SubagentsConfig, SUBAGENTS, SUBAGENT_CONTROL
 from XBotv2.subagents.impl.control import ChildControl, mount_operations
@@ -23,7 +23,6 @@ class SubagentsRuntimeComponent:
         "sessions",
         AGENT_CATALOG,
         AGENT_RUNTIME,
-        "thread_info",
         "no_plugins",
         ARCHIVE,
         INBOX,
@@ -44,12 +43,13 @@ class SubagentsRuntimeComponent:
             CONTEXT_COMPONENTS_BUILT,
             SubagentCatalogPrompt(ctx.require(AGENT_CATALOG), ctx.require(TOOLS)).contribute,
         )
+        runtime = ctx.require(AGENT_RUNTIME)
         launcher = SubagentLauncher(
             catalog=ctx.require(AGENT_CATALOG),
             session=ctx.thread_info,
             sessions=ctx.sessions,
             coordinator=ctx.require(SUBAGENTS),
-            provider_name=ctx.require(AGENT_RUNTIME).current_selection().provider,
+            provider_name=lambda: runtime.current_selection().provider,
             no_plugins=ctx.no_plugins,
             archive=ctx.require(ARCHIVE),
             inbox=ctx.require(INBOX),
@@ -57,7 +57,6 @@ class SubagentsRuntimeComponent:
         handlers = SubagentTools(
             launcher=launcher,
         )
-        runtime = ctx.require(AGENT_RUNTIME)
         control = ChildControl(
             launcher, lambda: runtime.current_selection().active, timeout_seconds
         )
@@ -93,6 +92,7 @@ async def mount_thread(ctx, config):
     await ctx.plugin(SubagentsRuntimeComponent(), config)
 
 
+mount_thread.supports_subagents = True
 mount_thread.inject = ("thread_info",)
 mount_thread.provide = (SUBAGENT_CONTROL,)
 mount_thread.Config = SubagentsConfig

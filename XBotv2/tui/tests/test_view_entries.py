@@ -23,8 +23,7 @@ from textual.selection import SELECT_ALL, Selection
 from textual.widgets import Static
 import yaml
 
-from XBotv2.goal.api.events import GoalChanged
-from XBotv2.goal.api.models import ActiveGoal, GoalSnapshot, GoalStats
+from XBotv2.interactions.api.models import ClientNotice
 from XBotv2.tui.impl.state import SessionState, reduce
 from XBotv2.tui.impl.timeline import (
     AssistantEntry,
@@ -494,26 +493,13 @@ async def test_context_injection_is_one_collapsed_row_with_exact_inspectable_con
         assert block.shown_text == content
 
 
-async def test_goal_event_renders_status_execution_and_usage_at_80x24(
+async def test_plugin_notice_renders_at_80x24(
     tmp_path: Path,
 ) -> None:
     state = SessionState()
-    reduce(state, GoalChanged(snapshot=GoalSnapshot(
-        state=ActiveGoal(
-            goal_id="goal-1",
-            revision=2,
-            objective="Ship the release",
-            started_at=1.0,
-            stats=GoalStats(
-                rounds_started=3,
-                tool_calls=7,
-                input_tokens=120,
-                output_tokens=30,
-            ),
-        ),
-        activation="disarmed",
-    )))
-    notice = state.timeline.get("goal:active")
+    reduce(state, ClientNotice(source="goal", message="Goal paused · Ship the release"))
+    notices = [entry for entry in state.timeline if isinstance(entry, NoticeEntry)]
+    [notice] = notices
     assert isinstance(notice, NoticeEntry)
     app = EntryHarness(notice)
     async with app.run_test(size=(80, 24)) as pilot:

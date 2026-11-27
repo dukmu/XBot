@@ -18,10 +18,9 @@ from __future__ import annotations
 
 import base64
 import json
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from contextlib import nullcontext
-from functools import partial
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
@@ -39,9 +38,10 @@ from XBotv2.core.api.tools import (
     ToolSucceeded,
 )
 from XBotv2.core.api.filesystem import PATH_ACCESS, execute
-from XBotv2.sandbox.api.models import SandboxPort
+from XBotv2.coretools.api.execution import FilesystemExecutor as SandboxPort
 
 _FILE_VERSIONS: WeakKeyDictionary[SandboxPort, dict[str, str]] = WeakKeyDictionary()
+_AuthorizeURL = Callable[[str], Awaitable[str | None]]
 
 
 def _success(text: str, *, artifacts=(), media=()) -> ToolSucceeded:
@@ -76,6 +76,7 @@ async def read(
     *,
     sandbox: SandboxPort | None = None,
     artifacts: ArtifactStorePort | None = None,
+    authorize_media_url: _AuthorizeURL | None = None,
 ) -> ToolSucceeded | ToolFailed:
     """Read file content, bytes, metadata, an image, or a directory listing.
 
@@ -105,7 +106,7 @@ async def read(
         char_offset: Character offset within the first selected line.
         max_chars: Maximum raw characters returned for text reads.
         line_numbers: Prefix displayed text with one-based line numbers.
-        url: Media URL (media).
+        url: Media URL (media). The thread must allow outbound media requests.
         data: Base64 media bytes or ``data:*;base64,`` URL (media).
         media_type: Required when ``data`` cannot be inferred (media).
         recursive: Include descendants in directory listings.
@@ -180,6 +181,7 @@ async def read(
                 media_type=media_type,
                 sandbox=sandbox,
                 artifacts=artifacts,
+                authorize_media_url=authorize_media_url,
             )
         if mode == "list":
             return await _structured_operation(
@@ -213,6 +215,7 @@ async def _read_media(
     media_type: str | None,
     sandbox: SandboxPort | None,
     artifacts: ArtifactStorePort | None,
+    authorize_media_url: _AuthorizeURL | None,
 ) -> ToolSucceeded | ToolFailed:
     """Open one media item by type and make it visible to the model.
 
@@ -229,9 +232,7 @@ async def _read_media(
         )
     try:
         if url is not None:
-            payload, media_type = await _read_image_url(
-                url, media_type, sandbox
-            )
+            payload, media_type = await _read_image_url(url, media_type, authorize_media_url)
         elif path:
             payload, media_type = await _read_image_path(
                 path, media_type, sandbox
@@ -298,36 +299,29 @@ async def _read_image_path(
 async def _read_image_url(
     url: str,
     media_type: str | None,
-    sandbox: SandboxPort | None,
+    authorize_url: _AuthorizeURL | None,
 ) -> tuple[bytes, str | None]:
-    if sandbox is None:
-        # Fail closed: with no policy to consult, URL media reads cannot be
-        # assumed open.
+    if authorize_url is None:
         raise _ImageError(
-            "sandbox_unavailable",
-            "Network access requires an active sandbox policy",
+            "network_disabled", "Network media access is disabled for this thread"
         )
-    if not sandbox.network:
-        raise _ImageError(
-            "network_disabled",
-            "Sandbox network access is disabled",
-        )
-    parsed = urlsplit(url.strip())
-    if (
-        parsed.scheme not in {"http", "https"}
-        or not parsed.hostname
-        or parsed.username
-        or parsed.password
-    ):
-        raise _ImageError(
-            "invalid_url",
-            "URL must be an http or https image URL",
-        )
-    async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
+
+    async def check_request(request: httpx.Request) -> None:
+        destination = str(request.url)
+        _validate_media_url(destination)
+        reason = await authorize_url(destination)
+        if reason is not None:
+            raise _ImageError("network_disabled", reason or "Network media access was denied")
+
+    url = url.strip()
+    _validate_media_url(url)
+    async with httpx.AsyncClient(
+        timeout=30.0, follow_redirects=True, event_hooks={"request": [check_request]}
+    ) as client:
         try:
             async with client.stream(
                 "GET",
-                url.strip(),
+                url,
                 headers={
                     "User-Agent": "XBotv2/0.2 read tool",
                     "Accept": "image/*",
@@ -357,6 +351,21 @@ async def _read_image_url(
         except Exception as exc:
             raise _ImageError("url_error", f"URL fetch failed: {exc}") from exc
     return b"".join(chunks), media_type or content_type
+
+
+def _validate_media_url(url: str) -> None:
+    try:
+        parsed = urlsplit(url)
+        if (
+            parsed.scheme in {"http", "https"}
+            and parsed.hostname
+            and parsed.username is None
+            and parsed.password is None
+        ):
+            return
+    except ValueError:
+        pass
+    raise _ImageError("invalid_url", "URL must be an http or https image URL")
 
 
 def _decode_image_data(
@@ -481,7 +490,8 @@ async def edit(
     if mode == "replace":
         if old_text is None or new_text is None:
             return _failure_result(
-                "invalid_arguments", "replace mode requires old_text and new_text"
+                "invalid_arguments",
+                "replace mode requires old_text and new_text. To write a whole file, set mode to write and pass content.",
             )
         return await _structured_operation(
             "edit",
@@ -575,7 +585,7 @@ async def search(
     path: str = ".",
     mode: Literal["content", "name"] = "content",
     glob: str | None = None,
-    max_results: int = 200,
+    max_results: int = 40,
     case_sensitive: bool = True,
     literal: bool = False,
     include_hidden: bool = False,
@@ -594,7 +604,9 @@ async def search(
     - ``name``: find paths recursively by glob pattern.
 
     Traversal stops at ``max_results``, skips symlinks and common dependency
-    directories by default, and ignores non-UTF-8 files (content mode).
+    directories by default, and ignores non-UTF-8 files (content mode). Use
+    a path or glob to narrow broad searches. A truncated result is a sample
+    of the matches.
 
     Args:
         pattern: Regular expression (content) or glob (name).
@@ -646,11 +658,31 @@ async def search(
 # ----------------------------------------------------------------------
 
 
+class _WorkspaceExecutor:
+    enabled = False
+
+    def __init__(self, workspace: Path):
+        self.workspace = workspace.resolve()
+
+    def resolve_filesystem_args(self, operation, args):
+        resolved = dict(args)
+        for field, _access in PATH_ACCESS.get(operation, ()):
+            path = Path(str(args[field])).expanduser()
+            resolved[field] = str(path if path.is_absolute() else self.workspace / path)
+        return resolved
+
+    def check_filesystem_access(self, operation, args):
+        return []
+
+
 def filesystem_tools(
     sandbox: SandboxPort | None,
     artifacts: ArtifactStorePort | None = None,
     *,
     review_workspace: Callable[[], Path | None] | None = None,
+    workspace: Path | None = None,
+    select_executor=None,
+    authorize_media_url: _AuthorizeURL | None = None,
 ) -> tuple[Tool, ...]:
     """Build the merged filesystem Tools for one session sandbox."""
     kinds = {
@@ -661,7 +693,7 @@ def filesystem_tools(
     }
     # Selector arguments: what a session grant minted from one call covers.
     selectors = {
-        "read": ("path", "mode"),
+        "read": ("path", "mode", "url"),
         "edit": ("path", "mode", "overwrite", "recursive", "parents"),
         "path": (
             "operation", "source", "destination",
@@ -670,15 +702,24 @@ def filesystem_tools(
         "search": ("pattern", "path", "mode"),
     }
     tools = (
-        ("read", read, {"artifacts": artifacts}),
+        ("read", read, {"artifacts": artifacts, "authorize_media_url": authorize_media_url}),
         ("edit", edit, {"review_workspace": review_workspace}),
         ("path", path, {}),
         ("search", search, {}),
     )
+    def bind(function, options):
+        async def invoke(**kwargs):
+            selected = await select_executor() if select_executor is not None else sandbox
+            if selected is None and workspace is not None:
+                selected = base_executor
+            return await function(sandbox=selected, **options, **kwargs)
+        return invoke
+
+    base_executor = _WorkspaceExecutor(workspace) if workspace is not None else None
     return tuple(
         replace(
             Tool.from_function(function, name=name),
-            function=partial(function, sandbox=sandbox, **options),
+            function=bind(function, options),
             kind=kinds[name],
             grant_selectors=selectors[name],
         )

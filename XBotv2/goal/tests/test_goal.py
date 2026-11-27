@@ -8,9 +8,11 @@ from pathlib import Path
 from types import SimpleNamespace
 import pytest
 from pydantic import TypeAdapter, ValidationError
-from XBotv2.persistence.api.contracts import PERSISTENCE
-from XBotv2.session.api.storage import THREAD_REPOSITORY
-from XBotv2.agentloop.api.contracts import AGENT_LOOP, INBOX, HumanInput, InboxItem, RuntimeInput
+from XBotv2.persistence.api.contracts import PERSISTENCE, ThreadScope
+from XBotv2.session.api.contracts import SessionKey
+from XBotv2.session.api.events import COLLECT_USAGE
+from XBotv2.session.api.storage import SESSION_LEASE, THREAD_REPOSITORY
+from XBotv2.agentloop.api.contracts import AGENT_LOOP, INBOX, TOOLS, HumanInput, InboxItem, RuntimeInput
 from XBotv2.agentloop.api.events import (
     LoopFailure,
     OnTurnInput,
@@ -26,7 +28,7 @@ from XBotv2.core.api.parts import TextPart
 from XBotv2.core.api.providers import ProviderFailure
 from XBotv2.core.api.paths import RuntimePaths
 from XBotv2.goal.api.models import ActiveGoal, GoalState
-from XBotv2.goal.impl.plugin import GoalService
+from XBotv2.goal.impl.plugin import GoalService, _GOAL_SCHEMA
 from XBotv2.llm.impl.mock import MockLLM
 
 
@@ -49,8 +51,12 @@ class FakeEngine:
 
 
 class FakeEvents:
-    async def emit(self, _event, *_args):
-        return None
+    def __init__(self, usage):
+        self.usage = usage
+
+    async def emit(self, event, payload):
+        if event is COLLECT_USAGE:
+            payload.value = self.usage.snapshot()
 
 
 class FakeUsage:
@@ -66,7 +72,8 @@ async def goal_storage(tmp_path):
     scope = await thread_scope(paths=RuntimePaths.from_data_dir(tmp_path / "data"),
                                session_id="goal-test", llm_override=MockLLM())
     try:
-        store = scope.root.require(PERSISTENCE).state("goal-test", "main").namespace("goal")
+        domain = scope.root.require(PERSISTENCE).bind(_GOAL_SCHEMA)
+        store = domain.at(ThreadScope("goal-test", "main"), scope.require(SESSION_LEASE))
         yield store, scope.require(THREAD_REPOSITORY)
     finally:
         await scope.root.close()
@@ -76,7 +83,8 @@ def _service(storage, *, jobs=None, usage=None, interactive=True) -> tuple[GoalS
     engine = FakeEngine()
     store, repository = storage
     return GoalService(
-        store, engine, events=FakeEvents(), usage=usage or FakeUsage(), jobs=jobs,
+        store, engine, events=FakeEvents(usage or FakeUsage()), jobs=jobs,
+        session=SessionKey("goal-test", "main"),
         thread_repository=repository, now=lambda: 10.0, interactive=interactive,
     ), engine
 
@@ -89,6 +97,27 @@ async def _checkpoint(service: GoalService) -> None:
         progress="Verification passed", next_action="Review the result",
     )
     assert result.kind == "succeeded"
+
+
+async def test_goal_mounts_without_commands_and_usage(tmp_path):
+    from XBotv2.commands.api.contracts import COMMANDS
+    from XBotv2.usage.api.service import USAGE
+
+    scope = await thread_scope(
+        paths=RuntimePaths.from_data_dir(tmp_path / "data"),
+        llm_override=MockLLM(),
+        extra_plugins=[{"id": name, "disabled": True} for name in ("commands", "usage")],
+    )
+    try:
+        assert scope.get(COMMANDS, strict=False) is None
+        assert scope.get(USAGE, strict=False) is None
+        assert scope.require(TOOLS).resolve("goal") is not None
+        goal = scope.require("goal")
+        started = await goal.goal(action="start", objective="Review the report")
+        assert started.kind == "succeeded"
+        assert (await goal.snapshot()).state.objective == "Review the report"
+    finally:
+        await scope.root.close()
 
 
 def test_goal_state_is_closed_and_uses_canonical_status_names():
@@ -354,7 +383,7 @@ async def test_replaced_goal_does_not_inherit_old_turn_tools_or_usage(goal_stora
     await service.command("old")
     await service.on_turn_input(OnTurnInput(engine.pending_inputs.pop(), ()))
     await service.command("new")
-    await service.on_tool_call(None)  # event payload is irrelevant to accounting
+    await service.on_tool_message(None)  # event payload is irrelevant to accounting
     usage.counters = TokenCounters(input=20)
     await service.on_turn_end(TurnEnded(history=(), stop_reason="completed"))
     stats = (await service.snapshot()).state.stats
@@ -368,10 +397,10 @@ async def test_terminal_update_tool_is_counted_at_standard_after_tool_boundary(g
     service, engine = _service(goal_storage, usage=usage)
     await service.command("tests pass")
     await service.on_turn_input(OnTurnInput(engine.pending_inputs.pop(), ()))
-    await service.on_tool_call(None)
+    await service.on_tool_message(None)
     current = (await service.snapshot()).state
     await service.update_goal(current.goal_id, current.revision, "complete", "verified")
-    await service.on_tool_call(None)
+    await service.on_tool_message(None)
     usage.counters = TokenCounters(input=12, output=3)
     await service.on_turn_end(TurnEnded(history=(), stop_reason="completed"))
     stats = (await service.snapshot()).state.stats
@@ -424,13 +453,14 @@ async def test_hot_unload_removes_reserved_goal_input(tmp_path: Path):
         llm_override=MockLLM(responses=[{"content": "must not run"}]),
     )
     try:
-        await app.goal.command("ship")
-        assert engine_of(app).pending_input_count == 1
-
-        handle = next(
-            handle for handle in app.registry.handles() if handle.uid == app.goal._events.fiber.uid
-        )
-        await handle.dispose()
+        # Keep the queued reservation in place until the plugin unloads.
+        async with app.require(AGENT_LOOP)._turn_lock:
+            await app.goal.command("ship")
+            assert engine_of(app).pending_input_count == 1
+            handle = next(
+                handle for handle in app.registry.handles() if handle.uid == app.goal._events.fiber.uid
+            )
+            await handle.dispose()
         for _ in range(100):
             if app.get("goal", strict=False) is None:
                 break

@@ -110,6 +110,7 @@ def mount_thread(ctx, config):
     ContentCacheComponent().apply(ctx, config)
 
 
+mount_thread.supports_subagents = True
 mount_thread.inject = getattr(ContentCacheComponent, "inject", ())
 mount_thread.provide = ()
 mount_thread.Config = getattr(ContentCacheComponent, "Config", None)

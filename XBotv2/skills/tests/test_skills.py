@@ -99,3 +99,41 @@ async def test_shell_injection_requires_explicit_enabled_sandbox(tmp_path):
     assert "enabled sandbox required" in await load_skill(
         "review", skill_registry=registry,
     )
+
+
+async def test_skill_expansion_works_without_commands_or_sandbox(tmp_path):
+    import asyncio
+
+    from XBotv2.agentloop.api.contracts import AGENT_LOOP
+    from XBotv2.commands.api.contracts import COMMANDS
+    from XBotv2.core.api.provider import ProviderUser
+    from XBotv2.sandbox.api.models import SANDBOX
+    from XBotv2.session.api.contracts import THREAD_EVENTS
+
+    workspace = tmp_path / "workspace"
+    _write_skill(workspace, body="Review the proposed change. Input: $ARGUMENTS")
+    model = MockLLM([{"content": "Reviewed"}])
+    scope = await thread_scope(
+        paths=RuntimePaths.from_data_dir(tmp_path / "data"),
+        workspace_root=workspace,
+        llm_override=model,
+        extra_plugins=[{"id": "commands", "disabled": True}, {"id": "sandbox", "disabled": True}],
+    )
+    events = scope.require(THREAD_EVENTS).subscribe()
+    try:
+        assert not scope.has(COMMANDS)
+        assert not scope.has(SANDBOX)
+        assert scope.require(TOOLS).resolve("review").disclosure_group == "skills"
+        await scope.require(AGENT_LOOP).send_message("/review this change", "skill-input")
+        async with asyncio.timeout(5):
+            async for frame in events:
+                if frame.event.kind == "turn_ended":
+                    break
+        user_text = [
+            part.text for message in model.request_history[0].messages
+            if isinstance(message, ProviderUser) for part in message.parts if part.kind == "text"
+        ]
+        assert any("Review the proposed change. Input: this change" in text for text in user_text)
+    finally:
+        await events.aclose()
+        await scope.root.close()

@@ -156,10 +156,13 @@ async def test_loader_shares_pool_and_scope_close_releases_windows(tmp_path):
 async def test_process_budget_rejects_thread_override(tmp_path):
     from XBotv2.loader.api.contracts import LoadError
 
-    root = await open_runtime(
-        paths=RuntimePaths.from_data_dir(tmp_path / "data"),
-        overrides=PluginOverlay.parse([{"id": "session", "config": {"replay_process_bytes": 4096}}]),
+    paths = RuntimePaths.from_data_dir(tmp_path / "data")
+    paths.config_dir.mkdir(parents=True)
+    (paths.config_dir / "plugins.yaml").write_text(
+        "plugins:\n  - id: session\n    config: {replay_process_bytes: 4096}\n",
+        encoding="utf-8",
     )
+    root = await open_runtime(paths=paths)
     try:
         assert root.require(REPLAY_POOL).stats["budget_bytes"] == 4096
         sessions = root.require(SESSIONS)

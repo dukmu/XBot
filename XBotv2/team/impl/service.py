@@ -6,31 +6,16 @@ from XBotv2.agentloop.api.contracts import AGENT_LOOP, InboxItem, RuntimeInput
 from XBotv2.core.api.domain import InboxTarget, MessageId
 from XBotv2.session.api.contracts import SessionNotFound, ThreadNotActive
 from XBotv2.session.api.storage import THREAD_REPOSITORY
-from XBotv2.team.api.journal import SHARED_TEAMS
 from XBotv2.team.api.models import DeliveryResult, Published
-from XBotv2.team.impl.shared_storage import SharedTeamStorage
 from XBotv2.team.impl.storage import TeamFailure, TeamStorage
 
 
 class TeamService:
-    def __init__(self, context, backend, sessions, session_id):
-        self.context = context
+    def __init__(self, storage: TeamStorage, sessions, archive):
         self.sessions = sessions
-        self.session_id = session_id
-        self.native_storage = TeamStorage(backend, session_id)
-
-    @property
-    def journal(self):
-        journal = self.context.get(SHARED_TEAMS, strict=False)
-        if journal is not None and journal.session_id == self.session_id:
-            return journal
-        return None
-
-    @property
-    def storage(self):
-        if journal := self.journal:
-            return SharedTeamStorage(journal)
-        return self.native_storage
+        self.session_id = storage.session_id
+        self.storage = storage
+        self.archive = archive
 
     async def _thread(self, session_id, thread_id, *, active=False, durable=False):
         if session_id != self.session_id or not thread_id:
@@ -81,7 +66,8 @@ class TeamService:
         actor = request.actor
         await self._thread(actor.session_id, actor.thread_id, active=True, durable=True)
         self._check_operation(request.operation_id)
-        team, message = await self.storage.publish(request)
+        publication = await self.storage.publish(request)
+        team, message = publication.team, publication.message
         targets = team.members if request.notify == "all" else request.mentions
         deliveries = []
         if request.notify != "none":
@@ -95,8 +81,12 @@ class TeamService:
         digest = sha256(
             b"".join(str(len(part)).encode() + b":" + part for part in parts)
         ).hexdigest()
-        if (journal := self.journal) and journal.accepted_input(thread_id, digest):
-            return DeliveryResult(thread_id=thread_id, accepted=True)
+        saved = await self.archive.input_for_id(self.session_id, thread_id, digest)
+        if saved is not None:
+            _, record = saved
+            if record.status in {"pending", "consumed"}:
+                return DeliveryResult(thread_id=thread_id, accepted=True)
+            return DeliveryResult(thread_id=thread_id, error=f"Notification is {record.status}")
         try:
             scope = await self.sessions.locate(self.session_id, thread_id)
             loop = scope.require(AGENT_LOOP)

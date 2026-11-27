@@ -60,6 +60,7 @@ from XBotv2.core.api.domain import (
 from XBotv2.core.api.history import HistoryPage
 from XBotv2.core.api.messages import (
     AssistantMessage,
+    ConversationMessage,
     HumanInputMessage,
     RuntimeNoticeMessage,
     ToolMessage,
@@ -154,7 +155,7 @@ class FakeSessions:
     def __init__(self, events: list[dict[str, Any]]) -> None:
         self.events = events
         self.last_open = None
-        self.messages: list[Message] = []
+        self.messages: list[ConversationMessage] = []
         self.interaction_responses: list[tuple[str, tuple[Any, ...]]] = []
         self.event_queue: asyncio.Queue[SessionEventFrame | None] = asyncio.Queue()
         self.event_sequence = 0

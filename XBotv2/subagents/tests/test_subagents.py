@@ -68,7 +68,7 @@ def _launcher(definition=None, *, threads=()):
         session=_Session(),
         sessions=sessions,
         coordinator=SubagentCoordinator(_Session(), sessions),
-        provider_name="mock",
+        provider_name=lambda: "mock",
         no_plugins=False,
         archive=None,
         inbox=None,

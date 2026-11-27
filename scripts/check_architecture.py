@@ -723,6 +723,11 @@ def _plugin_roots() -> set[str]:
     return roots
 
 
+def _core_plugin_roots() -> set[str]:
+    declaration = _assignment_value(_tree(PACKAGE / "runtime.py").body, "CORE_PLUGINS")
+    return set(ast.literal_eval(declaration).values())
+
+
 def _public_import_violation(
     *,
     path: Path,
@@ -796,6 +801,12 @@ def _public_import_violation(
 def check_plugin_imports() -> list[Violation]:
     violations: list[Violation] = []
     plugin_roots = _plugin_roots()
+    core_plugins = _core_plugin_roots()
+    optional_plugins = {
+        owner
+        for owner in plugin_roots - core_plugins
+        if any((PACKAGE / owner / name).is_file() for name in ("plugin.py", "impl/plugin.py"))
+    }
     for owner in sorted(plugin_roots):
         root = PACKAGE / owner
         if not root.is_dir():
@@ -875,6 +886,12 @@ def check_plugin_imports() -> list[Violation]:
                 else:
                     modules = []
                 for module in modules:
+                    if owner in core_plugins and _module_root(module) in optional_plugins:
+                        violations.append(Violation(
+                            path, node.lineno, "core-optional-plugin-import",
+                            f"core plugin imports optional plugin {module}",
+                        ))
+                        continue
                     violation = _public_import_violation(
                         path=path,
                         owner=owner,
@@ -1117,6 +1134,16 @@ def _required_cycles(specs: list[PluginSpec], profile: str) -> list[list[PluginS
 def check_plugin_dependencies() -> list[Violation]:
     violations: list[Violation] = []
     specs = _plugin_specs()
+    core_plugins = _core_plugin_roots()
+    core_specs = [spec for spec in specs if spec.path.relative_to(PACKAGE).parts[0] in core_plugins]
+    core_services = {service for spec in core_specs for service in spec.provided}
+    optional_services = {service for spec in specs for service in spec.provided} - core_services
+    for spec in core_specs:
+        if dependencies := (spec.required | spec.optional) & optional_services:
+            violations.append(Violation(
+                spec.path, spec.line, "core-optional-plugin-service",
+                f"core plugin injects optional plugin services: {', '.join(sorted(dependencies))}",
+            ))
     seen_modules: set[str] = set()
     for spec in specs:
         if spec.module in seen_modules:

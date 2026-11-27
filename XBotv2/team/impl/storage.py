@@ -1,10 +1,28 @@
-"""Transactional membership, board messages, and operation receipts."""
+"""Session-scoped membership, board messages, and operation receipts."""
+
+from __future__ import annotations
 
 import json
 from hashlib import sha256
 from time import time_ns
 from uuid import uuid4
 
+from pydantic import BaseModel, TypeAdapter
+
+from XBotv2.core.api.file_io import run_file_io
+from XBotv2.persistence.api.contracts import (
+    Field,
+    Index,
+    Model,
+    Mutation,
+    OwnerSchema,
+    PageRequest,
+    Query,
+    Reference,
+    ScopedStore,
+    ValueType,
+)
+from XBotv2.persistence.api.copy import select_records
 from XBotv2.team.api.models import (
     After,
     ByIds,
@@ -18,26 +36,105 @@ from XBotv2.team.api.models import (
     Team,
 )
 
-TABLES = ("teams", "team_members", "team_messages", "team_operations")
-SCHEMA = (
-    """CREATE TABLE IF NOT EXISTS teams (
-        id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, manager TEXT NOT NULL, revision INTEGER NOT NULL
-    )""",
-    """CREATE TABLE IF NOT EXISTS team_members (
-        team TEXT NOT NULL REFERENCES teams(id) ON DELETE CASCADE, ordinal INTEGER NOT NULL,
-        thread TEXT NOT NULL, PRIMARY KEY(team,thread), UNIQUE(team,ordinal)
-    )""",
-    "CREATE INDEX IF NOT EXISTS team_member_lookup ON team_members(thread,team)",
-    """CREATE TABLE IF NOT EXISTS team_messages (
-        team TEXT NOT NULL REFERENCES teams(id) ON DELETE CASCADE, ordinal INTEGER NOT NULL,
-        id TEXT NOT NULL, author TEXT NOT NULL, text TEXT NOT NULL, published INTEGER NOT NULL,
-        mentions TEXT NOT NULL, PRIMARY KEY(team,id), UNIQUE(team,ordinal)
-    )""",
-    """CREATE TABLE IF NOT EXISTS team_operations (
-        id TEXT PRIMARY KEY, action TEXT NOT NULL, request TEXT NOT NULL, team TEXT NOT NULL, message TEXT
-    )""",
+_ID = Field("id", ValueType.TEXT)
+_TEAM_ID = Field("team_id", ValueType.TEXT)
+_ORDINAL = Field("ordinal", ValueType.INT)
+_TEAM = Model(
+    "teams",
+    "session",
+    (
+        _ID,
+        Field("name", ValueType.TEXT),
+        Field("manager", ValueType.TEXT),
+        Field("revision", ValueType.INT),
+        Field("message_count", ValueType.INT),
+    ),
+    ("id",),
+    indexes=(Index(("name",), unique=True),),
 )
-PAGE_SIZE = 256
+_THREAD = Field("thread_id", ValueType.TEXT)
+_MEMBER = Model(
+    "members",
+    "session",
+    (_TEAM_ID, _THREAD, _ORDINAL),
+    ("team_id", "thread_id"),
+    indexes=(Index(("team_id", "ordinal"), unique=True), Index(("thread_id", "team_id"))),
+    references=(Reference(("team_id",), _TEAM.name, on_delete="cascade"),),
+)
+_MESSAGE_FIELDS = (
+    _ID,
+    _ORDINAL,
+    Field("author", ValueType.TEXT),
+    Field("text", ValueType.TEXT),
+    Field("published_at_ms", ValueType.INT),
+    Field("mentions", ValueType.TEXT),
+)
+_MESSAGE = Model(
+    "messages",
+    "session",
+    (_TEAM_ID, *_MESSAGE_FIELDS),
+    ("team_id", "id"),
+    indexes=(Index(("team_id", "ordinal"), unique=True),),
+    references=(Reference(("team_id",), _TEAM.name, on_delete="cascade"),),
+)
+_RECEIPT = Model(
+    "receipts",
+    "session",
+    (
+        _ID,
+        Field("action", ValueType.TEXT),
+        Field("digest", ValueType.TEXT),
+        Field("result", ValueType.BYTES),
+    ),
+    ("id",),
+)
+_NAMED = Query(
+    "team_by_name", "session", "SELECT id FROM teams WHERE name=:name AND id<>:id LIMIT 1", (_ID,)
+)
+_MEMBERS = Query(
+    "members_in_order",
+    "session",
+    "SELECT thread_id, ordinal FROM members WHERE team_id=:team_id",
+    (_THREAD, _ORDINAL),
+    order=("ordinal",),
+)
+_TEAMS_FOR_ACTOR = Query(
+    "teams_for_actor",
+    "session",
+    "SELECT t.id, t.name, t.manager, t.revision, t.message_count FROM members m "
+    "JOIN teams t ON t.id=m.team_id WHERE m.thread_id=:actor",
+    _TEAM.fields,
+    order=("id",),
+)
+_AFTER = Query(
+    "messages_after",
+    "session",
+    "SELECT id, ordinal, author, text, published_at_ms, mentions FROM messages "
+    "WHERE team_id=:team_id AND ordinal>:after",
+    _MESSAGE_FIELDS,
+    order=("ordinal",),
+)
+_LATEST = Query(
+    "latest_messages",
+    "session",
+    "SELECT id, ordinal, author, text, published_at_ms, mentions FROM messages WHERE team_id=:team_id",
+    _MESSAGE_FIELDS,
+    order=("ordinal",),
+    descending=True,
+)
+_CLEAR_MEMBERS = Mutation("replace_members", _MEMBER.name, ("team_id",))
+FORK_RECORDS = tuple((model, select_records(model)) for model in (_TEAM, _MEMBER, _MESSAGE))
+SCHEMA = OwnerSchema(
+    "teams",
+    1,
+    (_TEAM, _MEMBER, _MESSAGE, _RECEIPT),
+    (_NAMED, _MEMBERS, _TEAMS_FOR_ACTOR, _AFTER, _LATEST, *(query for _, query in FORK_RECORDS)),
+    (_CLEAR_MEMBERS,),
+)
+_MANAGEMENT = TypeAdapter(Team | Dissolved)
+_PAGE_BYTES = 16 * 1024 * 1024
+_DEFAULT_PAGE = 100
+_MAX_PAGE = 400
 
 
 class TeamFailure(Exception):
@@ -46,152 +143,138 @@ class TeamFailure(Exception):
         self.error = Error(status=status, code=code, message=message)
 
 
+class Publication(BaseModel):
+    team: Team
+    message: Message
+
+
+class PublicationReceipt(BaseModel):
+    team: Team
+    message_id: str
+
+
+def _rows(tx, query, params):
+    cursor = None
+    while True:
+        page = tx.page(query, params, PageRequest(256, _PAGE_BYTES, cursor))
+        yield from page.rows
+        if page.next is None:
+            return
+        cursor = page.next
+
+
 def _member_error():
     return TeamFailure(403, "not_team_member", "Only members can access this board")
 
 
-def _project_team(sql, session_id, row) -> Team:
-    identity, name, manager, revision = row
-    members = []
-    after = -1
-    while True:
-        records = sql.execute(
-            "SELECT ordinal,thread FROM team_members WHERE team=? AND ordinal>? ORDER BY ordinal LIMIT ?",
-            (identity, after, PAGE_SIZE),
-        )
-        members.extend(thread for _, thread in records)
-        if len(records) < PAGE_SIZE:
-            break
-        after = records[-1][0]
+def _team_row(tx, identity):
+    row = tx.get(_TEAM, (identity,))
+    if row is None:
+        raise TeamFailure(404, "team_not_found", "Team does not exist in this session")
+    return row
+
+
+def _project_team(tx, session_id, row) -> Team:
+    identity = row["id"]
     return Team(
         team_id=identity,
         session_id=session_id,
-        name=name,
-        manager=manager,
-        members=tuple(members),
-        revision=revision,
+        name=row["name"],
+        manager=row["manager"],
+        revision=row["revision"],
+        members=tuple(item["thread_id"] for item in _rows(tx, _MEMBERS, {"team_id": identity})),
     )
 
 
-def _team(sql, session_id, identity) -> Team:
-    rows = sql.execute("SELECT id,name,manager,revision FROM teams WHERE id=?", (identity,))
-    if not rows:
-        raise TeamFailure(404, "team_not_found", "Team does not exist in this session")
-    return _project_team(sql, session_id, rows[0])
-
-
-def _managed_team(sql, session_id, request) -> Team:
-    team = _team(sql, session_id, request.team_id)
-    if team.manager != request.actor.thread_id:
+def _managed_team(tx, session_id, request) -> Team:
+    row = _team_row(tx, request.team_id)
+    if row["manager"] != request.actor.thread_id:
         raise TeamFailure(403, "not_team_manager", "Only the manager can change this team")
-    if request.expected_revision is not None and request.expected_revision != team.revision:
+    if request.expected_revision is not None and request.expected_revision != row["revision"]:
         raise TeamFailure(409, "team_changed", "Team revision changed")
-    return team
-
-
-def _receipt(sql, request, action):
-    if request.operation_id is None:
-        return None
-    rows = sql.execute(
-        "SELECT action,request,team,message FROM team_operations WHERE id=?",
-        (request.operation_id,),
-    )
-    if not rows:
-        return None
-    saved_action, saved_request, team, message = rows[0]
-    if saved_action != action or saved_request != _fingerprint(request):
-        raise TeamFailure(
-            409, "operation_conflict", "Operation identity has a different team request"
-        )
-    return team, message
-
-
-def _save_receipt(sql, request, action, identity, message=None):
-    if request.operation_id is not None:
-        sql.execute(
-            "INSERT INTO team_operations VALUES(?,?,?,?,?)",
-            (request.operation_id, action, _fingerprint(request), identity, message),
-        )
+    return _project_team(tx, session_id, row)
 
 
 def _fingerprint(request) -> str:
     return sha256(request.model_dump_json().encode()).hexdigest()
 
 
-def _message(team, row) -> Message:
-    identity, author, text, at, mentions = row
+def _receipt(tx, request, action):
+    if request.operation_id is None:
+        return None
+    row = tx.get(_RECEIPT, (request.operation_id,))
+    if row is None:
+        return None
+    if (row["action"], row["digest"]) != (action, _fingerprint(request)):
+        raise TeamFailure(
+            409, "operation_conflict", "Operation identity has a different team request"
+        )
+    return row["result"]
+
+
+def _save_receipt(tx, request, action, value):
+    if request.operation_id is not None:
+        tx.insert(
+            _RECEIPT,
+            {
+                "id": request.operation_id,
+                "action": action,
+                "digest": _fingerprint(request),
+                "result": value.model_dump_json().encode(),
+            },
+        )
+
+
+def _message(team_id, row) -> Message:
     return Message(
-        message_id=identity,
-        team_id=team,
-        author=author,
-        text=text,
-        published_at_ms=at,
-        mentions=json.loads(mentions),
+        message_id=row["id"],
+        team_id=team_id,
+        author=row["author"],
+        text=row["text"],
+        published_at_ms=row["published_at_ms"],
+        mentions=tuple(json.loads(row["mentions"])),
     )
 
 
-def _find_message(sql, team, identity):
-    rows = sql.execute(
-        "SELECT ordinal,id,author,text,published,mentions FROM team_messages WHERE team=? AND id=?",
-        (team, identity),
-    )
-    return rows[0] if rows else None
+def _read_message(tx, team, identity):
+    return tx.get(_MESSAGE, (team, identity))
 
 
 class TeamStorage:
-    def __init__(self, backend, session_id):
+    def __init__(self, data: ScopedStore, session_id: str) -> None:
+        self._data = data
         self.session_id = session_id
-        self.backend = backend
 
-    @property
-    def domain(self):
-        return self.backend.database(self.session_id, owner="teams", tables=TABLES)
-
-    async def mutate(self, callback, *, size=0):
-        def write(sql):
-            for statement in SCHEMA:
-                sql.execute(statement)
-            return callback(sql)
-
-        return await self.domain.transaction(write, size=size)
-
-    async def reset_fork_receipts(self):
-        if await self.domain.exists():
-            await self.domain.transaction(lambda sql: sql.execute("DELETE FROM team_operations"))
-
-    async def list(self, actor) -> Listing:
-        if not await self.domain.exists():
-            return Listing()
-
-        def query(sql):
-            teams = []
-            after = ""
-            while True:
-                rows = sql.execute(
-                    "SELECT t.id,t.name,t.manager,t.revision FROM teams t "
-                    "JOIN team_members m ON m.team=t.id WHERE m.thread=? AND t.id>? "
-                    "ORDER BY t.id LIMIT ?",
-                    (actor, after, PAGE_SIZE),
+    async def list(self, actor: str) -> Listing:
+        def read(tx):
+            return Listing(
+                teams=tuple(
+                    _project_team(tx, self.session_id, row)
+                    for row in _rows(tx, _TEAMS_FOR_ACTOR, {"actor": actor})
                 )
-                teams.extend(_project_team(sql, self.session_id, row) for row in rows)
-                if len(rows) < PAGE_SIZE:
-                    return Listing(teams=tuple(teams))
-                after = rows[-1][0]
+            )
 
-        return await self.domain.transaction(query, write=False)
+        return await run_file_io(self._data.read, read)
+
+    async def before_manage(self, request):
+        def read(tx):
+            result = _receipt(tx, request, request.action)
+            if result is not None:
+                return _MANAGEMENT.validate_json(result)
+            if request.action != "create":
+                _managed_team(tx, self.session_id, request)
+            return None
+
+        return await run_file_io(self._data.read, read)
 
     async def manage(self, request):
         action = request.action
         actor = request.actor.thread_id
 
-        def write(sql):
-            if receipt := _receipt(sql, request, action):
-                identity, _ = receipt
-                return (
-                    Dissolved(dissolved=identity)
-                    if action == "dissolve"
-                    else _team(sql, self.session_id, identity)
-                )
+        def write(tx):
+            saved = _receipt(tx, request, action)
+            if saved is not None:
+                return _MANAGEMENT.validate_json(saved)
             members, name = request.members, request.name
             previous = None
             if action == "create":
@@ -204,162 +287,178 @@ class TeamStorage:
                 if actor not in members:
                     members = (actor, *members)
             else:
-                previous = _managed_team(sql, self.session_id, request)
+                previous = _managed_team(tx, self.session_id, request)
                 identity = previous.team_id
                 if action == "dissolve":
-                    sql.execute("DELETE FROM team_messages WHERE team=?", (identity,))
-                    sql.execute("DELETE FROM team_members WHERE team=?", (identity,))
-                    sql.execute("DELETE FROM teams WHERE id=?", (identity,))
-                    _save_receipt(sql, request, action, identity)
-                    return Dissolved(dissolved=identity)
+                    tx.delete(_TEAM, (identity,))
+                    result = Dissolved(dissolved=identity)
+                    _save_receipt(tx, request, action, result)
+                    return result
                 members = previous.members if members is None else members
                 name = previous.name if name is None else name
 
-            if not name or not name.strip(" \t\r\n"):
+            if not name or not name.strip():
                 raise TeamFailure(400, "invalid_team", "Team name is required")
             if actor not in members:
                 raise TeamFailure(400, "invalid_team", "Manager must remain a member")
             if len(set(members)) != len(members):
                 raise TeamFailure(400, "invalid_team", "Duplicate member")
-            if sql.execute("SELECT id FROM teams WHERE name=? AND id<>?", (name, identity)):
+            if tx.one(_NAMED, {"name": name, "id": identity}):
                 raise TeamFailure(
                     409, "team_name_exists", "Team name is already used in this session"
                 )
 
+            revision = 1 if previous is None else previous.revision
             changed = previous is None or (name, members) != (previous.name, previous.members)
             if previous is None:
-                sql.execute("INSERT INTO teams VALUES(?,?,?,?)", (identity, name, actor, 1))
-            elif changed:
-                sql.execute(
-                    "UPDATE teams SET name=?, revision=revision+1 WHERE id=?", (name, identity)
+                tx.insert(
+                    _TEAM,
+                    {
+                        "id": identity,
+                        "name": name,
+                        "manager": actor,
+                        "revision": revision,
+                        "message_count": 0,
+                    },
                 )
-                sql.execute("DELETE FROM team_members WHERE team=?", (identity,))
-            if changed:
+            elif changed:
+                revision += 1
+                tx.update(_TEAM, (identity,), {"name": name, "revision": revision})
+                if members != previous.members:
+                    tx.execute(_CLEAR_MEMBERS, {"team_id": identity})
+            if previous is None or members != previous.members:
                 for ordinal, thread in enumerate(members):
-                    sql.execute(
-                        "INSERT INTO team_members VALUES(?,?,?)", (identity, ordinal, thread)
+                    tx.insert(
+                        _MEMBER, {"team_id": identity, "ordinal": ordinal, "thread_id": thread}
                     )
-            _save_receipt(sql, request, action, identity)
-            return _team(sql, self.session_id, identity)
+            result = Team(
+                team_id=identity,
+                session_id=self.session_id,
+                name=name,
+                manager=actor,
+                members=members,
+                revision=revision,
+            )
+            _save_receipt(tx, request, action, result)
+            return result
 
-        return await self.mutate(write, size=len(request.model_dump_json().encode()))
+        return await run_file_io(self._data.write, write)
 
-    async def before_manage(self, request):
-        if not await self.domain.exists():
-            if request.action != "create":
-                raise TeamFailure(404, "team_not_found", "Team does not exist in this session")
-            return None
+    async def publish(self, request) -> Publication:
+        actor = request.actor.thread_id
 
-        def read(sql):
-            if receipt := _receipt(sql, request, request.action):
-                identity, _ = receipt
-                if request.action == "dissolve":
-                    return Dissolved(dissolved=identity)
-                return _team(sql, self.session_id, identity)
-            if request.action != "create":
-                _managed_team(sql, self.session_id, request)
-            return None
-
-        return await self.domain.transaction(read, write=False)
-
-    async def publish(self, request):
-        author = request.actor.thread_id
-
-        def write(sql):
-            team = _team(sql, self.session_id, request.team_id)
-            if author not in team.members:
+        def write(tx):
+            row = _team_row(tx, request.team_id)
+            if tx.get(_MEMBER, (request.team_id, actor)) is None:
                 raise _member_error()
-            if not request.text.strip(" \t\r\n"):
-                raise TeamFailure(400, "empty_message", "Message text is required")
-            if receipt := _receipt(sql, request, "publish"):
-                _, identity = receipt
-                row = _find_message(sql, team.team_id, identity)
-                if row is None:
+            team = _project_team(tx, self.session_id, row)
+            saved = _receipt(tx, request, "publish")
+            if saved is not None:
+                receipt = PublicationReceipt.model_validate_json(saved)
+                message = _read_message(tx, team.team_id, receipt.message_id)
+                if message is None:
                     raise TeamFailure(404, "message_not_found", "The publication has been removed")
-                return team, _message(team.team_id, row[1:])
+                original = receipt.team.model_copy(
+                    update={
+                        "members": tuple(
+                            member for member in receipt.team.members if member in team.members
+                        ),
+                    }
+                )
+                return Publication(team=original, message=_message(team.team_id, message))
+            if not request.text.strip():
+                raise TeamFailure(400, "empty_message", "Message text is required")
             for target in request.mentions:
                 if target not in team.members:
                     raise TeamFailure(
                         400, "invalid_mention", f"Mentioned thread is not a team member: {target}"
                     )
             identity, at = uuid4().hex, time_ns() // 1_000_000
-            sql.execute(
-                "INSERT INTO team_messages "
-                "SELECT ?,COALESCE(MAX(ordinal),0)+1,?,?,?,?,? FROM team_messages WHERE team=?",
-                (
-                    team.team_id,
-                    identity,
-                    author,
-                    request.text,
-                    at,
-                    json.dumps(request.mentions),
-                    team.team_id,
+            position = row["message_count"] + 1
+            tx.insert(
+                _MESSAGE,
+                {
+                    "id": identity,
+                    "ordinal": position,
+                    "team_id": team.team_id,
+                    "author": actor,
+                    "text": request.text,
+                    "published_at_ms": at,
+                    "mentions": json.dumps(request.mentions),
+                },
+            )
+            tx.update(_TEAM, (team.team_id,), {"message_count": position})
+            result = Publication(
+                team=team,
+                message=Message(
+                    message_id=identity,
+                    team_id=team.team_id,
+                    author=actor,
+                    text=request.text,
+                    published_at_ms=at,
+                    mentions=request.mentions,
                 ),
             )
-            _save_receipt(sql, request, "publish", team.team_id, identity)
-            return team, Message(
-                message_id=identity,
-                team_id=team.team_id,
-                author=author,
-                text=request.text,
-                published_at_ms=at,
-                mentions=request.mentions,
+            _save_receipt(
+                tx, request, "publish", PublicationReceipt(team=team, message_id=identity)
             )
+            return result
 
-        return await self.mutate(write, size=len(request.model_dump_json().encode()))
+        return await run_file_io(self._data.write, write)
 
     async def read(self, request) -> Page:
-        if not await self.domain.exists():
-            raise TeamFailure(404, "team_not_found", "Team does not exist in this session")
+        identity, actor = request.team_id, request.actor.thread_id
 
-        def query(sql):
-            team = _team(sql, self.session_id, request.team_id)
-            if request.actor.thread_id not in team.members:
+        def query(tx):
+            row = _team_row(tx, identity)
+            if tx.get(_MEMBER, (identity, actor)) is None:
                 raise _member_error()
-            [(total,)] = sql.execute(
-                "SELECT COUNT(*) FROM team_messages WHERE team=?", (team.team_id,)
-            )
+            total = row["message_count"]
             selection = request.selection
             if isinstance(selection, Count):
                 return Page(total=total)
             if isinstance(selection, ByIds):
+                if len(selection.ids) > _MAX_PAGE:
+                    raise TeamFailure(
+                        400, "invalid_count", f"At most {_MAX_PAGE} messages can be read at once"
+                    )
                 found, missing = [], []
-                for identity in selection.ids:
-                    row = _find_message(sql, team.team_id, identity)
+                for message_id in selection.ids:
+                    row = _read_message(tx, identity, message_id)
                     if row is None:
-                        missing.append(identity)
+                        missing.append(message_id)
                     else:
-                        found.append(_message(team.team_id, row[1:]))
+                        found.append(_message(identity, row))
                 return Page(total=total, messages=tuple(found), missing_ids=tuple(missing))
 
-            start, end, cursor = 0, total, None
+            params = {"team_id": identity}
+            cursor = None
             if isinstance(selection, Latest):
-                if not selection.latest:
-                    raise TeamFailure(400, "invalid_count", "Read count must be positive")
-                start = max(0, total - selection.latest)
-            elif isinstance(selection, After):
-                if selection.count == 0:
-                    raise TeamFailure(400, "invalid_count", "Read count must be positive")
-                if selection.after:
-                    row = _find_message(sql, team.team_id, selection.after)
+                limit, statement = selection.latest, _LATEST
+            else:
+                limit, statement = (
+                    _DEFAULT_PAGE if selection.count is None else selection.count,
+                    _AFTER,
+                )
+                after = 0
+                if isinstance(selection, After) and selection.after:
+                    row = _read_message(tx, identity, selection.after)
                     if row is None:
                         raise TeamFailure(
                             404, "message_not_found", "After cursor is not a message in this board"
                         )
-                    start, cursor = row[0], selection.after
-                if selection.count is not None:
-                    end = min(total, start + selection.count)
-            messages = []
-            while start < end:
-                rows = sql.execute(
-                    "SELECT ordinal,id,author,text,published,mentions FROM team_messages "
-                    "WHERE team=? AND ordinal>? AND ordinal<=? ORDER BY ordinal LIMIT ?",
-                    (team.team_id, start, end, PAGE_SIZE),
+                    after, cursor = row["ordinal"], selection.after
+                params["after"] = after
+            if not 1 <= limit <= _MAX_PAGE:
+                raise TeamFailure(
+                    400, "invalid_count", f"Read count must be between 1 and {_MAX_PAGE}"
                 )
-                if not rows:
-                    raise RuntimeError("Team board has missing items")
-                messages.extend(_message(team.team_id, row[1:]) for row in rows)
-                start, cursor = rows[-1][0], rows[-1][1]
-            return Page(total=total, messages=tuple(messages), cursor=cursor)
+            page = tx.page(statement, params, PageRequest(limit, _PAGE_BYTES))
+            rows = page.rows[::-1] if statement is _LATEST else page.rows
+            return Page(
+                total=total,
+                messages=tuple(_message(identity, row) for row in rows),
+                cursor=rows[-1]["id"] if rows else cursor,
+            )
 
-        return await self.domain.transaction(query, write=False)
+        return await run_file_io(self._data.read, query)

@@ -9,10 +9,9 @@ from typing import TYPE_CHECKING, Literal, Protocol, TypeAlias
 from XBotv2.core.api.operations import EmptyRequest, Operation
 from XBotv2.core.api.providers import Provider
 from XBotv2.core.api.variables import RuntimeVariables
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
 from XBotv2.core.api.domain import AgentExecutionLimits, GenerationMode, ModelRoute
 from XBotv2.agentloop.api.contracts import AllTools
-from XBotv2.permissions.api.models import PermissionPolicy
 
 if TYPE_CHECKING:
     from XBotv2.agentloop.api.contracts import AgentLoopPort
@@ -57,9 +56,7 @@ class AgentDefinition(BaseModel):
     prompt: str = ""
     model_policy: AgentModelPolicy = Field(default_factory=AgentModelPolicy)
     limits: AgentExecutionLimits = Field(default_factory=AgentExecutionLimits)
-    permission_policy: PermissionPolicy = Field(
-        default_factory=lambda: PermissionPolicy(default_decision="allow")
-    )
+    plugin_config: dict[str, dict[str, JsonValue]] = Field(default_factory=dict)
     tool_policy: AgentToolPolicy = Field(default_factory=AgentToolPolicy)
     hidden: bool = False
 
@@ -71,6 +68,9 @@ class AgentDefinition(BaseModel):
         if not value.strip():
             raise ValueError("Agent description must not be empty")
         return value
+
+    def supports_thread(self, *, subagent: bool) -> bool:
+        return self.mode in ("all", "subagent" if subagent else "primary")
 
 
 @dataclass(frozen=True, slots=True)

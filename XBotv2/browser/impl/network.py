@@ -7,6 +7,7 @@ import ipaddress
 import json
 import logging
 import socket
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Literal
 from urllib.parse import urljoin, urlsplit, urlunsplit
@@ -21,6 +22,7 @@ _TEXT_TYPES = ("text/", "application/json", "application/xml")
 _PROXY_HEADER_LIMIT = 64 * 1024
 _PROXY_COPY_SIZE = 64 * 1024
 logger = logging.getLogger("xbotv2.browser.network")
+NetworkAuthorizer = Callable[[], Awaitable[str | None]]
 
 
 async def _blocking_io(function, *args, **kwargs):
@@ -96,9 +98,9 @@ async def validate_url(url: str, policy: NetworkPolicy) -> CheckedUrl:
 class BrowserProxy:
     """Pin Chromium's HTTP and HTTPS connections to policy-checked DNS."""
 
-    def __init__(self, policy: NetworkPolicy, *, network_enabled: bool) -> None:
+    def __init__(self, policy: NetworkPolicy, *, authorize_network: NetworkAuthorizer) -> None:
         self._policy = policy
-        self._network_enabled = network_enabled
+        self._authorize_network = authorize_network
         self._server: asyncio.Server | None = None
         self._port: int | None = None
         self._writers: set[asyncio.StreamWriter] = set()
@@ -293,8 +295,8 @@ class BrowserProxy:
         self,
         url: str,
     ) -> tuple[CheckedUrl, asyncio.StreamReader, asyncio.StreamWriter]:
-        if not self._network_enabled:
-            raise ValueError("Network access is disabled by the active sandbox policy")
+        if denial := await self._authorize_network():
+            raise ValueError(denial)
         checked = await validate_url(url, self._policy)
         target = urlsplit(checked.connection_url)
         port = target.port or (443 if target.scheme == "https" else 80)
@@ -459,9 +461,11 @@ class WebAccess:
             "\n".join(lines) + "\n\n" + payload,
         )
 
-    async def fetch(self, url: str) -> ToolOutcome:
+    async def fetch(
+        self, url: str, *, authorize_redirect: Callable[[str], Awaitable[str | None]] | None = None,
+    ) -> ToolOutcome:
         try:
-            final_url, response, body = await self._download(url)
+            final_url, response, body = await self._download(url, authorize_redirect=authorize_redirect)
             content_type = response.headers.get("content-type", "").split(";", 1)[0]
             if content_type == "text/html" or not content_type:
                 content, metadata = await _blocking_io(
@@ -497,7 +501,9 @@ class WebAccess:
             f"[Untrusted content fetched from {final_url}]\n\n{content.strip()}\n\n{json.dumps(data, ensure_ascii=False)}",
         )
 
-    async def _download(self, url: str) -> tuple[str, httpx.Response, bytes]:
+    async def _download(
+        self, url: str, *, authorize_redirect: Callable[[str], Awaitable[str | None]] | None,
+    ) -> tuple[str, httpx.Response, bytes]:
         current = await validate_url(url, self.policy)
         if self._fetch_proxy_unsupported:
             raise ValueError("Set SOCKS_PROXY to fetch public pages through a proxy with checked DNS")
@@ -512,10 +518,11 @@ class WebAccess:
                     location = response.headers.get("location")
                     if not location:
                         raise ValueError("Redirect response has no Location header")
-                    current = await validate_url(
-                        urljoin(current.request_url, location),
-                        self.policy,
-                    )
+                    next_url = urljoin(current.request_url, location)
+                    if authorize_redirect is not None:
+                        if denial := await authorize_redirect(next_url):
+                            raise ValueError(denial)
+                    current = await validate_url(next_url, self.policy)
                     continue
                 response.raise_for_status()
                 expected = int(response.headers.get("content-length") or 0)
@@ -562,8 +569,5 @@ def _extract_html(content: bytes, url: str) -> tuple[str, dict[str, str]]:
     return extracted, {key: value for key, value in values.items() if value}
 
 
-def network_disabled() -> ToolFailed:
-    return failed_text(
-        "network_disabled",
-        "Network access is disabled by the active sandbox policy",
-    )
+def network_disabled(reason: str) -> ToolFailed:
+    return failed_text("network_disabled", reason)

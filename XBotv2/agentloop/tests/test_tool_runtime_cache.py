@@ -2,15 +2,19 @@
 
 import asyncio
 import pytest
+from xcore.api.context import Context
+from XBotv2.agentloop.api.events import Events
 from XBotv2.agentloop.impl.tool_registry import ToolRegistry
 from XBotv2.agentloop.impl.tool_runtime import execute_tools
 from XBotv2.core.api.tools import (
     GuardDecision,
+    ShellExitOutput,
     Tool,
     ToolCall,
     ToolCancelled,
     ToolDenied,
     ToolFailed,
+    ToolOutput,
     ToolSucceeded,
 )
 
@@ -38,6 +42,7 @@ async def test_unregistered_and_invalid_calls_fail_at_dispatch_boundary():
 @pytest.mark.asyncio
 async def test_returned_outcome_variants_are_preserved():
     for returned in (ToolDenied(reason="policy"), ToolCancelled(reason="cancelled")):
+
         async def probe():
             return returned
 
@@ -57,6 +62,29 @@ async def test_plain_return_value_is_wrapped_once_as_success():
     execution = await _execute(registry, ToolCall(id="1", name="probe"))
     assert isinstance(execution.message.outcome, ToolSucceeded)
     assert execution.message.outcome.output.parts[0].text == '{"status": "ok"}'
+
+
+async def test_after_tool_hook_receives_structured_dispatch_result():
+    registry = ToolRegistry()
+    structured = ShellExitOutput(exit_code=0)
+
+    async def probe():
+        return ToolOutput(structured=structured)
+
+    registry.register(Tool.from_function(probe))
+    root = Context()
+    await root.start()
+    try:
+        results = []
+        root.on(
+            Events.AFTER_TOOL_CALL,
+            lambda event: results.append(event.execution.message.outcome.output.structured),
+        )
+        execution = await _execute(registry, ToolCall(id="1", name="probe"), events=root)
+        assert results == [structured]
+        assert execution.message.outcome.output.structured is None
+    finally:
+        await root.close()
 
 
 @pytest.mark.asyncio
@@ -89,7 +117,9 @@ async def test_guard_denial_prevents_tool_invocation():
     registry = ToolRegistry()
     registry.register(Tool.from_function(probe))
     execution = await _execute(
-        registry, ToolCall(id="1", name="probe"), guards=(deny,),
+        registry,
+        ToolCall(id="1", name="probe"),
+        guards=(deny,),
     )
     assert isinstance(execution.message.outcome, ToolDenied)
     assert not invoked

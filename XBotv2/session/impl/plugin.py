@@ -7,16 +7,12 @@ hydration; persistence supplies its durable stores.
 
 from __future__ import annotations
 
-from XBotv2.workspaces.api.contracts import WORKSPACE_EVENTS
-from XBotv2.commands.api.contracts import COMMANDS
 
-from XBotv2.agentloop.api.contracts import INBOX
 from XBotv2.agentloop.api.state import LOOP_STATE
 from functools import partial
 from xcore.api.context import Context
 from XBotv2.core.api.variables import RuntimeVariables
 from XBotv2.core.api.operations import EmptyRequest
-from XBotv2.session.impl.commands import build_session_commands
 from XBotv2.session.api.contracts import (
     SessionNotFound,
     ThreadNotActive,
@@ -31,7 +27,7 @@ from XBotv2.loader.api.service import LOADER
 from XBotv2.persistence.api.contracts import PERSISTENCE
 from XBotv2.agentloop.api.storage import ARCHIVE
 from XBotv2.session.impl.manager import SessionManager
-from XBotv2.session.api.storage import THREAD_REPOSITORY, ThreadFacts
+from XBotv2.session.api.storage import THREAD_REPOSITORY, SESSION_LEASE, ThreadFacts
 from XBotv2.core.api.metadata import (
     THREAD_METADATA_CHANGED,
     THREAD_METADATA_INITIALIZED,
@@ -50,10 +46,6 @@ def bind_thread_events(ctx: Context) -> None:
     stream = SessionEventStream(ctx.require(LOOP_STATE).session, pool=ctx.require(REPLAY_POOL))
     ctx.provide(THREAD_EVENTS, stream)
     ctx.dispose(stream.close)
-    for command in build_session_commands(
-        ctx.require(SESSIONS), ctx.require(THREAD_INFO)
-    ):
-        ctx.require(COMMANDS).register(command)
 
 
 def mount_thread(ctx: Context, config: SessionConfig) -> None:
@@ -66,7 +58,6 @@ def mount_thread(ctx: Context, config: SessionConfig) -> None:
         info.session_id, info.thread_id
     )
     ctx.provide(THREAD_REPOSITORY, repository)
-    ctx.set("state", ctx.require(PERSISTENCE).state(info.session_id, info.thread_id))
 
     async def remember(change):
         metadata = change.current
@@ -91,13 +82,13 @@ def mount_thread(ctx: Context, config: SessionConfig) -> None:
         RuntimeVariables.for_thread(paths, info.workspace_root, thread_paths),
     )
     ctx.set("thread_paths", thread_paths)
-    ctx.inject([LOOP_STATE, INBOX, COMMANDS, SESSIONS, THREAD_INFO, REPLAY_POOL], bind_thread_events)
+    ctx.inject([LOOP_STATE, REPLAY_POOL], bind_thread_events)
 
 
+mount_thread.supports_subagents = True
 mount_thread.inject = (THREAD_INFO, "runtime_paths", PERSISTENCE, SESSIONS, REPLAY_POOL)
 mount_thread.provide = (
     THREAD_REPOSITORY,
-    "state",
     "workspace_root",
     "data_root",
     "variables",
@@ -120,7 +111,7 @@ def mount_process(ctx: Context, config: SessionConfig) -> None:
     manager.start_reaper()
     ctx.pre_stop(manager.close_all)
     ctx.inject(
-        ["server", SESSIONS, WORKSPACE_EVENTS, ARCHIVE],
+        ["server", SESSIONS, ARCHIVE],
         partial(mount_http, config=config),
     )
 
@@ -138,8 +129,8 @@ async def mount_http(ctx: Context, *, config: SessionConfig) -> None:
         router=build_session_router(
             sessions=ctx.sessions,
             options=config,
-            workspace_events=ctx.require(WORKSPACE_EVENTS),
             archive=ctx.require(ARCHIVE),
+            events=ctx,
         ),
         exception_handlers=(
             (SessionNotFound, _session_not_found),
@@ -165,11 +156,11 @@ def mount_session(ctx, config):
     from XBotv2.session.api.contracts import SESSION_INFO
 
     info = ctx.require(SESSION_INFO)
-    backend = ctx.require(PERSISTENCE)
-    claim = backend.acquire(info.session_id)
-    ctx.pre_stop(lambda: backend.drain(info.session_id))
-    ctx.dispose(claim.release)
+    repository = ctx.require(SESSIONS)._repository
+    claim = repository.claim(info.session_id)
+    ctx.provide(SESSION_LEASE, claim)
+    ctx.dispose(lambda: repository.release(info.session_id, claim))
 
 
-mount_session.inject = ("runtime_paths", PERSISTENCE, "session_info")
-mount_session.provide = ()
+mount_session.inject = (SESSIONS, "session_info")
+mount_session.provide = (SESSION_LEASE,)

@@ -69,8 +69,6 @@ from XBotv2.core.api.tools import (
     ToolOutput,
     ToolSucceeded,
 )
-from XBotv2.goal.api.events import GoalChanged
-from XBotv2.goal.api.models import ActiveGoal, CompleteGoal, GoalSnapshot, GoalStats
 from XBotv2.interactions.api.models import (
     Answered,
     ClientNotice as ClientNoticeModel,
@@ -279,7 +277,7 @@ def configured(*, agent_name: str = "XBotv2", provider: str = "p", model: str = 
     return AgentConfiguredEvent(runtime_selection=selection)
 
 
-def notice(text: str = "heads up", level: str = "info") -> ClientNotice:
+def notice(text: str = "heads up", level: str = "info") -> ClientNoticeModel:
     return ClientNoticeModel(message=text, level=level, source="test")
 
 
@@ -593,60 +591,10 @@ def test_runtime_input_history_is_an_inspectable_context_notice() -> None:
     assert notice.detail == "reminder"
 
 
-def test_goal_notice_shows_public_state_executions_and_usage() -> None:
-    state = session(GoalChanged(snapshot=GoalSnapshot(
-        state=ActiveGoal(
-            goal_id="goal-1",
-            revision=2,
-            objective="Ship the release",
-            started_at=1.0,
-            stats=GoalStats(
-                rounds_started=3,
-                tool_calls=7,
-                input_tokens=120,
-                output_tokens=30,
-            ),
-        ),
-        activation="armed",
-    )))
-
-    notice = state.timeline.get("goal:active")
-    assert isinstance(notice, NoticeEntry)
-    assert notice.text == "Goal active · Ship the release"
-
-
-def test_disarmed_active_goal_reads_as_paused() -> None:
-    state = session(GoalChanged(snapshot=GoalSnapshot(
-        state=ActiveGoal(
-            goal_id="goal-1",
-            revision=2,
-            objective="Ship the release",
-            started_at=1.0,
-        ),
-        activation="disarmed",
-    )))
-
-    notice = state.timeline.get("goal:active")
-    assert isinstance(notice, NoticeEntry)
-    assert notice.text == "Goal paused · Ship the release"
-
-
-def test_terminal_goal_notice_names_the_state_and_objective() -> None:
-    state = session(GoalChanged(snapshot=GoalSnapshot(
-        state=CompleteGoal(
-            goal_id="goal-1",
-            revision=3,
-            objective="Ship the release",
-            started_at=1.0,
-            finished_at=4.0,
-            reason="Release published",
-            stats=GoalStats(rounds_started=3),
-        ),
-    )))
-
-    notice = state.timeline.get("goal:active")
-    assert isinstance(notice, NoticeEntry)
-    assert notice.text == "Goal complete · Ship the release"
+def test_plugin_status_slots_are_available_with_a_closed_thread() -> None:
+    slots = {"goal": "Goal paused", "other-plugin": "Available"}
+    state = session(thread(status="inactive", status_slots=slots))
+    assert state.status_slots == slots
 
 
 def test_live_runtime_input_matches_history_without_creating_a_user_turn() -> None:
@@ -1260,13 +1208,13 @@ def test_running_jobs_are_visible_while_the_thread_is_idle() -> None:
     assert derive(state.facts) is Status.READY, "the thread itself is idle"
 
 
-def test_job_updates_replace_by_id_instead_of_appending() -> None:
+def test_terminal_job_updates_remove_the_active_row() -> None:
     state = session(
         connected(),
         JobUpdatedEvent(view=job("j1", "running")),
         JobUpdatedEvent(view=job("j1", "succeeded")),
     )
-    assert list(state.jobs) == ["j1"]
+    assert not state.jobs
     assert state.facts.jobs_running == 0
 
 
@@ -1277,6 +1225,7 @@ def test_terminal_jobs_do_not_count_as_running() -> None:
         JobUpdatedEvent(view=job("j2", "cancelled_before_start", "shell")),
     )
     assert state.facts.jobs_running == 0
+    assert not state.jobs
 
 
 def test_authoritative_job_snapshot_replaces_stale_thread_jobs() -> None:
@@ -1292,7 +1241,7 @@ def test_authoritative_job_snapshot_replaces_stale_thread_jobs() -> None:
         ),
     )
 
-    assert list(state.jobs) == ["current"]
+    assert not state.jobs
     assert state.facts.jobs_running == 0
 
 

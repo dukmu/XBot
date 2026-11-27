@@ -36,7 +36,7 @@ from XBotv2.commands.api.protocol import CommandListResponse, CommandResponse
 from XBotv2.client import XBotClientError
 from XBotv2.core.api.domain import Cursor
 from XBotv2.core.api.history import HistoryPage
-from XBotv2.interactions.api.protocol import InteractionResponse
+from XBotv2.interactions.api.protocol import InteractionResponse, PendingSessionInteractions
 from XBotv2.jobs.api.protocol import JobListResponse
 from XBotv2.llm.api.protocol import EffortSelectionResponse, ProviderSelectionResponse
 from XBotv2.llm.api.contracts import MODEL_SELECTION_ERROR_CODES, ProviderCatalog
@@ -63,13 +63,17 @@ from XBotv2.tui.impl.events import (
     UserInputSubmitted,
     UserInputAccepted,
 )
-from XBotv2.tui.impl.protocol import FrameRejected, FrameTranslator, replay_pending_interactions
+from XBotv2.tui.impl.protocol import (
+    FrameRejected,
+    FrameTranslator,
+    replay_pending_interactions,
+    translate_delegated_approvals,
+)
 from XBotv2.tui.impl.status import Connection
 from XBotv2.tui.impl.config import DEFAULT_HISTORY_WINDOW, DEFAULT_HISTORY_RETENTION
 
 if TYPE_CHECKING:
     from XBotv2.config.api.contracts import PatchPluginConfig, PluginConfigCatalog, PluginConfigScope
-    from XBotv2.config.api.protocol import SessionPolicyResponse
     from XBotv2.session.api.protocol import ScopeInfo
 
 CURSOR_EXPIRED = "session_event_cursor_expired"
@@ -144,7 +148,6 @@ class SessionBackend(Protocol):
         overlay_only: bool = False,
     ) -> ConfigurationDocument: ...
 
-    async def get_session_policy(self, session_id: str) -> SessionPolicyResponse: ...
 
     async def list_plugin_config(
         self,
@@ -167,6 +170,7 @@ class SessionBackend(Protocol):
     async def list_threads(self, session_id: str, *, limit: int = 100, cursor: str | None = None, parent_thread_id: str | None = None, kind: Literal["main", "subagent"] | None = None) -> ThreadListResponse: ...
 
     async def get_thread(self, session_id: str, thread_id: str) -> ThreadSummary: ...
+    async def list_pending_interactions(self, session_id: str) -> PendingSessionInteractions: ...
 
     async def list_jobs(
         self, session_id: str, thread_id: str
@@ -403,12 +407,13 @@ class TransportSession:
 
     async def _adopt(self, opened: OpenSessionResponse) -> None:
         key = opened.data.key
+        pending = replay_pending_interactions(opened.data.pending_interactions)
         page = await self._backend.list_display_messages(key.session_id, key.thread_id, limit=self._config.history_window)
         self._attached_to(key.session_id, key.thread_id)
         self._archived = None
         self._emit(opened)
         self._emit(DisplayHistoryLoaded(page))
-        for event in replay_pending_interactions(opened.data.pending_interactions):
+        for event in pending:
             self._emit(event)
         self._cursor = opened.data.event_cursor
 
@@ -509,10 +514,6 @@ class TransportSession:
     async def save_configuration(self, document: ConfigurationDocument) -> ConfigurationDocument:
         return await self._backend.save_configuration(self._session_id, self._thread_id, document)
 
-    async def get_session_policy(self) -> SessionPolicyResponse:
-        """Read the server-owned session policy projection."""
-        return await self._backend.get_session_policy(self._session_id)
-
     async def list_plugin_config(
         self, *, scope: PluginConfigScope = "workspace"
     ) -> PluginConfigCatalog:
@@ -564,10 +565,12 @@ class TransportSession:
         request_id: str,
         decision: Literal["allow", "deny"],
         scope: Literal["once", "session"] = "once",
+        *,
+        thread_id: str | None = None,
     ) -> None:
         await self._backend.respond_permission(
             self._session_id,
-            self._thread_id,
+            thread_id or self._thread_id,
             request_id=request_id,
             decision=decision,
             scope=scope,
@@ -798,7 +801,24 @@ class TransportSession:
             return False
         self._watchdog_failed = False
         self._emit(summary)
+        await self._refresh_delegated_approvals(identity)
         return True
+
+    async def _refresh_delegated_approvals(self, identity: tuple[str, str]) -> None:
+        try:
+            response = await self._backend.list_pending_interactions(identity[0])
+            approvals = translate_delegated_approvals(response, identity[1])
+        except XBotClientError as error:
+            if error.status_code == 404:
+                return
+            self._note_watchdog_failure(str(error))
+            return
+        except Exception as error:
+            self._note_watchdog_failure(str(error))
+            return
+        if identity != (self._session_id, self._thread_id):
+            return
+        self._emit(approvals)
 
     async def _follow_archived_thread(self) -> bool:
         async with self._switch_lock:
@@ -846,8 +866,11 @@ class TransportSession:
             if self.archived:
                 if await self._follow_archived_thread() and on_live is not None:
                     await on_live()
+                await self._refresh_delegated_approvals((self._session_id, self._thread_id))
             elif should_poll():
                 await self.watchdog_once()
+            else:
+                await self._refresh_delegated_approvals((self._session_id, self._thread_id))
 
     def _note_watchdog_failure(self, message: str) -> None:
         if not self._watchdog_failed:

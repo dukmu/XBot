@@ -474,12 +474,9 @@ function applyRuntimeAction(state: RuntimeState, action: RuntimeAction): Runtime
       };
     }
     case "jobs":
-      // Settled jobs stay: the ported list shows them newest-first beside the
-      // live ones, so whether a row survives must not depend on which path
-      // (this snapshot or a `job_updated` event) last reported it.
       return {
         ...state,
-        jobs: Object.fromEntries(action.jobs.map((job) => [job.id, job])),
+        jobs: Object.fromEntries(action.jobs.filter(jobIsActive).map((job) => [job.id, job])),
       };
     case "todos":
       return { ...state, todos: action.todos };
@@ -528,6 +525,7 @@ function applyRuntimeAction(state: RuntimeState, action: RuntimeAction): Runtime
         interactions: state.interactions.filter((item) => item.request_id !== action.requestId),
       };
     case "remove_job": {
+      if (!(action.jobId in state.jobs)) return state;
       const jobs = { ...state.jobs };
       delete jobs[action.jobId];
       return { ...state, jobs };
@@ -710,7 +708,16 @@ function applyEvent(state: RuntimeState, event: ViewEvent): RuntimeState {
     }
     case "job_updated": {
       const job = data as unknown as JobData;
-      return { ...state, jobs: { ...state.jobs, [job.id]: job } };
+      if (jobIsActive(job)) return { ...state, jobs: { ...state.jobs, [job.id]: job } };
+      return applyRuntimeAction(state, { type: "remove_job", jobId: job.id });
+    }
+    case "job_completed": {
+      const job = data as unknown as JobData;
+      const next = applyRuntimeAction(state, { type: "remove_job", jobId: job.id });
+      const id = `job:completed:${job.id}`;
+      if (next.entries.some((entry) => entry.id === id)) return next;
+      const content = [job.id, job.state, job.label].filter(Boolean).join(" · ");
+      return { ...next, entries: [...next.entries, { id, kind: "notice", level: "info", content }] };
     }
     case "todo_updated":
       return { ...state, todos: todoProjection(data) };
@@ -853,6 +860,10 @@ function applyEvent(state: RuntimeState, event: ViewEvent): RuntimeState {
     default:
       return state;
   }
+}
+
+function jobIsActive(job: JobData): boolean {
+  return job.state === "queued" || job.state === "running";
 }
 
 /**
@@ -1527,6 +1538,7 @@ function permissionRequest(data: JsonObject): InteractionRequest {
     reason: stringValue(data.reason),
     tool_call: call,
     resume_supported: Boolean(data.resume_supported),
+    session_scope_label: stringValue(data.session_scope_label) || undefined,
   };
 }
 

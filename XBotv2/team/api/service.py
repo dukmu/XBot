@@ -4,7 +4,7 @@ from typing import Protocol
 
 from xcore.api.services import ServiceKey
 
-from XBotv2.protocol.api.models import OperationThreadScope
+from XBotv2.core.api.domain import OperationThreadScope
 from XBotv2.team.api.models import (
     Dissolved,
     Listing,

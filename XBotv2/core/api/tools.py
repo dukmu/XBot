@@ -6,11 +6,14 @@ import inspect
 import types
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Callable, Literal, TypeAlias, get_args, get_origin, get_type_hints
+from typing import TYPE_CHECKING, Any, Callable, Literal, TypeAlias, get_args, get_origin, get_type_hints
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 from XBotv2.core.api.artifacts import ArtifactRef
 from XBotv2.core.api.domain import MessageId, StructuredToolOutput, ToolCallId
 from XBotv2.core.api.parts import MediaPart, TextPart
+
+if TYPE_CHECKING:
+    from XBotv2.core.api.messages import ToolMessage
 
 
 @dataclass(frozen=True)

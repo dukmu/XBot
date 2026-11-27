@@ -111,7 +111,6 @@ class ScopeOperations:
                 "session_in_use",
                 "session_busy",
                 "session_closing",
-                "session_pinned",
                 "workspace_conflict",
                 "parent_thread_conflict",
                 "parent_thread_not_active",
