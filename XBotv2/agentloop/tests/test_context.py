@@ -62,20 +62,7 @@ def _human(text="hello") -> HumanInputMessage:
 
 def test_builder_orders_system_components_before_canonical_history():
     builder = ContextBuilder()
-    builder.register_component("policy", InlinePromptComponent(
-        stage="system_rules", source="policy", text="Never invent results.",
-    ))
-    builder.register_component("other", InlinePromptComponent(
-        stage="system_rules", source="other-rule", text="Check the result.",
-    ))
-    builder.register_component("policy", InlinePromptComponent(
-        stage="system_rules", source="second-policy", text="Keep it clear.",
-    ))
-    builder.register_component("other", InlinePromptComponent(
-        stage="system_rules", source="empty-rule", text="  ",
-    ))
-
-    messages = builder.build(
+    context = builder.build_components(
         history=(_human(),),
         runtime_selection=_selection(),
         user_identity=UserContext(user_id="u1", user_name="Alice"),
@@ -83,6 +70,13 @@ def test_builder_orders_system_components_before_canonical_history():
         runtime_paths=RuntimeVariables({"workspace": "/work"}),
         turn=1,
     )
+    context.components.extend((
+        InlinePromptComponent("system_rules", "policy", "Never invent results."),
+        InlinePromptComponent("system_rules", "second-policy", "Keep it clear."),
+        InlinePromptComponent("system_rules", "other-rule", "Check the result."),
+        InlinePromptComponent("system_rules", "empty-rule", "  "),
+    ))
+    messages = builder.messages_from_components(context)
 
     assert isinstance(messages[0], ProviderSystem)
     system = messages[0].parts[0].text

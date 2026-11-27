@@ -21,7 +21,7 @@ only then revokes services and releases storage/locks.
 | loader | import/discovery/lifecycle | mount declared facets | mount declared facets |
 | config | defaults and carrier config routes | overlay files | resolved settings |
 | llm | directories and shared clients by resolved config | — | independent model binding |
-| agents | definition infrastructure | — | current definition and explicit selections |
+| agents | definition infrastructure | — | current definition, workspace instructions and explicit selections |
 | session | opening/closing/identity/locating | owner identity | identity and event stream |
 | persistence | generic Store and owner schemas | scoped writer lease | scoped read and write transactions |
 | jobs | one registry | — | authorized lifetime binding |
@@ -30,7 +30,7 @@ only then revokes services and releases storage/locks.
 | coretools | — | — | filesystem/Shell tools and executor selection |
 | server / ACP | listener and transport | — | locate owner capabilities through session API |
 | interactions | — | — | user interaction and client event sinks |
-| tui | terminal client | — | — |
+| tui | terminal client using the HTTP client supplied by startup | — | — |
 
 Provider catalogs share only equal resolved configurations. Workspace/session
 overlays remain effective, and mutable model selection is thread-local. Agent

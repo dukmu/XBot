@@ -11,8 +11,8 @@ for complete declaration details.
 The Agent runtime and session manager own execution, thread state, and
 persistence. HTTP/SSE, Textual, Web, and ACP are transport/client boundaries;
 client code does not call the Engine directly. The terminal UI is a Textual
-client mounted through the `tui` client plugin and the generic client launch
-contract. The terminal owner documents its public contract in `XBotv2/tui/doc/design.md`.
+client mounted through the `tui` client plugin. The client startup
+context supplies and closes its `XBotClient`. The terminal owner documents its public contract in `XBotv2/tui/doc/design.md`.
 
 Subagent threads are represented by ordinary thread summaries with
 `kind="subagent"`, `parent_thread_id`, and runtime status. Textual supports

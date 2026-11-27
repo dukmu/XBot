@@ -18,12 +18,6 @@ PromptStage = Literal[
 ]
 
 
-class PromptComponentRegistry(Protocol):
-    def register_component(self, owner: str, component: "PromptComponent") -> None: ...
-
-    def unregister_owner(self, owner: str) -> None: ...
-
-
 @dataclass(frozen=True, slots=True)
 class InlinePromptComponent:
     stage: PromptStage
@@ -81,8 +75,4 @@ class ContextCompiler(Protocol):
     ) -> list[ProviderMessage]: ...
 
 
-class ContextBuilderService(PromptComponentRegistry, ContextCompiler, Protocol):
-    """The registered builder supports prompt registration and compilation."""
-
-
-CONTEXT_BUILDER: ServiceKey[ContextBuilderService] = ServiceKey("context_builder")
+CONTEXT_BUILDER: ServiceKey[ContextCompiler] = ServiceKey("context_builder")

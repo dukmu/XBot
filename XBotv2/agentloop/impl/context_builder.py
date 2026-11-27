@@ -64,19 +64,6 @@ class ContextBuilder:
 
     def __init__(self, artifacts: ArtifactStorePort | None = None) -> None:
         self._artifacts = artifacts
-        self._components: dict[str, list[PromptComponent]] = {}
-
-    def register_component(self, owner: str, component: PromptComponent) -> None:
-        if not owner:
-            raise ValueError("Prompt component owner must be non-empty")
-        if not isinstance(component, (InlinePromptComponent, FilePromptComponent)):
-            raise TypeError("Prompt registry accepts prompt components only")
-        if component.stage not in self.PROMPT_STAGES:
-            raise ValueError(f"Unknown prompt component stage: {component.stage!r}")
-        self._components.setdefault(owner, []).append(component)
-
-    def unregister_owner(self, owner: str) -> None:
-        self._components.pop(owner, None)
 
     @property
     def artifacts(self) -> ArtifactStorePort | None:
@@ -140,12 +127,6 @@ class ContextBuilder:
                     source=source,
                     text=content.strip(),
                 ))
-        components.extend(
-            component
-            for owned in self._components.values()
-            for component in owned
-            if component.text.strip()
-        )
         components.extend(HistoryComponent(message=message) for message in history)
         return BuiltContext(components)
 
@@ -187,7 +168,8 @@ class ContextBuilder:
         notes: list[RequestNote] = []
         for component in built_context.components:
             if isinstance(component, (InlinePromptComponent, FilePromptComponent)):
-                prompts.append(component)
+                if component.text.strip():
+                    prompts.append(component)
             elif isinstance(component, HistoryComponent):
                 history.append(component)
             elif isinstance(component, RequestNote):

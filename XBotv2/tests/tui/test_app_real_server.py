@@ -241,9 +241,9 @@ async def base_url(
     if not no_plugins:
         disabled_plugins = (
             "goal", "todolist", "skills", "mcp_plugin", "compact",
-            "subagents", "browser", "token_manager",
-            "workspace_instructions",
+            "subagents", "browser",
         )
+        plugin_entries.append({"id": "agents", "config": {"workspace_instructions": False}})
         plugin_entries.extend(
             {"id": plugin_id, "disabled": True}
             for plugin_id in disabled_plugins
@@ -1346,7 +1346,11 @@ async def test_real_cli_keeps_long_unicode_tool_payload_operable_at_80x24(
         _tmux("send-keys", "-t", session_name, "Enter")
         completed = await _wait_for_tmux_screen(
             session_name,
-            lambda screen: "Unicode complete" in screen,
+            lambda screen: (
+                "Unicode complete" in screen
+                and "streaming" not in screen
+                and "✳ Thinking" not in screen
+            ),
             description="the long Unicode tool turn to complete",
         )
         assert len(completed.splitlines()) == 24

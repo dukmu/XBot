@@ -6,7 +6,8 @@ from XBotv2.session.api.storage import THREAD_REPOSITORY
 from XBotv2.agentloop.api.contracts import INBOX, TOOLS
 from XBotv2.agentloop.api.state import LOOP_STATE
 from pathlib import Path
-from pydantic import JsonValue
+from pydantic import BaseModel, ConfigDict
+from XBotv2.agentloop.api.context_events import CONTEXT_COMPONENTS_BUILT
 from xcore.api.context import Context
 from xcore.api.services import ServiceKey
 from XBotv2.agents.impl.builtins import BUILTIN_AGENT_DEFINITIONS
@@ -24,6 +25,7 @@ from XBotv2.agents.api.contracts import (
 from XBotv2.agents.impl.loader import AgentSources, load_definitions
 from XBotv2.agents.impl.router import build_router
 from XBotv2.agents.impl.service import AgentsService
+from XBotv2.agents.impl.instructions import WorkspaceInstructions
 from XBotv2.core.api.operations import EmptyRequest
 from XBotv2.config.api.contracts import SETTINGS
 from XBotv2.config.api.resources import CONFIG_RESOURCES
@@ -42,11 +44,18 @@ from XBotv2.server.api.contracts import contribute_router
 
 _AGENT_SOURCES: ServiceKey[AgentSources] = ServiceKey("agents.sources")
 
+
+class AgentsConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    workspace_instructions: bool = True
+
 _CATALOG_DEPENDENCIES = [
     _AGENT_SOURCES,
     "runtime_paths",
     "variables",
     "workspace_root",
+    "no_plugins",
+    "core_only",
 ]
 _RUNTIME_DEPENDENCIES = [
     AGENT_CATALOG,
@@ -155,14 +164,18 @@ class AgentRuntimeOperations:
         ctx.on(SELECT_EFFORT.name, self.select_effort)
 
 
-def mount_thread(ctx, config):
+def mount_thread(ctx: Context, config: AgentsConfig) -> None:
     mount_catalog(ctx)
+    if config.workspace_instructions and not (ctx.no_plugins or ctx.core_only):
+        instructions = WorkspaceInstructions(Path(ctx.workspace_root) / "AGENTS.md", ctx.variables)
+        ctx.on(CONTEXT_COMPONENTS_BUILT, instructions.contribute)
     ctx.inject(_RUNTIME_DEPENDENCIES, mount_runtime)
 
 
 mount_thread.supports_subagents = True
 mount_thread.inject = tuple(_CATALOG_DEPENDENCIES)
 mount_thread.provide = (AGENT_CATALOG, AGENT_RUNTIME)
+mount_thread.Config = AgentsConfig
 
 
 def mount_resources(ctx: Context) -> None:

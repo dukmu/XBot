@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
-import importlib
-from xcore.api.context import Context
+import XBotv2.client as client_module
 from XBotv2.main import open_runtime
 from XBotv2.loader.api.contracts import PluginOverlay
 from XBotv2.core.api.paths import RuntimePaths
@@ -37,16 +36,10 @@ async def test_client_profile_provides_one_api_client_and_textual_terminal(
 
     monkeypatch.setattr(TuiApp, "run_async", run_app)
 
-    client_transport_module = importlib.import_module(
-        "XBotv2.client_transport.impl.plugin"
-    )
-    monkeypatch.setattr(client_transport_module, "XBotClient", FakeClient)
+    monkeypatch.setattr(client_module, "XBotClient", FakeClient)
     paths = RuntimePaths.from_data_dir(tmp_path / "state")
     paths.config_dir.mkdir(parents=True)
     (paths.config_dir / "plugins.yaml").write_text(
-        "- id: client-transport\n"
-        "  config:\n"
-        "    base_url: http://configured.example:4096\n"
         "- id: textual-tui\n"
         "  config:\n"
         "    history_window: 17\n"
@@ -54,8 +47,9 @@ async def test_client_profile_provides_one_api_client_and_textual_terminal(
         encoding="utf-8",
     )
     context = await open_runtime(
-        paths=paths, profile="client", overrides=PluginOverlay.parse([
-            {"id": "client-transport", "config": {"base_url": "http://127.0.0.1:4096"}},
+        paths=paths, profile="client", client_url="http://127.0.0.1:4196",
+        client_uds_path=str(tmp_path / "client.sock"),
+        overrides=PluginOverlay.parse([
             {"id": "textual-tui", "config": {"workspace": str(tmp_path)}},
         ]),
     )
@@ -73,8 +67,8 @@ async def test_client_profile_provides_one_api_client_and_textual_terminal(
             "thinking",
         }
         assert local_commands.isdisjoint({"status", "provider", "model", "agent"})
-        assert api.base_url == "http://127.0.0.1:4096"
-        assert api.uds_path is None
+        assert api.base_url == "http://127.0.0.1:4196"
+        assert api.uds_path == str(tmp_path / "client.sock")
         assert terminal.app.transport_config.history_window == 17
         assert terminal.app.transport_config.session_id == "configured-session"
         assert not context.has("client_launch")

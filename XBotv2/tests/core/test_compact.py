@@ -899,10 +899,15 @@ async def test_automatic_compaction_below_threshold_leaves_history_unchanged(
         }],
     )
     runtime_events = []
+    estimates = []
     try:
         application.on(
             RUNTIME_EVENT,
             lambda event: runtime_events.append(event.event),
+        )
+        application.on(
+            Events.MODEL_REQUEST_READY,
+            lambda event: estimates.append(event.estimated_input_tokens),
         )
         await _run_turn(engine_of(application), "A short request")
 
@@ -921,7 +926,7 @@ async def test_automatic_compaction_below_threshold_leaves_history_unchanged(
         request = provider.request_history[-1]
         main_calls = [call for call in calls if call[:2] == (request.messages, request.tools)]
         assert main_calls == [(request.messages, request.tools, original_estimate(request.messages, request.tools))]
-        assert application.token_manager.diagnostics()["latest_request"]["estimated_context"]["tokens"] == main_calls[0][2]
+        assert estimates == [main_calls[0][2]]
     finally:
         await application.root.close()
 

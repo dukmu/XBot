@@ -31,8 +31,8 @@ plugin tree, typed events, and injected services.
   processes. Subagents manages independent child threads and their
   lifecycles. TUI shows child approval requests and returns decisions
   to the requesting thread.
-- **Workspace-native.** Workspace Instructions contributes `AGENTS.md`.
-  Agents resolves roles from `<workspace>/.agents/*.md`.
+- **Workspace-native.** Agents contributes `AGENTS.md` and resolves roles
+  from `<workspace>/.agents/*.md`.
   Config applies `<workspace>/.xbot/plugins.yaml`.
 - **Multiple clients, one protocol.** Textual TUI, Web workbench, terminal,
   and an Agent Client Protocol (ACP v1) adapter over the same HTTP/SSE
@@ -189,7 +189,7 @@ flowchart LR
         CORE["core data contracts"]
     end
     subgraph Plugins
-        P["permissions · sandbox · persistence · usage · skills · MCP ·<br/>agents · workspace_instructions · goal · todo · compact · browser …"]
+        P["permissions · sandbox · persistence · usage · skills · MCP ·<br/>agents · goal · todo · compact · browser …"]
     end
     TUI --> UDS
     WEB --> HTTP
@@ -213,9 +213,8 @@ build Agent internals.
 The runtime mounts owners including `permissions`, `sandbox`,
 `persistence`, `usage`, `compact`,
 `interactions`, `skills`, `mcp`, `agents`, `goal`, `todolist`, `browser`,
-`token_manager`, `content_cache`, and `workspace_instructions` — wired by the
-plugin tree in `xcore.yaml`. Workspace instructions, Agent definitions,
-and plugin overrides each have an owner. A same-named workspace Agent
+and `content_cache` through the plugin tree in `xcore.yaml`. Agents owns
+workspace instructions and role definitions. Config owns plugin overrides. A same-named workspace Agent
 overrides built-ins and data-root definitions.
 
 ## Tool system

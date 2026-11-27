@@ -47,10 +47,6 @@
   name: commands
   profiles: [agent, server, client]
 
-- id: client-transport
-  name: client_transport
-  profiles: [client]
-
 - id: textual-tui
   name: tui
   profiles: [client]
@@ -163,9 +159,6 @@
 - id: agentloop
   name: agentloop
   profiles: [agent, server]
-
-- id: prompts
-  name: prompts
 
 - id: sandbox
   name: sandbox
@@ -280,14 +273,6 @@
 - id: browser
   optional: true
   name: browser
-
-- id: token_manager
-  optional: true
-  name: token_manager
-
-- id: workspace_instructions
-  optional: true
-  name: workspace_instructions
 
 - id: interactions
   name: interactions

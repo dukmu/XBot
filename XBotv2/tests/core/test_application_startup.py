@@ -1386,16 +1386,15 @@ mount_thread.Config = getattr(ConfiguredPlugin, "Config", None)
         assert "Agent workflow." in prompt
 
     @pytest.mark.asyncio
-    async def test_workspace_can_disable_agents_md_plugin(
+    async def test_workspace_can_disable_agents_md(
         self, temp_data_dir, temp_workspace
     ):
         (temp_workspace / "AGENTS.md").write_text("must not appear", encoding="utf-8")
         (temp_workspace / ".xbot").mkdir()
         (temp_workspace / ".xbot" / "plugins.yaml").write_text(
             yaml.safe_dump([{
-                "id": "workspace_instructions",
-                "name": "workspace_instructions",
-                "disabled": True,
+                "id": "agents",
+                "config": {"workspace_instructions": False},
             }], sort_keys=False),
             encoding="utf-8",
         )
@@ -1428,9 +1427,8 @@ mount_thread.Config = getattr(ConfiguredPlugin, "Config", None)
         (temp_workspace / ".xbot").mkdir()
         (temp_workspace / ".xbot" / "plugins.yaml").write_text(
             yaml.safe_dump([{
-                "id": "workspace_instructions",
-                "name": "workspace_instructions",
-                "disabled": True,
+                "id": "agents",
+                "config": {"workspace_instructions": False},
             }], sort_keys=False),
             encoding="utf-8",
         )
@@ -1866,7 +1864,6 @@ class TestApplicationStartupNoPlugins:
         paths.config_dir.joinpath("plugins.yaml").write_text(
             yaml.safe_dump([
                 {"id": "goal", "disabled": False},
-                {"id": "workspace_instructions", "disabled": False},
                 {"id": "external", "config": {"enabled": True}},
             ]),
             encoding="utf-8",
@@ -1881,7 +1878,6 @@ class TestApplicationStartupNoPlugins:
         )
         no_plugins_ids = {entry.id for entry in no_plugins_tree.entries}
         assert "goal" not in no_plugins_ids
-        assert "workspace_instructions" not in no_plugins_ids
         assert "external" not in no_plugins_ids
 
         subagent_tree = load_plugin_tree(

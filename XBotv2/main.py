@@ -358,12 +358,14 @@ def _run_tui(args) -> None:
         try:
             server_url, uds_path, spawned_server = _local_server(args, "xbotv2")
             try:
-                overrides = _terminal_overlay(args, server_url, uds_path)
+                overrides = _terminal_overlay(args)
                 asyncio.run(
                     run_terminal(
                         paths=RuntimePaths.from_data_dir(args.data_dir),
                         overrides=overrides,
                         local_navigation=navigation,
+                        client_url=server_url,
+                        client_uds_path=uds_path,
                     )
                 )
             finally:
@@ -388,7 +390,7 @@ def _run_tui(args) -> None:
         )
 
 
-def _terminal_overlay(args, server_url, uds_path, *, startup_notice="", model_warning=""):
+def _terminal_overlay(args, *, startup_notice="", model_warning=""):
     from XBotv2.loader.api.contracts import PluginOverlay
 
     tui_config = {"thread_id": args.thread}
@@ -406,10 +408,7 @@ def _terminal_overlay(args, server_url, uds_path, *, startup_notice="", model_wa
     ):
         if value is not None:
             tui_config[key] = value
-    return PluginOverlay.parse([
-        {"id": "client-transport", "config": {"base_url": server_url, "uds_path": uds_path}},
-        {"id": "textual-tui", "config": tui_config},
-    ])
+    return PluginOverlay.parse([{"id": "textual-tui", "config": tui_config}])
 
 
 def _run_web(args) -> None:
@@ -798,10 +797,16 @@ async def _run_acp(args):
         await root.close()
 
 
-async def run_terminal(*, paths, overrides, local_navigation=None):
+async def run_terminal(
+    *, paths, overrides, local_navigation=None,
+    client_url="http://127.0.0.1:4096", client_uds_path=None,
+):
     from XBotv2.tui.api.service import TERMINAL_CLIENT
 
-    ctx, loader, tree = compose_runtime(paths=paths, profile="client", overrides=overrides)
+    ctx, loader, tree = compose_runtime(
+        paths=paths, profile="client", overrides=overrides,
+        client_url=client_url, client_uds_path=client_uds_path,
+    )
     if local_navigation is not None:
         from XBotv2.tui.api.service import LOCAL_SESSION_NAVIGATION
 

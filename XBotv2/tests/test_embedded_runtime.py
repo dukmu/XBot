@@ -25,6 +25,29 @@ async def _send(thread, content, input_id):
             await asyncio.sleep(0.01)
 
 
+@pytest.mark.parametrize(
+    ("core_only", "no_plugins", "expected"),
+    [(False, False, True), (False, True, False), (True, False, False)],
+)
+async def test_workspace_instructions_respect_runtime_profiles(tmp_path, core_only, no_plugins, expected):
+    (tmp_path / "AGENTS.md").write_text("Workspace profile marker.", encoding="utf-8")
+    root = await open_runtime(
+        paths=RuntimePaths.from_data_dir(tmp_path / "data"), core_only=core_only,
+    )
+    provider = MockLLM(responses=[{"content": "fixture"}] * 3)
+    try:
+        thread = await root.require(SESSIONS).open(OpenSession(
+            "instructions", "main", str(tmp_path), "mock", "new", no_plugins,
+            model_override=provider,
+        ))
+        await _send(thread, "hello", "fixture")
+        main_request = provider.request_history[-1]
+        system = main_request.messages[0].parts[0].text
+        assert ("Workspace profile marker." in system) is expected
+    finally:
+        await root.close()
+
+
 async def test_embedded_media_access_is_configured_through_thread_hooks(tmp_path, monkeypatch):
     import base64
     from types import SimpleNamespace

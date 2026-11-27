@@ -6,7 +6,20 @@ It depends on configuration, LLM selection, Agent loop and core domain contracts
 
 Each active plugin can register a validator for its own `plugin_config` entry through `COLLECT_AGENT_PLUGIN_SETTINGS`. Agents collects the validators when a role is activated and reports unrecognised entries. Permissions and Sandbox use this hook to validate their role settings and apply them through their own policy services.
 
-Commands and HTTP routes call the same runtime operations; `/agent` lists or selects a definition.
+Commands and HTTP routes call the same runtime operations. `/agent` lists or selects a definition.
+
+Agents reads the workspace root's `AGENTS.md` on each context build and
+contributes it with a source marker through the AgentLoop context hook. The
+role catalog continues to read `.agents/*.md` independently. Workspace
+instructions are enabled by default in the normal runtime and omitted by
+`--no-plugins` and the embedded core-only profile. An overlay can disable
+the instructions for a normal runtime:
+
+```yaml
+- id: agents
+  config:
+    workspace_instructions: false
+```
 
 For Agent roles used in both runtimes, put the definition in `.agents/<name>.md` under the shared data root or the workspace. The workspace file takes precedence. Use exact tool names in `tool_policy.enabled` and inherit the model and permissions. Maya shows the global and workspace documents separately in F2.
 

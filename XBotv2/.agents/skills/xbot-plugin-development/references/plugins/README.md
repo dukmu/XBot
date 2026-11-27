@@ -19,7 +19,6 @@ design docs can be located with `importlib.resources.files("XBotv2")`.
 | `commands` | [commands.md](commands.md) |
 | `llm` | [llm.md](llm.md) |
 | `agentloop` | [AgentLoop](agentloop.md), [context hooks](context-builder.md) |
-| `prompts` | [prompts.md](prompts.md) |
 | `sandbox` | [sandbox.md](sandbox.md) |
 | `permissions` | [permissions.md](permissions.md) |
 | `coretools` | [coretools.md](coretools.md) |
@@ -32,8 +31,6 @@ design docs can be located with `importlib.resources.files("XBotv2")`.
 | `content_cache` (name `content_cache`) | [content-cache.md](content-cache.md) |
 | `compact` | [compact.md](compact.md) |
 | `browser` | [browser.md](browser.md) |
-| `token_manager` (name `token_manager`) | [token-manager.md](token-manager.md) |
-| `workspace_instructions` (name `workspace_instructions`) | [workspace-instructions.md](workspace-instructions.md) |
 | `caption` | [caption.md](caption.md) |
 | `interactions` | [interactions.md](interactions.md) |
 
@@ -44,7 +41,6 @@ local client-plugin composition. They are not Agent, server, or ACP plugins.
 
 | Plugin | Page |
 |---|---|
-| `client_transport` | [client-transport.md](client-transport.md) |
 | `tui` (Textual terminal client) | [client-runtime.md](../client-runtime.md) |
 
 ## Carrier-only plugin packages

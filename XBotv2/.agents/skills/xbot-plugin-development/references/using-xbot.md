@@ -16,7 +16,9 @@ the human are unavailable in that mode, and operations requiring approval
 fail closed. Use an interactive client for an approval workflow.
 
 The data root defaults to `~/.xbot`; `--data-dir` or `XBOT_DATA_DIR` selects
-another one. Workspace instructions live in `AGENTS.md`. Agent roles use
+another one. Agents reads the workspace's `AGENTS.md` at context build.
+Set `agents.config.workspace_instructions: false` in a plugin overlay to
+disable it. Agent roles use
 `.agents/<name>.md` under the data root or workspace, with the workspace taking
 precedence. Plugin configuration merges the bundled tree, global
 `<data-dir>/config/plugins.yaml`, workspace `<workspace>/.xbot/plugins.yaml`,
