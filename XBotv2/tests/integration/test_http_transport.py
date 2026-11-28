@@ -70,7 +70,7 @@ from XBotv2.llm.impl.openai import OpenAICompatibleProvider
 from XBotv2.interactions.api.models import Answered
 from XBotv2.agentloop.api.events import RUNTIME_EVENT
 from XBotv2.agentloop.api.events import RuntimeEvent
-from XBotv2.main import open_runtime
+from XBotv2.runtime import open_runtime
 from XBotv2.protocol.api.version import PROTOCOL_VERSION
 from XBotv2.interactions.api.contracts import InteractionReceipt
 from XBotv2.session.api.contracts import OpenSession, OpenThread

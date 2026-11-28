@@ -5,7 +5,7 @@ import pytest
 from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.paths import RuntimePaths
 from XBotv2.llm.impl.mock import MockLLM
-from XBotv2.main import open_runtime
+from XBotv2.runtime import open_runtime
 from XBotv2.session.api.contracts import OpenSession, OpenThread, SESSIONS, THREAD_INFO
 
 

@@ -574,7 +574,7 @@ async def test_compaction_restates_unfinished_tasks_once(
     from XBotv2.agentloop.api.events import RUNTIME_EVENT
     from XBotv2.core.api.operations import EmptyRequest, dispatch_operation
     from XBotv2.agentloop.api.storage import ARCHIVE
-    from XBotv2.main import open_runtime
+    from XBotv2.runtime import open_runtime
     from XBotv2.todolist.api.service import GET_TODOS
     from XBotv2.todolist.api.models import TaskList
 

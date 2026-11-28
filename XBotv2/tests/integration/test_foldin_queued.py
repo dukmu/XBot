@@ -31,7 +31,7 @@ from XBotv2.permissions.api.models import PERMISSIONS
 from XBotv2.jobs.api.contracts import JOBS, JobRegistryClosed
 from XBotv2.core.api.tools import Tool, ToolSucceeded
 from XBotv2.llm.impl.mock import MockLLM
-from XBotv2.main import open_runtime
+from XBotv2.runtime import open_runtime
 from XBotv2.loader.api.contracts import PluginOverlay
 from XBotv2.agentloop.api.outputs import (
     AssistantCompleted,

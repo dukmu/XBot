@@ -5,7 +5,7 @@ import asyncio
 import pytest
 
 from XBotv2.core.api.paths import RuntimePaths
-from XBotv2.main import open_runtime
+from XBotv2.runtime import open_runtime
 from XBotv2.persistence.api.contracts import (
     PERSISTENCE,
     Field,

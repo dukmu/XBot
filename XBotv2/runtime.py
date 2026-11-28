@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from time import perf_counter
 
 from xcore.api.context import Context
+from xcore.api.services import ServiceKey
 
 from XBotv2.core.api.paths import RuntimePaths
 from XBotv2.core.api.runtime_logging import DEFAULT_RUNTIME_LOG
@@ -25,16 +27,22 @@ CORE_PLUGINS = {
 }
 
 
-def compose_runtime(
+async def open_runtime(
     *,
     paths: RuntimePaths,
-    profile: str,
+    profile: str = "server",
     overrides: PluginOverlay | None = None,
     plugin_dirs=(),
     core_only: bool = False,
     client_url: str = "http://127.0.0.1:4096",
     client_uds_path: str | None = None,
-):
+    services: Mapping[ServiceKey, object] | None = None,
+) -> Context:
+    """Start a runtime with optional host services installed before plugin activation.
+
+    The caller closes the returned root scope.
+    """
+    plugin_dirs = tuple(plugin_dirs)
     started = perf_counter()
     boot_log = DEFAULT_RUNTIME_LOG.bind("boot")
     try:
@@ -58,7 +66,10 @@ def compose_runtime(
     ctx.set("runtime_log", DEFAULT_RUNTIME_LOG)
     ctx.set("client_profile", profile == "client")
     ctx.set("core_only", core_only)
-    ctx.set("plugin_dirs", tuple(plugin_dirs))
+    ctx.set("plugin_dirs", plugin_dirs)
+    if services:
+        for key, service in services.items():
+            ctx.provide(key, service)
     if profile == "client":
         from XBotv2.client import XBotClient
 
@@ -71,23 +82,5 @@ def compose_runtime(
     )
     ctx.dispose(loader.close)
     ctx.provide(LOADER, loader)
-    return ctx, loader, tree
-
-
-async def open_runtime(
-    *,
-    paths: RuntimePaths,
-    profile: str = "server",
-    overrides: PluginOverlay | None = None,
-    plugin_dirs=(),
-    core_only: bool = False,
-    client_url: str = "http://127.0.0.1:4096",
-    client_uds_path: str | None = None,
-) -> Context:
-    """Start an independently owned runtime. The caller closes its root scope."""
-    ctx, loader, tree = compose_runtime(
-        paths=paths, profile=profile, overrides=overrides, plugin_dirs=plugin_dirs,
-        core_only=core_only, client_url=client_url, client_uds_path=client_uds_path,
-    )
     await loader.mount(ctx, tree, kind="process")
     return ctx

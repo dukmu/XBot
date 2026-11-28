@@ -79,7 +79,7 @@ from XBotv2.core.api.paths import RuntimePaths
 import yaml
 from xcore.api.errors import ServiceNotFoundError
 from XBotv2.tests.runtime import thread_scope
-from XBotv2.main import open_runtime
+from XBotv2.runtime import open_runtime
 from XBotv2.loader.api.contracts import PluginOverlay
 from XBotv2.llm.impl.mock import MockLLM
 from XBotv2.agentloop.api.contracts import InboxItem, HumanInput

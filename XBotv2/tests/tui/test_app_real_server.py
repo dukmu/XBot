@@ -43,7 +43,7 @@ from XBotv2.interactions.api.models import UserInputRequest
 from XBotv2.llm.impl.mock import MockLLM
 from XBotv2.permissions.api.models import PermissionRequest
 from XBotv2.llm.api.contracts import LLM
-from XBotv2.main import open_runtime
+from XBotv2.runtime import open_runtime
 from XBotv2.loader.api.contracts import PluginOverlay
 from XBotv2.session.api.records import AssistantRecord, HumanInputRecord, ToolRecord
 from XBotv2.tui.tests.factories import PNG_BYTES, tui_app
@@ -3661,7 +3661,12 @@ async def test_real_cli_reports_turn_usage_and_rates_at_narrow_width(
         )
         _tmux("send-keys", "-t", name, "Enter")
         await _wait_for_tmux_screen(name, lambda screen: "Context and thread usage" in screen, description="the complete status panel")
-        _tmux("send-keys", "-t", name, "PageDown", "PageDown")
+        _tmux("send-keys", "-t", name, "PageDown")
+        await _wait_for_tmux_screen(
+            name, lambda screen: "Latest model request" in screen or "Last turn" in screen,
+            description="the first page of status details",
+        )
+        _tmux("send-keys", "-t", name, "PageDown")
         report = await _wait_for_tmux_screen(
             name, lambda screen: "Input rate" in screen and "Output rate" in screen and "out t/s" in screen,
             description="the measured input and output rates",

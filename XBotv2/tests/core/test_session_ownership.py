@@ -126,7 +126,7 @@ def test_process_exit_releases_its_session_lock(tmp_path):
 
 
 async def test_failed_child_start_keeps_parent_session_exclusive(tmp_path):
-    from XBotv2.main import open_runtime
+    from XBotv2.runtime import open_runtime
     from XBotv2.core.api.paths import RuntimePaths
     from XBotv2.llm.impl.mock import MockLLM
     from XBotv2.session.api.contracts import SESSIONS, OpenSession, OpenThread

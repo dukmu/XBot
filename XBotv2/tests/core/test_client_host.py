@@ -1,12 +1,12 @@
 """The CLI owns the foreground terminal and its root on one event loop."""
 import asyncio
 import threading
-from types import SimpleNamespace
 import pytest
 from xcore.api.context import Context
 from XBotv2.core.api.paths import RuntimePaths
 from XBotv2.tui.api.service import TERMINAL_CLIENT
 import XBotv2.main as cli
+import XBotv2.runtime as runtime
 
 
 @pytest.mark.parametrize("outcome", ["ok", "failure", "cancelled"])
@@ -23,10 +23,11 @@ async def test_terminal_lifetime_is_awaited_and_root_is_closed(tmp_path, monkeyp
                 raise asyncio.CancelledError()
     root.provide(TERMINAL_CLIENT, Terminal())
     root.dispose(lambda: closed.append((asyncio.get_running_loop(), threading.get_ident())))
-    async def mount(scope, _tree, *, kind):
-        assert scope is root and kind == "process"
+    async def open_runtime(*, profile, **_):
+        assert profile == "client"
         await root.start()
-    monkeypatch.setattr(cli, "compose_runtime", lambda **_: (root, SimpleNamespace(mount=mount), ()))
+        return root
+    monkeypatch.setattr(runtime, "open_runtime", open_runtime)
     if outcome == "ok":
         await cli.run_terminal(paths=RuntimePaths.from_data_dir(tmp_path), overrides=None)
     else:

@@ -6,7 +6,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 from XBotv2.core.api.paths import RuntimePaths
-from XBotv2.main import open_runtime
+from XBotv2.runtime import open_runtime
 from XBotv2.persistence.api.contracts import Global, PERSISTENCE
 
 from XBotv2.workspaces.api.contracts import WORKSPACES, WorkspaceNotFound

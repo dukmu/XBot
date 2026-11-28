@@ -154,7 +154,7 @@ async def test_shared_bindings_streams_churn_and_shutdown():
 async def test_loader_releases_only_closed_thread(tmp_path, monkeypatch):
     from XBotv2.core.api.paths import RuntimePaths
     from XBotv2.llm.api.contracts import LLM, MODEL
-    from XBotv2.main import open_runtime
+    from XBotv2.runtime import open_runtime
     from XBotv2.session.api.contracts import OpenSession, SESSIONS
 
     monkeypatch.setenv("MINIMAX_API_TOKEN", "test")
@@ -239,7 +239,7 @@ async def test_cancelled_selection_finishes_old_close_and_updates_binding(tmp_pa
     from XBotv2.agents.api.contracts import AGENT_RUNTIME
     from XBotv2.core.api.paths import RuntimePaths
     from XBotv2.llm.api.contracts import LLM, MODEL
-    from XBotv2.main import open_runtime
+    from XBotv2.runtime import open_runtime
     from XBotv2.session.api.contracts import OpenSession, SESSIONS
 
     monkeypatch.setenv("MINIMAX_API_TOKEN", "test")

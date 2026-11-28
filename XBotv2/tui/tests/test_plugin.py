@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import XBotv2.client as client_module
-from XBotv2.main import open_runtime
+from XBotv2.runtime import open_runtime
 from XBotv2.loader.api.contracts import PluginOverlay
 from XBotv2.core.api.paths import RuntimePaths
 from XBotv2.tui.api.service import TERMINAL_CLIENT

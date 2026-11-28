@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 from xcore.api.context import Context
 from xcore.api.services import ServiceKey
-from XBotv2.main import open_runtime
+from XBotv2.runtime import open_runtime
 from XBotv2.loader.api.contracts import LoadError, PluginEntry, PluginOverlay, PluginTree
 from XBotv2.config.api.contracts import SETTINGS
 from XBotv2.loader.impl.runtime import Loader

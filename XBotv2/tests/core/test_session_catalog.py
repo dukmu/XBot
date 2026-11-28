@@ -13,7 +13,7 @@ from XBotv2.core.api.messages import HumanInputMessage
 from XBotv2.core.api.parts import TextPart
 from XBotv2.core.api.paths import RuntimePaths
 from XBotv2.llm.impl.mock import MockLLM
-from XBotv2.main import open_runtime
+from XBotv2.runtime import open_runtime
 from XBotv2.session.api.contracts import SESSIONS, OpenSession, SessionNotFound
 from XBotv2.session.api.storage import ThreadFacts
 

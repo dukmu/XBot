@@ -3,7 +3,7 @@
 import pytest
 from XBotv2.core.api.file_io import run_file_io
 from XBotv2.core.api.paths import RuntimePaths
-from XBotv2.main import open_runtime
+from XBotv2.runtime import open_runtime
 from XBotv2.persistence.api.contracts import Global, PERSISTENCE
 from XBotv2.session.api.contracts import SessionCatalogChange, SessionSummary
 from XBotv2.workspaces.impl.service import WorkspaceRegistry

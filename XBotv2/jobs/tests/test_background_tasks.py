@@ -362,7 +362,7 @@ async def test_process_budget_configuration_and_rejected_thread_override(tmp_pat
     from XBotv2.core.api.paths import RuntimePaths
     from XBotv2.llm.impl.mock import MockLLM
     from XBotv2.loader.api.contracts import LoadError
-    from XBotv2.main import open_runtime
+    from XBotv2.runtime import open_runtime
     from XBotv2.session.api.contracts import OpenSession, SESSIONS
 
     monkeypatch.setenv("MINIMAX_API_TOKEN", "test")

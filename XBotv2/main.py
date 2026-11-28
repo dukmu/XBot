@@ -8,31 +8,12 @@ import logging
 import os
 import subprocess
 import sys
-import webbrowser
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from threading import Thread
 from time import monotonic
 from traceback import format_exception_only
-from uuid import uuid4
-from xcore.api.errors import ServiceNotFoundError
-from XBotv2.core.api.errors import OperationError
-from XBotv2.core.api.paths import RuntimePaths
-from XBotv2.runtime import compose_runtime, open_runtime
-from XBotv2.loader.api.contracts import LoadError
-from XBotv2.loader.api.tree import OverlayYamlError
-from XBotv2.agentloop.api.outputs import (
-    AssistantCompleted,
-    ExecutionEnded,
-    LoopError,
-    LoopTurnEnded,
-    ToolCompleted,
-    TurnCancelled,
-)
-from XBotv2.core.api.parts import TextPart
-from XBotv2.core.api.tools import ToolCall, ToolCancelled, ToolDenied, ToolFailed, ToolSucceeded
-from XBotv2.interactions.api.models import ClientNotice
 
 __version__ = "0.2.0"
 
@@ -159,7 +140,6 @@ def _build_parser() -> argparse.ArgumentParser:
         "--port", type=int, default=_env("PORT", "4096"), help="API port"
     )
     serve.add_argument("--uds", default=_env("UDS"), help="serve over a Unix socket")
-    serve.set_defaults(command="serve")
 
     web = commands.add_parser(
         "web", parents=[common], help="run the compiled Web workbench"
@@ -193,7 +173,6 @@ def _build_parser() -> argparse.ArgumentParser:
     acp = commands.add_parser(
         "acp", parents=[common], help="run the Agent Client Protocol adapter"
     )
-    acp.set_defaults(command="acp")
     return parser
 
 
@@ -218,6 +197,11 @@ def _parse_args(
 def main(argv: list[str] | None = None) -> int:
     parser, args = _parse_args(argv)
 
+    from xcore.api.errors import ServiceNotFoundError
+    from XBotv2.core.api.errors import OperationError
+    from XBotv2.core.api.paths import RuntimePaths
+    from XBotv2.loader.api.contracts import LoadError
+    from XBotv2.loader.api.tree import OverlayYamlError
     from XBotv2.log_output import setup_logging
 
     try:
@@ -247,7 +231,7 @@ def main(argv: list[str] | None = None) -> int:
             case "tui":
                 asyncio.run(_run_tui(args), loop_factory=_single_io_loop)
             case "web":
-                _run_web(args)
+                asyncio.run(_run_web(args), loop_factory=_single_io_loop)
             case "once":
                 return asyncio.run(_run_once(args))
             case "acp":
@@ -260,7 +244,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "tui" and sys.stdin.isatty() and sys.stdout.isatty():
             from XBotv2.tui.api.service import repair_overlay
 
-            return 0 if asyncio.run(repair_overlay(exc)) else 2
+            return 0 if asyncio.run(repair_overlay(exc), loop_factory=_single_io_loop) else 2
         parser.exit(2, f"Error: {exc}\n")
     except (ValueError, LoadError) as exc:
         parser.exit(2, f"Error: {exc}\n")
@@ -307,7 +291,10 @@ def _run_server(args) -> None:
 
 async def _serve(args) -> None:
     """Keep plugin resources, HTTP serving and teardown on the same loop."""
+    from XBotv2.core.api.paths import RuntimePaths
     from XBotv2.loader.api.contracts import PluginOverlay
+    from XBotv2.runtime import open_runtime
+    from XBotv2.server.api.contracts import HTTP_LISTENER
 
     session_config = {}
     if args.workspace is not None:
@@ -321,25 +308,21 @@ async def _serve(args) -> None:
         overrides=PluginOverlay.parse([{"id": "session", "config": session_config}]),
     )
     try:
-        await _listen(args, root_ctx)
+        path = Path(args.uds).expanduser() if args.uds else None
+        if path is not None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+        await root_ctx.require(HTTP_LISTENER).serve(
+            host=args.bind, port=args.port, uds=str(path) if path else None,
+        )
     finally:
         await root_ctx.close()
-
-
-async def _listen(args, host) -> None:
-    from XBotv2.server.api.contracts import HTTP_LISTENER
-
-    uds = None
-    if args.uds:
-        path = Path(args.uds).expanduser()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        uds = str(path)
-    await host.require(HTTP_LISTENER).serve(host=args.bind, port=args.port, uds=uds)
 
 
 async def _run_tui(args) -> None:
     """Run the Textual TUI; auto-spawn server on Unix socket unless --server is given."""
 
+    from XBotv2.core.api.paths import RuntimePaths
+    from XBotv2.loader.api.tree import OverlayYamlError
     from XBotv2.tui.api.service import LocalSessionNavigation, repair_overlay
 
     logging.getLogger("xbotv2").info(
@@ -356,6 +339,7 @@ async def _run_tui(args) -> None:
     draft = None
     reloading = False
     open_unactivated = False
+    paths = RuntimePaths.from_data_dir(args.data_dir)
 
     def reload(session, thread, workspace, current_draft, unactivated):
         nonlocal pending, draft
@@ -370,11 +354,10 @@ async def _run_tui(args) -> None:
             if not args.server else None
         )
         try:
-            async with _terminal_server(args) as (server_url, uds_path):
-                overrides = _terminal_overlay(args)
+            async with _local_server(args) as (server_url, uds_path):
                 await run_terminal(
-                    paths=RuntimePaths.from_data_dir(args.data_dir),
-                    overrides=overrides,
+                    paths=paths,
+                    overrides=_terminal_overlay(args),
                     local_navigation=navigation,
                     client_url=server_url,
                     client_uds_path=uds_path,
@@ -416,12 +399,10 @@ def _terminal_overlay(args):
     return PluginOverlay.parse([{"id": "textual-tui", "config": tui_config}])
 
 
-def _run_web(args) -> None:
+async def _run_web(args) -> None:
     """Serve the compiled Web client and proxy its API requests."""
     static_root = _WEB_STATIC_ROOT
-    if not (static_root / "index.html").is_file() or not (
-        static_root / "assets"
-    ).is_dir():
+    if not (static_root / "index.html").is_file() or not (static_root / "assets").is_dir():
         raise SystemExit(
             f"Error: compiled Web client not found at {static_root}; "
             "install a distribution containing the Web assets, or build the "
@@ -430,269 +411,161 @@ def _run_web(args) -> None:
     if args.web_bind != "127.0.0.1":
         raise SystemExit("Error: Web mode only supports --web-bind 127.0.0.1")
 
-    api_url, uds_path, spawned_server = _local_server(args, "xbotv2-web")
-
-    try:
-        import uvicorn
-    except ImportError as exc:
-        raise SystemExit("Error: uvicorn is required for `xbotv2 web`") from exc
-
+    import uvicorn
     from XBotv2.web_server import create_web_app
 
     web_url = f"http://{args.web_bind}:{args.web_port}"
-    app = create_web_app(static_root, api_url=api_url, uds_path=uds_path)
-    try:
+    async with _local_server(args) as (api_url, uds_path):
+        app = create_web_app(static_root, api_url=api_url, uds_path=uds_path)
+        config = uvicorn.Config(app, host=args.web_bind, port=args.web_port, log_config=None, ws="none")
         print(f"XBot Web: {web_url}")
         if not args.no_open:
-            webbrowser.open(web_url)
-        uvicorn.run(
-            app,
-            host=args.web_bind,
-            port=args.web_port,
-            log_config=None,
-            ws="none",
-        )
-    finally:
-        _cleanup_spawned_server(spawned_server, uds_path)
+            import webbrowser
 
-
-def _cleanup_spawned_server(
-    process: subprocess.Popen | None,
-    uds_path: str | None,
-) -> None:
-    if process is None:
-        return
-    _stop_process(process)
-    _cleanup_socket(uds_path)
-
-
-def _cleanup_socket(path: str | None) -> None:
-    if path and os.path.exists(path):
-        try:
-            os.unlink(path)
-        except OSError:
-            pass
+            await asyncio.to_thread(webbrowser.open, web_url)
+        await uvicorn.Server(config).serve()
 
 
 @asynccontextmanager
-async def _terminal_server(args):
-    if args.server is not None or sys.platform != "linux":
-        url, uds, process = _local_server(args, "xbotv2")
-        try:
-            yield url, uds
-        finally:
-            _cleanup_spawned_server(process, uds)
+async def _local_server(args):
+    if args.server is not None:
+        yield args.server, args.uds
         return
 
-    import httpx
-
+    prefix = "xbotv2-web" if args.command == "web" else "xbotv2"
+    path = Path(args.uds or _DEFAULT_STATE_DIR / f"{prefix}-{os.getpid()}.sock").expanduser()
+    existed = path.exists()
     url = "http://localhost"
-    args.uds = uds = args.uds or str(_DEFAULT_STATE_DIR / f"xbotv2-{os.getpid()}.sock")
-    process = _spawn_server(args, drain_stderr=False)
-    loop = asyncio.get_running_loop()
     started = monotonic()
+    log = logging.getLogger("xbotv2.boot")
+    process = _spawn_server(args, path)
     tail = bytearray()
     pipe = process.stderr
     assert pipe is not None
-    fd = pipe.fileno()
+    loop = asyncio.get_running_loop()
+    reader = os.name == "posix"
+    drainer = None
+
+    def keep_tail(chunk: bytes) -> None:
+        tail.extend(chunk)
+        del tail[:-8192]
 
     def drain() -> None:
         try:
-            data = os.read(fd, 8192)
+            chunk = os.read(pipe.fileno(), 8192)
         except BlockingIOError:
             return
-        if data:
-            tail.extend(data)
-            del tail[:-8192]
+        if chunk:
+            keep_tail(chunk)
         else:
-            loop.remove_reader(fd)
+            loop.remove_reader(pipe.fileno())
+
+    def drain_pipe() -> None:
+        with pipe:
+            while chunk := pipe.read1(8192):
+                keep_tail(chunk)
 
     try:
-        os.set_blocking(fd, False)
-        loop.add_reader(fd, drain)
-        transport = httpx.AsyncHTTPTransport(uds=uds)
-        async with httpx.AsyncClient(transport=transport, timeout=1.0) as client:
-            try:
-                async with asyncio.timeout(15):
-                    while process.poll() is None:
-                        try:
-                            if (await client.get(url + "/health")).status_code == 200:
-                                break
-                        except httpx.RequestError:
-                            pass
-                        await asyncio.sleep(0.05)
-                    else:
-                        raise TimeoutError
-            except TimeoutError:
-                drain()
-                _local_server_failed(args, process, started, tail)
-        logging.getLogger("xbotv2.boot").info(
-            "local_server.ready pid=%s duration_ms=%.1f", process.pid, (monotonic() - started) * 1000,
-        )
-        yield url, uds
+        if reader:
+            os.set_blocking(pipe.fileno(), False)
+            loop.add_reader(pipe.fileno(), drain)
+        else:
+            drainer = Thread(target=drain_pipe, name="xbot-server-stderr", daemon=True)
+            drainer.start()
+        log.info("local_server.spawned pid=%s", process.pid)
+        if await _wait_for_health(url, path, process):
+            log.info("local_server.ready pid=%s duration_ms=%.1f", process.pid, (monotonic() - started) * 1000)
+            yield url, str(path)
+            return
     finally:
-        from XBotv2.core.api.process import wait_process
-
         try:
-            if process.poll() is None:
-                process.terminate()
-                try:
-                    async with asyncio.timeout(5):
-                        await wait_process(process)
-                except TimeoutError:
-                    logging.getLogger("xbotv2.boot").warning(
-                        "local_server.shutdown_forced pid=%s grace_seconds=5", process.pid,
-                    )
-                finally:
-                    if process.poll() is None:
-                        process.kill()
-                        await wait_process(process)
+            await _stop_process(process)
         finally:
-            loop.remove_reader(fd)
-            pipe.close()
-            _cleanup_socket(uds)
+            if reader:
+                loop.remove_reader(pipe.fileno())
+                with pipe:
+                    if not os.get_blocking(pipe.fileno()):
+                        drain()
+            elif drainer is not None:
+                drainer.join(timeout=0.2)
+            if not existed:
+                with suppress(OSError):
+                    path.unlink(missing_ok=True)
 
-
-def _local_server(
-    args: argparse.Namespace,
-    socket_prefix: str,
-) -> tuple[str, str | None, subprocess.Popen | None]:
-    if args.server is not None:
-        return args.server, args.uds, None
-    uds_path = args.uds or (
-        f"{_DEFAULT_STATE_DIR}/{socket_prefix}-{os.getpid()}.sock"
-    )
-    args.uds = uds_path
-    process = _spawn_server(args)
-    started = monotonic()
-    if _wait_for_health("http://localhost", timeout=15.0, uds_path=uds_path, process=process):
-        logging.getLogger("xbotv2.boot").info(
-            "local_server.ready pid=%s duration_ms=%.1f",
-            getattr(process, "pid", None), (monotonic() - started) * 1000,
-        )
-        return "http://localhost", uds_path, process
-    _stop_process(process)
-    drainer = getattr(process, "stderr_drainer", None)
-    if drainer is not None:
-        drainer.join(timeout=0.2)
-    error = bytes(getattr(process, "stderr_tail", b""))
-    _cleanup_socket(uds_path)
-    _local_server_failed(args, process, started, error)
-
-
-def _local_server_failed(args, process, started: float, error: bytes | bytearray) -> None:
-    logging.getLogger("xbotv2.boot").error(
+    log.error(
         "local_server.unavailable return_code=%s duration_ms=%.1f",
-        process.poll(), (monotonic() - started) * 1000,
+        process.returncode, (monotonic() - started) * 1000,
     )
     if args.command == "tui":
+        from XBotv2.core.api.paths import RuntimePaths
         from XBotv2.loader.api.tree import read_overlay_yaml
 
         try:
-            read_overlay_yaml(
-                RuntimePaths.from_data_dir(args.data_dir).config_dir / "plugins.yaml", "global"
-            )
+            read_overlay_yaml(RuntimePaths.from_data_dir(args.data_dir).config_dir / "plugins.yaml", "global")
         except OSError:
             pass
-    if error:
-        print(error.decode("utf-8", errors="replace"), file=sys.stderr)
-    raise SystemExit(
-        f"Error: spawned server at {args.uds} did not become healthy"
-    )
+    if tail:
+        print(tail.decode("utf-8", errors="replace"), file=sys.stderr)
+    raise SystemExit(f"Error: spawned server at {path} did not become healthy")
 
 
-def _stop_process(process: subprocess.Popen) -> None:
+async def _stop_process(process: subprocess.Popen) -> None:
+    from XBotv2.core.api.process import wait_process
+
     if process.poll() is not None:
         return
     process.terminate()
     try:
-        process.wait(timeout=5)
-    except subprocess.TimeoutExpired:
+        async with asyncio.timeout(5):
+            await wait_process(process)
+    except TimeoutError:
         logging.getLogger("xbotv2.boot").warning(
-            "local_server.shutdown_forced pid=%s grace_seconds=5", getattr(process, "pid", None)
+            "local_server.shutdown_forced pid=%s grace_seconds=5", process.pid,
         )
-        process.kill()
-        process.wait()
+    finally:
+        if process.poll() is None:
+            process.kill()
+            await wait_process(process)
 
 
-def _spawn_server(args, *, drain_stderr: bool = True) -> subprocess.Popen:
-    """Launch a server as a subprocess and return the Popen handle."""
-
+def _spawn_server(args, path: Path) -> subprocess.Popen:
     env = os.environ.copy()
     env["PYTHONPATH"] = _spawn_pythonpath()
     cmd = [
-        sys.executable, "-m", "XBotv2.main",
-        "serve",
+        sys.executable, "-m", "XBotv2.main", "serve",
         "--data-dir", args.data_dir,
         "--workspace", str(_workspace_root(args)),
         "--log-level", args.log_level,
+        "--uds", str(path),
     ]
     if args.provider is not None:
         cmd.extend(["--provider", args.provider])
-    uds = getattr(args, "uds", None)
-    if uds:
-        cmd.extend(["--uds", uds])
-    else:
-        cmd.extend(["--bind", args.bind, "--port", str(args.port)])
     if args.log_file:
-        path = Path(args.log_file)
-        cmd.extend(["--log-file", str(path.with_name(path.stem + ".server" + path.suffix))])
+        log = Path(args.log_file)
+        cmd.extend(["--log-file", str(log.with_name(log.stem + ".server" + log.suffix))])
     if args.no_plugins:
         cmd.append("--no-plugins")
-    process = subprocess.Popen(
-        cmd, env=env,
-        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
+    return subprocess.Popen(
+        cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
     )
-    if not drain_stderr:
-        return process
-    pipe = process.stderr
-    assert pipe is not None
-    tail = bytearray()
-
-    def drain_stderr() -> None:
-        with pipe:
-            while chunk := pipe.read1(4096):
-                tail.extend(chunk)
-                del tail[:-8192]
-
-    process.stderr_tail = tail
-    process.stderr_drainer = Thread(target=drain_stderr, name="xbot-server-stderr", daemon=True)
-    process.stderr_drainer.start()
-    logging.getLogger("xbotv2.boot").info("local_server.spawned pid=%s", process.pid)
-    return process
 
 
-def _wait_for_health(
-    url: str,
-    *,
-    timeout: float,
-    uds_path: str | None = None,
-    path: str = "/health",
-    process: subprocess.Popen | None = None,
-) -> bool:
-    """Poll an HTTP endpoint until it returns 200 or timeout expires."""
-
+async def _wait_for_health(url: str, path: Path, process: subprocess.Popen) -> bool:
     import httpx
-    import time
 
-    client = (
-        httpx.Client(transport=httpx.HTTPTransport(uds=uds_path))
-        if uds_path
-        else httpx.Client()
-    )
-    end = monotonic() + timeout
-    with client:
-        while (remaining := end - monotonic()) > 0:
-            if process is not None and process.poll() is not None:
-                return False
-            try:
-                response = client.get(f"{url}{path}", timeout=min(1.0, remaining))
-                if response.status_code == 200:
-                    return True
-            except httpx.RequestError:
-                pass
-            time.sleep(min(0.1, max(0.0, end - monotonic())))
+    transport = httpx.AsyncHTTPTransport(uds=str(path))
+    async with httpx.AsyncClient(transport=transport, timeout=1.0) as client:
+        try:
+            async with asyncio.timeout(15):
+                while process.poll() is None:
+                    try:
+                        if (await client.get(f"{url}/health")).status_code == 200:
+                            return True
+                    except httpx.RequestError:
+                        pass
+                    await asyncio.sleep(0.05)
+        except TimeoutError:
+            return False
     return False
 
 
@@ -716,6 +589,7 @@ def _workspace_root(args) -> Path:
 
 
 def _bind_native_workspace(args, data_root: Path) -> None:
+    from XBotv2.core.api.paths import RuntimePaths
     from XBotv2.session.api.storage import saved_workspace
 
     recorded = saved_workspace(RuntimePaths(data_root).session(args.session))
@@ -732,6 +606,8 @@ def _bind_native_workspace(args, data_root: Path) -> None:
 async def _run_session_exchange(args) -> int:
     from zipfile import BadZipFile
     from XBotv2.agentloop.api.storage import ARCHIVE
+    from XBotv2.core.api.paths import RuntimePaths
+    from XBotv2.runtime import open_runtime
 
     if args.action == "export" and not args.session:
         raise ValueError("Session export requires --session")
@@ -755,6 +631,8 @@ async def _run_session_exchange(args) -> int:
 
 
 async def _list_sessions(root: Path) -> int:
+    from XBotv2.core.api.paths import RuntimePaths
+    from XBotv2.runtime import open_runtime
     from XBotv2.session.api.contracts import SESSIONS
 
     host = await open_runtime(paths=RuntimePaths(root), profile="agent")
@@ -769,12 +647,14 @@ async def _list_sessions(root: Path) -> int:
             if not cursor:
                 return 0
     finally:
-        await host.stop()
+        await host.close()
 
 
 async def _run_once(args) -> int:
     """Run a single prompt and exit."""
+    from XBotv2.core.api.paths import RuntimePaths
     from XBotv2.loader.api.contracts import PluginOverlay
+    from XBotv2.runtime import open_runtime
 
     workspace = _workspace_root(args)
     host = await open_runtime(
@@ -796,13 +676,21 @@ async def _run_once(args) -> int:
     try:
         return await _run_once_input(host, args, workspace)
     finally:
-        await host.stop()
+        await host.close()
 
 
 async def _run_once_input(host, args, workspace: Path) -> int:
-    from XBotv2.session.api.contracts import SESSIONS, OpenSession, THREAD_EVENTS, THREAD_INFO
+    from uuid import uuid4
+
     from XBotv2.agentloop.api.contracts import AGENT_LOOP
+    from XBotv2.agentloop.api.outputs import (
+        AssistantCompleted, ExecutionEnded, LoopError, LoopTurnEnded, ToolCompleted, TurnCancelled,
+    )
     from XBotv2.commands.api.contracts import COMMANDS, EXECUTE_COMMAND, ExecuteCommand
+    from XBotv2.core.api.parts import TextPart
+    from XBotv2.core.api.tools import ToolCall, ToolCancelled, ToolDenied, ToolFailed, ToolSucceeded
+    from XBotv2.interactions.api.models import ClientNotice
+    from XBotv2.session.api.contracts import SESSIONS, OpenSession, THREAD_EVENTS, THREAD_INFO
 
     session_id = args.session
     scope = await host.require(SESSIONS).open(OpenSession(
@@ -899,8 +787,17 @@ async def _run_once_input(host, args, workspace: Path) -> int:
 
 async def _run_acp(args):
     from XBotv2.acp_plugin.api.contracts import ACP_SERVER
+    from XBotv2.core.api.paths import RuntimePaths
     from XBotv2.loader.api.contracts import PluginOverlay
-    root = await open_runtime(paths=RuntimePaths.from_data_dir(args.data_dir), profile="acp", overrides=PluginOverlay.parse([{"id": "acp", "config": {"provider_name": args.provider, "no_plugins": args.no_plugins, "selected_agent": args.agent}}]))
+    from XBotv2.runtime import open_runtime
+
+    config = {
+        "provider_name": args.provider, "no_plugins": args.no_plugins, "selected_agent": args.agent,
+    }
+    root = await open_runtime(
+        paths=RuntimePaths.from_data_dir(args.data_dir), profile="acp",
+        overrides=PluginOverlay.parse([{"id": "acp", "config": config}]),
+    )
     try:
         await root.require(ACP_SERVER).serve()
     finally:
@@ -911,17 +808,14 @@ async def run_terminal(
     *, paths, overrides, local_navigation=None,
     client_url="http://127.0.0.1:4096", client_uds_path=None,
 ):
-    from XBotv2.tui.api.service import TERMINAL_CLIENT
+    from XBotv2.runtime import open_runtime
+    from XBotv2.tui.api.service import LOCAL_SESSION_NAVIGATION, TERMINAL_CLIENT
 
-    ctx, loader, tree = compose_runtime(
+    ctx = await open_runtime(
         paths=paths, profile="client", overrides=overrides,
         client_url=client_url, client_uds_path=client_uds_path,
+        services={LOCAL_SESSION_NAVIGATION: local_navigation} if local_navigation is not None else None,
     )
-    if local_navigation is not None:
-        from XBotv2.tui.api.service import LOCAL_SESSION_NAVIGATION
-
-        ctx.provide(LOCAL_SESSION_NAVIGATION, local_navigation)
-    await loader.mount(ctx, tree, kind="process")
     try:
         await ctx.require(TERMINAL_CLIENT).run()
     finally:

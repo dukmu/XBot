@@ -11,7 +11,7 @@ from XBotv2.core.api.stream import ModelCompleted
 from XBotv2.llm.impl.mock import MockLLM
 from XBotv2.session.api.contracts import THREAD_EVENTS
 from XBotv2.tests.runtime import thread_scope
-from XBotv2.main import open_runtime
+from XBotv2.runtime import open_runtime
 
 
 async def wait_idle(loop):

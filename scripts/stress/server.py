@@ -9,7 +9,7 @@ from typing import Any
 from xcore.api.context import Context
 import httpx
 import yaml
-from XBotv2.main import open_runtime
+from XBotv2.runtime import open_runtime
 from XBotv2.client import XBotClient
 from XBotv2.core.api.paths import RuntimePaths
 from XBotv2.loader.api.contracts import PluginOverlay

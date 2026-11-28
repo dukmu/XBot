@@ -1,7 +1,7 @@
 """Test construction through the same process and session APIs as the CLI."""
 from pathlib import Path
 import yaml
-from XBotv2.main import open_runtime
+from XBotv2.runtime import open_runtime
 from XBotv2.loader.api.contracts import PluginOverlay
 from XBotv2.session.api.contracts import OpenSession, OpenThread, SESSIONS
 

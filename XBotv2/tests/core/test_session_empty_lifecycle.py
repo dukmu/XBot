@@ -4,7 +4,7 @@ import httpx
 import pytest
 from XBotv2.config.api.contracts import SETTINGS
 from XBotv2.config.api.protocol import OVERLAY_RESOURCE
-from XBotv2.main import open_runtime
+from XBotv2.runtime import open_runtime
 from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.paths import RuntimePaths
 from XBotv2.llm.impl.mock import MockLLM

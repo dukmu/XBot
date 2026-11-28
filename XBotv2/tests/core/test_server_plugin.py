@@ -90,7 +90,7 @@ def test_web_server_duplicate_path_is_rejected() -> None:
 
 @pytest.mark.asyncio
 async def test_existing_process_state_keeps_tui_session_routes_available(tmp_path):
-    from XBotv2.main import open_runtime
+    from XBotv2.runtime import open_runtime
     from XBotv2.workspaces.api.contracts import WORKSPACES
 
     paths = RuntimePaths.from_data_dir(tmp_path / "data")
@@ -114,7 +114,7 @@ async def test_existing_process_state_keeps_tui_session_routes_available(tmp_pat
 
 @pytest_asyncio.fixture
 async def booted_server(tmp_path: Path):
-    from XBotv2.main import open_runtime
+    from XBotv2.runtime import open_runtime
 
     data_dir = tmp_path / "data"
     (data_dir / "config").mkdir(parents=True)

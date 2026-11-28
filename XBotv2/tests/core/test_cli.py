@@ -1,8 +1,9 @@
 """Command-line parsing and entrypoint tests."""
 
 import argparse
-import asyncio
+import os
 import types
+import webbrowser
 from pathlib import Path
 
 import pytest
@@ -140,13 +141,13 @@ def compiled_web_root(monkeypatch, tmp_path):
     monkeypatch.setattr(cli, "_WEB_STATIC_ROOT", root)
 
 
-def test_web_missing_assets_reports_install_or_source_build(monkeypatch, tmp_path):
+async def test_web_missing_assets_reports_install_or_source_build(monkeypatch, tmp_path):
     monkeypatch.setattr(cli, "_WEB_STATIC_ROOT", tmp_path / "missing-web")
     with pytest.raises(SystemExit, match="install a distribution containing the Web assets"):
-        cli._run_web(None)
+        await cli._run_web(None)
 
 
-def test_web_runs_compiled_client_with_auto_uds_then_cleans_up(
+async def test_web_runs_compiled_client_with_auto_uds_then_cleans_up(
     monkeypatch,
     tmp_path,
 ):
@@ -155,6 +156,10 @@ def test_web_runs_compiled_client_with_auto_uds_then_cleans_up(
         def __init__(self):
             self.returncode = None
             self.terminated = False
+            self.pid = 123
+            read, write = os.pipe()
+            os.close(write)
+            self.stderr = os.fdopen(read, "rb")
 
         def poll(self):
             return self.returncode
@@ -174,28 +179,31 @@ def test_web_runs_compiled_client_with_auto_uds_then_cleans_up(
     spawned = {}
     health = {}
 
-    def spawn(args):
-        spawned["uds"] = args.uds
+    def spawn(args, path):
+        spawned["uds"] = path
         return server
 
-    def wait_for_health(url, **kwargs):
-        health.update(url=url, **kwargs)
+    async def wait_for_health(url, path, process):
+        health.update(url=url, uds_path=path, process=process)
         return True
 
     monkeypatch.setattr(cli, "_spawn_server", spawn)
     monkeypatch.setattr(cli, "_wait_for_health", wait_for_health)
     opened = []
-    monkeypatch.setattr(cli.webbrowser, "open", opened.append)
+    monkeypatch.setattr(webbrowser, "open", opened.append)
     import uvicorn
 
     served = {}
-    monkeypatch.setattr(
-        uvicorn,
-        "run",
-        lambda app, **kwargs: served.update(app=app, **kwargs),
-    )
+    class Serve:
+        def __init__(self, config):
+            self.config = config
 
-    cli._run_web(parse(["web", "--web-port", "5180"]))
+        async def serve(self):
+            served.update(host=self.config.host, port=self.config.port)
+
+    monkeypatch.setattr(uvicorn, "Server", Serve)
+
+    await cli._run_web(parse(["web", "--web-port", "5180"]))
 
     uds_path = Path(spawned["uds"])
     assert uds_path.parent == cli._DEFAULT_STATE_DIR
@@ -208,24 +216,27 @@ def test_web_runs_compiled_client_with_auto_uds_then_cleans_up(
     assert server.terminated
 
 
-def test_web_can_use_existing_server_without_spawning(monkeypatch, tmp_path):
+async def test_web_can_use_existing_server_without_spawning(monkeypatch, tmp_path):
     compiled_web_root(monkeypatch, tmp_path)
     monkeypatch.setattr(
         cli,
         "_spawn_server",
-        lambda _args: pytest.fail("external Web server must not spawn an API"),
+        lambda *_args: pytest.fail("external Web server must not spawn an API"),
     )
-    monkeypatch.setattr(cli.webbrowser, "open", lambda _url: None)
+    monkeypatch.setattr(webbrowser, "open", lambda _url: pytest.fail("--no-open must not open a browser"))
     import uvicorn
 
     served = {}
-    monkeypatch.setattr(
-        uvicorn,
-        "run",
-        lambda app, **kwargs: served.update(app=app, **kwargs),
-    )
+    class Serve:
+        def __init__(self, config):
+            self.config = config
 
-    cli._run_web(parse([
+        async def serve(self):
+            served.update(app=self.config.app)
+
+    monkeypatch.setattr(uvicorn, "Server", Serve)
+
+    await cli._run_web(parse([
         "web",
         "--server", "http://127.0.0.1:4100",
         "--no-open",

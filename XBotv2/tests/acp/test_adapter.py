@@ -21,7 +21,7 @@ from XBotv2.acp_plugin.impl.xbot_agent import XBotACPAgent
 from XBotv2.acp_plugin.impl.events import ACPEventMapper, replay_history
 from XBotv2.session.api.contracts import SessionEventFrame, SessionKey
 from XBotv2.session.api.records import conversation_replay
-from XBotv2.main import open_runtime
+from XBotv2.runtime import open_runtime
 from XBotv2.acp_plugin.api.contracts import ACP_SERVER
 from XBotv2.loader.api.contracts import PluginOverlay
 from XBotv2.llm.api.contracts import LLM
