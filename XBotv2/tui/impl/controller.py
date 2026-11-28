@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+from contextlib import suppress
 import time
 from dataclasses import replace
 from typing import Any, Awaitable, Callable, Literal, Protocol, Sequence
@@ -21,8 +22,10 @@ from XBotv2.jobs.api.contracts import JobView
 from XBotv2.interactions.api.models import UserInputRequest
 from XBotv2.permissions.api.models import PermissionRequest
 from XBotv2.agentloop.api.models import PendingInputData, MediaInput
+from XBotv2.agentloop.api.outputs import AssistantReasoningDelta, AssistantTextDelta
 from XBotv2.session.api.events import HistoryUpdatedEvent
 from XBotv2.session.api.protocol import OpenSessionResponse
+from XBotv2.tui.impl.config import DEFAULT_RENDER_INTERVAL
 from XBotv2.tui.impl.events import (
     DelegatedApprovals,
     ArchivedThreadOpened,
@@ -105,10 +108,10 @@ class TuiController:
         self._live_trimmed = False
         self._view = view
         self._clock = clock
-        self._sleep = sleep
         self._workspace = workspace
         self._changed = asyncio.Event()
-        self._changed.set()
+        self._immediate = asyncio.Event()
+        self._invalidate()
         self._stopped = False
         # Images waiting for the next message. Composing the next input is the
         # client's business, so they live here rather than in session state.
@@ -127,6 +130,11 @@ class TuiController:
     def dirty(self) -> bool:
         return self._changed.is_set()
 
+    def _invalidate(self, *, immediate: bool = True) -> None:
+        self._changed.set()
+        if immediate:
+            self._immediate.set()
+
     def dispatch(self, event: UiEvent) -> None:
         """Apply one event and mark the views stale. Never renders."""
         if isinstance(event, DelegatedApprovals) and not (event.items or self.state.delegated_approvals):
@@ -138,12 +146,19 @@ class TuiController:
             self._history_before_id = None
             self._history_after_id = None
             self._live_trimmed = False
+        continued = False
+        if isinstance(event, (AssistantTextDelta, AssistantReasoningDelta)):
+            if not event.text:
+                return
+            entry = self.state.timeline.get(self.state.stream_entry_id)
+            if isinstance(entry, AssistantEntry):
+                continued = bool(entry.content if isinstance(event, AssistantTextDelta) else entry.reasoning)
         reduce(self.state, event, now=self._clock())
-        self._changed.set()
+        self._invalidate(immediate=not continued)
 
     def stop(self) -> None:
         self._stopped = True
-        self._changed.set()
+        self._invalidate()
         self.transport.stop()
 
     # --- rendering ----------------------------------------------------
@@ -153,16 +168,20 @@ class TuiController:
         if not self.dirty:
             return False
         self._trim_live_timeline()
+        full = self._immediate.is_set()
         self._changed.clear()
-        self._view.render_status(self.status_model())
+        self._immediate.clear()
+        if full:
+            self._view.render_status(self.status_model())
         await self._view.render_transcript(
             self._history_state or self.state,
             thinking=self._history_state is None and self.thinking_activity_visible(),
         )
-        self._view.render_jobs(tuple(self.state.jobs.values()))
-        self._view.render_queue(self.state.human_queue)
-        self._view.render_composer(self.composer_model())
-        await self._view.render_interaction(self.pending_interaction())
+        if full:
+            self._view.render_jobs(tuple(self.state.jobs.values()))
+            self._view.render_queue(self.state.human_queue)
+            self._view.render_composer(self.composer_model())
+            await self._view.render_interaction(self.pending_interaction())
         return True
 
     def pending_interaction(self) -> InteractionRequest | None:
@@ -186,18 +205,18 @@ class TuiController:
             limit=self._config.history_retention, budget=_HISTORY_TEXT_BUDGET, protected=protected,
         )
 
-    async def flush_loop(self, interval: float = 0.1) -> None:
-        """Redraw on a fixed cadence while events keep arriving.
-
-        A single loop owns the frame: the transport can dispatch as fast as the
-        server sends without each event costing a render.
-        """
+    async def flush_loop(self, interval: float = DEFAULT_RENDER_INTERVAL) -> None:
+        """Coalesce continued text updates and wake early for interaction events."""
+        loop = asyncio.get_running_loop()
+        next_stream_frame = 0.0
         while not self._stopped:
             await self._changed.wait()
-            if not self._stopped:
-                await self._sleep(interval)
-            if not self._stopped:
-                await self.flush()
+            if next_stream_frame > loop.time() and not self._immediate.is_set():
+                with suppress(TimeoutError):
+                    async with asyncio.timeout_at(next_stream_frame):
+                        await self._immediate.wait()
+            if not self._stopped and await self.flush():
+                next_stream_frame = loop.time() + interval
 
     # --- models -------------------------------------------------------
 
@@ -219,11 +238,11 @@ class TuiController:
 
     def attach(self, image: MediaInput) -> None:
         self._attachments.append(image)
-        self._changed.set()
+        self._invalidate()
 
     def clear_attachments(self) -> None:
         self._attachments.clear()
-        self._changed.set()
+        self._invalidate()
 
     def thinking_activity_visible(self) -> bool:
         """Fill the gap before a stream or tool has its own visible activity."""
@@ -397,7 +416,7 @@ class TuiController:
             elif self._history_state is None:
                 self._history_newer = None
         self._history_state = view
-        self._changed.set()
+        self._invalidate()
         await self.flush()
         if generation != self._history_generation:
             return False
@@ -453,7 +472,7 @@ class TuiController:
         self._history_newer = None
         self._history_before_id = None
         self._history_after_id = None
-        self._changed.set()
+        self._invalidate()
         await self.flush()
         await self._view.go_to_tail(self.state)
 

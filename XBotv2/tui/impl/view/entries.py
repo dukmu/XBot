@@ -129,6 +129,14 @@ class TranscriptBody(Static):
         super().__init__(*args, **kwargs)
         self._preparing: tuple[_TranscriptMarkdown, int] | None = None
 
+    def update(self, content="", *, layout: bool = True) -> None:
+        previous = self.content
+        if layout and isinstance(previous, _TranscriptMarkdown) and isinstance(content, _TranscriptMarkdown):
+            width = self.content_size.width
+            if previous.has_width(width) and content.has_width(width):
+                layout = len(previous.lines_at(width)) != len(content.lines_at(width))
+        super().update(content, layout=layout)
+
     def _markdown_lines(self, width: int) -> tuple[Strip, ...]:
         content = self.content
         assert isinstance(content, _TranscriptMarkdown)
@@ -741,7 +749,6 @@ def entry_body_changed(
     return (
         not isinstance(entry, AssistantEntry)
         or not isinstance(previous, AssistantEntry)
-        or entry.streaming != previous.streaming
         or entry.body_ref != previous.body_ref
         or entry_body(previous, details=details) != entry_body(entry, details=details)
     )

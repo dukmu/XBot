@@ -63,7 +63,9 @@ from XBotv2.tui.impl.view.interaction import InteractionInputPanel
 from XBotv2.tui.impl.view.queue import QueuePanel
 from XBotv2.tui.impl.view.status_bar import StatusBar, StatusLine, StatusPanel, expand_hint
 from XBotv2.tui.impl.view.status_setup import StatusLineSetup
-from XBotv2.tui.impl.config import DEFAULT_EXPANDED_BLOCK_LINES, DEFAULT_STATUS_LINE, StatusLineItem
+from XBotv2.tui.impl.config import (
+    DEFAULT_EXPANDED_BLOCK_LINES, DEFAULT_RENDER_INTERVAL, DEFAULT_STATUS_LINE, StatusLineItem,
+)
 from XBotv2.tui.impl.view.transcript import TranscriptScroll, TranscriptView
 
 class TextualViewAdapter:
@@ -193,7 +195,7 @@ class TuiApp(App[None]):
         assistant_label: str = "Assistant",
         transcript_limit: int = 100,
         expanded_block_lines: int = DEFAULT_EXPANDED_BLOCK_LINES,
-        render_interval: float = 0.1,
+        render_interval: float = DEFAULT_RENDER_INTERVAL,
         new_input_id: Callable[[], str] | None = None,
         local_navigation: LocalSessionNavigation | None = None,
     ) -> None:

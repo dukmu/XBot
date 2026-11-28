@@ -780,7 +780,11 @@ def connected_and_idle(app: TuiApp) -> bool:
 
 
 def pty_connected(screen: str) -> bool:
-    return "❯" in screen and ("default/test" in screen or "minimax/MiniMax-M3" in screen)
+    return "❯" in screen and any(
+        ("default/test" in line or "minimax/MiniMax-M3" in line)
+        and not line.lstrip().startswith(("Connecting", "Disconnected"))
+        for line in screen.splitlines()
+    )
 
 
 def transcript_text(app: TuiApp) -> str:
@@ -2127,6 +2131,7 @@ async def test_two_real_cli_tuis_keep_sessions_isolated_and_resume_from_disk(
             lambda screen: (
                 "alpha first turn" in screen
                 and REPLY in screen
+                and pty_connected(screen)
             ),
             description="a new TUI process to hydrate session A from disk",
         )
@@ -3899,7 +3904,7 @@ async def test_real_cli_fullscreen_transcript_stream_and_tool_progress(base_url,
               "-c", str(Path(__file__).resolve().parents[3]), command)
         _resize_tmux_window(name, 100, 35)
         ready = await _wait_for_tmux_screen(
-            name, lambda screen: "default/test" in screen and "❯" in screen,
+            name, pty_connected,
             description="the default fullscreen client",
         )
         assert len(ready.splitlines()) == 35

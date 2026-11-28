@@ -62,7 +62,7 @@
   name: tui
   profiles: [client]
   config:
-    render_interval: 0.1
+    render_interval: 0.25
     transcript_limit: 100
     expanded_block_lines: 12
     history_window: 50

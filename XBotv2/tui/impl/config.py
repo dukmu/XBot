@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field
 DEFAULT_HISTORY_WINDOW = 50
 DEFAULT_HISTORY_RETENTION = 2000
 DEFAULT_EXPANDED_BLOCK_LINES = 12
+DEFAULT_RENDER_INTERVAL = 0.25
 StatusLineItem = Literal[
     "model",
     "model-with-reasoning",
@@ -47,7 +48,10 @@ DEFAULT_STATUS_LINE: tuple[StatusLineItem, ...] = (
 class TextualTuiConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    render_interval: float = Field(default=0.1, gt=0)
+    render_interval: float = Field(
+        default=DEFAULT_RENDER_INTERVAL, gt=0,
+        description="Minimum seconds between consecutive streamed text updates.",
+    )
     transcript_limit: int = Field(default=100, gt=0)
     expanded_block_lines: int = Field(
         default=DEFAULT_EXPANDED_BLOCK_LINES,

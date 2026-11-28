@@ -87,8 +87,11 @@ client, and unavailable measurements are labeled accordingly.
 
 On a native Linux terminal the CLI TUI uses its event loop for terminal and
 transport I/O and one worker for blocking operations such as Markdown layout.
-The client batches updates after receiving events. Headless runs and custom
-terminal drivers use Textual's driver selection.
+The first text and reasoning fragments, turn changes, and interaction events
+request an immediate update. Consecutive text and reasoning fragments share a
+transcript refresh at the configured `render_interval` (0.25 seconds by default).
+Markdown updates that keep the same wrapped row count repaint without a new
+layout. Headless runs and custom terminal drivers use Textual's driver selection.
 
 The background disclosure reports running and queued counts above the composer.
 It disappears when the active list becomes empty. `/jobs history` shows results

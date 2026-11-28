@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import pytest
 
+from XBotv2.agentloop.api.outputs import AssistantReasoningDelta, AssistantTextDelta
 from XBotv2.jobs.api.contracts import JobView
 from XBotv2.tui.impl.controller import TuiController
 from XBotv2.tui.impl.events import ConnectionChanged, LocalNotice
@@ -433,17 +434,59 @@ async def test_paging_delegates_to_the_view(backend: ScriptedBackend) -> None:
 # --- the render loop ------------------------------------------------------
 
 
-async def test_the_render_loop_renders_while_events_arrive(backend: ScriptedBackend) -> None:
-    sleeper = FakeSleep()
-    control, view = controller(backend, sleep=sleeper)
-    control.dispatch(ConnectionChanged(Connection.CONNECTED))
-    render = asyncio.create_task(control.flush_loop(interval=0.05))
-    await asyncio.sleep(0)
-    await asyncio.sleep(0)
-    control.stop()
-    await render
-    assert sleeper.ticks == 1
-    assert view.renders == 1, "one render for the whole loop"
+async def test_first_fragments_and_notices_preempt_stream_coalescing(backend: ScriptedBackend) -> None:
+    control, view = controller(backend)
+    await control.flush()
+    render = asyncio.create_task(control.flush_loop(interval=60))
+    try:
+        control.dispatch(AssistantReasoningDelta(text="First thought"))
+        await asyncio.sleep(0)
+        assert view.renders == 2
+
+        control.dispatch(AssistantReasoningDelta(text=" and more"))
+        await asyncio.sleep(0)
+        assert view.renders == 2
+
+        control.dispatch(AssistantTextDelta(text="First answer"))
+        await asyncio.sleep(0)
+        assert view.renders == 3
+
+        control.dispatch(AssistantTextDelta(text=" and more"))
+        await asyncio.sleep(0)
+        assert view.renders == 3
+
+        control.dispatch(LocalNotice(notice_kind="runtime", text="Notice"))
+        await asyncio.sleep(0)
+        assert view.renders == 4
+    finally:
+        control.stop()
+        await render
+
+
+async def test_continued_text_flushes_without_updating_unrelated_views(backend: ScriptedBackend) -> None:
+    painted = asyncio.Event()
+
+    class View(RecordingView):
+        async def render_transcript(self, state, *, thinking):
+            result = await super().render_transcript(state, thinking=thinking)
+            painted.set()
+            return result
+
+    control, view = controller(backend, view=View())
+    control.dispatch(AssistantTextDelta(text="Start"))
+    render = asyncio.create_task(control.flush_loop(interval=0.01))
+    try:
+        await asyncio.wait_for(painted.wait(), 1)
+        painted.clear()
+        control.dispatch(AssistantTextDelta(text=" more"))
+        control.dispatch(AssistantTextDelta(text=" text"))
+        await asyncio.wait_for(painted.wait(), 1)
+        assert view.renders == 2
+        assert len(view.statuses) == len(view.composers) == len(view.interactions) == 1
+        assert control.state.timeline.get(control.state.stream_entry_id).content == "Start more text"
+    finally:
+        control.stop()
+        await render
 
 
 async def test_the_render_loop_stops_without_rendering_when_nothing_changed(
