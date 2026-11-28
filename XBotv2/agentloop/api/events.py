@@ -10,7 +10,6 @@ observer events with ``ctx.emit``.
 from __future__ import annotations
 from pydantic import BaseModel
 from XBotv2.core.api.metadata import ThreadMetadata
-from XBotv2.agentloop.api.state import ThreadExecution
 
 from dataclasses import dataclass
 from contextlib import AsyncExitStack

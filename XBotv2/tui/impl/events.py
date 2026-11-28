@@ -50,7 +50,7 @@ from XBotv2.session.api.events import (
     QueueReplacedEvent,
 )
 from XBotv2.session.api.protocol import OpenSessionResponse
-from XBotv2.tui.impl.status import Connection, ServerTurn
+from XBotv2.tui.impl.status import Connection
 
 InteractionRequest = Union[PermissionRequest, UserInputRequest]
 

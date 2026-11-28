@@ -13,7 +13,7 @@ from types import ModuleType
 from typing import Any
 from xcore.api.plugins import FiberState
 from xcore.api.plugins import resolve_plugin
-from XBotv2.loader.api.contracts import LoadError, PluginEntry, PluginOverlay
+from XBotv2.loader.api.contracts import LoadError, PluginOverlay
 
 logger = logging.getLogger("xbotv2.loader")
 _PACKAGE_PLUGINS = "xbot.plugins.v1"
@@ -124,7 +124,7 @@ class Loader:
         return parent.scope(name, provides=tuple(declared))
 
     async def mount(self, ctx, tree, *, kind, required=(), parent_thread=None):
-        handles = {}
+        handles = []
         started = perf_counter()
         phase = "registration"
         try:
@@ -139,7 +139,7 @@ class Loader:
                         continue
                     if not hasattr(facet, "inject") or not hasattr(facet, "provide"):
                         raise TypeError("facets must declare inject and provide")
-                    handles[entry.id] = ctx.plugin(facet, entry.config), facet
+                    handles.append((entry, facet, ctx.plugin(facet, entry.config)))
                 except Exception as error:
                     if not entry.optional:
                         raise LoadError(f"Cannot mount {entry.id} ({kind}): {error}") from error
@@ -152,11 +152,7 @@ class Loader:
             failures = []
             errors = []
             child_requirements = {}
-            for entry in tree.entries:
-                installed = handles.get(entry.id)
-                if installed is None:
-                    continue
-                handle, facet = installed
+            for entry, facet, handle in handles:
                 absent = [str(key) for key in facet.provide if not ctx.has(key)]
                 activation_errors = handle.activation_errors
                 if handle.state is FiberState.RUNNING and not absent and not activation_errors:

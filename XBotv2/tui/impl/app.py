@@ -290,15 +290,13 @@ class TuiApp(App[None]):
         self.completion.attach(completion)
         completion.on_choose = self._choose_completion
         self.query_one("#composer", Composer).focus()
-        if self.local_session_navigation is not None:
-            navigation = self.local_session_navigation
-            if navigation.draft:
-                self.view.composer.load_text(navigation.draft.text)
-                self._recalled_input_is_text = navigation.draft.literal
-                for attachment in navigation.draft.attachments:
-                    self.controller.attach(attachment)
-            if navigation.notice:
-                self._notify("session", navigation.notice, level="warning")
+        navigation = self.local_session_navigation
+        if navigation is not None and navigation.draft is not None:
+            draft = navigation.draft
+            self.view.composer.load_text(draft.text)
+            self._recalled_input_is_text = draft.literal
+            for attachment in draft.attachments:
+                self.controller.attach(attachment)
         self._tasks.append(
             asyncio.create_task(
                 self.controller.flush_loop(self.render_interval),
@@ -829,24 +827,6 @@ class TuiApp(App[None]):
         if target:
             await self._switch_session(target)
             return
-        navigation = self.local_session_navigation
-        if navigation is not None and navigation.catalog is not None:
-            catalog = navigation.catalog
-
-            async def load():
-                items = await asyncio.to_thread(catalog)
-                return session_options(items, current=self._config.session_id)
-
-            await self._choose(
-                title="Resume a session",
-                load=load,
-                apply=self._apply_session,
-                initial_value=self._config.session_id,
-                placeholder="Filter by title, ID or workspace",
-                show_selected_detail=True,
-            )
-            return
-
         async def show_page(cursor: str | None = None) -> None:
             assert self.controller is not None
             try:
@@ -869,7 +849,7 @@ class TuiApp(App[None]):
                 elif value == "\0next":
                     await show_page(page.next_cursor)
                 else:
-                    await self._apply_session(value)
+                    await self._switch_session(value)
 
             await self._choose(
                 title="Resume a session", load=load, apply=apply,
@@ -894,33 +874,12 @@ class TuiApp(App[None]):
             self._notify("new", "Usage: /new [workspace]", level="warning")
             return
         workspace = parts[0] if parts else None
-        navigation = self.local_session_navigation
-        if navigation is not None and navigation.request is not None:
-            self._switch_local_session(None, workspace=workspace)
-            return
         try:
             directory = resolve_local_workspace(Path(self.workspace or Path.cwd()), workspace)
         except (OSError, ValueError, RuntimeError) as exc:
             self._notify("new", str(exc), level="warning")
             return
-        await self._switch_server_session("", workspace=directory)
-
-    def _switch_local_session(self, identity: str | None, *, workspace: str | None = None) -> None:
-        navigation = self.local_session_navigation
-        assert navigation is not None and navigation.request is not None
-        if identity == self._config.session_id:
-            self._restore_composer_focus()
-            return
-        draft = self._local_handoff_draft("switching sessions")
-        if draft is None:
-            return
-        try:
-            navigation.request(identity, draft, workspace)
-        except (OSError, ValueError, RuntimeError) as exc:
-            operation = "start a new session" if identity is None else "switch sessions"
-            self._notify("session", f"Could not {operation}: {exc}", level="warning")
-            return
-        self.exit()
+        await self._switch_session("", workspace=directory)
 
     def _can_reload_runtime(self) -> bool:
         navigation = self.local_session_navigation
@@ -1141,9 +1100,6 @@ class TuiApp(App[None]):
         """Inspect the server's subagent threads through the shared picker."""
         await self._choose_threads()
 
-    async def _apply_session(self, value: str) -> None:
-        await self._switch_session(value)
-
     async def _apply_thread(self, value: str) -> None:
         await self._switch_thread(value)
 
@@ -1214,14 +1170,7 @@ class TuiApp(App[None]):
         else:
             self._notify("thread", "Back on the main thread")
 
-    async def _switch_session(self, session_id: str) -> None:
-        navigation = self.local_session_navigation
-        if navigation is not None and navigation.request is not None:
-            self._switch_local_session(session_id)
-            return
-        await self._switch_server_session(session_id)
-
-    async def _switch_server_session(
+    async def _switch_session(
         self, session_id: str, *, workspace: Path | None = None
     ) -> None:
         assert self.controller is not None and self.view is not None

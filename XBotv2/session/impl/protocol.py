@@ -11,7 +11,6 @@ from XBotv2.session.api.contracts import THREAD_EVENTS
 
 import asyncio
 import logging
-from pathlib import Path
 from traceback import format_exception_only
 from typing import AsyncIterator, Literal
 from fastapi import APIRouter, Header, Query, Request
@@ -50,7 +49,6 @@ from XBotv2.session.api.contracts import (
     SessionEventFrame,
     SessionEventCursorExpired,
     SessionNotFound,
-    SessionMode,
     SessionSummary,
     ThreadNotActive,
     ThreadSummary,
@@ -67,11 +65,8 @@ from XBotv2.session.api.protocol import (
     SessionListResponse,
     SessionUpdateRequest,
     OpenThreadRequest,
-    UndoRequest,
     ForkResponse,
     DeleteSessionResponse,
-    MessageRequest,
-    InterruptResponse,
     CloseResponse,
     OpenSessionResponse,
 )

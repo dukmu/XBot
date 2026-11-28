@@ -24,7 +24,6 @@ from __future__ import annotations
 import time
 import json
 from dataclasses import dataclass, field, replace
-from enum import Enum
 from typing import Mapping
 from XBotv2.compact.api.protocol import CompactionCompleted, CompactionFailed, CompactionStarted
 from XBotv2.agentloop.api.outputs import (

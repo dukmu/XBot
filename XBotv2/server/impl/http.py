@@ -23,7 +23,7 @@ from XBotv2.core.api.runtime_logging import (
     push_log_context,
     reset_log_context,
 )
-from XBotv2.protocol.api.http_util import HttpServerError, error_payload, _SSE_RESPONSE
+from XBotv2.protocol.api.http_util import HttpServerError, error_payload
 from XBotv2.protocol.api.models import ErrorResponse
 from XBotv2.protocol.api.version import PROTOCOL_VERSION
 

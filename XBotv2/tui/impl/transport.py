@@ -45,7 +45,7 @@ from XBotv2.protocol.api.models import ServerEvent, HelloResponse
 from XBotv2.agentloop.api.models import AttachmentInput, MediaInput
 from XBotv2.agentloop.api.protocol import ImportedConversation
 from pathlib import Path
-from XBotv2.session.api.contracts import SessionMode, SessionSummary, ThreadSummary
+from XBotv2.session.api.contracts import SessionMode, ThreadSummary
 from XBotv2.session.api.protocol import (
     OpenSessionResponse,
     SessionListResponse,

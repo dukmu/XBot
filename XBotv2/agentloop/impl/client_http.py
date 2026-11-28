@@ -1,96 +1,48 @@
 """HTTP routes owned by agentloop."""
 
 from __future__ import annotations
-from XBotv2.persistence.api.contracts import PERSISTENCE
-from XBotv2.agentloop.api.contracts import AGENT_LOOP, AgentLoopPort, HumanInput, InputPayload, RuntimeInput
-from XBotv2.agentloop.api.outputs import ExecutionEnded
-from XBotv2.agentloop.api.storage import (
-    ARCHIVE,
-    ConversationArchive,
-    ExecutionRecord,
-)
-from XBotv2.session.api.contracts import THREAD_EVENTS
-from XBotv2.agentloop.api.models import InterruptResult
+
 import asyncio
-import logging
 import math
 import uuid
-from collections.abc import Awaitable
-from pathlib import Path
-from traceback import format_exception_only
-from typing import AsyncIterator, Literal, Protocol, TypeAlias
-from urllib.parse import quote
-from fastapi import APIRouter, Query, Request
-from fastapi.responses import JSONResponse, Response, StreamingResponse
-from pydantic import BaseModel, Field, JsonValue, model_validator
+from typing import Literal
+
+from fastapi import APIRouter, Query
+from fastapi.responses import JSONResponse, Response
 from xcore.api.context import Context
-from XBotv2.protocol.api.http_util import (
-    _SSE_RESPONSE,
-    error_payload,
-    _sse_response,
-    HttpServerError,
-)
-from XBotv2.protocol.api.models import (
-    OperationThreadScope,
-    ResourceResponse,
-    ServerEvent,
-    WireModel,
-)
-from XBotv2.server.api.contracts import contribute_operations, operation
+
+from XBotv2.agentloop.api.contracts import AGENT_LOOP, AgentLoopPort, HumanInput, InputPayload
+from XBotv2.agentloop.api.models import HistoryMutation, InterruptResult, SendMessage
+from XBotv2.agentloop.api.outputs import ExecutionEnded
 from XBotv2.agentloop.api.protocol import (
     ReadRecoveryDraft,
     RecoveryDraft,
     RecoveryDraftList,
     RecoveryDraftSummary,
 )
-from XBotv2.protocol.api.sse import encode_server_event
+from XBotv2.agentloop.api.storage import ARCHIVE, ConversationArchive, ExecutionRecord
+from XBotv2.core.api.domain import InboxTarget
 from XBotv2.core.api.errors import OperationError
-from XBotv2.core.api.domain import Cursor, InboxTarget
-from XBotv2.core.api.history import HistoryPage, TrajectoryRead
 from XBotv2.core.api.messages import AssistantMessage
 from XBotv2.core.api.parts import TextPart
-from XBotv2.session.api.events import MessagePublishedEvent, QueueReplacedEvent
+from XBotv2.protocol.api.http_util import HttpServerError
+from XBotv2.protocol.api.models import OperationThreadScope, WireModel
+from XBotv2.server.api.contracts import contribute_operations, operation
 from XBotv2.session.api.contracts import (
-    SessionsPort,
-    OpenedThread,
-    OpenSession,
-    OpenThread,
-    SessionExists,
-    SessionEventSubscription,
-    SessionEventFrame,
+    THREAD_EVENTS,
     SessionEventCursorExpired,
     SessionNotFound,
-    SessionMode,
-    SessionSummary,
+    SessionsPort,
     ThreadNotActive,
-    ThreadSummary,
 )
-from XBotv2.agentloop.api.models import (
-    HistoryMutation,
-    PendingInputData,
-    PendingInputUpdate,
-    RegenerateMessage,
-    SendMessage,
-)
-from XBotv2.session.api.records import ConversationRecord
-from XBotv2.session.api.snapshot import thread_snapshot
+from XBotv2.session.api.events import QueueReplacedEvent
 from XBotv2.session.api.protocol import (
-    OpenSessionRequest,
-    ThreadListResponse,
-    SessionListResponse,
-    WorkspaceEventCursor,
-    SessionUpdateRequest,
-    OpenThreadRequest,
-    UndoRequest,
-    RegenerateRequest,
-    ForkResponse,
-    DeleteSessionResponse,
+    InterruptResponse,
+    MessageRequest,
     PendingInputListResponse,
     PendingInputUpdateRequest,
-    MessageRequest,
-    InterruptResponse,
-    CloseResponse,
-    OpenSessionResponse,
+    RegenerateRequest,
+    UndoRequest,
 )
 
 

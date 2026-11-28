@@ -10,7 +10,6 @@ from openai.types.chat.chat_completion_chunk import ChoiceDelta
 from openai.types.completion_usage import CompletionUsage
 from pydantic import JsonValue
 from XBotv2.core.api.provider import (
-    ProviderAssistant,
     ProviderMessage,
     ProviderSystem,
     ProviderTool,
@@ -34,7 +33,6 @@ from XBotv2.core.api.domain import (
     MeasurementUnavailable,
     ModelStop,
     ProviderExtensions,
-    ProviderMeasured,
     TokenCounters,
     ToolCallsRequestedStop,
     UsageDelta,

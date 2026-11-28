@@ -57,7 +57,7 @@ def resolve_agent_tree(
     expand_env: bool = True,
 ) -> PluginTree:
     """Resolve base, global, workspace, session, then memory overlays."""
-    external_entries = _external_entries(plugin_dirs, frozenset())
+    external_entries = _external_entries(plugin_dirs)
     tree = PluginTree([*PluginTree.from_yaml(DEFAULT_TREE, expand_env=expand_env).entries, *external_entries])
     excluded = frozenset(entry.id for entry in tree.entries if no_plugins and entry.optional)
     tree = tree.excluding(excluded)
@@ -108,10 +108,7 @@ def _patch_file(
     return tree.patched_with(overlay, excluded=excluded, allow_new=allow_new)
 
 
-def _external_entries(
-    plugin_dirs: list[Path | str] | None,
-    excluded: frozenset[str],
-) -> list[PluginEntry]:
+def _external_entries(plugin_dirs: list[Path | str] | None) -> list[PluginEntry]:
     entries: list[PluginEntry] = []
     for plugin_dir in plugin_dirs or []:
         root = Path(plugin_dir)
@@ -122,17 +119,28 @@ def _external_entries(
                 (candidate / "impl" / "plugin.py").is_file()
             ):
                 continue
-            if candidate.name not in excluded:
-                entries.append(PluginEntry(id=candidate.name, name=f"{candidate.name}.impl.plugin", optional=True))
+            entries.append(PluginEntry(
+                id=candidate.name, name=f"{candidate.name}.impl.plugin", optional=True
+            ))
     return entries
 
 
-
-
-def load_process_tree(*, paths: RuntimePaths, profile: str = "server", overrides: PluginOverlay | None = None, plugin_dirs=()) -> PluginTree:
-    tree = PluginTree([*PluginTree.from_yaml(DEFAULT_TREE).entries, *_external_entries(plugin_dirs, frozenset())])
+def load_process_tree(
+    *,
+    paths: RuntimePaths,
+    profile: str = "server",
+    overrides: PluginOverlay | None = None,
+    plugin_dirs=(),
+) -> PluginTree:
+    bundled = PluginTree.from_yaml(DEFAULT_TREE)
+    tree = PluginTree([*bundled.entries, *_external_entries(plugin_dirs)])
     tree = _patch_file(tree, paths.config_dir / "plugins.yaml", "global", frozenset(), True)
     # Carrier profile selects process facets; thread facets use scope overlays.
-    entries = [entry for entry in tree.entries if (profile in (entry.profiles or ()) if profile == "client" else entry.profiles is None or profile in entry.profiles or "agent" in entry.profiles)]
-    tree = PluginTree(entries)
+    if profile == "client":
+        tree = tree.for_profile(profile)
+    else:
+        tree = PluginTree([
+            entry for entry in tree.entries
+            if entry.profiles is None or profile in entry.profiles or "agent" in entry.profiles
+        ])
     return tree.patched_with(overrides, allow_new=False) if overrides is not None else tree

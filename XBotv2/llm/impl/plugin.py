@@ -46,41 +46,16 @@ def _create_anthropic(provider_config, model_config):
     return create_anthropic_provider(provider_config, model_config)
 
 
-def build_llm_service(
-    config: LlmConfig | None = None,
-    *,
-    factories=None,
-    pool: ProviderPool | None = None,
-    invalid_providers: dict[str, str] | None = None,
-    catalog_error: str = "",
-) -> LlmService:
-    """Create an ``LlmService`` with the built-in adapters and tree config.
-
-    Used by the llm plugin's ``apply`` and by server-root / CLI code that
-    needs the provider directory before a session mounts the plugin.
-    """
-    from XBotv2.llm.impl.mock import create_mock_provider
-
-    if config is None:
-        config = LlmConfig()
-    service = LlmService(
-        config,
-        factories=factories,
-        pool=pool,
-        invalid_providers=invalid_providers,
-        catalog_error=catalog_error,
-    )
-    if factories is None:
-        service.register("mock", create_mock_provider)
-        service.register("openai", _create_openai)
-        service.register("anthropic", _create_anthropic)
-    return service
-
-
 class ProviderDirectories:
     def __init__(self):
+        from XBotv2.llm.impl.mock import create_mock_provider
+
         self._catalogs = {}
-        self._factories = None
+        self._factories = {
+            "mock": create_mock_provider,
+            "openai": _create_openai,
+            "anthropic": _create_anthropic,
+        }
         self._pool = ProviderPool()
 
     @staticmethod
@@ -101,14 +76,13 @@ class ProviderDirectories:
                 logger.warning("Invalid provider %r: %s", name, problem)
             if catalog_error:
                 logger.warning("%s", catalog_error)
-            catalog = build_llm_service(
+            catalog = LlmService(
                 valid,
                 factories=self._factories,
                 pool=self._pool,
                 invalid_providers=invalid,
                 catalog_error=catalog_error,
             )
-            self._factories = catalog._factories
             item = [catalog, 0]
             self._catalogs[key] = item
         item[1] += 1

@@ -36,9 +36,9 @@ class TestProviderConfig:
 
     @staticmethod
     def _create(config: ProviderConfig):
-        from XBotv2.llm.impl.plugin import build_llm_service
+        from XBotv2.llm.impl.plugin import ProviderDirectories
 
-        return build_llm_service().acquire(config, config.resolve())
+        return ProviderDirectories().acquire(LlmConfig()).acquire(config, config.resolve())
 
     def _config(self, **overrides) -> ProviderConfig:
         base = {

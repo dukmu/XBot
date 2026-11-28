@@ -41,7 +41,7 @@ from XBotv2.core.api.domain import (
 )
 from XBotv2.core.api.tools import ToolCall
 from XBotv2.llm.impl.base import BaseProvider
-from XBotv2.llm.impl.helpers import attachment_prompt, provider_usage, resolved_image_data, tool_content
+from XBotv2.llm.impl.helpers import provider_usage, resolved_image_data
 from XBotv2.llm.impl.config import merge_request_extras
 from XBotv2.llm.impl.client import _parse_tool_args, _provider_arguments
 

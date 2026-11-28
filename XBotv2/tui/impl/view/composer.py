@@ -17,7 +17,7 @@ from textual.containers import Horizontal, Vertical
 from textual.events import Key
 from textual.widgets import Static, TextArea
 
-from XBotv2.tui.impl.status import Connection, Interaction, Interrupt, ServerTurn, StatusFacts
+from XBotv2.tui.impl.status import Interaction, Interrupt, ServerTurn, StatusFacts
 
 InputDelivery = Literal["queue", "steer"]
 SubmitCallback = Callable[[str, InputDelivery], Awaitable[None] | None]
