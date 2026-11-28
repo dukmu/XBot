@@ -190,7 +190,6 @@ def test_user_context_follows_session_overlay_writes(tmp_path):
     overlay write is visible without rebuilding the service, matching the
     freshness policy() already had."""
     from XBotv2.config.impl.service import ConfigService
-    from XBotv2.core.api.runtime_logging import DEFAULT_RUNTIME_LOG
     from xcore.api.context import Context
 
     paths = RuntimePaths.from_data_dir(tmp_path / "data")
@@ -203,7 +202,6 @@ def test_user_context_follows_session_overlay_writes(tmp_path):
         session_id="s",
         workspace_root=workspace,
         events=Context(),
-        runtime_log=DEFAULT_RUNTIME_LOG,
     )
     # The resolved tree is the single source of the user context.
     assert service.user_context().user_name == "User"

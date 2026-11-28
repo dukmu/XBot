@@ -8,7 +8,6 @@ from typing import Literal
 
 from XBotv2.core.api.parts import TextPart
 from XBotv2.core.api.tools import (
-    ShellExitOutput,
     Tool,
     ToolError,
     ToolFailed,
@@ -92,9 +91,7 @@ def shell_tool(*, default_cwd, artifacts, select_executor, max_timeout_seconds) 
                 ),
                 output=output,
             )
-        return ToolSucceeded(
-            output=output.model_copy(update={"structured": ShellExitOutput(exit_code=exit_code)})
-        )
+        return ToolSucceeded(output=output)
 
     return replace(
         Tool.from_function(shell),

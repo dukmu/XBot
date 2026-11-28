@@ -76,7 +76,7 @@ from XBotv2.tui.impl.status import Connection
 from XBotv2.tui.impl.config import DEFAULT_HISTORY_WINDOW, DEFAULT_HISTORY_RETENTION
 
 if TYPE_CHECKING:
-    from XBotv2.config.api.contracts import PatchPluginConfig, PluginConfigCatalog, PluginConfigScope
+    from XBotv2.config.api.contracts import PluginConfigScope
     from XBotv2.session.api.protocol import ScopeInfo
 
 CURSOR_EXPIRED = "session_event_cursor_expired"
@@ -154,22 +154,6 @@ class SessionBackend(Protocol):
         overlay_only: bool = False,
     ) -> ConfigurationDocument: ...
 
-
-    async def list_plugin_config(
-        self,
-        session_id: str,
-        thread_id: str,
-        *,
-        scope: PluginConfigScope = "workspace",
-    ) -> PluginConfigCatalog: ...
-
-    async def update_plugin_config(
-        self,
-        session_id: str,
-        thread_id: str,
-        plugin_id: str,
-        patch: PatchPluginConfig,
-    ) -> PluginConfigCatalog: ...
 
     async def list_sessions(self, *, limit: int = 100, cursor: str | None = None, workspace_root: str | None = None) -> SessionListResponse: ...
 
@@ -384,9 +368,6 @@ class TransportSession:
         self._emit(ConnectionChanged(Connection.CONNECTING))
         try:
             await self._hello()
-            self._translator = FrameTranslator(
-                session_id=self._session_id, thread_id=self._thread_id
-            )
             opened = await self._open_view(
                 mode=self._config.mode,
                 session_id=self._session_id or None,
@@ -542,22 +523,6 @@ class TransportSession:
 
     async def save_configuration(self, document: ConfigurationDocument) -> ConfigurationDocument:
         return await self._backend.save_configuration(self._session_id, self._thread_id, document)
-
-    async def list_plugin_config(
-        self, *, scope: PluginConfigScope = "workspace"
-    ) -> PluginConfigCatalog:
-        """Read producer-declared plugin configuration metadata."""
-        return await self._backend.list_plugin_config(
-            self._session_id, self._thread_id, scope=scope
-        )
-
-    async def update_plugin_config(
-        self, plugin_id: str, patch: PatchPluginConfig
-    ) -> PluginConfigCatalog:
-        """Replace one declared plugin overlay through the public API."""
-        return await self._backend.update_plugin_config(
-            self._session_id, self._thread_id, plugin_id, patch
-        )
 
     async def select_provider(
         self, name: str, model: str | None = None

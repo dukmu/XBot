@@ -31,8 +31,6 @@ from XBotv2.core.api.parts import TextPart
 from XBotv2.core.api.runtime_logging import DEFAULT_RUNTIME_LOG, RuntimeLog
 from XBotv2.core.api.tools import (
     GuardDecision,
-    FileChangeOutput,
-    ShellExitOutput,
     Tool,
     ToolCall,
     ToolCallRef,
@@ -117,23 +115,12 @@ async def execute_tools(
                 Events.AFTER_TOOL_CALL,
                 AfterToolExecution(execution),
             )
-            if changed is not None:
-                if isinstance(changed, KeepExecution):
-                    pass
-                elif isinstance(changed, ReplaceExecution):
-                    execution = changed.execution
-                else:
-                    raise TypeError(
-                        "AFTER_TOOL_CALL must return KeepExecution, "
-                        "ReplaceExecution, or None"
-                    )
-        outcome = execution.message.outcome
-        if isinstance(outcome, ToolSucceeded) and isinstance(
-            outcome.output.structured, (FileChangeOutput, ShellExitOutput)
-        ):
-            output = outcome.output.model_copy(update={"structured": None})
-            message = execution.message.model_copy(update={"outcome": ToolSucceeded(output=output)})
-            execution = execution.model_copy(update={"message": message})
+            if isinstance(changed, ReplaceExecution):
+                execution = changed.execution
+            elif changed is not None and not isinstance(changed, KeepExecution):
+                raise TypeError(
+                    "AFTER_TOOL_CALL must return KeepExecution, ReplaceExecution, or None"
+                )
         executions.append(execution)
         yield execution
     if events is not None:
@@ -153,16 +140,12 @@ async def _execute_one(
     approval_layer_active: bool,
     invocation: ToolInvocation | None,
 ) -> tuple[ToolCall, ToolOutcome]:
-    tool = entry.tool
-    args = dict(call.args)
     if events is not None:
         result = await events.serial(Events.BEFORE_TOOL_CALL, BeforeToolCall(call))
         if result is not None:
-            if isinstance(result, KeepToolCall):
-                pass
-            elif isinstance(result, ReplaceToolCall):
+            if isinstance(result, ReplaceToolCall):
                 call = result.call
-            else:
+            elif not isinstance(result, KeepToolCall):
                 raise TypeError(
                     "BEFORE_TOOL_CALL must return KeepToolCall, "
                     "ReplaceToolCall, or None"
@@ -177,8 +160,8 @@ async def _execute_one(
                     output=ToolOutput(),
                 )
             entry = replacement_entry
-            tool = entry.tool
-            args = dict(call.args)
+    tool = entry.tool
+    args = dict(call.args)
     try:
         Draft202012Validator(tool_parameters_schema(tool)).validate(args)
     except ValidationError as exc:
@@ -190,10 +173,11 @@ async def _execute_one(
         decision = guard(call, entry)
         if inspect.isawaitable(decision):
             decision = await decision
-        if decision is not None:
-            if not isinstance(decision, GuardDecision):
-                raise TypeError("tool guards must return GuardDecision or None")
-            return call, ToolDenied(reason=decision.reason or f"Tool denied: {call.name}")
+        if decision is None:
+            continue
+        if not isinstance(decision, GuardDecision):
+            raise TypeError("tool guards must return GuardDecision or None")
+        return call, ToolDenied(reason=decision.reason or f"Tool denied: {call.name}")
     try:
         value = await _invoke_tool(tool, args, call, entry.timeout_seconds, invocation)
         if isinstance(value, (ToolSucceeded, ToolFailed, ToolDenied, ToolCancelled)):

@@ -46,8 +46,10 @@ when the tool runs.
 
 `read(path, mode="auto", ...)` reads text files and lists directories within
 the same configured bounds as the explicit `utf8` and `list` modes. The tool
-also supports binary content, metadata (`stat`), and model-visible media
-(`media`). Media input accepts exactly one of `path`, `url`, or `data`.
+also supports binary metadata, file information (`stat`), and model-visible
+media (`media`). Binary mode reports the file size and includes a reference
+for an already managed artifact. Media input accepts exactly one of `path`,
+`url`, or `data`.
 URL reads require authorization through the thread's
 `coretools/check-network-access` Hook. The Hook runs before the initial
 request and each redirect, and a denial takes precedence. Sandbox can
@@ -56,7 +58,9 @@ contribute its network decision through this Hook.
 `path` supports `move`, `copy`, `delete`, and `mkdir`. `search` supports
 content and filename search.
 
-`edit` uses a previously read snapshot to detect external changes. For
+`edit` uses the version observed by the thread to detect external changes.
+That version stays inside the filesystem executor. The edit result reports
+the file and operation outcome. For
 `replace`, the old text must match; ambiguous replacement fails unless
 `replace_all=True`. Filesystem access remains subject to the sandbox.
 

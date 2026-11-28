@@ -6,7 +6,6 @@ import base64
 import io
 from pathlib import Path
 import json
-from hashlib import sha256
 import pytest
 from XBotv2.coretools.impl import filesystem as filesystem_module
 from XBotv2.coretools.impl.filesystem import edit, path as manage_path, read, search
@@ -88,7 +87,7 @@ async def delete_path(path: str, **kwargs):
     return await manage_path(operation="delete", path=path, **kwargs)
 
 
-def test_native_change_review_preserves_crlf_and_excludes_final_symlinks(tmp_path):
+def test_native_edit_preserves_crlf_and_write_replaces_final_symlinks(tmp_path):
     target = tmp_path / "notes.txt"
     before, after = b"one\r\nold\r\nlast", b"one\r\nnew\r\nlast"
     target.write_bytes(before)
@@ -98,14 +97,10 @@ def test_native_change_review_preserves_crlf_and_excludes_final_symlinks(tmp_pat
             "path": str(target),
             "old_text": "old",
             "new_text": "new",
-            "review_path": target.name,
         },
     )
     assert result["ok"] and target.read_bytes() == after
-    change = result["file_change"]
-    assert change["before_sha256"] == sha256(before).hexdigest()
-    assert change["after_sha256"] == sha256(after).hexdigest()
-    assert "-old\r\n+new\r\n" in change["diff"]
+    assert result["replacements"] == 1
 
     alias = tmp_path / "alias.txt"
     alias.symlink_to(target)
@@ -114,12 +109,25 @@ def test_native_change_review_preserves_crlf_and_excludes_final_symlinks(tmp_pat
         {
             "path": str(alias),
             "content": "new regular file\n",
-            "review_path": target.name,
         },
     )
-    assert result["ok"] and "file_change" not in result
+    assert result["ok"]
     assert alias.read_bytes() == b"new regular file\n"
     assert target.read_bytes() == after
+
+
+async def test_binary_mode_reports_metadata_without_loading_full_bytes(tmp_path, monkeypatch):
+    target = tmp_path / "binary.dat"
+    target.write_bytes(b"\0" * 2048)
+
+    def unexpected_read(_path):
+        raise AssertionError("binary metadata should not load the full file")
+
+    monkeypatch.setattr(Path, "read_bytes", unexpected_read)
+    result = await read(str(target), mode="binary")
+
+    assert "2048 bytes" in _text(result)
+    assert "sha256" not in _text(result)
 
 
 async def search_text(pattern: str, path: str, **kwargs):
@@ -431,7 +439,7 @@ class TestFilesystemMutation:
         path.write_text("value = 1\n", encoding="utf-8")
         policy = SandboxPolicy(workspace_root=tmp_path, enabled=False)
 
-        assert "expected_sha256" not in inspect.signature(write_file).parameters
+        assert "expected_sha256" not in inspect.signature(edit).parameters
         await read_file("code.py", sandbox=policy)
         path.write_text("value = external\n", encoding="utf-8")
 
@@ -444,7 +452,7 @@ class TestFilesystemMutation:
             "code.py", "value = agent\n", sandbox=policy
         )
         assert _text(reread).startswith("File changed since the previous read.")
-        _success(updated)
+        assert not any("sha256" in key for key in json.loads(_text(updated)))
         assert path.read_text(encoding="utf-8") == "value = agent\n"
 
     @pytest.mark.asyncio

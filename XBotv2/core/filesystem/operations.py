@@ -44,14 +44,12 @@ def execute(operation: str, args: dict[str, JsonValue]) -> dict[str, JsonValue]:
         return _error("invalid_arguments", str(exc))
 
 
-def _read_bytes(path: str) -> dict[str, JsonValue]:
+def _read_bytes(path: str, include_content: bool = True) -> dict[str, JsonValue]:
     target = _file(path)
     metadata = _file_metadata(target, inspect_text=False)
-    payload = target.read_bytes()
-    return {
-        **metadata,
-        "base64": base64.b64encode(payload).decode("ascii"),
-    }
+    if include_content:
+        metadata["base64"] = base64.b64encode(target.read_bytes()).decode("ascii")
+    return metadata
 
 
 def _read(
@@ -61,6 +59,7 @@ def _read(
     char_offset: int = 0,
     max_chars: int = 12000,
     directory_options: dict[str, JsonValue] | None = None,
+    capture_version: bool = False,
 ) -> dict[str, JsonValue]:
     if directory_options is not None and Path(path).is_dir():
         return _list(path, **directory_options)
@@ -71,7 +70,7 @@ def _read(
             "offset and char_offset must be >= 0; limit and max_chars must be >= 1",
             path=path,
         )
-    metadata = _file_metadata(target, inspect_text=False)
+    metadata = _file_metadata(target, inspect_text=False, capture_version=capture_version)
     handle = target.open("r", encoding="utf-8", newline="")
 
     parts: list[str] = []
@@ -137,7 +136,7 @@ def _read(
     }
 
 
-def _stat(path: str) -> dict[str, JsonValue]:
+def _stat(path: str, capture_version: bool = False) -> dict[str, JsonValue]:
     target = Path(path)
     if not target.exists() and not target.is_symlink():
         raise FilesystemError("path_not_found", f"Path not found: {path}", path=path)
@@ -162,7 +161,7 @@ def _stat(path: str) -> dict[str, JsonValue]:
         }
     if not target.is_file():
         raise FilesystemError("unsupported_file_type", f"Unsupported file type: {path}", path=path)
-    return _file_metadata(target, inspect_text=True)
+    return _file_metadata(target, inspect_text=True, capture_version=capture_version)
 
 
 def _list(
@@ -304,19 +303,12 @@ def _write(
     path: str,
     content: str,
     expected_sha256: str | None = None,
-    review_path: str | None = None,
+    capture_version: bool = False,
 ) -> dict[str, JsonValue]:
     target = Path(path)
-    if review_path is not None and target.is_symlink():
-        review_path = None
     before = _existing_text(target)
     _check_hash(target, before, expected_sha256)
-    changed = before != content
-    if changed:
-        _atomic_write(target, content)
-    return _write_metadata(
-        target, before, content, created=before is None, changed=changed, review_path=review_path
-    )
+    return _publish_text(target, before, content, capture_version=capture_version)
 
 
 def _edit(
@@ -325,13 +317,11 @@ def _edit(
     new_text: str,
     replace_all: bool = False,
     expected_sha256: str | None = None,
-    review_path: str | None = None,
+    capture_version: bool = False,
 ) -> dict[str, JsonValue]:
     if not old_text:
         raise FilesystemError("invalid_edit", "old_text must be non-empty", path=path)
     target = _file(path)
-    if review_path is not None and target.is_symlink():
-        review_path = None
     before = _existing_text(target)
     assert before is not None
     _check_hash(target, before, expected_sha256)
@@ -346,21 +336,16 @@ def _edit(
             occurrences=count,
         )
     after = before.replace(old_text, new_text, -1 if replace_all else 1)
-    if before != after:
-        _atomic_write(target, after)
-    return {
-        **_write_metadata(
-            target, before, after, created=False, changed=before != after, review_path=review_path
-        ),
-        "replacements": count if replace_all else 1,
-    }
+    result = _publish_text(target, before, after, capture_version=capture_version)
+    result["replacements"] = count if replace_all else 1
+    return result
 
 
 def _patch(
     path: str,
     patch: str,
     expected_sha256: str | None = None,
-    review_path: str | None = None,
+    capture_version: bool = False,
 ) -> dict[str, JsonValue]:
     target = Path(path)
     if target.is_symlink():
@@ -379,31 +364,12 @@ def _patch(
             "content_changed", "Patch target changed before publication. Read it again.", path=path
         )
     if after is not None:
-        if before != after:
-            _atomic_write(target, after)
-        return {
-            **_write_metadata(
-                target,
-                before,
-                after,
-                created=before is None,
-                changed=before != after,
-                review_path=review_path,
-            ),
-            "patched": True,
-        }
+        result = _publish_text(target, before, after, capture_version=capture_version)
+        result["patched"] = True
+        return result
     assert before is not None
     target.unlink()
-    result = {
-        "path": str(target),
-        "deleted": True,
-        "patched": True,
-        "before_sha256": _sha256_bytes(before.encode("utf-8")),
-        "sha256": None,
-    }
-    if review_path is not None and "\0" not in before:
-        result["file_change"] = _file_change(review_path, before, None)
-    return result
+    return {"path": str(target), "deleted": True, "patched": True}
 
 
 def _move(source: str, destination: str, overwrite: bool = False) -> dict[str, JsonValue]:
@@ -506,22 +472,12 @@ def _existing_text(path: Path) -> str | None:
 def _check_hash(path: Path, content: str | None, expected: str | None) -> None:
     if expected is None:
         return
-    if re.fullmatch(r"[0-9a-fA-F]{64}", expected) is None:
-        raise FilesystemError(
-            "invalid_hash",
-            "expected_sha256 must be a 64-character hexadecimal SHA-256; "
-            "omit it when no concurrency guard is required",
-            path=str(path),
-            expected_sha256=expected,
-        )
     actual = _sha256_bytes(content.encode("utf-8")) if content is not None else None
-    if actual != expected.lower():
+    if actual != expected:
         raise FilesystemError(
             "content_changed",
             f"File changed since it was read: {path}",
             path=str(path),
-            expected_sha256=expected,
-            actual_sha256=actual,
         )
 
 
@@ -545,29 +501,28 @@ def _atomic_write(path: Path, content: str) -> None:
         raise
 
 
-def _write_metadata(
+def _publish_text(
     path: Path,
     before: str | None,
     after: str,
     *,
-    created: bool,
-    changed: bool,
-    review_path: str | None = None,
+    capture_version: bool,
 ) -> dict[str, JsonValue]:
+    changed = before != after
+    if changed:
+        _atomic_write(path, after)
     stat = path.stat()
     result = {
         "path": str(path),
         "resolved_path": str(path.resolve()),
-        "created": created,
+        "created": before is None,
         "changed": changed,
         "size_bytes": stat.st_size,
         "mtime": stat.st_mtime,
         "line_count": len(after.splitlines()),
-        "before_sha256": _sha256_bytes(before.encode("utf-8")) if before is not None else None,
-        "sha256": _sha256_bytes(after.encode("utf-8")),
     }
-    if review_path is not None and changed and "\0" not in (before or "") and "\0" not in after:
-        result["file_change"] = _file_change(review_path, before, after)
+    if capture_version:
+        result["sha256"] = _sha256_bytes(after.encode("utf-8"))
     return result
 
 
@@ -575,51 +530,9 @@ def _lf_lines(text: str) -> list[str]:
     return re.findall(r"[^\n]*\n|[^\n]+$", text)
 
 
-def _file_change(path: str, before: str | None, after: str | None) -> dict[str, JsonValue]:
-    """Generate one unified hunk using the unchanged prefix and suffix."""
-    old = _lf_lines(before or "")
-    new = _lf_lines(after or "")
-    prefix = 0
-    while prefix < min(len(old), len(new)) and old[prefix] == new[prefix]:
-        prefix += 1
-    suffix = 0
-    while suffix < min(len(old), len(new)) - prefix and old[-suffix - 1] == new[-suffix - 1]:
-        suffix += 1
-    start = max(0, prefix - 3)
-    old_end, new_end = len(old) - suffix, len(new) - suffix
-    tail = min(3, suffix)
-    lines = [
-        "--- "
-        + ("/dev/null" if before is None else json.dumps("a/" + path, ensure_ascii=False))
-        + "\n",
-        "+++ "
-        + ("/dev/null" if after is None else json.dumps("b/" + path, ensure_ascii=False))
-        + "\n",
-    ]
-    if old or new:
-        old_count, new_count = old_end + tail - start, new_end + tail - start
-        lines.append(
-            f"@@ -{start + bool(old_count)},{old_count} +{start + bool(new_count)},{new_count} @@\n"
-        )
-        for marker, content in (
-            (" ", old[start:prefix]),
-            ("-", old[prefix:old_end]),
-            ("+", new[prefix:new_end]),
-            (" ", old[old_end : old_end + tail]),
-        ):
-            for line in content:
-                lines.append(marker + line)
-                if not line.endswith("\n"):
-                    lines.append("\n\\ No newline at end of file\n")
-    return {
-        "path": path,
-        "before_sha256": _sha256_bytes(before.encode()) if before is not None else None,
-        "after_sha256": _sha256_bytes(after.encode()) if after is not None else None,
-        "diff": "".join(lines),
-    }
-
-
-def _file_metadata(path: Path, *, inspect_text: bool) -> dict[str, JsonValue]:
+def _file_metadata(
+    path: Path, *, inspect_text: bool, capture_version: bool = False,
+) -> dict[str, JsonValue]:
     stat = path.stat()
     media_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
     result: dict[str, JsonValue] = {
@@ -630,8 +543,9 @@ def _file_metadata(path: Path, *, inspect_text: bool) -> dict[str, JsonValue]:
         "media_type": media_type,
         "size_bytes": stat.st_size,
         "mtime": stat.st_mtime,
-        "sha256": _sha256_file(path),
     }
+    if capture_version:
+        result["sha256"] = _sha256_file(path)
     if inspect_text:
         result["is_text"] = _is_text(path)
     image = _image_metadata(path)

@@ -34,7 +34,7 @@ async def mount_http(ctx: Context) -> None:
     )
 
 
-def mount_settings(ctx: Context) -> None:
+def mount_thread(ctx: Context, config: ConfigPluginConfig) -> None:
     """Mount policy operations only in an actual Agent session."""
     settings = ConfigService(
         ctx.runtime_paths,
@@ -42,7 +42,6 @@ def mount_settings(ctx: Context) -> None:
         thread_id=ctx.thread_info.thread_id,
         workspace_root=ctx.thread_info.workspace_root,
         events=ctx,
-        runtime_log=ctx.runtime_log,
         extra_plugins=ctx.plugin_overrides,
         plugin_dirs=ctx.plugin_dirs,
         no_plugins=ctx.no_plugins,
@@ -86,13 +85,8 @@ mount_process.provide = (CONFIG_RESOURCES,)
 mount_process.Config = ConfigPluginConfig
 
 
-def mount_thread(ctx, config):
-    mount_settings(ctx)
-
-
 mount_thread.supports_subagents = True
 mount_thread.inject = (
-    "runtime_log",
     "runtime_paths",
     "thread_info",
     LOADER,

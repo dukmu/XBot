@@ -88,7 +88,6 @@ class CoreToolsComponent:
             return await check_network_access(ctx, url)
 
         tools = filesystem_tools(
-            None,
             artifacts,
             workspace=Path(ctx.workspace_root),
             select_executor=select_executor,

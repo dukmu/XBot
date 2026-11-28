@@ -374,16 +374,6 @@ class ScriptedBackend:
     agents: Any = None
     agents_error: BaseException | None = None
     agent_reads: int = 0
-    policy: Any = None
-    policy_error: BaseException | None = None
-    policy_reads: int = 0
-    plugin_config: Any = None
-    plugin_config_error: BaseException | None = None
-    plugin_config_reads: int = 0
-    plugin_config_scopes: list[str] = field(default_factory=list)
-    plugin_config_updates: list[dict[str, Any]] = field(default_factory=list)
-    plugin_config_update_error: BaseException | None = None
-    plugin_config_update_result: Any = None
     selections: list[dict[str, Any]] = field(default_factory=list)
     selection_error: BaseException | None = None
 
@@ -412,54 +402,6 @@ class ScriptedBackend:
         self, session_id: str, thread_id: str, document, *, overlay_only=False
     ):
         raise ValueError("Unknown configuration resource")
-
-    async def get_session_policy(self, session_id: str) -> Any:
-        self.policy_reads += 1
-        if self.policy_error is not None:
-            raise self.policy_error
-        if self.policy is not None:
-            return self.policy
-        from XBotv2.config.api.protocol import SessionPolicyResponse
-
-        return SessionPolicyResponse(session_id=session_id)
-
-    async def list_plugin_config(
-        self, session_id: str, thread_id: str, *, scope: str = "workspace"
-    ) -> Any:
-        self.plugin_config_reads += 1
-        self.plugin_config_scopes.append(scope)
-        if self.plugin_config_error is not None:
-            raise self.plugin_config_error
-        if self.plugin_config is not None:
-            return self.plugin_config
-        from XBotv2.config.api.contracts import PluginConfigCatalog
-
-        return PluginConfigCatalog(
-            scope=scope, workspace_root="/workspace", revision="empty"
-        )
-
-    async def update_plugin_config(
-        self,
-        session_id: str,
-        thread_id: str,
-        plugin_id: str,
-        patch: Any,
-    ) -> Any:
-        self.plugin_config_updates.append(
-            {
-                "session_id": session_id,
-                "thread_id": thread_id,
-                "plugin_id": plugin_id,
-                "patch": patch,
-            }
-        )
-        if self.plugin_config_update_error is not None:
-            raise self.plugin_config_update_error
-        if self.plugin_config_update_result is not None:
-            return self.plugin_config_update_result
-        return await self.list_plugin_config(
-            session_id, thread_id, scope=patch.scope
-        )
 
     def _record_selection(self, **fields: Any) -> None:
         self.selections.append(fields)

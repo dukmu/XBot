@@ -28,7 +28,6 @@ class GuardDecision:
     action: Literal["deny"] = "deny"
     reason: str = ""
     source: str = "guard"
-    pass
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,19 +66,6 @@ class ToolCallRef(BaseModel):
     id: ToolCallId
     name: str = Field(min_length=1)
     model_config = ConfigDict(extra="forbid", frozen=True)
-
-
-class FileChangeOutput(StructuredToolOutput):
-    kind: Literal["file_change"] = "file_change"
-    path: str
-    before_sha256: str | None
-    after_sha256: str | None
-    diff: str = Field(exclude=True)
-
-
-class ShellExitOutput(StructuredToolOutput):
-    kind: Literal["shell_exit"] = "shell_exit"
-    exit_code: int
 
 
 class ToolOutput(BaseModel):

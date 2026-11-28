@@ -8,13 +8,10 @@ config and are served through ``ctx.llm``.
 
 from __future__ import annotations
 
-import logging
 from pathlib import Path
 from pydantic import JsonValue
 
 from XBotv2.config.api.tree import load_plugin_tree as resolve_plugin_tree
-
-logger = logging.getLogger("xbotv2.config")
 
 from XBotv2.config.api.contracts import (
     ConfigPluginConfig,
@@ -28,7 +25,6 @@ from XBotv2.config.impl.session_overlay import save_overlay
 from XBotv2.core.api.file_io import run_file_io
 from XBotv2.loader.api.contracts import PluginOverlay, PluginTree
 from XBotv2.core.api.domain import UserContext
-from XBotv2.core.api.runtime_logging import RuntimeLog
 from XBotv2.core.api.paths import RuntimePaths
 from XBotv2.session.api.contracts import SESSIONS
 from xcore.api.context import Context
@@ -45,7 +41,6 @@ class ConfigService(SettingsPort):
         thread_id: str = "main",
         workspace_root: Path,
         events: Context,
-        runtime_log: RuntimeLog,
         extra_plugins: list[dict[str, JsonValue]] | None = None,
         plugin_dirs: list[Path | str] | None = None,
         no_plugins: bool = False,
@@ -56,7 +51,6 @@ class ConfigService(SettingsPort):
         self.thread_id = thread_id
         self.workspace_root = workspace_root
         self.events = events
-        self._log = runtime_log.bind("config", session_id=session_id)
         self._extra_plugins = extra_plugins or []
         self._plugin_dirs = plugin_dirs or []
         self._no_plugins = no_plugins
@@ -88,9 +82,10 @@ class ConfigService(SettingsPort):
         )
 
     def memory(self) -> str:
-        if not self.paths.memory_file.exists():
+        try:
+            return self.paths.memory_file.read_text(encoding="utf-8")
+        except FileNotFoundError:
             return ""
-        return self.paths.memory_file.read_text(encoding="utf-8")
 
     def plugin_config(self, plugin_id: str) -> SessionPluginConfig:
         path = self.paths.session(self.session_id).config_file

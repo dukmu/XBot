@@ -17,7 +17,7 @@ import asyncio
 from collections import deque
 import time
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Literal, Protocol, Sequence
+from typing import Any, Awaitable, Callable, Literal, Protocol, Sequence
 
 from XBotv2.jobs.api.contracts import JobView
 from XBotv2.jobs.api.protocol import JobListResponse
@@ -48,10 +48,6 @@ from XBotv2.tui.impl.view.composer import ComposerModel
 from XBotv2.tui.impl.view.status_bar import StatusLine, status_line_for
 
 _HISTORY_TEXT_BUDGET = 8 * 1024 * 1024
-
-if TYPE_CHECKING:
-    from XBotv2.config.api.contracts import PatchPluginConfig, PluginConfigCatalog, PluginConfigScope
-
 
 class ViewPort(Protocol):
     """What the controller needs from the UI.
@@ -357,18 +353,6 @@ class TuiController:
     async def agents(self) -> Any:
         """The agents this thread can switch to."""
         return await self.transport.list_agents()
-
-    async def plugin_config(
-        self, *, scope: PluginConfigScope = "workspace"
-    ) -> PluginConfigCatalog:
-        """The producer-declared plugin catalog for one configuration scope."""
-        return await self.transport.list_plugin_config(scope=scope)
-
-    async def update_plugin_config(
-        self, plugin_id: str, patch: PatchPluginConfig
-    ) -> PluginConfigCatalog:
-        """Write producer-declared values and return the authoritative catalog."""
-        return await self.transport.update_plugin_config(plugin_id, patch)
 
     async def select_provider(self, name: str, model: str | None = None) -> None:
         await self.transport.select_provider(name, model)

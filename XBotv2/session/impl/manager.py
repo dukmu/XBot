@@ -50,6 +50,15 @@ from XBotv2.session.api.contracts import (
 )
 
 
+def _check_workspace(key: tuple[str, str], requested: Path | None, actual: Path) -> None:
+    if requested is not None and requested != actual:
+        session_id, thread_id = key
+        raise OperationError(
+            "workspace_conflict",
+            f"Thread {session_id}/{thread_id} belongs to another workspace",
+        )
+
+
 def require_idle(runtime, action):
     if runtime.require(AGENT_LOOP).busy:
         raise OperationError(
@@ -437,71 +446,56 @@ class SessionManager(SessionsPort):
     ) -> Context:
         if thread_id.startswith("__"):
             raise OperationError("invalid_request", "Thread IDs beginning with '__' are reserved")
-        if self._closing:
-            raise OperationError("session_closing", "Runtime is closing")
         mode = (mode or "new").lower().strip()
         if mode not in {"new", "resume"}:
             raise ValueError("session mode must be new or resume")
         if mode == "resume" and not session_id:
             raise ValueError("resume mode requires session_id")
-        if mode == "new":
-            session_id = session_id or new_session_id()
-        assert session_id is not None
+        session_id = session_id or new_session_id()
         key = (session_id, thread_id)
         requested_workspace = (
             Path(workspace_root).expanduser().resolve()
             if workspace_root is not None
             else None
         )
-        if session_id in self._session_operations:
-            raise OperationError(
-                "session_busy",
-                "A session snapshot or deletion is in progress",
-                retryable=True,
-            )
-        if session_id in self._closing_sessions or key in self._closing_threads:
-            raise OperationError("session_closing", f"Session {session_id} is closing")
-        self._log.info(
-            "session.open.request",
-            session_id=session_id,
-            thread_id=thread_id,
-            mode=mode,
-            provider=provider_name,
-            workspace_root=workspace_root,
-            no_plugins=no_plugins,
-        )
-
         async with self._lock:
+            if self._closing:
+                raise OperationError("session_closing", "Runtime is closing")
             if session_id in self._session_operations:
                 raise OperationError(
-                    "session_busy", "A session operation is in progress", retryable=True
+                    "session_busy",
+                    "A session snapshot or deletion is in progress",
+                    retryable=True,
                 )
+            if session_id in self._closing_sessions or key in self._closing_threads:
+                raise OperationError("session_closing", f"Session {session_id} is closing")
+            self._log.info(
+                "session.open.request",
+                session_id=session_id,
+                thread_id=thread_id,
+                mode=mode,
+                provider=provider_name,
+                workspace_root=workspace_root,
+                no_plugins=no_plugins,
+            )
             opening = self._opening.get(key)
             existing = self._sessions.get(key) if opening is None else None
             if existing is not None:
-                if (
-                    requested_workspace is not None
-                    and requested_workspace
-                    != existing.require(THREAD_INFO).workspace_root
-                ):
-                    raise OperationError(
-                        "workspace_conflict",
-                        f"Thread {session_id}/{thread_id} belongs to another workspace",
+                if requested_workspace is not None:
+                    _check_workspace(
+                        key, requested_workspace, existing.require(THREAD_INFO).workspace_root
                     )
                 if not existing.is_active:
                     raise OperationError(
                         "session_closing", f"Thread {session_id}/{thread_id} is closing"
                     )
-                if mode == "resume":
-                    existing.require(AGENT_LOOP).touch()
-                    self._log.info(
-                        "session.open.reused",
-                        session_id=session_id,
-                        thread_id=thread_id,
-                    )
-                    return existing
-                else:
+                if mode == "new":
                     raise SessionExists(f"{session_id}/{thread_id}")
+                existing.require(AGENT_LOOP).touch()
+                self._log.info(
+                    "session.open.reused", session_id=session_id, thread_id=thread_id,
+                )
+                return existing
             if opening is not None:
                 if mode == "new":
                     raise SessionExists(f"{session_id}/{thread_id}")
@@ -532,14 +526,7 @@ class SessionManager(SessionsPort):
                         )
                     parent_thread_id = metadata.parent_thread_id
                     workspace = Path(metadata.workspace_root).expanduser().resolve()
-                    if (
-                        requested_workspace is not None
-                        and requested_workspace != workspace
-                    ):
-                        raise OperationError(
-                            "workspace_conflict",
-                            f"Thread {session_id}/{thread_id} belongs to another workspace",
-                        )
+                    _check_workspace(key, requested_workspace, workspace)
                 if not workspace.is_dir():
                     raise OperationError(
                         "workspace_not_found",
@@ -553,10 +540,8 @@ class SessionManager(SessionsPort):
                 task = asyncio.create_task(
                     self._build_and_register(
                         key=key,
-                        session_id=session_id,
-                        thread_id=thread_id,
                         provider_name=provider_name,
-                        workspace_root=str(workspace),
+                        workspace_root=workspace,
                         selected_agent=selected_agent,
                         mode=mode,
                         no_plugins=no_plugins,
@@ -569,24 +554,16 @@ class SessionManager(SessionsPort):
                 )
                 self._opening[key] = task
         scope = await asyncio.shield(task)
-        if (
-            requested_workspace is not None
-            and requested_workspace != scope.require(THREAD_INFO).workspace_root
-        ):
-            raise OperationError(
-                "workspace_conflict",
-                f"Thread {session_id}/{thread_id} belongs to another workspace",
-            )
+        if requested_workspace is not None:
+            _check_workspace(key, requested_workspace, scope.require(THREAD_INFO).workspace_root)
         return scope
 
     async def _build_and_register(
         self,
         *,
         key: tuple[str, str],
-        session_id: str,
-        thread_id: str,
         provider_name: str | None,
-        workspace_root: str,
+        workspace_root: Path,
         selected_agent: str | None,
         mode: str,
         no_plugins: bool,
@@ -595,6 +572,7 @@ class SessionManager(SessionsPort):
         parent_thread_id: str,
         interactive: bool,
     ) -> Context:
+        session_id, thread_id = key
         started = time.perf_counter()
         log_token = push_log_context(
             session_id=session_id,
@@ -606,17 +584,18 @@ class SessionManager(SessionsPort):
                 for name, config in (plugin_configs or {}).items()
             ]
             loader = self._root.require(LOADER)
+            plugin_dirs = self._root.get("plugin_dirs", strict=False) or ()
             tree = load_plugin_tree(
                 self.paths,
                 workspace_root=workspace_root,
                 thread_id=thread_id,
                 no_plugins=no_plugins,
-                plugin_dirs=self._root.get("plugin_dirs", strict=False) or (),
+                plugin_dirs=plugin_dirs,
                 extra_plugins=extra_plugins,
                 session_id=session_id,
                 runtime_overrides=loader.runtime_overrides,
             )
-            owner = await self._session_owner(session_id, Path(workspace_root), tree)
+            owner = await self._session_owner(session_id, workspace_root, tree)
             scope = None
             try:
                 persisted = await self._repository.has_thread(session_id, thread_id)
@@ -645,9 +624,7 @@ class SessionManager(SessionsPort):
                 )
                 scope.provide(
                     THREAD_INFO,
-                    ThreadInfo(
-                        session_id, thread_id, Path(workspace_root), parent_thread_id
-                    ),
+                    ThreadInfo(session_id, thread_id, workspace_root, parent_thread_id),
                 )
                 scope.set(
                     "agent_options",
@@ -658,7 +635,7 @@ class SessionManager(SessionsPort):
                     ),
                 )
                 scope.set("plugin_overrides", extra_plugins)
-                scope.set("plugin_dirs", self._root.get("plugin_dirs", strict=False) or ())
+                scope.set("plugin_dirs", plugin_dirs)
                 scope.set("no_plugins", no_plugins)
                 scope.set("interactive", interactive)
                 await loader.mount(

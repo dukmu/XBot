@@ -239,20 +239,21 @@ def main(argv: list[str] | None = None) -> int:
             and not getattr(args, "server", None)
         ):
             _bind_native_workspace(args, data_root)
-        if args.command == "serve":
-            _run_server(args)
-        elif args.command == "tui":
-            _run_tui(args)
-        elif args.command == "web":
-            _run_web(args)
-        elif args.command == "once":
-            return asyncio.run(_run_once(args))
-        elif args.command == "acp":
-            asyncio.run(_run_acp(args))
-        elif args.command == "session":
-            return asyncio.run(_run_session_exchange(args))
-        else:
-            parser.print_help()
+        match args.command:
+            case "serve":
+                _run_server(args)
+            case "tui":
+                _run_tui(args)
+            case "web":
+                _run_web(args)
+            case "once":
+                return asyncio.run(_run_once(args))
+            case "acp":
+                asyncio.run(_run_acp(args))
+            case "session":
+                return asyncio.run(_run_session_exchange(args))
+            case _:
+                parser.print_help()
     except OverlayYamlError as exc:
         if args.command == "tui" and sys.stdin.isatty() and sys.stdout.isatty():
             from XBotv2.tui.api.service import repair_overlay
@@ -397,14 +398,10 @@ def _run_tui(args) -> None:
         )
 
 
-def _terminal_overlay(args, *, startup_notice="", model_warning=""):
+def _terminal_overlay(args):
     from XBotv2.loader.api.contracts import PluginOverlay
 
     tui_config = {"thread_id": args.thread}
-    if startup_notice:
-        tui_config["startup_notice"] = startup_notice
-    if model_warning:
-        tui_config["model_warning"] = model_warning
     if args.workspace is not None:
         tui_config["workspace"] = str(_workspace_root(args))
     for key, value in (
@@ -689,11 +686,13 @@ async def _list_sessions(root: Path) -> int:
         await host.stop()
 
 
-async def _open_conversation_runtime(args, paths, workspace):
+async def _run_once(args) -> int:
+    """Run a single prompt and exit."""
     from XBotv2.loader.api.contracts import PluginOverlay
 
-    return await open_runtime(
-        paths=paths,
+    workspace = _workspace_root(args)
+    host = await open_runtime(
+        paths=RuntimePaths.from_data_dir(args.data_dir),
         profile="agent",
         overrides=PluginOverlay.parse(
             [
@@ -708,42 +707,29 @@ async def _open_conversation_runtime(args, paths, workspace):
             ]
         ),
     )
-
-
-async def _run_once(args) -> int:
-    """Run a single prompt and exit."""
-    paths = RuntimePaths.from_data_dir(args.data_dir)
-    workspace = _workspace_root(args)
-    host = await _open_conversation_runtime(args, paths, workspace)
     try:
-        return await _run_once_input(
-            host, args, args.session, args.workspace if args.session else str(workspace),
-            bool(args.session), f"input-{uuid4().hex}", print,
-        )
+        return await _run_once_input(host, args, workspace)
     finally:
         await host.stop()
 
 
-async def _run_once_input(
-    host, args, session_id, workspace, resume, input_id, write_answer, *, on_open=None
-):
+async def _run_once_input(host, args, workspace: Path) -> int:
     from XBotv2.session.api.contracts import SESSIONS, OpenSession, THREAD_EVENTS, THREAD_INFO
     from XBotv2.agentloop.api.contracts import AGENT_LOOP
     from XBotv2.commands.api.contracts import COMMANDS, EXECUTE_COMMAND, ExecuteCommand
 
+    session_id = args.session
     scope = await host.require(SESSIONS).open(OpenSession(
         session_id=session_id,
         thread_id=args.thread,
         provider_name=args.provider,
-        workspace_root=workspace,
+        workspace_root=args.workspace if session_id else str(workspace),
         selected_agent=args.agent,
-        mode="resume" if resume else "new",
+        mode="resume" if session_id else "new",
         no_plugins=args.no_plugins,
         interactive=False,
     ))
     runtime = scope.require(AGENT_LOOP)
-    if on_open is not None:
-        await on_open(scope)
     if session_id is None:
         print(f"Session {scope.require(THREAD_INFO).session_id}", file=sys.stderr)
     if args.prompt.startswith("/"):
@@ -756,13 +742,14 @@ async def _run_once_input(
             ))
             if result.message:
                 if result.status == "ok":
-                    write_answer(result.message)
+                    print(result.message)
                 else:
                     print(f"Error: {result.message}", file=sys.stderr)
             return 0 if result.status == "ok" else 1
     events = scope.require(THREAD_EVENTS).subscribe()
     try:
         final_answer = None
+        input_id = f"input-{uuid4().hex}"
         await runtime.send_message(args.prompt, input_id, delivery="queue")
         async for frame in events:
             event = frame.event
@@ -812,7 +799,7 @@ async def _run_once_input(
                         and final_answer[0] == event.execution.final_message_id
                         and final_answer[1]
                     ):
-                        write_answer(final_answer[1])
+                        print(final_answer[1])
                     return 0
                 if event.execution.status == "cancelled":
                     return 130

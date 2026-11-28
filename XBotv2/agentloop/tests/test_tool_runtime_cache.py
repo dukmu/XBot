@@ -8,7 +8,6 @@ from XBotv2.agentloop.impl.tool_registry import ToolRegistry
 from XBotv2.agentloop.impl.tool_runtime import execute_tools
 from XBotv2.core.api.tools import (
     GuardDecision,
-    ShellExitOutput,
     Tool,
     ToolCall,
     ToolCancelled,
@@ -65,8 +64,10 @@ async def test_plain_return_value_is_wrapped_once_as_success():
 
 
 async def test_after_tool_hook_receives_structured_dispatch_result():
+    from XBotv2.core.api.domain import StructuredToolOutput
+
     registry = ToolRegistry()
-    structured = ShellExitOutput(exit_code=0)
+    structured = StructuredToolOutput(kind="custom_result")
 
     async def probe():
         return ToolOutput(structured=structured)
@@ -82,7 +83,7 @@ async def test_after_tool_hook_receives_structured_dispatch_result():
         )
         execution = await _execute(registry, ToolCall(id="1", name="probe"), events=root)
         assert results == [structured]
-        assert execution.message.outcome.output.structured is None
+        assert execution.message.outcome.output.structured == structured
     finally:
         await root.close()
 

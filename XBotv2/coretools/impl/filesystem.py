@@ -30,7 +30,6 @@ from pydantic import JsonValue
 from XBotv2.core.api.artifacts import ArtifactKind, ArtifactStorePort
 from XBotv2.core.api.parts import MediaPart, TextPart
 from XBotv2.core.api.tools import (
-    FileChangeOutput,
     Tool,
     ToolError,
     ToolFailed,
@@ -41,6 +40,8 @@ from XBotv2.core.api.filesystem import PATH_ACCESS, execute
 from XBotv2.coretools.api.execution import FilesystemExecutor as SandboxPort
 
 _FILE_VERSIONS: WeakKeyDictionary[SandboxPort, dict[str, str]] = WeakKeyDictionary()
+_TEXT_MUTATIONS = {"write", "edit", "patch"}
+_VERSIONED_OPERATIONS = _TEXT_MUTATIONS | {"read", "stat"}
 _AuthorizeURL = Callable[[str], Awaitable[str | None]]
 
 
@@ -85,11 +86,11 @@ async def read(
     - ``auto`` (default): use a bounded listing for a directory and a text
       read for a file.
     - ``utf8``: bounded UTF-8 text read with line/character limits.
-      Non-UTF-8 files return metadata (MIME, size, SHA-256, image dimensions)
+      Non-UTF-8 files return metadata (MIME, size, image dimensions)
       instead of binary content. Continue truncated reads from the returned
       next offsets. Runtime artifact paths are absolute and read-only.
-    - ``binary``: return raw bytes as base64 with metadata; the model sees the
-      encoding sidecar, not the payload.
+    - ``binary``: report the size of a binary file and include its artifact
+      reference when the file is already managed.
     - ``stat``: return metadata for a file, directory, or symlink without
       reading content.
     - ``media``: open one media item by its type (``path``, ``url``, or
@@ -152,8 +153,7 @@ async def read(
                 )
                 return _success(
                     f"Non-text file: {path} ({result.get('media_type')}, "
-                    f"{result.get('size_bytes')} bytes{dimensions}, "
-                    f"sha256={result.get('sha256')})", artifacts=references,
+                    f"{result.get('size_bytes')} bytes{dimensions})", artifacts=references,
                 )
             if line_numbers:
                 content = _with_line_numbers(content, offset + 1)
@@ -164,12 +164,11 @@ async def read(
                 )
             return _success(content, artifacts=references)
         if mode == "binary":
-            result = await _operation("read_bytes", {"path": path}, sandbox, immutable_roots=immutable_roots)
+            result = await _operation("read_bytes", {"path": path, "include_content": False}, sandbox)
             if not result.get("ok"):
                 return _failure(result)
             return _success(
-                f"Binary file: {path} ({result.get('size_bytes')} bytes, "
-                f"sha256={result.get('sha256')}, base64 in data)", artifacts=references,
+                f"Binary file: {path} ({result.get('size_bytes')} bytes)", artifacts=references,
             )
         if mode == "stat":
             return await _structured_operation("stat", {"path": path}, sandbox, immutable_roots=immutable_roots, artifacts=references)
@@ -447,7 +446,6 @@ async def edit(
     patch: str | None = None,
     *,
     sandbox: SandboxPort | None = None,
-    review_workspace: Callable[[], Path | None] | None = None,
 ) -> ToolSucceeded | ToolFailed:
     """Edit one UTF-8 file: write whole content, replace text, or apply a diff.
 
@@ -478,14 +476,13 @@ async def edit(
         patch: Complete unified diff with file headers and at least one hunk
             (patch).
     """
-    workspace = review_workspace() if review_workspace is not None else None
     if mode == "write":
         if content is None:
             return _failure_result(
                 "invalid_arguments", "write mode requires content"
             )
         return await _structured_operation(
-            "write", {"path": path, "content": content}, sandbox, review_workspace=workspace
+            "write", {"path": path, "content": content}, sandbox
         )
     if mode == "replace":
         if old_text is None or new_text is None:
@@ -502,7 +499,6 @@ async def edit(
                 "replace_all": replace_all,
             },
             sandbox,
-            review_workspace=workspace,
         )
     if mode == "patch":
         if patch is None:
@@ -510,7 +506,7 @@ async def edit(
                 "invalid_arguments", "patch mode requires a patch"
             )
         return await _structured_operation(
-            "patch", {"path": path, "patch": patch}, sandbox, review_workspace=workspace
+            "patch", {"path": path, "patch": patch}, sandbox
         )
     return _failure_result("invalid_mode", f"Unknown edit mode: {mode}")
 
@@ -671,17 +667,11 @@ class _WorkspaceExecutor:
             resolved[field] = str(path if path.is_absolute() else self.workspace / path)
         return resolved
 
-    def check_filesystem_access(self, operation, args):
-        return []
-
-
 def filesystem_tools(
-    sandbox: SandboxPort | None,
-    artifacts: ArtifactStorePort | None = None,
+    artifacts: ArtifactStorePort,
     *,
-    review_workspace: Callable[[], Path | None] | None = None,
-    workspace: Path | None = None,
-    select_executor=None,
+    workspace: Path,
+    select_executor: Callable[[], Awaitable[SandboxPort | None]],
     authorize_media_url: _AuthorizeURL | None = None,
 ) -> tuple[Tool, ...]:
     """Build the merged filesystem Tools for one session sandbox."""
@@ -703,19 +693,19 @@ def filesystem_tools(
     }
     tools = (
         ("read", read, {"artifacts": artifacts, "authorize_media_url": authorize_media_url}),
-        ("edit", edit, {"review_workspace": review_workspace}),
+        ("edit", edit, {}),
         ("path", path, {}),
         ("search", search, {}),
     )
     def bind(function, options):
         async def invoke(**kwargs):
-            selected = await select_executor() if select_executor is not None else sandbox
-            if selected is None and workspace is not None:
-                selected = base_executor
-            return await function(sandbox=selected, **options, **kwargs)
+            selected = await select_executor()
+            return await function(
+                sandbox=base_executor if selected is None else selected, **options, **kwargs
+            )
         return invoke
 
-    base_executor = _WorkspaceExecutor(workspace) if workspace is not None else None
+    base_executor = _WorkspaceExecutor(workspace)
     return tuple(
         replace(
             Tool.from_function(function, name=name),
@@ -734,24 +724,11 @@ async def _structured_operation(
     *,
     immutable_roots=(),
     artifacts=(),
-    review_workspace: Path | None = None,
 ) -> ToolSucceeded | ToolFailed:
-    data = await _operation(
-        operation, args, sandbox, immutable_roots=immutable_roots, review_workspace=review_workspace
-    )
+    data = await _operation(operation, args, sandbox, immutable_roots=immutable_roots)
     if not data.get("ok"):
         return _failure(data)
-    raw_change = data.pop("file_change", None)
-    result = _success(json.dumps(data, ensure_ascii=False, sort_keys=True), artifacts=artifacts)
-    if isinstance(raw_change, dict):
-        return ToolSucceeded(
-            output=result.output.model_copy(
-                update={
-                    "structured": FileChangeOutput.model_validate(raw_change),
-                }
-            )
-        )
-    return result
+    return _success(json.dumps(data, ensure_ascii=False, sort_keys=True), artifacts=artifacts)
 
 
 async def _operation(
@@ -760,62 +737,38 @@ async def _operation(
     sandbox: SandboxPort | None,
     *,
     immutable_roots=(),
-    review_workspace: Path | None = None,
 ) -> dict[str, JsonValue]:
     resolved = _resolved_args(operation, args, sandbox)
     path = resolved.get("path")
-    versions = (
-        _FILE_VERSIONS.setdefault(sandbox, {})
-        if sandbox is not None and not (
-            isinstance(path, str)
-            and any(Path(path).is_relative_to(root) for root in immutable_roots)
-        )
-        else None
-    )
-
-    effective_args = dict(resolved)
-    if review_workspace is not None and isinstance(path, str):
-        target = Path(path).resolve()
-        if target.is_relative_to(review_workspace) and (
-            sandbox is None
-            or not sandbox.enabled
-            or not sandbox.check_filesystem_access("read", {"path": path})
-        ):
-            effective_args["review_path"] = target.relative_to(review_workspace).as_posix()
+    versions = None
+    previous = None
     if (
-        versions is not None
+        sandbox is not None
+        and operation in _VERSIONED_OPERATIONS
         and isinstance(path, str)
-        and operation in {"write", "edit", "patch"}
-        and path in versions
+        and not any(Path(path).is_relative_to(root) for root in immutable_roots)
     ):
-        effective_args["expected_sha256"] = versions[path]
+        versions = _FILE_VERSIONS.setdefault(sandbox, {})
+        previous = versions.get(path)
+        resolved["capture_version"] = True
+        if previous is not None and operation in _TEXT_MUTATIONS:
+            resolved["expected_sha256"] = previous
 
     if sandbox is not None and sandbox.enabled:
-        result = _parse_result(await sandbox.filesystem(operation, effective_args))
+        result = _parse_result(await sandbox.filesystem(operation, resolved))
     else:
-        result = execute(
-            operation,
-            _resolved_args(operation, effective_args, sandbox),
-        )
+        result = execute(operation, resolved)
 
     if (
-        not result.get("ok")
+        versions is None
+        or not result.get("ok")
         or (result.get("kind") == "directory" and operation == "read")
-        or versions is None
-        or not isinstance(path, str)
-        or operation not in {"read", "stat", "write", "edit", "patch"}
     ):
         return result
 
-    current = result.get("sha256")
-    previous = versions.get(path)
-    if (
-        operation in {"read", "stat"}
-        and path in versions
-        and previous != current
-    ):
+    current = result.pop("sha256", None)
+    if operation in {"read", "stat"} and previous is not None and previous != current:
         result["changed_since_last_observation"] = True
-        result["previous_sha256"] = previous
     if isinstance(current, str):
         versions[path] = current
     else:
