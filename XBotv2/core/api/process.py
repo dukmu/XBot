@@ -101,11 +101,11 @@ async def _run_shell_process(command, output, *, cwd, sandbox) -> int:
             start_new_session=os.name == "posix",
         )
         try:
-            await _wait_process(proc)
+            await wait_process(proc)
         except BaseException:
             if proc.poll() is None:
                 _signal_process(proc)
-            await _wait_process(proc)
+            await wait_process(proc)
             raise
     return proc.returncode
 
@@ -125,6 +125,6 @@ def _signal_process(proc: subprocess.Popen[bytes]) -> None:
         pass
 
 
-async def _wait_process(proc: subprocess.Popen[bytes]) -> None:
+async def wait_process(proc: subprocess.Popen[bytes]) -> None:
     while proc.poll() is None:
         await asyncio.sleep(0.05)

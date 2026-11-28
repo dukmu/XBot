@@ -35,8 +35,8 @@ Screen {
     display: none;
 }
 #inline-panel.report-open {
-    height: 70%;
-    max-height: 70%;
+    height: 70vh;
+    max-height: 70vh;
 }
 Screen.editing-configuration #inline-panel {
     height: 1fr;

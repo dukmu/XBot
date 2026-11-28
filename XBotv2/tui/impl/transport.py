@@ -629,32 +629,32 @@ class TransportSession:
         iterator = self._backend.stream_events(
             self._session_id, self._thread_id, after=self._cursor
         )
-        read: asyncio.Task | None = None
-        restart = asyncio.create_task(self._restart.wait())
-        try:
-            while not self._stopped:
-                read = asyncio.create_task(anext(iterator))
-                done, _ = await asyncio.wait(
-                    {read, restart}, return_when=asyncio.FIRST_COMPLETED
-                )
-                if restart in done:
-                    self._restart.clear()
-                    self._restarting = True
-                    return applied
-                try:
-                    frame = read.result()
-                except StopAsyncIteration:
-                    return applied
+        async def consume() -> None:
+            nonlocal applied
+            async for frame in iterator:
+                if self._stopped or self._restart.is_set():
+                    break
                 if self._apply(frame):
                     applied += 1
                     if frame.sequence:
                         self._baseline_rebuilds = 0
+                    if applied % 64 == 0:
+                        await asyncio.sleep(0)
+
+        read = asyncio.create_task(consume())
+        restart = asyncio.create_task(self._restart.wait())
+        try:
+            done, _ = await asyncio.wait({read, restart}, return_when=asyncio.FIRST_COMPLETED)
+            if restart in done or self._restart.is_set():
+                self._restart.clear()
+                self._restarting = True
+            else:
+                read.result()
             return applied
         finally:
-            child_tasks = (restart,) if read is None else (restart, read)
-            for task in child_tasks:
+            for task in (read, restart):
                 task.cancel()
-            await asyncio.gather(*child_tasks, return_exceptions=True)
+            await asyncio.gather(read, restart, return_exceptions=True)
             await iterator.aclose()
 
     def _apply(self, frame: ServerEvent) -> bool:

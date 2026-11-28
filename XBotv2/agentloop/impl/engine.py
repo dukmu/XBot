@@ -20,14 +20,13 @@ import asyncio
 from contextlib import AsyncExitStack
 import time
 import uuid
-from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from typing import Any
 from XBotv2.agentloop.impl.inbox import AgentInbox
 from XBotv2.agentloop.api.rollout import ModelRequested, ModelRequestFailed
-from XBotv2.agentloop.impl.request_trace import request_context
+from XBotv2.agentloop.impl.request_trace import describe_request, request_context
 from XBotv2.agentloop.api.outputs import (
     AssistantCompleted,
     AssistantReasoningDelta,
@@ -36,6 +35,7 @@ from XBotv2.agentloop.api.outputs import (
     LoopEvent,
     LoopTurnEnded,
     LoopTurnStarted,
+    ModelStepStarted,
     StartedToolCall,
     ToolCallArgumentsDelta,
     ToolCallsStarted,
@@ -131,7 +131,7 @@ from XBotv2.agentloop.api.context_events import (
     CONTEXT_BUILD_INPUTS_READY,
     ContextBuildRequest,
 )
-from XBotv2.agentloop.api.context import CompiledContext
+from XBotv2.agentloop.api.context import CompiledContext, RequestContext
 from XBotv2.core.api.tokens import estimate_request_tokens
 from XBotv2.llm.api.contracts import ModelPort
 from XBotv2.core.api.tools import (
@@ -172,19 +172,6 @@ class _ContextReady:
 
 
 @dataclass(frozen=True, slots=True)
-class RequestContext:
-    provider: str
-    model: str
-    turn: int
-    roles: dict[str, int]
-    tools: tuple[str, ...]
-    estimated_tokens: int
-    context_window: int
-    prompt_sources: tuple[str, ...] | None
-    compaction_summaries: int | None
-
-
-@dataclass(frozen=True, slots=True)
 class _ContextCompleted:
     event: LoopEvent
 
@@ -196,6 +183,7 @@ _ContextBuildResult = _ContextReady | _ContextCompleted
 class _ModelRequestReady:
     request: ModelRequest
     estimated_input_tokens: int
+    message_costs: list[int]
 
 
 @dataclass(frozen=True, slots=True)
@@ -580,6 +568,7 @@ class Engine:
             return
         # 4. ReAct loop
         iteration = 0
+        step = 0
         turn_complete = False
         finishing_for: str | None = None
         remaining_calls = self.max_tool_calls
@@ -590,6 +579,7 @@ class Engine:
         context_messages: tuple[ProviderMessage, ...] = ()
 
         while not turn_complete:
+            same_step = retrying_iteration
             if retrying_iteration:
                 retrying_iteration = False
             else:
@@ -612,6 +602,7 @@ class Engine:
                         continue
                     model_request = model_preparation.request
                     estimated_input_tokens = model_preparation.estimated_input_tokens
+                    message_costs = model_preparation.message_costs
                 retry_request = None
             else:
                 while True:
@@ -649,38 +640,33 @@ class Engine:
                         continue
                     model_request = model_preparation.request
                     estimated_input_tokens = model_preparation.estimated_input_tokens
+                    message_costs = model_preparation.message_costs
                     break
             if turn_complete:
                 break
             request_provenance = provenance
             if request_provenance is not None and (
-                len(model_request.messages) != len(context_messages)
+                len(model_request.messages) != len(request_provenance.messages)
                 or any(
                     actual is not expected
                     for actual, expected in zip(
                         model_request.messages,
-                        context_messages,
+                        request_provenance.messages,
                     )
                 )
             ):
                 request_provenance = None
-            route = model_request.selection.route
-            self.latest_context = RequestContext(
-                route.provider,
-                route.model,
-                self.turn_count,
-                dict(Counter(message.role for message in model_request.messages)),
-                tuple(tool.name for tool in model_request.tools),
-                estimated_input_tokens,
-                model_request.selection.context_window,
-                request_provenance.prompt_sources if request_provenance is not None else None,
-                request_provenance.compaction_summaries if request_provenance is not None else None,
+            if not same_step:
+                step += 1
+            self.latest_context = describe_request(
+                model_request, request_provenance, self.messages, message_costs,
+                estimated_input_tokens, turn=self.turn_count, step=step,
             )
-            response_id = MessageId(f"assistant-{self.turn_count}-{iteration}-{uuid.uuid4().hex}")
+            response_id = MessageId(f"assistant-{self.turn_count}-{step}-{uuid.uuid4().hex}")
             if self._record_step is not None:
                 await self._record_step(ModelRequested(
                     turn=self.turn_count,
-                    step=max(1, iteration),
+                    step=step,
                     response_id=response_id,
                     turn_id=self._request_id.get(),
                     selection=model_request.selection,
@@ -690,6 +676,7 @@ class Engine:
                     tools=model_request.tools,
                     estimated_input_tokens=estimated_input_tokens,
                 ))
+            yield ModelStepStarted(context=self.latest_context)
             try:
                 response = None
                 response_timing = ModelTiming(total_ms=0.0)
@@ -1113,8 +1100,9 @@ class Engine:
         self, model_request: ModelRequest,
     ) -> _ModelRequestReady | _ModelRequestRebuild:
         history_revision = self.state.history.surface_revision
+        message_costs: list[int] = []
         estimated_input_tokens = estimate_request_tokens(
-            model_request.messages, model_request.tools,
+            model_request.messages, model_request.tools, message_costs=message_costs,
         )
         await self._dispatch(
             Events.MODEL_REQUEST_READY,
@@ -1140,7 +1128,7 @@ class Engine:
             context_window=model_request.selection.context_window,
             max_output_tokens=model_request.selection.generation.max_output_tokens,
         )
-        return _ModelRequestReady(model_request, estimated_input_tokens)
+        return _ModelRequestReady(model_request, estimated_input_tokens, message_costs)
 
     async def _finish_turn(self, stop_reason: str) -> LoopEvent:
         self._log.info(

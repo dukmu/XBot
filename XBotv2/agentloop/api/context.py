@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from contextlib import AsyncExitStack
 from typing import Literal, Protocol, TypeAlias
+from pydantic import BaseModel, ConfigDict, Field
 from xcore.api.services import ServiceKey
 from XBotv2.core.api.messages import ConversationMessage
 from XBotv2.core.api.artifacts import ArtifactStorePort
@@ -16,6 +17,24 @@ PromptStage = Literal[
     "system_rules",
     "context_suffix",
 ]
+
+
+class RequestContext(BaseModel):
+    """Bounded metadata about the latest actual request in a turn."""
+
+    provider: str
+    model: str
+    turn: int = Field(ge=1)
+    step: int = Field(ge=1)
+    roles: dict[str, int]
+    tools: tuple[str, ...]
+    estimated_tokens: int
+    context_window: int
+    output_reservation: int
+    prompt_sources: tuple[str, ...] | None
+    compaction_summaries: int | None
+    token_breakdown: dict[str, int]
+    model_config = ConfigDict(extra="forbid", frozen=True)
 
 
 @dataclass(frozen=True, slots=True)

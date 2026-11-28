@@ -107,7 +107,8 @@ class TuiController:
         self._clock = clock
         self._sleep = sleep
         self._workspace = workspace
-        self._dirty = True
+        self._changed = asyncio.Event()
+        self._changed.set()
         self._stopped = False
         # Images waiting for the next message. Composing the next input is the
         # client's business, so they live here rather than in session state.
@@ -124,10 +125,12 @@ class TuiController:
 
     @property
     def dirty(self) -> bool:
-        return self._dirty
+        return self._changed.is_set()
 
     def dispatch(self, event: UiEvent) -> None:
         """Apply one event and mark the views stale. Never renders."""
+        if isinstance(event, DelegatedApprovals) and not (event.items or self.state.delegated_approvals):
+            return
         if isinstance(event, (OpenSessionResponse, ArchivedThreadOpened, HistoryUpdatedEvent, TranscriptCleared)):
             self._history_generation += 1
             self._history_state = None
@@ -136,20 +139,21 @@ class TuiController:
             self._history_after_id = None
             self._live_trimmed = False
         reduce(self.state, event, now=self._clock())
-        self._dirty = True
+        self._changed.set()
 
     def stop(self) -> None:
         self._stopped = True
+        self._changed.set()
         self.transport.stop()
 
     # --- rendering ----------------------------------------------------
 
     async def flush(self) -> bool:
         """Redraw the views if anything changed since the last flush."""
-        if not self._dirty:
+        if not self.dirty:
             return False
         self._trim_live_timeline()
-        self._dirty = False
+        self._changed.clear()
         self._view.render_status(self.status_model())
         await self._view.render_transcript(
             self._history_state or self.state,
@@ -189,10 +193,11 @@ class TuiController:
         server sends without each event costing a render.
         """
         while not self._stopped:
-            await self._sleep(interval)
-            if self._stopped:
-                return
-            await self.flush()
+            await self._changed.wait()
+            if not self._stopped:
+                await self._sleep(interval)
+            if not self._stopped:
+                await self.flush()
 
     # --- models -------------------------------------------------------
 
@@ -214,11 +219,11 @@ class TuiController:
 
     def attach(self, image: MediaInput) -> None:
         self._attachments.append(image)
-        self._dirty = True
+        self._changed.set()
 
     def clear_attachments(self) -> None:
         self._attachments.clear()
-        self._dirty = True
+        self._changed.set()
 
     def thinking_activity_visible(self) -> bool:
         """Fill the gap before a stream or tool has its own visible activity."""
@@ -392,7 +397,7 @@ class TuiController:
             elif self._history_state is None:
                 self._history_newer = None
         self._history_state = view
-        self._dirty = True
+        self._changed.set()
         await self.flush()
         if generation != self._history_generation:
             return False
@@ -448,7 +453,7 @@ class TuiController:
         self._history_newer = None
         self._history_before_id = None
         self._history_after_id = None
-        self._dirty = True
+        self._changed.set()
         await self.flush()
         await self._view.go_to_tail(self.state)
 

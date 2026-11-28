@@ -143,7 +143,7 @@ async def test_editing_hint_is_persistent_and_preserves_attached_draft_image():
         await pause(pilot)
         assert "Editing queued input" in composer.hint_text
         assert not composer.input.may_submit_empty
-        app.controller._dirty = True
+        app.controller._changed.set()
         await pause(pilot)
         assert "Editing queued input" in composer.hint_text
         composer.load_text("edit")

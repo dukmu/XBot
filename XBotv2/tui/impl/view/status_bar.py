@@ -15,9 +15,10 @@ from textual.widgets import Static
 from XBotv2.core.api.domain import ProviderMeasured, UsageSnapshot
 from XBotv2.tui.impl.config import DEFAULT_STATUS_LINE, StatusLineItem
 from XBotv2.tui.impl.state import SUBAGENT_THREAD_KIND, SessionState
-from XBotv2.tui.impl.status import Status, StatusFacts, derive, status_label
+from XBotv2.tui.impl.status import ServerTurn, Status, StatusFacts, derive, status_label
 from XBotv2.tui.impl.turn_metrics import TurnMetrics, cache_hit_rate, elapsed_label, input_total
 from XBotv2.tui.impl.view.display import terminal_body, terminal_label
+from XBotv2.tui.impl.view.selection import SelectionPanel
 
 _BADGE_STYLE: dict[Status, str] = {
     Status.CONNECTING: "dim",
@@ -214,6 +215,14 @@ def status_report(model: StatusLine, state: SessionState, *, problem: str = "") 
     counters = model.usage.total_counters
     turn = model.last_turn
     stats = state.thread.session_stats if state.thread else None
+    request = state.latest_context
+    snapshot = state.thread.latest_context if state.thread else None
+    if snapshot is not None and (
+        request is None or (snapshot.turn, snapshot.step) > (request.turn, request.step)
+    ):
+        request = snapshot
+    running = state.facts.server_turn is ServerTurn.RUNNING or state.facts.turn_open
+    current_step = request.step if request is not None and request.turn == state.turn else None
 
     def group(title: str, rows: tuple[tuple[str, str], ...]) -> None:
         if sections:
@@ -244,6 +253,8 @@ def status_report(model: StatusLine, state: SessionState, *, problem: str = "") 
             ),
             ("Thread", " · ".join(part for part in (model.thread_id, model.thread_kind) if part)),
             ("State", values["run-state"]),
+            ("Turn", f"{state.turn} · {'running' if running else 'latest'}" if state.turn else "—"),
+            ("Step", str(current_step) if current_step is not None else "—"),
             (
                 "Pending",
                 " · ".join(
@@ -285,6 +296,21 @@ def status_report(model: StatusLine, state: SessionState, *, problem: str = "") 
             ),
         ),
     )
+    if request is not None:
+        labels = (
+            ("instructions", "Instructions"), ("injections", "Context injections"),
+            ("conversation", "Conversation"), ("tool_results", "Tool results"),
+            ("compaction", "Compaction summary"), ("tool_schemas", "Tool schemas"),
+        )
+        group("Latest model request", (
+            ("Request", f"Turn {request.turn} · Step {request.step} · {request.provider}/{request.model}"),
+            ("Estimated input", f"~{request.estimated_tokens:,} tokens"),
+            *((label, f"~{count:,} tokens") for key, label in labels
+              if (count := request.token_breakdown.get(key))),
+            ("Output budget", f"{request.output_reservation:,} tokens"),
+            ("Prompt sources", ", ".join(request.prompt_sources or ())),
+            ("Tools in request", str(len(request.tools))),
+        ))
     group(
         "Last turn",
         (
@@ -342,6 +368,25 @@ def status_report(model: StatusLine, state: SessionState, *, problem: str = "") 
     if problem:
         sections.append(Text(terminal_body(problem), style="yellow"))
     return Group(*sections)
+
+
+class StatusPanel(SelectionPanel):
+    def __init__(self, model: StatusLine, state: SessionState) -> None:
+        super().__init__("Status", (), details=Static(), hint="↑↓ scroll · Esc close")
+        self._facts = None
+        self._problem = ""
+        self.show_report(model, state)
+
+    def show_report(self, model: StatusLine, state: SessionState, *, problem: str | None = None) -> None:
+        if problem is not None:
+            self._problem = problem
+        facts = (
+            model, state.turn, state.latest_context, state.thread,
+            len(state.pending_interactions), len(state.delegated_approvals), self._problem,
+        )
+        if facts != self._facts:
+            self._facts = facts
+            self.details.update(status_report(model, state, problem=self._problem))
 
 
 def _compact_count(value: int) -> str:

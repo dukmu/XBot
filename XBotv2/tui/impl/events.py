@@ -32,6 +32,7 @@ from XBotv2.agentloop.api.outputs import (
     LoopError,
     LoopTurnEnded,
     LoopTurnStarted,
+    ModelStepStarted,
     UsageObserved,
     ToolCallsStarted as LoopToolCallsStarted,
 )
@@ -181,6 +182,7 @@ UiEvent = Union[
     ThreadSummary,
     StreamGapDetected,
     LoopTurnStarted,
+    ModelStepStarted,
     TurnFinished,
     TurnCancelled,
     InterruptAsked,

@@ -31,11 +31,13 @@ from XBotv2.compact.api.protocol import (
     CompactionFailed,
     CompactionStarted,
 )
+from XBotv2.agentloop.api.context import RequestContext
 from XBotv2.agentloop.api.outputs import (
     AssistantReasoningDelta,
     AssistantTextDelta,
     LoopError,
     LoopTurnStarted,
+    ModelStepStarted,
     UsageObserved,
     ToolCallsStarted,
     TurnCancelled as CancelledOutcome,
@@ -151,6 +153,7 @@ class SessionState:
     facts: StatusFacts = field(default_factory=StatusFacts)
     timeline: Timeline = field(default_factory=Timeline)
     turn: int = 0
+    latest_context: RequestContext | None = None
     stream_entry_id: str | None = None
     queue: tuple[PendingInputData, ...] = ()
     jobs: dict[str, JobView] = field(default_factory=dict)
@@ -404,6 +407,9 @@ def reduce(state: SessionState, event: UiEvent, *, now: float | None = None) -> 
             interrupt=Interrupt.NONE,
             last_error=None,
         )
+
+    elif isinstance(event, ModelStepStarted):
+        state.latest_context = event.context
 
     elif isinstance(event, (TurnFinished, TurnCancelled)):
         state.turn = event.payload.turn
@@ -779,7 +785,9 @@ def _reset_thread(state: SessionState, session_id: str, thread_id: str) -> None:
     state.delegated_approvals.clear()
     state.facts = replace(state.facts, interaction=Interaction.NONE)
     if changed:
+        state.turn = 0
         state.jobs.clear()
+        state.latest_context = None
         state.active_turn_metrics = None
         state.last_turn_metrics = None
         state.facts = replace(

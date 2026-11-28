@@ -75,11 +75,20 @@ terminal selection through OSC 52.
 Use `/statusline` to select and order footer items. Space toggles, Left and Right
 reorder, Enter saves, and Escape cancels. The footer wraps selected items across
 rows. Local preferences live in `config/textual-statusline.json` and override
-the bundled defaults. `/status` reports thread identity, context, usage, cache
-hits and timing. Turn summaries display the live turn's wall time and provider
+the bundled defaults. `/status` reports the current turn and model step, thread
+identity, usage, cache hits and timing. It also shows the latest model request's
+estimated input by component, including instructions, conversation, injected
+context, tool results and schemas, and compaction summaries. This breakdown is
+available once the running service has prepared a request for the thread.
+Turn summaries display the live turn's wall time and provider
 token counters. Input rate uses time to first delta, including request latency.
 Output rate uses decode time. These rates use measured samples from the current
 client, and unavailable measurements are labeled accordingly.
+
+On a native Linux terminal the CLI TUI uses its event loop for terminal and
+transport I/O and one worker for blocking operations such as Markdown layout.
+The client batches updates after receiving events. Headless runs and custom
+terminal drivers use Textual's driver selection.
 
 The background disclosure reports running and queued counts above the composer.
 It disappears when the active list becomes empty. `/jobs history` shows results

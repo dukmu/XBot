@@ -886,8 +886,8 @@ async def test_automatic_compaction_below_threshold_leaves_history_unchanged(
     calls = []
     original_estimate = tokens.estimate_request_tokens
 
-    def estimate(messages, tools=()):
-        value = original_estimate(messages, tools)
+    def estimate(messages, tools=(), **kwargs):
+        value = original_estimate(messages, tools, **kwargs)
         calls.append((messages, tools, value))
         return value
 

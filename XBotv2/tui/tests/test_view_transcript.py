@@ -302,7 +302,7 @@ async def test_markdown_preparation_does_not_block_input_or_screen_updates(monke
 
     def gated_render(self, console, options):
         started.set()
-        release.wait(timeout=1)
+        release.wait(timeout=10)
         yield from original(self, console, options)
 
     state = build_state(user("m1", "explain"))

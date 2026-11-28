@@ -21,6 +21,7 @@ import shutil
 import subprocess
 import sys
 import uuid
+from contextlib import aclosing
 from pathlib import Path
 from typing import AsyncIterator, Callable
 from urllib.parse import urlsplit
@@ -1149,7 +1150,8 @@ async def test_real_cli_tui_pty_completes_permission_and_user_input_round_trip(
         _tmux("send-keys", "-t", session_name, "Enter")
         follow_up_screen = await _wait_for_tmux_screen(
             session_name,
-            lambda screen: screen.count(REPLY) >= 2,
+            lambda screen: screen.count(REPLY) >= 2 and "word!" in screen
+            and "Ask XBot anything" in screen,
             description="a long bracketed paste edited before the second turn",
         )
         (captures / "follow-up.txt").write_text(
@@ -3597,6 +3599,20 @@ async def test_status_panel_reports_the_attached_thread_over_http(real_client: X
     app = tui(real_client)
     async with app.run_test(size=(100, 24)) as pilot:
         await wait_for(pilot, lambda: connected_and_idle(app), description="connected")
+        opened = await real_client.open_session(
+            session_id=SESSION_ID, thread_id=THREAD_ID, mode="resume", include_history=False,
+        )
+        await real_client.send_message(SESSION_ID, THREAD_ID, "inspect the request")
+        await wait_for(pilot, lambda: REPLY in transcript_text(app), description="a completed request")
+        async with asyncio.timeout(5), aclosing(real_client.stream_events(
+            SESSION_ID, THREAD_ID, after=opened.data.event_cursor,
+        )) as stream:
+            async for event in stream:
+                if event.kind == "model_step_started":
+                    context = event.payload["context"]
+                    assert context["turn"] == context["step"] == 1
+                    assert sum(context["token_breakdown"].values()) == context["estimated_tokens"]
+                    break
         app.query_one("#composer", Composer).load_text("/status")
         await pilot.press("enter")
         await wait_for(pilot, lambda: bool(app.query(SelectionPanel)), description="TUI status panel")
@@ -3606,6 +3622,8 @@ async def test_status_panel_reports_the_attached_thread_over_http(real_client: X
         assert SESSION_ID in report
         assert f"{THREAD_ID} · main" in report
         assert "Context and thread usage" in report
+        assert "Latest model request" in report and "Turn 1 · Step 1" in report
+        assert "Instructions" in report and "Conversation" in report and "Output budget" in report
         assert "Last turn" in report
 
 

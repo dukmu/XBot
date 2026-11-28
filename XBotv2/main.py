@@ -9,6 +9,8 @@ import os
 import subprocess
 import sys
 import webbrowser
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from pathlib import Path
 from threading import Thread
 from time import monotonic
@@ -243,13 +245,13 @@ def main(argv: list[str] | None = None) -> int:
             case "serve":
                 _run_server(args)
             case "tui":
-                _run_tui(args)
+                asyncio.run(_run_tui(args), loop_factory=_single_io_loop)
             case "web":
                 _run_web(args)
             case "once":
                 return asyncio.run(_run_once(args))
             case "acp":
-                asyncio.run(_run_acp(args))
+                asyncio.run(_run_acp(args), loop_factory=_single_io_loop)
             case "session":
                 return asyncio.run(_run_session_exchange(args))
             case _:
@@ -270,6 +272,12 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         return 130
     return 0
+
+
+def _single_io_loop() -> asyncio.AbstractEventLoop:
+    loop = asyncio.new_event_loop()
+    loop.set_default_executor(ThreadPoolExecutor(max_workers=1, thread_name_prefix="xbot-io"))
+    return loop
 
 
 def _run_server(args) -> None:
@@ -294,13 +302,11 @@ def _run_server(args) -> None:
         print(f"Error: uvicorn not installed: {exc}", file=sys.stderr)
         sys.exit(2)
 
-    asyncio.run(_serve(args))
+    asyncio.run(_serve(args), loop_factory=_single_io_loop)
 
 
 async def _serve(args) -> None:
     """Keep plugin resources, HTTP serving and teardown on the same loop."""
-    import uvicorn
-
     from XBotv2.loader.api.contracts import PluginOverlay
 
     session_config = {}
@@ -331,7 +337,7 @@ async def _listen(args, host) -> None:
     await host.require(HTTP_LISTENER).serve(host=args.bind, port=args.port, uds=uds)
 
 
-def _run_tui(args) -> None:
+async def _run_tui(args) -> None:
     """Run the Textual TUI; auto-spawn server on Unix socket unless --server is given."""
 
     from XBotv2.tui.api.service import LocalSessionNavigation, repair_overlay
@@ -364,24 +370,19 @@ def _run_tui(args) -> None:
             if not args.server else None
         )
         try:
-            server_url, uds_path, spawned_server = _local_server(args, "xbotv2")
-            try:
+            async with _terminal_server(args) as (server_url, uds_path):
                 overrides = _terminal_overlay(args)
-                asyncio.run(
-                    run_terminal(
-                        paths=RuntimePaths.from_data_dir(args.data_dir),
-                        overrides=overrides,
-                        local_navigation=navigation,
-                        client_url=server_url,
-                        client_uds_path=uds_path,
-                    )
+                await run_terminal(
+                    paths=RuntimePaths.from_data_dir(args.data_dir),
+                    overrides=overrides,
+                    local_navigation=navigation,
+                    client_url=server_url,
+                    client_uds_path=uds_path,
                 )
-            finally:
-                _cleanup_spawned_server(spawned_server, uds_path)
         except OverlayYamlError as exc:
             if not reloading:
                 raise
-            if not asyncio.run(repair_overlay(exc)):
+            if not await repair_overlay(exc):
                 raise SystemExit(2)
             continue
         if pending is None:
@@ -473,6 +474,85 @@ def _cleanup_socket(path: str | None) -> None:
             pass
 
 
+@asynccontextmanager
+async def _terminal_server(args):
+    if args.server is not None or sys.platform != "linux":
+        url, uds, process = _local_server(args, "xbotv2")
+        try:
+            yield url, uds
+        finally:
+            _cleanup_spawned_server(process, uds)
+        return
+
+    import httpx
+
+    url = "http://localhost"
+    args.uds = uds = args.uds or str(_DEFAULT_STATE_DIR / f"xbotv2-{os.getpid()}.sock")
+    process = _spawn_server(args, drain_stderr=False)
+    loop = asyncio.get_running_loop()
+    started = monotonic()
+    tail = bytearray()
+    pipe = process.stderr
+    assert pipe is not None
+    fd = pipe.fileno()
+
+    def drain() -> None:
+        try:
+            data = os.read(fd, 8192)
+        except BlockingIOError:
+            return
+        if data:
+            tail.extend(data)
+            del tail[:-8192]
+        else:
+            loop.remove_reader(fd)
+
+    try:
+        os.set_blocking(fd, False)
+        loop.add_reader(fd, drain)
+        transport = httpx.AsyncHTTPTransport(uds=uds)
+        async with httpx.AsyncClient(transport=transport, timeout=1.0) as client:
+            try:
+                async with asyncio.timeout(15):
+                    while process.poll() is None:
+                        try:
+                            if (await client.get(url + "/health")).status_code == 200:
+                                break
+                        except httpx.RequestError:
+                            pass
+                        await asyncio.sleep(0.05)
+                    else:
+                        raise TimeoutError
+            except TimeoutError:
+                drain()
+                _local_server_failed(args, process, started, tail)
+        logging.getLogger("xbotv2.boot").info(
+            "local_server.ready pid=%s duration_ms=%.1f", process.pid, (monotonic() - started) * 1000,
+        )
+        yield url, uds
+    finally:
+        from XBotv2.core.api.process import wait_process
+
+        try:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    async with asyncio.timeout(5):
+                        await wait_process(process)
+                except TimeoutError:
+                    logging.getLogger("xbotv2.boot").warning(
+                        "local_server.shutdown_forced pid=%s grace_seconds=5", process.pid,
+                    )
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                        await wait_process(process)
+        finally:
+            loop.remove_reader(fd)
+            pipe.close()
+            _cleanup_socket(uds)
+
+
 def _local_server(
     args: argparse.Namespace,
     socket_prefix: str,
@@ -497,6 +577,10 @@ def _local_server(
         drainer.join(timeout=0.2)
     error = bytes(getattr(process, "stderr_tail", b""))
     _cleanup_socket(uds_path)
+    _local_server_failed(args, process, started, error)
+
+
+def _local_server_failed(args, process, started: float, error: bytes | bytearray) -> None:
     logging.getLogger("xbotv2.boot").error(
         "local_server.unavailable return_code=%s duration_ms=%.1f",
         process.poll(), (monotonic() - started) * 1000,
@@ -513,7 +597,7 @@ def _local_server(
     if error:
         print(error.decode("utf-8", errors="replace"), file=sys.stderr)
     raise SystemExit(
-        f"Error: spawned server at {uds_path} did not become healthy"
+        f"Error: spawned server at {args.uds} did not become healthy"
     )
 
 
@@ -531,7 +615,7 @@ def _stop_process(process: subprocess.Popen) -> None:
         process.wait()
 
 
-def _spawn_server(args) -> subprocess.Popen:
+def _spawn_server(args, *, drain_stderr: bool = True) -> subprocess.Popen:
     """Launch a server as a subprocess and return the Popen handle."""
 
     env = os.environ.copy()
@@ -560,6 +644,8 @@ def _spawn_server(args) -> subprocess.Popen:
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
     )
+    if not drain_stderr:
+        return process
     pipe = process.stderr
     assert pipe is not None
     tail = bytearray()

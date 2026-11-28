@@ -1329,12 +1329,13 @@ async def _thread_summary(
         mode = model.generation.mode
         count, stats = await manager._root.require(ARCHIVE).surface_stats(session_id, thread_id)
         stats = stats.model_copy(update={"turns": state.turn_count})
+        loop = active.require(AGENT_LOOP)
         return ThreadSummary(
             session_id=session_id,
             thread_id=thread_id,
             status="active",
             kind="subagent" if parent_thread_id else "main",
-            turn_status="running" if active.require(AGENT_LOOP).busy else "idle",
+            turn_status="running" if loop.busy else "idle",
             parent_thread_id=parent_thread_id,
             agent=metadata.runtime_selection.agent_name,
             provider=model.route.provider,
@@ -1344,6 +1345,7 @@ async def _thread_summary(
             message_count=count,
             usage=usage.value,
             session_stats=stats,
+            latest_context=loop.latest_context,
             pending_interactions=[item["interaction_id"] for item in pending.values],
             status_slots=slots.values,
             workspace_root=str(active.require(THREAD_INFO).workspace_root),

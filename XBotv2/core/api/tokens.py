@@ -64,26 +64,21 @@ def _parts_tokens(parts: Sequence[object]) -> int:
 def estimate_messages_tokens(
     messages: Sequence[ConversationMessage | object],
 ) -> int:
-    total = 0
-    for message in messages:
-        total += 4
-        if isinstance(message, (HumanInputMessage, RuntimeNoticeMessage, AssistantMessage)):
-            total += _parts_tokens(message.parts)
-        elif isinstance(message, ToolMessage):
-            total += estimate_text_tokens(message.call.name)
-            total += _parts_tokens(tool_outcome_parts(message.outcome))
-        elif isinstance(message, CompactionSummaryMessage):
-            total += estimate_text_tokens(message.summary)
-        elif isinstance(
-            message,
-            (ProviderSystem, ProviderUser, ProviderAssistant, ProviderTool),
-        ):
-            total += _parts_tokens(message.parts)
-            if isinstance(message, ProviderTool):
-                total += estimate_text_tokens(message.call_id)
-        else:
-            raise TypeError(f"Unsupported message for token estimation: {message!r}")
-    return total
+    return sum(estimate_message_tokens(message) for message in messages)
+
+
+def estimate_message_tokens(message: ConversationMessage | object) -> int:
+    if isinstance(message, (HumanInputMessage, RuntimeNoticeMessage, AssistantMessage)):
+        return 4 + _parts_tokens(message.parts)
+    if isinstance(message, ToolMessage):
+        return 4 + estimate_text_tokens(message.call.name) + _parts_tokens(tool_outcome_parts(message.outcome))
+    if isinstance(message, CompactionSummaryMessage):
+        return 4 + estimate_text_tokens(message.summary)
+    if isinstance(message, (ProviderSystem, ProviderUser, ProviderAssistant)):
+        return 4 + _parts_tokens(message.parts)
+    if isinstance(message, ProviderTool):
+        return 4 + _parts_tokens(message.parts) + estimate_text_tokens(message.call_id)
+    raise TypeError(f"Unsupported message for token estimation: {message!r}")
 
 
 def estimate_tool_schema_tokens(tools: Sequence[Tool | ToolSchema]) -> int:
@@ -95,8 +90,12 @@ def estimate_tool_schema_tokens(tools: Sequence[Tool | ToolSchema]) -> int:
 def estimate_request_tokens(
     messages: Sequence[ConversationMessage | object],
     tools: Sequence[Tool | ToolSchema] = (),
+    *, message_costs: list[int] | None = None,
 ) -> int:
-    return estimate_messages_tokens(messages) + estimate_tool_schema_tokens(tools)
+    if message_costs is None:
+        return estimate_messages_tokens(messages) + estimate_tool_schema_tokens(tools)
+    message_costs.extend(estimate_message_tokens(message) for message in messages)
+    return sum(message_costs) + estimate_tool_schema_tokens(tools)
 
 
 def estimate_model_request_tokens(request: ModelRequest) -> int:

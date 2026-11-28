@@ -8,6 +8,7 @@ receive are built here rather than re-derived by each view.
 
 from __future__ import annotations
 
+import asyncio
 import pytest
 
 from XBotv2.jobs.api.contracts import JobView
@@ -168,13 +169,11 @@ async def test_open_turn_does_not_redraw_without_new_events(backend: ScriptedBac
     await control.flush()
     counts = tuple(map(len, (view.transcripts, view.statuses, view.job_lists, view.queues, view.composers)))
 
-    def tick() -> None:
-        clock.advance(1)
-        if sleep.ticks == 3:
-            control.stop()
-
-    sleep.on_tick = tick
-    await control.flush_loop()
+    render = asyncio.create_task(control.flush_loop())
+    await asyncio.sleep(0)
+    control.stop()
+    await render
+    assert sleep.ticks == 0
     assert view.thinking_activity == [True]
     assert tuple(map(len, (view.transcripts, view.statuses, view.job_lists, view.queues, view.composers))) == counts
 
@@ -438,9 +437,12 @@ async def test_the_render_loop_renders_while_events_arrive(backend: ScriptedBack
     sleeper = FakeSleep()
     control, view = controller(backend, sleep=sleeper)
     control.dispatch(ConnectionChanged(Connection.CONNECTED))
-    sleeper.on_tick = lambda: control.stop() if sleeper.ticks >= 3 else None
-    await control.flush_loop(interval=0.05)
-    assert sleeper.ticks == 3
+    render = asyncio.create_task(control.flush_loop(interval=0.05))
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    control.stop()
+    await render
+    assert sleeper.ticks == 1
     assert view.renders == 1, "one render for the whole loop"
 
 
@@ -450,8 +452,11 @@ async def test_the_render_loop_stops_without_rendering_when_nothing_changed(
     sleeper = FakeSleep()
     control, view = controller(backend, sleep=sleeper)
     await control.flush()
-    sleeper.on_tick = lambda: control.stop() if sleeper.ticks >= 3 else None
-    await control.flush_loop(interval=0.05)
+    render = asyncio.create_task(control.flush_loop(interval=0.05))
+    await asyncio.sleep(0)
+    control.stop()
+    await render
+    assert sleeper.ticks == 0
     assert view.renders == 1, "only the explicit flush rendered"
 
 

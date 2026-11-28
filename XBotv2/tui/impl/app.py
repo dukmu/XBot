@@ -11,9 +11,12 @@ models it is handed and owns the transcript's scroll position; it derives nothin
 from __future__ import annotations
 
 import asyncio
+import subprocess
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
+import os
+import sys
 from typing import Awaitable, Callable, Literal, Sequence
 
 from textual.app import App, ComposeResult
@@ -58,7 +61,7 @@ from XBotv2.tui.impl.view.entries import block_choice, format_payload
 from XBotv2.tui.impl.view.jobs import JobPanel
 from XBotv2.tui.impl.view.interaction import InteractionInputPanel
 from XBotv2.tui.impl.view.queue import QueuePanel
-from XBotv2.tui.impl.view.status_bar import StatusBar, StatusLine, expand_hint, status_report
+from XBotv2.tui.impl.view.status_bar import StatusBar, StatusLine, StatusPanel, expand_hint
 from XBotv2.tui.impl.view.status_setup import StatusLineSetup
 from XBotv2.tui.impl.config import DEFAULT_EXPANDED_BLOCK_LINES, DEFAULT_STATUS_LINE, StatusLineItem
 from XBotv2.tui.impl.view.transcript import TranscriptScroll, TranscriptView
@@ -77,6 +80,7 @@ class TextualViewAdapter:
         panels: Horizontal,
         composer: Composer,
         present_interaction: Callable[[InteractionRequest | None], Awaitable[None]],
+        show_status_details: Callable[[StatusLine], None],
     ) -> None:
         self.transcript = transcript
         self.status = status
@@ -86,6 +90,7 @@ class TextualViewAdapter:
         self.panels = panels
         self.composer = composer
         self.present_interaction = present_interaction
+        self.show_status_details = show_status_details
         self.git_workspace = ""
         self.git_branch = ""
 
@@ -99,7 +104,10 @@ class TextualViewAdapter:
         return self.transcript.reader_at_end
 
     def render_status(self, model: StatusLine) -> None:
-        self.status.show(replace(model, git_branch=self.git_branch) if model.workspace == self.git_workspace else model)
+        if model.workspace == self.git_workspace:
+            model = replace(model, git_branch=self.git_branch)
+        self.status.show(model)
+        self.show_status_details(model)
 
     def render_jobs(self, jobs: Sequence[JobView]) -> None:
         self.jobs.show(jobs, width=self.jobs.size.width or 80)
@@ -222,6 +230,19 @@ class TuiApp(App[None]):
         self._history_loading = False
         self._native_drafts: dict[tuple[str, str], TerminalDraft] = {}
 
+    def _build_driver(self, headless, inline, mouse, size):
+        if (
+            sys.platform == "linux" and not headless and not os.environ.get("TEXTUAL_DRIVER")
+            and sys.__stdin__.isatty() and sys.__stderr__.isatty()
+        ):
+            from textual import constants
+            from XBotv2.tui.impl.terminal_driver import LinuxInlineTerminalDriver, LinuxTerminalDriver
+
+            driver = LinuxInlineTerminalDriver if inline else LinuxTerminalDriver
+            self._driver = driver(self, debug=constants.DEBUG, mouse=mouse, size=size)
+            return self._driver
+        return super()._build_driver(headless, inline, mouse, size)
+
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         if self._active_panel is not None:
             if action == "expand_blocks":
@@ -278,6 +299,7 @@ class TuiApp(App[None]):
             panels=self.query_one("#panels", Horizontal),
             composer=self.query_one("#composer", Composer),
             present_interaction=self._present_interaction,
+            show_status_details=self._show_status_details,
         )
         self.controller = TuiController(
             self._backend,
@@ -927,14 +949,16 @@ class TuiApp(App[None]):
             return
         assert self.controller is not None
         state = self.controller.state
-        identity = state.session_id, state.thread_id
-        report = Static(status_report(self.controller.status_model(), state))
-        panel = SelectionPanel("Status", (), details=report, hint="↑↓ scroll · Esc close")
+        panel = StatusPanel(self.controller.status_model(), state)
         await self._show_panel(panel, callback=lambda _: None)
         if self._active_panel is panel:
-            self.run_worker(self._refresh_status(panel, report), name="status-refresh")
+            self.run_worker(self._refresh_status(panel), name="status-refresh")
 
-    async def _refresh_status(self, panel: SelectionPanel, report: Static) -> None:
+    def _show_status_details(self, model: StatusLine) -> None:
+        if isinstance(self._active_panel, StatusPanel) and self.controller is not None:
+            self._active_panel.show_report(model, self.controller.state)
+
+    async def _refresh_status(self, panel: StatusPanel) -> None:
         assert self.controller is not None
         state = self.controller.state
         identity = state.session_id, state.thread_id
@@ -950,7 +974,7 @@ class TuiApp(App[None]):
                 state.thread = summary
         model = await self._status_with_branch()
         if identity == (state.session_id, state.thread_id) and self._active_panel is panel:
-            report.update(status_report(model, state, problem=problem))
+            panel.show_report(model, state, problem=problem)
 
     async def _status_with_branch(self) -> StatusLine:
         assert self.controller is not None
@@ -958,23 +982,12 @@ class TuiApp(App[None]):
         if self.local_session_navigation is None or not model.workspace or self.view is None:
             return model
         try:
-            process = await asyncio.create_subprocess_exec(
-                "git",
-                "-C",
-                model.workspace,
-                "branch",
-                "--show-current",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL,
+            result = await asyncio.to_thread(
+                subprocess.run, ["git", "-C", model.workspace, "branch", "--show-current"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=1.0,
             )
-            try:
-                async with asyncio.timeout(1.0):
-                    stdout, _ = await process.communicate()
-            finally:
-                if process.returncode is None:
-                    process.kill()
-                    await process.wait()
-        except (OSError, TimeoutError):
+            stdout = result.stdout
+        except (OSError, subprocess.TimeoutExpired):
             stdout = b""
         self.view.git_workspace = model.workspace
         self.view.git_branch = stdout.decode(errors="replace").strip()

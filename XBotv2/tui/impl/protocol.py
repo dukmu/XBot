@@ -33,6 +33,7 @@ from XBotv2.agentloop.api.outputs import (
     LoopError,
     LoopTurnEnded,
     LoopTurnStarted,
+    ModelStepStarted,
     UsageObserved,
     ToolCallsStarted as LoopToolCallsStarted,
     TurnCancelled as CancelledOutcome,
@@ -126,6 +127,7 @@ def _published_input(payload: InputRecordPayload) -> tuple[UiEvent, ...]:
 
 
 _FRAMES: dict[str, tuple[type[BaseModel], Builder]] = {
+    "model_step_started": (ModelStepStarted, _direct),
     "assistant_text_delta": (AssistantTextDelta, _direct),
     "assistant_reasoning_delta": (
         AssistantReasoningDelta,

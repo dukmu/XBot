@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Annotated, Literal, TypeAlias, TypeGuard
 from pydantic import BaseModel, ConfigDict, Field
+from XBotv2.agentloop.api.context import RequestContext
 from XBotv2.core.api.domain import MessageId, UsageDelta
 from XBotv2.core.api.messages import AssistantMessage
 from XBotv2.core.api.tools import ToolCall, ToolExecution
@@ -17,6 +18,11 @@ class _LoopEventModel(BaseModel):
 class LoopTurnStarted(_LoopEventModel):
     kind: Literal["turn_started"] = "turn_started"
     turn: int = Field(ge=1)
+
+
+class ModelStepStarted(_LoopEventModel):
+    kind: Literal["model_step_started"] = "model_step_started"
+    context: RequestContext
 
 
 class AssistantTextDelta(_LoopEventModel):
@@ -104,6 +110,7 @@ class LoopError(_LoopEventModel):
 
 LoopEvent: TypeAlias = Annotated[
     LoopTurnStarted
+    | ModelStepStarted
     | AssistantTextDelta
     | AssistantReasoningDelta
     | AssistantCompleted
@@ -118,6 +125,7 @@ LoopEvent: TypeAlias = Annotated[
 
 _LOOP_EVENT_TYPES = (
     LoopTurnStarted,
+    ModelStepStarted,
     AssistantTextDelta,
     AssistantReasoningDelta,
     AssistantCompleted,

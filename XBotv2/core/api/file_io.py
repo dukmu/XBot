@@ -8,6 +8,7 @@ import os
 import shutil
 import tempfile
 from contextlib import contextmanager
+from contextvars import copy_context
 from pathlib import Path
 
 try:
@@ -140,7 +141,7 @@ def _write_atomic(path: Path, content: bytes, *, create_only: bool) -> None:
 
 
 async def run_file_io(function, *args):
-    task = asyncio.create_task(asyncio.to_thread(function, *args))
+    task = asyncio.get_running_loop().run_in_executor(None, copy_context().run, function, *args)
     try:
         return await asyncio.shield(task)
     except asyncio.CancelledError:

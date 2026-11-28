@@ -18,7 +18,7 @@ def build_loop_commands(loop):
             for role in ("system", "user", "assistant", "tool")
         )
         lines = [
-            f"Latest model request · turn {snapshot.turn}",
+            f"Latest model request · turn {snapshot.turn} · step {snapshot.step}",
             f"Model: {snapshot.provider}/{snapshot.model}",
             f"Messages: {sum(snapshot.roles.values())} ({roles})",
             f"Context: ~{snapshot.estimated_tokens} input tokens / {snapshot.context_window}",

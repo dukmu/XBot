@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 from XBotv2.agentloop.api.models import PendingInputData
+from XBotv2.agentloop.api.context import RequestContext
 
 import re
 import secrets
@@ -176,6 +177,7 @@ class ThreadSummary(BaseModel):
     message_count: int = 0
     usage: UsageSnapshot = Field(default_factory=UsageSnapshot)
     session_stats: SessionStats = Field(default_factory=SessionStats)
+    latest_context: RequestContext | None = None
     pending_interactions: tuple[str, ...] = ()
     status_slots: dict[str, str] = Field(default_factory=dict)
     workspace_root: str = ""

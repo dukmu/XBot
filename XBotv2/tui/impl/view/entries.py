@@ -629,17 +629,12 @@ async def prepare_entry_body(
         return _plain_entry_body(entry, body)
     console = viewport.app.console
     options = viewport.app.console_options.update(
-        width=max(1, viewport.content_size.width), highlight=False,
+        width=max(1, viewport.scrollable_content_region.width), highlight=False,
     )
-    scrollbar_width = viewport.styles.scrollbar_size_vertical
 
     def prepare() -> Markdown:
         renderable = _TranscriptMarkdown(body)
-        # A growing answer may make the viewport's scrollbar appear during
-        # layout. Prepare both widths so that transition also stays off the UI
-        # thread. Only Rich objects are touched here; widgets stay on the UI loop.
-        for width in (options.max_width, max(1, options.max_width - scrollbar_width)):
-            renderable.prepare_lines(console, options.update_width(width))
+        renderable.prepare_lines(console, options)
         return renderable
 
     return await asyncio.to_thread(prepare)
