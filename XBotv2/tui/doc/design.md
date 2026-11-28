@@ -108,32 +108,10 @@ Use `/debug` to inspect the current session and thread, activity, event cursor, 
 
 `/context` shows the latest Agent model request for the active thread in this runtime. It reports the model, message counts by role, estimated input tokens, prompt sources, compaction summaries, and tool count. Use `/context tools` to see tool names.
 
-In a shared main thread with tool checkpoints, `/recover-tools` shows the last
-50 tool attempts from interrupted, failed, or cancelled turns. An unavailable
-outcome means the shared journal recorded dispatch before the runtime stopped.
-Check the workspace before retrying. The command reads the same journal after
-additional restarts, including from the other runtime.
-
-Run the output command shown under a tool attempt to read its verified text.
-`/recover-tools <execution-id> [offset]` displays up to 4 KiB and shows the
-next byte offset above the output. New shared stores enable output references
-automatically. Use `xbot session upgrade --data-dir PATH` on older shared
-roots to add them for future results.
-
-An Agent can discover `recover_tools` in the planning group when a shared main
-thread has tool checkpoints. It can list interrupted executions or read a
-saved result by ID and byte offset. An execution with an unknown outcome keeps
-that status on both the list and detail views.
-
-`/tool-history` shows the 50 most recent finished tool calls in the shared main thread, including calls from completed turns. It shows the recorded outcome and exit code, when available. Open the listed `/tool-history <execution-id> [offset]` command to read verified text output in 4 KiB pages. Advance using the offset shown on the page. Background process results are available through `/jobs history`.
-
-`/changes` lists the 50 most recent recorded native text edits in the shared
-main thread, including edits whose turn stopped after the tool returned.
-Open a listed `/changes <execution-id> [offset]` command to read the verified
-diff and the before and after SHA-256 values. Use Ctrl+O to expand a folded
-result. The diff describes the recorded edit, even after another process has
-changed the working file. Upgrade an older shared root to enable capture on
-future edits.
+Use `/recover` to recall input left by an interrupted turn. Inspect expanded tool
+output in the transcript before repeating work. Background process results are
+available through `/jobs history`. Agents can use `archive_records` to attach
+a bounded selection from the current thread's canonical JSONL records.
 
 Images can be attached to a draft via `/attach <path>`; recall restores text only. The client does not provide an external-editor command or an atomic operation to replace a message that may already have been consumed. Queue edits remain subject to the server's current queue state.
 

@@ -23,7 +23,6 @@ from XBotv2.agents.api.contracts import (
     SelectAgent,
 )
 from XBotv2.agents.impl.loader import AgentSources, load_definitions
-from XBotv2.agents.impl.router import build_router
 from XBotv2.agents.impl.service import AgentsService
 from XBotv2.agents.impl.instructions import WorkspaceInstructions
 from XBotv2.core.api.operations import EmptyRequest
@@ -39,7 +38,6 @@ from XBotv2.llm.api.contracts import (
     SelectEffort,
     SelectProvider,
 )
-from XBotv2.server.api.contracts import contribute_router
 
 
 _AGENT_SOURCES: ServiceKey[AgentSources] = ServiceKey("agents.sources")
@@ -124,6 +122,9 @@ async def mount_runtime(ctx: Context) -> None:
 
 
 async def mount_http(ctx: Context) -> None:
+    from XBotv2.agents.impl.router import build_router
+    from XBotv2.server.api.contracts import contribute_router
+
     await contribute_router(
         ctx,
         owner="xbot.agents.http",

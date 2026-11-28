@@ -268,6 +268,8 @@ class SettingsPanel(Widget):
         if self.document.inherited is not None:
             policy = "Inherited policy" if self.document.inherited else "Session override"
             description = " · ".join(part for part in (policy, description) if part)
+        if self.resource.format == "table":
+            description = f"{description} · ←/→ scroll values"
         self.query_one("#settings-description", Static).update(terminal_body(description))
         fields = schema_fields(self.document.config_schema)
         if self.resource.format == "table" and isinstance(self.content, dict):
@@ -276,6 +278,7 @@ class SettingsPanel(Widget):
             table.add_columns("Variable", "Value")
             for name, value in self.content.items():
                 table.add_row(Text(terminal_label(name), style="bold"), Text(terminal_label(str(value))))
+            table.focus()
         elif self.resource.format == "json" and isinstance(self.content, dict) and fields and not self._raw_mode:
             await editor.mount(*(self._field_row(index, field) for index, field in enumerate(fields)))
         else:

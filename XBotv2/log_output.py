@@ -114,6 +114,7 @@ def setup_logging(
     log_file: str | os.PathLike[str] | None = None,
     also_stderr: bool | None = None,
     category_levels: Mapping[str, str] | None = None,
+    transport_enabled: bool = True,
 ) -> Path:
     """Configure owned loggers and return the selected log path."""
 
@@ -127,7 +128,7 @@ def setup_logging(
         also_stderr = False
 
     global _configured_category_loggers
-    levels = _category_levels(category_levels)
+    levels = {"httpx": "WARNING", "uvicorn": "WARNING", **_category_levels(category_levels)}
     handler_level = min(
         logging.getLevelNamesMapping()[level.upper()],
         *(logging.getLevelNamesMapping()[value] for value in levels.values()),
@@ -166,24 +167,26 @@ def setup_logging(
         )
         file_handler.setFormatter(fmt)
         file_handler.setLevel(handler_level)
-        file_handler.addFilter(context_filter)
         file_handler.addFilter(_LogChannelFilter(transport=False))
+        file_handler.addFilter(context_filter)
         for root in roots:
             if root.name in _OWNED_LOGGERS:
                 root.addHandler(file_handler)
-        transport_handler = logging.handlers.RotatingFileHandler(
-            path.with_name(path.stem + ".transport" + path.suffix),
-            maxBytes=_MAX_BYTES,
-            backupCount=_BACKUP_COUNT,
-            encoding="utf-8",
-        )
-        transport_handler.setFormatter(fmt)
-        transport_handler.setLevel(handler_level)
-        transport_handler.addFilter(context_filter)
-        transport_handler.addFilter(_LogChannelFilter(transport=True))
-        for root in roots:
-            if root.name != "xcore" and root.name not in {"uvicorn.error", "uvicorn.access"}:
-                root.addHandler(transport_handler)
+        if transport_enabled:
+            transport_handler = logging.handlers.RotatingFileHandler(
+                path.with_name(path.stem + ".transport" + path.suffix),
+                maxBytes=_MAX_BYTES,
+                backupCount=_BACKUP_COUNT,
+                encoding="utf-8",
+                delay=True,
+            )
+            transport_handler.setFormatter(fmt)
+            transport_handler.setLevel(handler_level)
+            transport_handler.addFilter(_LogChannelFilter(transport=True))
+            transport_handler.addFilter(context_filter)
+            for root in roots:
+                if root.name not in {"xcore", "uvicorn.error", "uvicorn.access"}:
+                    root.addHandler(transport_handler)
     except OSError:
         sys.stderr.write(
             f"xbotv2: could not open log file {path}; logging to stderr only\n"
@@ -206,7 +209,7 @@ def setup_logging(
     for name, category_level in levels.items():
         logging.getLogger(name).setLevel(category_level)
 
-    logging.getLogger("xbotv2").info(
+    logging.getLogger("xbotv2").debug(
         "logging initialised level=%s file=%s also_stderr=%s category_levels=%s",
         level.upper(),
         path,

@@ -43,7 +43,6 @@ from XBotv2.core.api.tools import ToolCall
 from XBotv2.llm.impl.base import BaseProvider
 from XBotv2.llm.impl.config import merge_request_extras
 from XBotv2.llm.impl.client import _parse_tool_args, _provider_arguments
-from XBotv2.llm.impl.provider_errors import normalize_sdk_provider_error, provider_context_overflow
 from XBotv2.llm.impl.helpers import attachment_prompt, tool_content, provider_usage, resolved_image_data
 
 
@@ -99,6 +98,11 @@ class OpenAICompatibleProvider(BaseProvider):
         await self.client.close()
 
     def normalize_provider_error(self, error: Exception):
+        from XBotv2.llm.impl.provider_errors import (
+            normalize_sdk_provider_error,
+            provider_context_overflow,
+        )
+
         overflow = provider_context_overflow(
             error,
             types=self._OVERFLOW_TYPES,

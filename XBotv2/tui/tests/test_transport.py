@@ -211,6 +211,27 @@ async def test_connect_failure_is_visible_and_disconnects(backend: ScriptedBacke
     assert derive(state.facts) is Status.DISCONNECTED
 
 
+async def test_late_server_retries_hello_without_replaying_session_creation(backend, monkeypatch):
+    original = backend.hello
+    attempts = 0
+
+    async def late_hello(**kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            raise ConnectionError("listener unavailable")
+        return await original(**kwargs)
+
+    monkeypatch.setattr(backend, "hello", late_hello)
+    recorder = Recorder(SessionState())
+    await build(backend, recorder, sleep=lambda _: asyncio.sleep(0)).connect()
+    assert attempts == 3
+    assert len(backend.opened) == 1
+    assert [event.connection for event in recorder.of(ConnectionChanged)] == [
+        Connection.CONNECTING, Connection.DISCONNECTED, Connection.CONNECTED,
+    ]
+
+
 # --- the read loop --------------------------------------------------------
 
 

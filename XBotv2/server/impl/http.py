@@ -80,7 +80,7 @@ class _LoggedHttpExchange:
 
     async def run(self) -> None:
         context_token = push_log_context(http_request_id=self._request_id)
-        self._log.info(
+        self._log.debug(
             "api.request",
             method=self._method,
             path=self._path,
@@ -90,7 +90,7 @@ class _LoggedHttpExchange:
             try:
                 await self._app(self._scope, self._receive, self.send)
             except asyncio.CancelledError:
-                self._finish("cancelled", level=logging.WARNING)
+                self._finish("cancelled", level=logging.DEBUG)
                 raise
             except Exception as exc:
                 self._fail(exc)
@@ -121,12 +121,14 @@ class _LoggedHttpExchange:
         self,
         status: int | str,
         *,
-        level: int = logging.INFO,
+        level: int | None = None,
         incomplete: bool = False,
     ) -> None:
         if self._completed:
             return
         self._completed = True
+        if level is None:
+            level = logging.ERROR if isinstance(status, int) and status >= 500 else logging.DEBUG
         self._log.log(
             level,
             "api.response",

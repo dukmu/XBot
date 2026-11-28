@@ -131,12 +131,14 @@ class ArchiveService:
         return await self._store(session_id, thread_id).history.surface_stats()
 
     async def message_page(
-        self, session_id, thread_id, *, cursor=None, limit=160, before_id=None, after_id=None
+        self, session_id, thread_id, *, cursor=None, limit=160, before_id=None, after_id=None,
+        oldest=False,
     ):
         history = (await self._read_store(session_id, thread_id)).history
         try:
             return await history.page_transcript(
-                limit=limit or 160, cursor=cursor, before_id=before_id, after_id=after_id
+                limit=limit or 160, cursor=cursor, before_id=before_id, after_id=after_id,
+                oldest=oldest,
             )
         except HistoryCursorInvalid as error:
             raise OperationError("invalid_cursor", str(error)) from error

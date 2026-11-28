@@ -10,6 +10,8 @@ import subprocess
 import sys
 import webbrowser
 from pathlib import Path
+from threading import Thread
+from time import monotonic
 from traceback import format_exception_only
 from uuid import uuid4
 from xcore.api.errors import ServiceNotFoundError
@@ -225,7 +227,12 @@ def main(argv: list[str] | None = None) -> int:
                 return asyncio.run(_list_sessions(data_root))
             if args.archive is None:
                 raise ValueError(f"Session {args.action} requires a path")
-        setup_logging(data_dir=data_root, level=args.log_level, log_file=args.log_file)
+        args.log_file = str(setup_logging(
+            data_dir=data_root,
+            level=args.log_level,
+            log_file=args.log_file,
+            transport_enabled=args.command not in {"once", "session"},
+        ))
         if (
             args.command in {"tui", "once"}
             and args.session
@@ -480,13 +487,23 @@ def _local_server(
     )
     args.uds = uds_path
     process = _spawn_server(args)
+    started = monotonic()
     if _wait_for_health("http://localhost", timeout=15.0, uds_path=uds_path, process=process):
+        logging.getLogger("xbotv2.boot").info(
+            "local_server.ready pid=%s duration_ms=%.1f",
+            getattr(process, "pid", None), (monotonic() - started) * 1000,
+        )
         return "http://localhost", uds_path, process
-    error = b""
-    if process.poll() is not None:
-        _, error = process.communicate(timeout=1)
     _stop_process(process)
+    drainer = getattr(process, "stderr_drainer", None)
+    if drainer is not None:
+        drainer.join(timeout=0.2)
+    error = bytes(getattr(process, "stderr_tail", b""))
     _cleanup_socket(uds_path)
+    logging.getLogger("xbotv2.boot").error(
+        "local_server.unavailable return_code=%s duration_ms=%.1f",
+        process.poll(), (monotonic() - started) * 1000,
+    )
     if args.command == "tui":
         from XBotv2.loader.api.tree import read_overlay_yaml
 
@@ -510,6 +527,9 @@ def _stop_process(process: subprocess.Popen) -> None:
     try:
         process.wait(timeout=5)
     except subprocess.TimeoutExpired:
+        logging.getLogger("xbotv2.boot").warning(
+            "local_server.shutdown_forced pid=%s grace_seconds=5", getattr(process, "pid", None)
+        )
         process.kill()
         process.wait()
 
@@ -534,15 +554,30 @@ def _spawn_server(args) -> subprocess.Popen:
     else:
         cmd.extend(["--bind", args.bind, "--port", str(args.port)])
     if args.log_file:
-        cmd.extend(["--log-file", args.log_file])
+        path = Path(args.log_file)
+        cmd.extend(["--log-file", str(path.with_name(path.stem + ".server" + path.suffix))])
     if args.no_plugins:
         cmd.append("--no-plugins")
-    logging.getLogger("xbotv2").info("spawning server subprocess cmd=%s", cmd)
-    return subprocess.Popen(
+    process = subprocess.Popen(
         cmd, env=env,
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
     )
+    pipe = process.stderr
+    assert pipe is not None
+    tail = bytearray()
+
+    def drain_stderr() -> None:
+        with pipe:
+            while chunk := pipe.read1(4096):
+                tail.extend(chunk)
+                del tail[:-8192]
+
+    process.stderr_tail = tail
+    process.stderr_drainer = Thread(target=drain_stderr, name="xbot-server-stderr", daemon=True)
+    process.stderr_drainer.start()
+    logging.getLogger("xbotv2.boot").info("local_server.spawned pid=%s", process.pid)
+    return process
 
 
 def _wait_for_health(
@@ -563,19 +598,18 @@ def _wait_for_health(
         if uds_path
         else httpx.Client()
     )
-    end = time.time() + timeout
-    while time.time() < end:
-        if process is not None and process.poll() is not None:
-            break
-        try:
-            response = client.get(f"{url}{path}", timeout=1.0)
-            if response.status_code == 200:
-                client.close()
-                return True
-        except Exception:
-            pass
-        time.sleep(0.1)
-    client.close()
+    end = monotonic() + timeout
+    with client:
+        while (remaining := end - monotonic()) > 0:
+            if process is not None and process.poll() is not None:
+                return False
+            try:
+                response = client.get(f"{url}{path}", timeout=min(1.0, remaining))
+                if response.status_code == 200:
+                    return True
+            except httpx.RequestError:
+                pass
+            time.sleep(min(0.1, max(0.0, end - monotonic())))
     return False
 
 
@@ -619,7 +653,7 @@ async def _run_session_exchange(args) -> int:
     if args.action == "export" and not args.session:
         raise ValueError("Session export requires --session")
     paths = RuntimePaths.from_data_dir(args.data_dir)
-    host = await open_runtime(paths=paths)
+    host = await open_runtime(paths=paths, profile="agent")
     try:
         archive = host.require(ARCHIVE)
         if args.action == "export":
@@ -640,7 +674,7 @@ async def _run_session_exchange(args) -> int:
 async def _list_sessions(root: Path) -> int:
     from XBotv2.session.api.contracts import SESSIONS
 
-    host = await open_runtime(paths=RuntimePaths(root))
+    host = await open_runtime(paths=RuntimePaths(root), profile="agent")
     try:
         catalog = host.require(SESSIONS)
         cursor = None
@@ -660,6 +694,7 @@ async def _open_conversation_runtime(args, paths, workspace):
 
     return await open_runtime(
         paths=paths,
+        profile="agent",
         overrides=PluginOverlay.parse(
             [
                 {

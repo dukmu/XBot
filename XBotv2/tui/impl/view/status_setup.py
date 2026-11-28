@@ -17,10 +17,10 @@ from XBotv2.tui.impl.view.status_bar import StatusLine, render_status_line
 
 class StatusLineSetup(Widget):
     DEFAULT_CSS = """
-    StatusLineSetup { height: auto; max-height: 100%; padding: 0 1; }
-    StatusLineSetup > Label { text-style: bold; margin-bottom: 1; }
+    StatusLineSetup { width: 100%; height: auto; max-height: 100%; padding: 0 1; }
+    StatusLineSetup > Label { text-style: bold; }
     #status-line-options {
-        height: 7;
+        height: 5;
         max-height: 65%;
         border: none !important;
         padding: 0 1;
@@ -28,7 +28,7 @@ class StatusLineSetup(Widget):
         color: ansi_default;
     }
     StatusLineSetup > Static { height: auto; max-height: 4; }
-    #status-line-preview { color: ansi_default; margin-top: 1; }
+    #status-line-preview { color: ansi_default; width: 100%; max-height: 2; }
     #status-line-controls { color: $text-muted; }
     """
     BINDINGS = [
@@ -40,7 +40,7 @@ class StatusLineSetup(Widget):
     ]
 
     def __init__(self, model: StatusLine, selected: tuple[StatusLineItem, ...]) -> None:
-        super().__init__()
+        super().__init__(classes="report")
         self.model = model
         self.selected = list(dict.fromkeys(selected))
         self.on_result: Callable[[tuple[StatusLineItem, ...] | None], None] | None = None
@@ -50,7 +50,7 @@ class StatusLineSetup(Widget):
         yield OptionList(*self._options(), id="status-line-options", compact=True)
         yield Static("", id="status-line-preview")
         yield Static(
-            "Space toggle · ←/→ reorder · Enter save · Esc cancel",
+            "Space toggle · ←/→ reorder\nEnter save · Esc cancel",
             id="status-line-controls",
             markup=False,
         )
@@ -80,10 +80,17 @@ class StatusLineSetup(Widget):
     def on_resize(self, event: Resize) -> None:
         self._preview()
 
+    def update_model(self, model: StatusLine) -> None:
+        self.model = model
+        self._preview()
+
     def _preview(self) -> None:
-        self.query_one("#status-line-preview", Static).update(
+        preview = self.query_one("#status-line-preview", Static)
+        preview.update(
             render_status_line(
-                self.model, width=max(1, self.content_size.width), items=tuple(self.selected)
+                self.model,
+                width=preview.size.width or max(1, self.app.size.width - 2),
+                items=tuple(self.selected),
             )
         )
 

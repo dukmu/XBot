@@ -50,7 +50,10 @@ initialization. For example:
 
 The default local transport uses `command`, optional `env`, `cwd` and
 `log_path`; `type: remote` uses `url`, optional `headers` and
-`terminate_on_close` (default true). Timeout defaults to 30 seconds. Stderr
+`terminate_on_close` (default true). The timeout defaults to 30 seconds and
+covers transport opening, initialization, and tool discovery together. Up to
+four servers connect concurrently. Tools register in configuration order after
+discovery. Each connection owns its transport through shutdown. Stderr
 may be appended to `log_path`. The SDK owns stdio and streamable HTTP transport
 behavior; server tool schemas are validated before registration.
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import logging
@@ -36,17 +37,17 @@ class MCPCallResult:
 
 @dataclass(slots=True)
 class _Connection:
-    stack: AsyncExitStack
     session: ClientSession
     initialize_result: types.InitializeResult
+    stop: asyncio.Event
+    worker: asyncio.Task
 
 
 class MCPClient:
     def __init__(self) -> None:
         self._transports: dict[str, _Connection] = {}
-        self._stderr_handles: list[Any] = []
 
-    def _stderr_target(self, cfg: dict[str, JsonValue]) -> Any:
+    def _stderr_target(self, stack: AsyncExitStack, cfg: dict[str, JsonValue]) -> Any:
         """Pick a stderr target that always works with ``Popen``.
 
         The MCP SDK forwards its ``errlog`` as the child process's stderr.
@@ -56,9 +57,7 @@ class MCPClient:
         """
         log_path = cfg.get("log_path")
         if log_path:
-            handle = open(log_path, "a", encoding="utf-8")
-            self._stderr_handles.append(handle)
-            return handle
+            return stack.enter_context(open(log_path, "a", encoding="utf-8"))
         if sys.stderr is not None and hasattr(sys.stderr, "fileno"):
             try:
                 sys.stderr.fileno()
@@ -77,33 +76,50 @@ class MCPClient:
         if name in self._transports:
             raise MCPConnectionError(f"MCP server '{name}' is already connected")
 
-        stack = AsyncExitStack()
+        ready = asyncio.get_running_loop().create_future()
+        worker = asyncio.create_task(
+            self._serve_connection(name, cfg, callbacks, ready), name=f"mcp:{name}"
+        )
         try:
-            read, write = await self._open_transport(stack, cfg)
-            timeout = timedelta(seconds=float(cfg.get("timeout", 30)))
-            session = await stack.enter_async_context(
-                ClientSession(
-                    read,
-                    write,
-                    read_timeout_seconds=timeout,
-                    **(callbacks or {}),
-                )
-            )
-            initialize_result = await session.initialize()
-            connection = _Connection(stack, session, initialize_result)
-            tools = await self._list_tools(connection)
-        except BaseException as exc:
-            await stack.aclose()
-            if isinstance(exc, MCPConnectionError):
-                raise
-            if isinstance(exc, Exception):
-                raise MCPConnectionError(
-                    f"MCP server '{name}' initialization failed: {exc}"
-                ) from exc
+            connection, tools = await ready
+        except BaseException:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
             raise
 
         self._transports[name] = connection
         return tools
+
+    async def _serve_connection(self, name, cfg, callbacks, ready) -> None:
+        # AnyIO transport scopes must be entered and exited in the same task.
+        try:
+            timeout = timedelta(seconds=float(cfg.get("timeout", 30)))
+            async with AsyncExitStack() as stack:
+                async with asyncio.timeout(timeout.total_seconds()):
+                    read, write = await self._open_transport(stack, cfg)
+                    session = await stack.enter_async_context(
+                        ClientSession(read, write, read_timeout_seconds=timeout, **(callbacks or {}))
+                    )
+                    initialized = await session.initialize()
+                    connection = _Connection(session, initialized, asyncio.Event(), asyncio.current_task())
+                    tools = await self._list_tools(connection)
+                ready.set_result((connection, tools))
+                await connection.stop.wait()
+        except asyncio.CancelledError:
+            ready.cancel()
+            raise
+        except Exception as exc:
+            if not ready.done():
+                if isinstance(exc, MCPConnectionError):
+                    ready.set_exception(exc)
+                else:
+                    detail = str(exc) or type(exc).__name__
+                    error = MCPConnectionError(f"MCP server '{name}' initialization failed: {detail}")
+                    error.__cause__ = exc
+                    ready.set_exception(error)
+            elif not ready.cancelled():
+                logger.warning("MCP connection ended with an error server=%s error_type=%s", name, type(exc).__name__)
+                logger.debug("MCP connection error details server=%s", name, exc_info=exc)
 
     async def call_tool(
         self,
@@ -184,24 +200,14 @@ class MCPClient:
         return _dump(await self._connection(server).session.send_ping())
 
     async def disconnect_all(self) -> None:
-        for name in list(self._transports):
-            await self.disconnect(name)
-        for handle in self._stderr_handles:
-            handle.close()
-        self._stderr_handles.clear()
+        await asyncio.gather(*(self.disconnect(name) for name in self._transports))
 
     async def disconnect(self, name: str) -> bool:
         connection = self._transports.pop(name, None)
-        if not self._transports:
-            for handle in self._stderr_handles:
-                handle.close()
-            self._stderr_handles.clear()
         if connection is None:
             return False
-        try:
-            await connection.stack.aclose()
-        except Exception:
-            logger.warning("MCP disconnect failed for %s", name, exc_info=True)
+        connection.stop.set()
+        await asyncio.shield(connection.worker)
         return True
 
     async def _open_transport(
@@ -240,7 +246,7 @@ class MCPClient:
             cwd=cfg.get("cwd"),
         )
         return await stack.enter_async_context(
-            stdio_client(params, errlog=self._stderr_target(cfg))
+            stdio_client(params, errlog=self._stderr_target(stack, cfg))
         )
 
     async def _list_tools(self, connection: _Connection) -> list[dict[str, JsonValue]]:

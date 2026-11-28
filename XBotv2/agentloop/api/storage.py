@@ -74,6 +74,7 @@ class ConversationArchive(Protocol):
         limit: int = 160,
         before_id: str | None = None,
         after_id: str | None = None,
+        oldest: bool = False,
     ) -> HistoryPage[ConversationMessage]: ...
     async def display_page(
         self,

@@ -171,7 +171,7 @@ class SubagentLauncher:
             if self._coordinator.observers.get(thread_id) is completed:
                 self._coordinator.observers.pop(thread_id, None)
             if not completed.cancelled() and completed.exception() is not None:
-                logging.getLogger(__name__).error("Child observer failed", exc_info=completed.exception())
+                logging.getLogger("xbotv2.subagents").error("Child observer failed", exc_info=completed.exception())
         task.add_done_callback(release)
 
     async def _expire(self, thread_id, turn):
@@ -182,7 +182,7 @@ class SubagentLauncher:
         except (SessionNotFound, ThreadNotActive):
             return
         except Exception:
-            logging.getLogger(__name__).exception("Child deadline interruption failed")
+            logging.getLogger("xbotv2.subagents").exception("Child deadline interruption failed")
 
     async def interrupt(self, thread_id, turn):
         scope = await self._sessions.locate(self._session.session_id, thread_id)
@@ -298,7 +298,7 @@ class SubagentLauncher:
                     return
         except Exception as exc:
             turn.status, turn.error = "failed", str(exc)
-            logging.getLogger(__name__).exception("Child observation failed")
+            logging.getLogger("xbotv2.subagents").exception("Child observation failed")
         finally:
             await subscription.aclose()
             try:
@@ -307,11 +307,11 @@ class SubagentLauncher:
                     input=RuntimeInput(source=thread_id, event="subagent/completed", content=f"Subagent {thread_id} {turn.status}"),
                 ), wake=False)
             except (SessionNotFound, ThreadNotActive):
-                logging.getLogger(__name__).info("Parent closed before child completion notice", exc_info=True)
+                logging.getLogger("xbotv2.subagents").debug("Parent closed before child completion notice", exc_info=True)
             except OperationError as exc:
                 if exc.code != "session_closing":
                     raise
-                logging.getLogger(__name__).info("Parent closing before child completion notice")
+                logging.getLogger("xbotv2.subagents").debug("Parent closing before child completion notice")
             finally:
                 turn.done.set()
                 if self._coordinator.turns.get(thread_id) is turn:

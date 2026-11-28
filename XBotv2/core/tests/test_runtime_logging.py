@@ -135,7 +135,7 @@ async def test_api_logs_request_response_and_correlation_id() -> None:
         def bind(self, _category: str):
             return self
 
-        def info(self, event: str, **fields: object) -> None:
+        def debug(self, event: str, **fields: object) -> None:
             records.append((event, fields))
 
         def log(self, _level: int, event: str, **fields: object) -> None:

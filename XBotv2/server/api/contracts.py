@@ -4,18 +4,19 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Protocol, TypeVar
+from typing import TYPE_CHECKING, Protocol, TypeVar
 from xcore.api.services import ServiceKey
 
-from fastapi import APIRouter, Request
 from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
-from starlette.responses import Response
 from xcore.api.context import Context
 from xcore.api.events import EventKey
 from XBotv2.core.api.operations import EmptyRequest
-from XBotv2.protocol.api.http_util import HttpServerError
 
-ExceptionHandler = Callable[[Request, Exception], Awaitable[Response]]
+if TYPE_CHECKING:
+    from fastapi import APIRouter, Request
+    from starlette.responses import Response
+
+ExceptionHandler = Callable[["Request", Exception], Awaitable["Response"]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,6 +63,8 @@ def operation(
         try:
             value = request_model.model_validate(request)
         except ValidationError as exc:
+            from XBotv2.protocol.api.http_util import HttpServerError
+
             raise HttpServerError("invalid_request", "Invalid operation request") from exc
         return await handler(value)
 

@@ -203,7 +203,7 @@ class FakeSessions:
             await self.scope.start()
         return self.scope
 
-    async def message_page(self, session_id, thread_id, *, cursor=None, limit=None):
+    async def message_page(self, session_id, thread_id, *, cursor=None, limit=None, oldest=False):
         return HistoryPage(items=tuple(self.messages), older_cursor=None)
 
     async def list_sessions(self, *, limit=100, cursor=None, workspace_root=None):

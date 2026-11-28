@@ -9,6 +9,7 @@ from __future__ import annotations
 from XBotv2.session.api.records import conversation_replay
 from XBotv2.session.api.contracts import THREAD_EVENTS
 
+import asyncio
 import logging
 from pathlib import Path
 from traceback import format_exception_only
@@ -23,7 +24,7 @@ from XBotv2.protocol.api.http_util import (
     HttpServerError,
 )
 from XBotv2.protocol.api.models import ServerEvent
-from XBotv2.protocol.api.sse import encode_server_event
+from XBotv2.protocol.api.sse import SSE_KEEPALIVE_SECONDS, encode_server_event
 from XBotv2.protocol.api.version import PROTOCOL_VERSION, SHARED_HTTP_VERSION
 from XBotv2.agentloop.api.outputs import (
     AssistantReasoningDelta,
@@ -136,10 +137,24 @@ async def _session_sse(
     after: int | None = None,
     through: int | None = None,
 ) -> AsyncIterator[bytes]:
+    pending = None
     try:
         if through is not None and after is not None and after >= through:
             return
-        async for frame in events:
+        iterator = aiter(events)
+        while True:
+            if pending is None:
+                pending = asyncio.ensure_future(anext(iterator))
+            if through is None:
+                done, _ = await asyncio.wait((pending,), timeout=SSE_KEEPALIVE_SECONDS)
+                if not done:
+                    yield b": keepalive\n\n"
+                    continue
+            try:
+                frame = await pending
+            except StopAsyncIteration:
+                return
+            pending = None
             yield _format_sse(
                 frame,
                 session_id=session_id,
@@ -149,6 +164,9 @@ async def _session_sse(
             if through is not None and frame.sequence >= through:
                 return
     finally:
+        if pending is not None:
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
         await events.aclose()
 
 

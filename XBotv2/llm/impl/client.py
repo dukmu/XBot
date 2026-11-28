@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import json
+import math
 import os
 from pydantic import JsonValue
 
@@ -36,9 +37,9 @@ def _retry_settings() -> tuple[int | None, float]:
     )
     if max_retries is not None and max_retries < 0:
         raise ValueError("XBOT_PROVIDER_MAX_RETRIES must be non-negative")
-    if backoff < 0:
+    if not math.isfinite(backoff) or backoff < 0:
         raise ValueError(
-            "XBOT_PROVIDER_RETRY_BACKOFF_FACTOR must be non-negative"
+            "XBOT_PROVIDER_RETRY_BACKOFF_FACTOR must be finite and non-negative"
         )
     return max_retries, backoff
 

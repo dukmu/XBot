@@ -366,9 +366,9 @@ class InputOperations:
         return await self.inspect(request.scope)
 
     async def wait(self, request: WaitInputRequest) -> InputCompletion | JSONResponse:
-        if not math.isfinite(request.timeout_seconds):
+        if not math.isfinite(request.timeout_seconds) or request.timeout_seconds < 0:
             return InputProblem(
-                status=400, code="invalid_timeout", message="Wait timeout must be finite"
+                status=400, code="invalid_timeout", message="Wait timeout must be finite and non-negative"
             ).response()
         if not request.message_id:
             return InputProblem(

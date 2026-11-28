@@ -126,13 +126,16 @@ class RuntimeLog:
         *,
         exc_info: bool = False,
     ) -> None:
+        logger = logging.getLogger(f"xbotv2.{self.category}")
+        if not logger.isEnabledFor(level):
+            return
         values = {
             name: value
             for name, value in {**self.fields, **fields}.items()
             if value is not None
         }
         suffix = render_log_fields(values)
-        logging.getLogger(f"xbotv2.{self.category}").log(
+        logger.log(
             level,
             event if not suffix else f"{event} {suffix}",
             exc_info=exc_info,

@@ -4,7 +4,7 @@
 
 ### Loading and configuration
 
-Tree `skills` has an optional child-compatible thread facet. Discovery loads bundled, data-root and workspace skill files at thread initialization. Commands and Sandbox are attached as scoped integrations.
+Tree `skills` has an optional child-compatible thread facet. Discovery loads workspace, bundled and data-root skill files at thread initialization. The bundled handbook is read in place, with its references relative to the installed package. Commands and Sandbox attach as scoped integrations.
 
 ### Public surfaces and ownership
 
@@ -51,7 +51,8 @@ The registry searches upward from the workspace through the workspace's
 at the Git root. When no `.git` directory is found while walking up, the scan
 stops at the workspace itself — `_find_git_root` returns the original `path` it
 was given, **not** the filesystem root. It then scans global directories supplied
-by the plugin; XBot supplies `<data-dir>/.agents/skills`. Each skill must be a
+by the plugin, starting with the bundled directory followed by
+`<data-dir>/.agents/skills`. Each skill must be a
 directory containing `SKILL.md`. The frontmatter `name` must match the directory
 name and the lowercase hyphenated name pattern; `description` is required and
 truncated to 1,536 characters. Earlier discovered duplicate names take

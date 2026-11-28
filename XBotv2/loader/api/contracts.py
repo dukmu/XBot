@@ -51,7 +51,7 @@ _ENTRY_FIELDS = frozenset({"id", "name", "config", "disabled", "isolate", "profi
 _TOP_LEVEL_FIELDS = frozenset({"plugins", "entries"})
 
 
-class _PluginYamlLoader(yaml.SafeLoader):
+class _PluginYamlLoader(getattr(yaml, "CSafeLoader", yaml.SafeLoader)):
     def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[str, Any]:
         self.flatten_mapping(node)
         result = {}

@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import inspect
 import logging
+from time import perf_counter
 from weakref import WeakKeyDictionary
 from importlib.metadata import entry_points
 from pathlib import Path
@@ -124,6 +125,8 @@ class Loader:
 
     async def mount(self, ctx, tree, *, kind, required=(), parent_thread=None):
         handles = {}
+        started = perf_counter()
+        phase = "registration"
         try:
             for entry in tree.entries:
                 if entry.disabled or not self._permits(entry):
@@ -141,7 +144,11 @@ class Loader:
                     if not entry.optional:
                         raise LoadError(f"Cannot mount {entry.id} ({kind}): {error}") from error
                     logger.warning("optional facet mount failed entry=%s kind=%s: %s", entry.id, kind, error)
+            registered = perf_counter()
+            phase = "activation"
             await ctx.start()
+            activated = perf_counter()
+            phase = "verification"
             failures = []
             errors = []
             child_requirements = {}
@@ -182,6 +189,21 @@ class Loader:
                 raise LoadError(f"Cannot open {kind} scope: " + "; ".join([*failures, *([f"missing required services: {missing}"] if missing else [])])) from (errors[0] if errors else None)
             if child_requirements:
                 self._child_requirements[ctx] = child_requirements
-        except BaseException:
+            log = logger.info if kind == "process" else logger.debug
+            log(
+                "plugins.ready scope=%s kind=%s facets=%d registration_ms=%.1f activation_ms=%.1f verification_ms=%.1f",
+                ctx.name,
+                kind,
+                len(handles),
+                (registered - started) * 1000,
+                (activated - registered) * 1000,
+                (perf_counter() - activated) * 1000,
+            )
+        except BaseException as error:
+            if isinstance(error, Exception):
+                logger.error(
+                    "plugins.failed scope=%s kind=%s phase=%s error_type=%s duration_ms=%.1f",
+                    ctx.name, kind, phase, type(error).__name__, (perf_counter() - started) * 1000,
+                )
             await ctx.close()
             raise

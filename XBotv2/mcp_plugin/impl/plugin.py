@@ -1,6 +1,7 @@
 """MCP plugin lifecycle and Tool registration."""
 
 from __future__ import annotations
+import asyncio
 from XBotv2.interactions.api.contracts import INTERACTIONS
 from XBotv2.llm.api.contracts import MODEL
 
@@ -15,11 +16,12 @@ from XBotv2.agentloop.api.events import Events, SessionLifecycle
 from XBotv2.session.api.events import COLLECT_STATUS_SLOTS, StatusSlots
 from xcore.api.context import Context
 from pydantic import JsonValue
-from .mcp_client import MCPClient
-from .callbacks import client_callbacks
+from typing import TYPE_CHECKING
 from XBotv2.mcp_plugin.api.models import MCPConfig, MCP_PLUGIN_ID
-from .tool import MCPTool
 import logging
+
+if TYPE_CHECKING:
+    from .mcp_client import MCPClient
 
 logger = logging.getLogger("xbotv2.mcp")
 
@@ -105,6 +107,8 @@ class MCPPlugin:
     Config = MCPConfig
 
     def __init__(self) -> None:
+        from .mcp_client import MCPClient
+
         self._client = MCPClient()
         self._config = MCPConfig()
         self._server_status: dict[str, dict[str, JsonValue]] = {}
@@ -124,23 +128,18 @@ class MCPPlugin:
         ctx.on(COLLECT_STATUS_SLOTS, self._report_startup_warning)
 
     async def _on_session_init(self, _event: ThreadInitialized) -> None:
+        from .callbacks import client_callbacks
+
         if self._initialized:
             return
         servers = self._config.servers
-        if not servers:
-            self._initialized = True
-            return
-        for server_name, server_cfg in servers.items():
-            if not server_name:
-                raise ValueError("MCP server names must be non-empty strings")
-            if not server_cfg.enabled:
-                self._server_status[server_name] = {"status": "disabled"}
-                continue
-            transport_config = server_cfg.model_dump(mode="python")
-            try:
-                tools = await self._client.connect_and_list(
-                    server_name,
-                    transport_config,
+        concurrency = asyncio.Semaphore(4)
+
+        async def connect(name, config):
+            async with concurrency:
+                return await self._client.connect_and_list(
+                    name,
+                    config.model_dump(mode="python"),
                     callbacks=client_callbacks(
                         self._model,
                         self._owner.get(INTERACTIONS, strict=False),
@@ -149,30 +148,45 @@ class MCPPlugin:
                         lambda: self._loop_state.metadata.value.runtime_selection.model,
                     ),
                 )
-                registered_names = self._register_server_tools(
-                    server_name,
-                    tools,
-                )
+
+        enabled = {}
+        for server_name, server_cfg in servers.items():
+            if not server_name:
+                raise ValueError("MCP server names must be non-empty strings")
+            if not server_cfg.enabled:
+                self._server_status[server_name] = {"status": "disabled"}
+                continue
+            enabled[server_name] = server_cfg
+        results = await asyncio.gather(
+            *(connect(name, config) for name, config in enabled.items()),
+            return_exceptions=True,
+        )
+        for (server_name, server_cfg), result in zip(enabled.items(), results, strict=True):
+            try:
+                if isinstance(result, BaseException):
+                    raise result
+                registered_names = self._register_server_tools(server_name, result)
             except Exception as exc:
                 await self._rollback_server(server_name)
                 self._server_status[server_name] = {
                     "status": "error",
                     "error": str(exc),
                 }
-                logger.error(
+                log_failure = logger.error if server_cfg.required else logger.warning
+                log_failure(
                     "MCP server %s initialization failed error_type=%s",
                     server_name,
                     type(exc).__name__,
-                    exc_info=exc,
                 )
+                logger.debug("MCP startup failure details server=%s", server_name, exc_info=exc)
                 if server_cfg.required:
                     await self._rollback_all()
                     raise
                 continue
             self._server_status[server_name] = {
                 "status": "ready",
-                "tools": len(tools),
-                "bridges": len(registered_names) - len(tools),
+                "tools": len(result),
+                "bridges": len(registered_names) - len(result),
             }
         self._initialized = True
 
@@ -192,6 +206,8 @@ class MCPPlugin:
         server_name: str,
         tools: list[dict[str, JsonValue]],
     ) -> list[str]:
+        from .tool import MCPTool
+
         self._server_tools.setdefault(server_name, [])
         registered_names: list[str] = []
         for tool_def in tools:
@@ -358,7 +374,8 @@ def _protocol_result(data: dict[str, JsonValue]) -> ToolOutcome:
 
 
 def mount_thread(ctx, config):
-    MCPPlugin().apply(ctx, config)
+    if any(server.enabled for server in config.servers.values()):
+        MCPPlugin().apply(ctx, config)
 
 
 mount_thread.supports_subagents = True

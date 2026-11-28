@@ -33,13 +33,7 @@ from XBotv2.core.api.metadata import (
     THREAD_METADATA_INITIALIZED,
 )
 from XBotv2.session.impl.config import SessionConfig
-from XBotv2.session.impl.http import mount_scope_operations
-from XBotv2.session.impl.protocol import (
-    _session_not_found,
-    _thread_not_active,
-    build_session_router,
-)
-from XBotv2.server.api.contracts import QUERY_STATUS, ServerStatus, contribute_router
+from XBotv2.server.api.contracts import QUERY_STATUS, ServerStatus
 
 
 def bind_thread_events(ctx: Context) -> None:
@@ -122,6 +116,14 @@ mount_process.Config = SessionConfig
 
 
 async def mount_http(ctx: Context, *, config: SessionConfig) -> None:
+    from XBotv2.server.api.contracts import contribute_router
+    from XBotv2.session.impl.http import mount_scope_operations
+    from XBotv2.session.impl.protocol import (
+        _session_not_found,
+        _thread_not_active,
+        build_session_router,
+    )
+
     await mount_scope_operations(ctx, config)
     await contribute_router(
         ctx,

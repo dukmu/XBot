@@ -290,7 +290,6 @@ class TuiApp(App[None]):
         self.completion.attach(completion)
         completion.on_choose = self._choose_completion
         self.query_one("#composer", Composer).focus()
-        await self._boot()
         if self.local_session_navigation is not None:
             navigation = self.local_session_navigation
             if navigation.draft:
@@ -310,6 +309,9 @@ class TuiApp(App[None]):
             self.controller.dispatch(
                 LocalNotice(notice_kind="recovery", text=self._startup_notice, level="warning")
             )
+        connect = asyncio.create_task(self._boot(), name="tui-connect")
+        self._tasks.append(connect)
+        connect.add_done_callback(self._tasks.remove)
 
     async def _boot(self) -> None:
         assert self.controller is not None
@@ -993,6 +995,16 @@ class TuiApp(App[None]):
         assert self.controller is not None
         state = self.controller.state
         identity = state.session_id, state.thread_id
+        report = Static(status_report(self.controller.status_model(), state))
+        panel = SelectionPanel("Status", (), details=report, hint="↑↓ scroll · Esc close")
+        await self._show_panel(panel, callback=lambda _: None)
+        if self._active_panel is panel:
+            self.run_worker(self._refresh_status(panel, report), name="status-refresh")
+
+    async def _refresh_status(self, panel: SelectionPanel, report: Static) -> None:
+        assert self.controller is not None
+        state = self.controller.state
+        identity = state.session_id, state.thread_id
         problem = ""
         if all(identity) and state.facts.connection is Connection.CONNECTED:
             try:
@@ -1004,15 +1016,8 @@ class TuiApp(App[None]):
                     return
                 state.thread = summary
         model = await self._status_with_branch()
-        if identity != (state.session_id, state.thread_id):
-            return
-        await self._show_panel(
-            SelectionPanel(
-                "Status", (), details=Static(status_report(model, state, problem=problem)),
-                hint="↑↓ scroll · Esc close",
-            ),
-            callback=lambda _: None,
-        )
+        if identity == (state.session_id, state.thread_id) and self._active_panel is panel:
+            report.update(status_report(model, state, problem=problem))
 
     async def _status_with_branch(self) -> StatusLine:
         assert self.controller is not None
@@ -1029,8 +1034,14 @@ class TuiApp(App[None]):
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
             )
-            stdout, _ = await process.communicate()
-        except OSError:
+            try:
+                async with asyncio.timeout(1.0):
+                    stdout, _ = await process.communicate()
+            finally:
+                if process.returncode is None:
+                    process.kill()
+                    await process.wait()
+        except (OSError, TimeoutError):
             stdout = b""
         self.view.git_workspace = model.workspace
         self.view.git_branch = stdout.decode(errors="replace").strip()
@@ -1041,11 +1052,19 @@ class TuiApp(App[None]):
         if args.strip():
             self._notify("statusline", "Usage: /statusline")
             return
-        model = await self._status_with_branch()
+        assert self.controller is not None
+        panel = StatusLineSetup(self.controller.status_model(), self._status_line)
         await self._show_panel(
-            StatusLineSetup(model, self._status_line),
+            panel,
             callback=lambda items: self._chosen(items, self._apply_status_line),
         )
+        if self._active_panel is panel:
+            self.run_worker(self._refresh_statusline(panel), name="statusline-refresh")
+
+    async def _refresh_statusline(self, panel: StatusLineSetup) -> None:
+        model = await self._status_with_branch()
+        if self._active_panel is panel:
+            panel.update_model(model)
 
     async def _apply_status_line(self, items: tuple[StatusLineItem, ...]) -> None:
         if self._status_line_path is not None:

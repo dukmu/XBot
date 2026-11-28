@@ -91,7 +91,10 @@ class SkillsPlugin:
         if self._initialized:
             return
         ws = event.session.workspace_root or str(Path.cwd())
-        global_dirs = (self._runtime_paths.data_dir / ".agents" / "skills",)
+        global_dirs = (
+            Path(__file__).resolve().parents[2] / ".agents" / "skills",
+            self._runtime_paths.data_dir / ".agents" / "skills",
+        )
         self._registry.discover(Path(ws), global_dirs=global_dirs)
         max_context = int(
             event.metadata.runtime_selection.model.context_window

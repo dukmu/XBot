@@ -125,6 +125,26 @@ async def test_retry_exhaustion_is_reported_as_non_retryable_failure():
     assert events[0].error.provider_details["retries"] == 1
 
 
+async def test_retry_budget_covers_wait_for_first_output_on_retry(monkeypatch):
+    monkeypatch.setattr("XBotv2.llm.impl.base._RETRY_WINDOW", 0.025)
+
+    class NoOutputOnRetry(TransientFailureThenSuccess):
+        async def _astream_once(self, _request):
+            self.calls += 1
+            if self.calls == 1:
+                raise ConnectionError("temporary disconnect")
+            await asyncio.Future()
+            yield completed()
+
+    provider = NoOutputOnRetry()
+    async with asyncio.timeout(1):
+        events = [event async for event in provider.astream(request())]
+    assert provider.calls == 2
+    assert len(events) == 1
+    assert isinstance(events[0], ModelFailed)
+    assert events[0].error.code == "retry_exhausted"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("adapter", ["openai", "anthropic"])
 @pytest.mark.parametrize("mode, last_code", [("idle", "ReadTimeout"), ("headers", "APITimeoutError")])

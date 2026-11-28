@@ -681,16 +681,16 @@ class HistoryRepository:
             lambda tx: frozenset(row["id"] for row in _rows(tx, _OPEN, {"kind": transaction_kind})),
         )
 
-    async def page_transcript(self, *, limit, cursor=None, before_id=None, after_id=None):
-        return await self._transcript_page(limit, cursor, before_id, after_id)
+    async def page_transcript(self, *, limit, cursor=None, before_id=None, after_id=None, oldest=False):
+        return await self._transcript_page(limit, cursor, before_id, after_id, oldest=oldest)
 
     async def display_page(self, project, *, limit, cursor=None, before_id=None, after_id=None):
         return await self._transcript_page(limit, cursor, before_id, after_id, project=project)
 
-    async def _transcript_page(self, limit, cursor, before_id, after_id, *, project=None):
+    async def _transcript_page(self, limit, cursor, before_id, after_id, *, project=None, oldest=False):
         if not 1 <= limit <= 500:
             raise ValueError("History page limit must be between 1 and 500")
-        if sum(value is not None for value in (cursor, before_id, after_id)) > 1:
+        if sum((oldest, cursor is not None, before_id is not None, after_id is not None)) > 1:
             raise HistoryCursorInvalid("Pass only one history cursor or record anchor")
 
         def read(tx):
@@ -708,11 +708,13 @@ class HistoryRepository:
                 boundary = decode_history_cursor(cursor, revision)
                 if not first <= abs(boundary) <= last or not boundary:
                     raise HistoryCursorInvalid("Invalid history cursor range")
+            elif oldest:
+                boundary = 1 - first
             else:
                 boundary = last + 1
             if not last:
                 return HistoryPage((), None)
-            forwards = boundary < 0
+            forwards = oldest or boundary < 0
             query = (
                 _TRANSCRIPT_MESSAGES[forwards] if project is None else newer if forwards else older
             )

@@ -19,18 +19,31 @@ from XBotv2.llm.impl.service import LlmService, ModelService, ProviderPool
 from XBotv2.llm.impl.config import MountLlmConfig
 from XBotv2.core.api.operations import EmptyRequest
 from XBotv2.llm.api.contracts import LlmConfig, LIST_PROVIDERS, ProviderCatalog, LLM, MODEL
-from XBotv2.llm.impl.router import build_router
-from XBotv2.server.api.contracts import contribute_router
 
 logger = logging.getLogger("xbotv2.llm")
 
 
 async def mount_http(ctx: Context) -> None:
+    from XBotv2.llm.impl.router import build_router
+    from XBotv2.server.api.contracts import contribute_router
+
     await contribute_router(
         ctx,
         owner="xbot.llm.http",
         router=build_router(events=ctx, sessions=ctx.sessions),
     )
+
+
+def _create_openai(provider_config, model_config):
+    from XBotv2.llm.impl.openai import create_openai_provider
+
+    return create_openai_provider(provider_config, model_config)
+
+
+def _create_anthropic(provider_config, model_config):
+    from XBotv2.llm.impl.anthropic import create_anthropic_provider
+
+    return create_anthropic_provider(provider_config, model_config)
 
 
 def build_llm_service(
@@ -46,9 +59,7 @@ def build_llm_service(
     Used by the llm plugin's ``apply`` and by server-root / CLI code that
     needs the provider directory before a session mounts the plugin.
     """
-    from XBotv2.llm.impl.anthropic import create_anthropic_provider
     from XBotv2.llm.impl.mock import create_mock_provider
-    from XBotv2.llm.impl.openai import create_openai_provider
 
     if config is None:
         config = LlmConfig()
@@ -61,8 +72,8 @@ def build_llm_service(
     )
     if factories is None:
         service.register("mock", create_mock_provider)
-        service.register("openai", create_openai_provider)
-        service.register("anthropic", create_anthropic_provider)
+        service.register("openai", _create_openai)
+        service.register("anthropic", _create_anthropic)
     return service
 
 

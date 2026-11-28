@@ -12,15 +12,15 @@ from XBotv2.config.api.resources import CONFIG_RESOURCES
 from XBotv2.config.impl.resources import ConfigurationResources, ConfigResources
 from XBotv2.config.impl.seed import ensure_initial_config
 from XBotv2.loader.api.service import LOADER
-from XBotv2.config.impl.router import build_router
-from XBotv2.config.impl.http import mount_operations
-from XBotv2.server.api.contracts import contribute_router
-from XBotv2.session.api.contracts import SESSIONS
 from XBotv2.session.api.storage import COPY_SESSION, SESSION_DISCARDING, CopySession
 from XBotv2.core.api.file_io import read_text_document, run_file_io, write_bytes_atomic
 
 
 async def mount_http(ctx: Context) -> None:
+    from XBotv2.config.impl.http import mount_operations
+    from XBotv2.config.impl.router import build_router
+    from XBotv2.server.api.contracts import contribute_router
+
     await mount_operations(ctx)
     await contribute_router(
         ctx,
@@ -95,7 +95,6 @@ mount_thread.inject = (
     "runtime_log",
     "runtime_paths",
     "thread_info",
-    SESSIONS,
     LOADER,
     "plugin_overrides",
     "plugin_dirs",

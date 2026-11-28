@@ -244,8 +244,10 @@ async def wait_shell(
         ids: Shell job IDs to wait for. Omit to wait for any shell owned by
             this session.
         mode: ``all`` waits for every listed job; ``any`` returns on the first.
-        timeout_ms: Optional maximum wait time in milliseconds.
+        timeout_ms: Maximum wait in milliseconds. Omit to wait indefinitely, or use 0 to poll.
     """
+    if timeout_ms is not None and timeout_ms < 0:
+        return _failure("invalid_wait", "timeout_ms must be non-negative")
     try:
         result = await job_registry.wait(
             ids or [],

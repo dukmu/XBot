@@ -42,6 +42,7 @@ Screen.editing-configuration #inline-panel {
     height: 1fr;
     max-height: 100%;
 }
+Screen.editing-configuration #transcript { height: 2; }
 #completion {
     height: auto;
     max-height: 10;
@@ -85,7 +86,6 @@ Screen.editing-configuration #inline-panel {
     margin: 1 0;
     background: ansi_default;
 }
-Screen.editing-configuration #transcript,
 Screen.editing-configuration #panels,
 Screen.editing-configuration #queue,
 Screen.editing-configuration #completion,

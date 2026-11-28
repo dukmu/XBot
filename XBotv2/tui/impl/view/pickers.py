@@ -20,7 +20,7 @@ def filter_options(options: Sequence[Option], query: str) -> tuple[Option, ...]:
     kept = []
     for option in options:
         haystack = f"{option.label} {option.detail} {option.badge}".lower()
-        if all(term in haystack for term in terms):
+        if option.value.startswith("\0") or all(term in haystack for term in terms):
             kept.append(option)
     return tuple(kept)
 

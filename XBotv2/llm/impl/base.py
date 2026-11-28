@@ -2,6 +2,8 @@
 from __future__ import annotations
 import asyncio
 import logging
+import math
+import random
 from abc import ABC, abstractmethod
 from contextlib import aclosing
 from typing import AsyncIterator
@@ -10,6 +12,8 @@ from XBotv2.core.api.provider import ModelRequest, ProviderUser, ProviderTool, R
 from XBotv2.core.api.providers import InputModality, ProviderCapabilities, ProviderFailure
 from XBotv2.core.api.stream import ModelCancelled, ModelCompleted, ModelFailed, ModelStreamEvent
 logger = logging.getLogger("xbotv2.llm")
+_MAX_RETRY_DELAY = 8.0
+_RETRY_WINDOW = 60.0
 
 class BaseProvider(ABC):
     """Provider-neutral configuration and Tool binding behavior."""
@@ -26,8 +30,8 @@ class BaseProvider(ABC):
     ) -> None:
         if max_retries is not None and max_retries < 0:
             raise ValueError("max_retries must be non-negative or None")
-        if retry_backoff_factor < 0:
-            raise ValueError("retry_backoff_factor must be non-negative")
+        if not math.isfinite(retry_backoff_factor) or retry_backoff_factor < 0:
+            raise ValueError("retry_backoff_factor must be finite and non-negative")
         if request_timeout_seconds is not None and request_timeout_seconds <= 0:
             raise ValueError("request_timeout_seconds must be positive or None")
         self.max_retries = max_retries
@@ -62,11 +66,14 @@ class BaseProvider(ABC):
         """Retry transient failures until output begins or the limit is reached."""
         model = request.selection.route.model
         retries = 0
+        retry_deadline = None
+        backoff = min(self.retry_backoff_factor, _MAX_RETRY_DELAY)
+        clock = asyncio.get_running_loop().time
         while True:
             emitted = False
             terminal_seen = False
             try:
-                async with aclosing(self._astream_once(request)) as stream:
+                async with asyncio.timeout_at(retry_deadline) as budget, aclosing(self._astream_once(request)) as stream:
                     async for chunk in stream:
                         if terminal_seen:
                             raise ProviderFailure(ProviderError(
@@ -75,6 +82,8 @@ class BaseProvider(ABC):
                                 retryable=False,
                                 category="contract",
                             ))
+                        if not emitted and retry_deadline is not None:
+                            budget.reschedule(None)
                         emitted = True
                         terminal_seen = isinstance(
                             chunk,
@@ -108,7 +117,13 @@ class BaseProvider(ABC):
                     )
                     yield ModelFailed(error=normalized)
                     return
-                if self.max_retries is not None and retries >= self.max_retries:
+                delay = random.uniform(backoff / 2, backoff) if backoff else 0.0
+                if self.max_retries is not None and retry_deadline is None:
+                    retry_deadline = clock() + _RETRY_WINDOW
+                if (
+                    (self.max_retries is not None and retries >= self.max_retries)
+                    or (retry_deadline is not None and clock() + delay >= retry_deadline)
+                ):
                     logger.error(
                         "provider.retry.exhausted model=%s error_type=%s "
                         "error_code=%s retries=%d",
@@ -133,7 +148,7 @@ class BaseProvider(ABC):
                         },
                     ))
                     return
-                delay = self.retry_backoff_factor * (2**retries)
+                backoff = min(backoff * 2, _MAX_RETRY_DELAY)
                 retries += 1
                 logger.warning(
                     "provider request failed; retrying model=%s retry=%d "

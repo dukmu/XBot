@@ -36,7 +36,7 @@ from XBotv2.session.api.protocol import ScopeFound, ScopeInfo
 from XBotv2.session.api.protocol import CloseResponse, DeleteSessionResponse, ForkResponse, InterruptResponse, MessageRequest, OpenSessionRequest, OpenSessionResponse, OpenThreadRequest, PendingInputListResponse, PendingInputUpdateRequest, RegenerateRequest, SessionListResponse, ThreadListResponse, UndoRequest
 from XBotv2.commands.api.protocol import CommandListResponse, CommandRequest, CommandResponse
 from XBotv2.workspaces.api.protocol import WorkspaceListResponse, WorkspaceSessionPageResponse
-from XBotv2.protocol.api.sse import SseDecoder, decode_server_event
+from XBotv2.protocol.api.sse import SSE_KEEPALIVE_SECONDS, SseDecoder, decode_server_event
 from XBotv2.protocol.api.version import PROTOCOL_VERSION
 from XBotv2.core.api.domain import Cursor
 from XBotv2.core.api.history import HistoryPage, TrajectoryRead
@@ -811,7 +811,7 @@ class XBotClient:
             path,
             params=params,
             headers={"Accept": "text/event-stream"},
-            timeout=httpx.Timeout(self._timeout, read=None),
+            timeout=httpx.Timeout(self._timeout, read=2 * SSE_KEEPALIVE_SECONDS),
         ) as response:
             await _raise_for_status(response)
             decoder = SseDecoder()

@@ -711,7 +711,6 @@ class XBotACPAgent:
         )
 
     async def _replay_history(self, session_id: str) -> None:
-        pages = []
         cursor = None
         while True:
             page = await self._archive.message_page(
@@ -719,14 +718,13 @@ class XBotACPAgent:
                 "main",
                 cursor=cursor,
                 limit=200,
+                oldest=cursor is None,
             )
-            pages.append(page)
-            cursor = page.older_cursor
-            if cursor is None:
-                break
-        for page in reversed(pages):
             for update in replay_history(conversation_replay(page.items)):
                 await self._update(session_id, update)
+            cursor = page.newer_cursor
+            if cursor is None:
+                return
 
     async def _handle_interaction(
         self,
@@ -736,7 +734,17 @@ class XBotACPAgent:
         timeout_seconds: float | None = None,
         tool_call_id: str = "",
     ) -> InteractionResolution:
-        del timeout_seconds
+        try:
+            async with asyncio.timeout(timeout_seconds):
+                return await self._request_interaction(session_id, event, tool_call_id)
+        except TimeoutError:
+            if isinstance(event, PermissionRequest):
+                return Denied(reason="Permission request timed out")
+            return InputTimedOut(reason="User input timed out")
+
+    async def _request_interaction(
+        self, session_id: str, event: InteractionRequest, tool_call_id: str,
+    ) -> InteractionResolution:
         request_id = event.interaction_id
         correlation_id = tool_call_id
         if self.connection is None:

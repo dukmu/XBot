@@ -1,16 +1,12 @@
 """Compose the Agent loop runtime, tool service, and HTTP integration."""
 
 from __future__ import annotations
-from XBotv2.agentloop.impl.client_http import build_router as build_client_router
-from XBotv2.agentloop.impl.client_http import mount_input_operations
-from XBotv2.server.api.contracts import contribute_router
 from XBotv2.persistence.api.contracts import PERSISTENCE
 from XBotv2.session.api.storage import COPY_SESSION, SESSION_LEASE, THREAD_REPOSITORY
 from XBotv2.agentloop.api.storage import ARCHIVE
 from XBotv2.agentloop.api.context import CONTEXT_BUILDER
 from XBotv2.agentloop.impl.archive import ArchiveService
 from XBotv2.agentloop.impl.artifacts import ArtifactObjects, ArtifactStore
-from XBotv2.agentloop.impl.archive_http import build_router as archive_router
 
 from XBotv2.agentloop.api.contracts import (
     AGENT_LOOP,
@@ -34,11 +30,9 @@ from XBotv2.agentloop.impl.history import ConversationHistory
 from XBotv2.agentloop.impl.context_build import mount_context
 from XBotv2.agentloop.impl.inbox import AgentInbox
 from XBotv2.session.api.contracts import SessionKey
-from XBotv2.agentloop.impl.protocol import build_tools_router
 from XBotv2.agentloop.impl.tool_registry import ToolRegistry
 from XBotv2.agentloop.impl.tool_service import ToolsService
 from XBotv2.core.api.operations import EmptyRequest
-from XBotv2.server.api.contracts import contribute_router
 
 _ARTIFACT_OBJECTS = ServiceKey[ArtifactObjects]("agentloop.artifact_objects")
 
@@ -143,6 +137,9 @@ async def mount_engine(ctx):
 
 
 async def mount_http(ctx: Context) -> None:
+    from XBotv2.agentloop.impl.protocol import build_tools_router
+    from XBotv2.server.api.contracts import contribute_router
+
     await contribute_router(
         ctx,
         owner="xbot.agentloop.http",
@@ -225,6 +222,9 @@ mount_process.provide = (ARCHIVE,)
 
 
 async def mount_client_http(ctx):
+    from XBotv2.agentloop.impl.client_http import build_router as build_client_router, mount_input_operations
+    from XBotv2.server.api.contracts import contribute_router
+
     await mount_input_operations(ctx)
     await contribute_router(
         ctx,
@@ -234,6 +234,9 @@ async def mount_client_http(ctx):
 
 
 async def mount_archive_http(ctx):
+    from XBotv2.agentloop.impl.archive_http import build_router as archive_router
+    from XBotv2.server.api.contracts import contribute_router
+
     await contribute_router(
         ctx,
         owner="xbot.agentloop.archive-http",

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from time import perf_counter
+
 from xcore.api.context import Context
 
 from XBotv2.core.api.paths import RuntimePaths
@@ -33,8 +35,23 @@ def compose_runtime(
     client_url: str = "http://127.0.0.1:4096",
     client_uds_path: str | None = None,
 ):
-    tree = load_process_tree(
-        paths=paths, profile=profile, overrides=overrides, plugin_dirs=plugin_dirs,
+    started = perf_counter()
+    boot_log = DEFAULT_RUNTIME_LOG.bind("boot")
+    try:
+        tree = load_process_tree(
+            paths=paths, profile=profile, overrides=overrides, plugin_dirs=plugin_dirs,
+        )
+    except Exception as error:
+        boot_log.error(
+            "runtime.config.failed", profile=profile, error_type=type(error).__name__,
+            duration_ms=round((perf_counter() - started) * 1000, 1),
+        )
+        raise
+    boot_log.info(
+        "runtime.config.ready",
+        profile=profile,
+        declarations=len(tree.entries),
+        duration_ms=round((perf_counter() - started) * 1000, 1),
     )
     ctx = Context(data_dir=paths.data_dir)
     ctx.set("runtime_paths", paths)

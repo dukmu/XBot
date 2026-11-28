@@ -157,7 +157,7 @@ class ToolsService(ToolsPort):
         except BaseException:
             remove()
             raise
-        self._log.info(
+        self._log.debug(
             "tool.registered",
             name=name,
             owner=owner.fiber.name if owner is not None else current_plugin_name(),
@@ -169,7 +169,7 @@ class ToolsService(ToolsPort):
     def unregister(self, name: str) -> bool:
         removed = self._registry.unregister(name)
         if removed:
-            self._log.info("tool.unregistered", name=name)
+            self._log.debug("tool.unregistered", name=name)
         return removed
 
     def enabled(self) -> tuple[Tool, ...]:

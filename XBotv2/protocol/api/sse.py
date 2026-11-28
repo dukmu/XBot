@@ -9,6 +9,8 @@ from pydantic import ValidationError
 
 from XBotv2.protocol.api.models import ServerEvent
 
+SSE_KEEPALIVE_SECONDS = 15.0
+
 
 @dataclass(frozen=True, slots=True)
 class SseMessage:

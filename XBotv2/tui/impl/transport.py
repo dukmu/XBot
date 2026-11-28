@@ -24,6 +24,7 @@ from __future__ import annotations
 from XBotv2.config.api.resources import ConfigurationCatalog, ConfigurationDocument
 
 import asyncio
+import httpx
 import uuid
 from dataclasses import dataclass
 from collections.abc import Awaitable
@@ -287,6 +288,10 @@ class TransportConfig:
 class TransportSession:
     """One attached thread: connect, read, recover, write."""
 
+    _CONNECTION_ERRORS = (
+        httpx.NetworkError, httpx.TimeoutException, httpx.RemoteProtocolError, ConnectionError,
+    )
+
     def __init__(
         self,
         backend: SessionBackend,
@@ -347,6 +352,29 @@ class TransportSession:
 
     # --- connect ------------------------------------------------------
 
+    def _retry_delay(self, attempt: int) -> float:
+        delays = self._config.reconnect_delays
+        return delays[attempt] if attempt < len(delays) else self._config.watchdog_seconds
+
+    async def _hello(self) -> None:
+        attempt = 0
+        # Retrying a hello is safe even when the server is late to bind. An
+        # unacknowledged session creation must not be replayed here.
+        while not self._stopped:
+            try:
+                await self._backend.hello(
+                    client_name="xbotv2-tui",
+                    session_id=self._config.session_id or None,
+                    thread_id=self._config.thread_id,
+                )
+                return
+            except self._CONNECTION_ERRORS as exc:
+                if attempt == 0:
+                    self._emit(ConnectionChanged(Connection.DISCONNECTED, str(exc)))
+                await self._sleep(self._retry_delay(attempt))
+                attempt += 1
+        raise asyncio.CancelledError
+
     async def connect(self) -> OpenSessionResponse | ThreadSummary:
         """Handshake and adopt the session baseline.
 
@@ -355,11 +383,7 @@ class TransportSession:
         """
         self._emit(ConnectionChanged(Connection.CONNECTING))
         try:
-            await self._backend.hello(
-                client_name="xbotv2-tui",
-                session_id=self._config.session_id or None,
-                thread_id=self._config.thread_id,
-            )
+            await self._hello()
             self._translator = FrameTranslator(
                 session_id=self._session_id, thread_id=self._thread_id
             )
@@ -602,6 +626,7 @@ class TransportSession:
     async def run(self) -> None:
         """Read the event stream until stopped or out of recovery budget."""
         attempt = 0
+        disconnected = False
         while not self._stopped:
             try:
                 applied = await self._consume_once()
@@ -612,12 +637,32 @@ class TransportSession:
                     return
                 if self._rewind_cursor(exc):
                     continue
-                if await self._rebuild_baseline(exc):
+                try:
+                    rebuilt = await self._rebuild_baseline(exc)
+                except Exception as recovery_error:
+                    exc = recovery_error
+                    rebuilt = False
+                if rebuilt:
+                    if disconnected:
+                        self._emit(ConnectionChanged(Connection.CONNECTED))
+                    disconnected = False
+                    attempt = 0
                     continue
                 if attempt >= len(self._config.reconnect_delays):
-                    self._fail(exc)
-                    return
-                await self._sleep(self._config.reconnect_delays[attempt])
+                    if not isinstance(exc, self._CONNECTION_ERRORS):
+                        self._fail(exc)
+                        return
+                    if not disconnected:
+                        reason = str(exc) or type(exc).__name__
+                        self._emit(LocalNotice(notice_kind="connection", text=reason, level="warning"))
+                        self._emit(ConnectionChanged(Connection.DISCONNECTED, reason))
+                        disconnected = True
+                await self._sleep(self._retry_delay(attempt))
+                if disconnected and await self.watchdog_once(report_failure=False):
+                    self._emit(ConnectionChanged(Connection.CONNECTED))
+                    disconnected = False
+                    attempt = 0
+                    continue
                 attempt += 1
                 continue
             if self._stopped:
@@ -626,6 +671,7 @@ class TransportSession:
                 # A deliberate move to another session, not a broken stream.
                 self._restarting = False
                 attempt = 0
+                disconnected = False
                 continue
             if applied:
                 attempt = 0
@@ -634,7 +680,7 @@ class TransportSession:
                     RuntimeError("session event stream ended without a shutdown")
                 )
                 return
-            await self._sleep(self._config.reconnect_delays[attempt])
+            await self._sleep(self._retry_delay(attempt))
             attempt += 1
 
     async def _consume_once(self) -> int:
@@ -726,14 +772,19 @@ class TransportSession:
 
     async def _rebuild_baseline(self, exc: BaseException) -> bool:
         """Re-open the session for a fresh cursor and history."""
-        if not isinstance(exc, XBotClientError) or exc.code != CURSOR_EXPIRED:
+        if not isinstance(exc, XBotClientError) or exc.code not in {
+            CURSOR_EXPIRED, "thread_not_active", "invalid_session_event_cursor",
+        }:
             return False
         if self._baseline_rebuilds >= self._config.baseline_rebuilds:
             return False
-        opened = await self._open(mode="resume", session_id=self._session_id or None)
         self._baseline_rebuilds += 1
-        self._cursor_recoveries = 0
-        await self._adopt(opened)
+        async with self._switch_lock:
+            await self._open_view(
+                mode="resume", session_id=self._session_id or None,
+                thread_id=self._thread_id, workspace_root=None,
+            )
+            self._cursor_recoveries = 0
         return True
 
     async def _open(
@@ -788,7 +839,7 @@ class TransportSession:
 
     # --- watchdog -----------------------------------------------------
 
-    async def watchdog_once(self) -> bool:
+    async def watchdog_once(self, *, report_failure: bool = True) -> bool:
         """One authoritative read of the attached thread.
 
         Reports a failure only when it is the first of a run, so an unreachable
@@ -800,14 +851,15 @@ class TransportSession:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            self._note_watchdog_failure(str(exc))
+            if report_failure:
+                self._note_watchdog_failure(str(exc))
             return False
         if identity != (self._session_id, self._thread_id):
             return False
         self._watchdog_failed = False
         self._emit(summary)
         await self._refresh_delegated_approvals(identity)
-        return True
+        return summary.status == "active"
 
     async def _refresh_delegated_approvals(self, identity: tuple[str, str]) -> None:
         try:
