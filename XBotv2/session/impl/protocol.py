@@ -53,7 +53,6 @@ from XBotv2.session.api.contracts import (
     ThreadNotActive,
     ThreadSummary,
 )
-from XBotv2.session.api.records import ConversationRecord
 from XBotv2.session.api.snapshot import thread_snapshot
 
 logger = logging.getLogger("xbotv2.api")
@@ -72,30 +71,17 @@ from XBotv2.session.api.protocol import (
 )
 
 
-def _open_session_response(
-    value: OpenedThread,
-    history: HistoryPage[ConversationRecord],
-) -> OpenSessionResponse:
-    value = value.model_copy(update={"history": history})
-    return OpenSessionResponse(data=value)
-
-
-async def _requested_history_page(
+async def _open_session_response(
     archive,
-    session_id: str,
-    thread_id: str,
-    limit: int | None,
-) -> HistoryPage[ConversationRecord]:
-    page = await archive.message_page(
-        session_id,
-        thread_id,
-        cursor=None,
-        limit=limit,
-    )
-    return HistoryPage(
-        items=conversation_replay(page.items),
-        older_cursor=page.older_cursor,
-    )
+    value: OpenedThread,
+    request: OpenSessionRequest | OpenThreadRequest,
+) -> OpenSessionResponse:
+    if request.include_history:
+        key = value.key
+        page = await archive.message_page(key.session_id, key.thread_id, limit=request.history_limit)
+        history = HistoryPage(items=conversation_replay(page.items), older_cursor=page.older_cursor)
+        value = value.model_copy(update={"history": history})
+    return OpenSessionResponse(data=value)
 
 
 def _session_event_payload(event: object) -> dict[str, JsonValue]:
@@ -302,12 +288,7 @@ def build_session_router(
                 "".join(format_exception_only(exc)).strip(),
                 status=500,
             ) from exc
-        page = (
-            await _requested_history_page(
-                archive, opened.key.session_id, opened.key.thread_id, payload.history_limit,
-            ) if payload.include_history else HistoryPage((), None)
-        )
-        return _open_session_response(opened, page)
+        return await _open_session_response(archive, opened, payload)
 
     @router.get("/sessions", operation_id="list_sessions")
     async def list_sessions_endpoint(limit: int = Query(default=100, ge=1, le=100), cursor: str | None = None, workspace_root: str | None = None) -> SessionListResponse:
@@ -406,12 +387,7 @@ def build_session_router(
             raise HttpServerError("session_not_found", str(exc), status=404) from exc
         except SessionExists as exc:
             raise HttpServerError("session_exists", str(exc), status=409) from exc
-        page = (
-            await _requested_history_page(
-                archive, opened.key.session_id, opened.key.thread_id, payload.history_limit,
-            ) if payload.include_history else HistoryPage((), None)
-        )
-        return _open_session_response(opened, page)
+        return await _open_session_response(archive, opened, payload)
 
     @router.get(
         "/sessions/{session_id}/threads/{thread_id}",

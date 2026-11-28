@@ -704,43 +704,18 @@ class Engine:
                         yield model_event
                 if response is None:
                     raise RuntimeError("LLM stream completed without a response")
-            except asyncio.TimeoutError as exc:
-                await self._record_failed_step(response_id, exc)
-                self._log.error("llm.request.timeout", turn=self.turn_count)
-                failure_revision = self.state.history.surface_revision
-                recovery = await self._dispatch(
-                    Events.MODEL_REQUEST_ERROR,
-                    OnModelFailure(model_request, exc, estimated_input_tokens),
-                    short_circuit=True,
-                )
-                if isinstance(recovery, RetryRequest):
-                    retry_request = (
-                        recovery.request
-                        if self.state.history.surface_revision == failure_revision
-                        else None
-                    )
-                    retrying_iteration = True
-                    continue
-                if isinstance(recovery, HookCompleteTurn):
-                    if not is_loop_event(recovery.result):
-                        raise TypeError("CompleteTurn result must be a LoopEvent")
-                    yield recovery.result
-                    turn_complete = True
-                    break
-                if recovery is not None and not isinstance(recovery, PropagateFailure):
-                    raise TypeError(
-                        "OnModelFailure must return PropagateFailure, "
-                        "RetryRequest, CompleteTurn, or None"
-                    )
-                raise asyncio.TimeoutError("LLM call timed out") from None
             except Exception as exc:
                 await self._record_failed_step(response_id, exc)
-                self._log.exception(
-                    "llm.request.error",
-                    provider=model_request.selection.route.provider,
-                    model=model_request.selection.route.model,
-                    error_type=type(exc).__name__,
-                )
+                timed_out = isinstance(exc, asyncio.TimeoutError)
+                if timed_out:
+                    self._log.error("llm.request.timeout", turn=self.turn_count)
+                else:
+                    self._log.exception(
+                        "llm.request.error",
+                        provider=model_request.selection.route.provider,
+                        model=model_request.selection.route.model,
+                        error_type=type(exc).__name__,
+                    )
                 failure_revision = self.state.history.surface_revision
                 recovery = await self._dispatch(
                     Events.MODEL_REQUEST_ERROR,
@@ -766,6 +741,8 @@ class Engine:
                         "OnModelFailure must return PropagateFailure, "
                         "RetryRequest, CompleteTurn, or None"
                     )
+                if timed_out:
+                    raise asyncio.TimeoutError("LLM call timed out") from None
                 raise
             response_result = await self._dispatch(
                 Events.AFTER_MODEL_RESPONSE,

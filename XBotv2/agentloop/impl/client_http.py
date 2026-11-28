@@ -12,7 +12,7 @@ from fastapi.responses import JSONResponse, Response
 from xcore.api.context import Context
 
 from XBotv2.agentloop.api.contracts import AGENT_LOOP, AgentLoopPort, HumanInput, InputPayload
-from XBotv2.agentloop.api.models import HistoryMutation, InterruptResult, SendMessage
+from XBotv2.agentloop.api.models import HistoryMutation, SendMessage
 from XBotv2.agentloop.api.outputs import ExecutionEnded
 from XBotv2.agentloop.api.protocol import (
     ReadRecoveryDraft,
@@ -626,25 +626,13 @@ def build_router(*, sessions):
         session_id: str,
         thread_id: str,
     ) -> InterruptResponse:
-        result = InterruptResult(
-            cancelled=await (await sessions.locate(session_id, thread_id))
-            .require(AGENT_LOOP)
-            .interrupt()
-        )
-        if not result.cancelled:
-            # No running turn to cancel — treat as no-op success so
-            # the TUI can press ESC any time without a 4xx.
-            return InterruptResponse(
-                session_id=session_id,
-                thread_id=thread_id,
-                status="idle",
-                cancelled=False,
-            )
+        scope = await sessions.locate(session_id, thread_id)
+        cancelled = await scope.require(AGENT_LOOP).interrupt()
         return InterruptResponse(
             session_id=session_id,
             thread_id=thread_id,
-            status="interrupting",
-            cancelled=True,
+            status="interrupting" if cancelled else "idle",
+            cancelled=cancelled,
         )
 
     return router

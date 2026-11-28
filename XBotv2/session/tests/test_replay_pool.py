@@ -92,6 +92,22 @@ async def test_close_releases_frames_even_when_subscriber_is_retained():
     pool.close()
 
 
+async def test_pool_close_ends_idle_subscriptions_for_both_streams():
+    pool = ReplayPool(4096)
+    thread = SessionEventStream(SimpleNamespace(event_cursor=0), pool=pool)
+    workspace = WorkspaceEventStream(pool=pool)
+    reads = [asyncio.create_task(anext(stream.subscribe(0))) for stream in (thread, workspace)]
+    await asyncio.sleep(0)
+    pool.close()
+    try:
+        for read in reads:
+            with pytest.raises(StopAsyncIteration):
+                await asyncio.wait_for(read, 1)
+    finally:
+        await asyncio.gather(*reads, return_exceptions=True)
+    assert thread.subscriber_count == 0
+
+
 async def test_oversized_frame_expires_own_window_without_discarding_other_stream():
     pool = ReplayPool(500)
     first = SessionEventStream(SimpleNamespace(event_cursor=0), pool=pool)
