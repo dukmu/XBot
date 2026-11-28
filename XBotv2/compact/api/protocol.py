@@ -10,6 +10,7 @@ from XBotv2.core.api.domain import TokenCounters
 
 # Why a compaction ran; the only reason vocabulary shared with clients.
 CompactionReason = Literal["automatic", "manual", "context-overflow"]
+COMPACTION_STATUS_SLOT = "compaction"
 
 # Reasons a user did not request explicitly.
 AUTOMATIC_COMPACTION_REASONS: frozenset[str] = frozenset(
@@ -67,6 +68,7 @@ class CompactionFailed(WireModel):
 
 __all__ = [
     "AUTOMATIC_COMPACTION_REASONS",
+    "COMPACTION_STATUS_SLOT",
     "CompactionCompleted",
     "CompactionFailed",
     "CompactionMetrics",

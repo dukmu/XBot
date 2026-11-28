@@ -81,23 +81,6 @@ class LoopRuntimeState:
     async def replace_messages(self, messages: list[ConversationMessage]) -> None:
         await self.history.replace(messages, operation="replace")
 
-    async def replace_message_range(
-        self,
-        start: int,
-        end: int,
-        messages: list[ConversationMessage],
-        *,
-        operation: str,
-        preserve_transcript: bool = False,
-    ) -> None:
-        await self.history.replace_range(
-            start,
-            end,
-            messages,
-            operation=operation,
-            preserve_transcript=preserve_transcript,
-        )
-
 
 @dataclass(slots=True)
 class SessionRuntimeState:

@@ -81,7 +81,6 @@ def controller(
         "session_id": SESSION,
         "thread_id": THREAD,
         "reconnect_delays": (0.0,),
-        "cursor_recoveries": 0,
         "baseline_rebuilds": 0,
         **overrides,
     }
@@ -268,6 +267,25 @@ async def test_connecting_hydrates_active_jobs_from_the_public_snapshot(
     assert list(control.state.jobs) == ["subagent-1"]
     assert control.state.facts.jobs_running == 1
     assert view.job_lists[-1] == backend.jobs
+
+
+async def test_rebuilding_a_baseline_removes_jobs_finished_while_disconnected(
+    backend: ScriptedBackend,
+) -> None:
+    backend.jobs = (job("background-job"),)
+    backend.session = snapshot(event_cursor=7)
+    control, view = controller(backend, baseline_rebuilds=1, reconnect_delays=())
+    await control.connect()
+    assert control.state.facts.jobs_running == 1
+
+    backend.jobs = ()
+    backend.session = snapshot(event_cursor=9)
+    backend.streams = [stream(frame("turn_started", {"turn": 2}, sequence=9)), stream()]
+    await control.run()
+
+    assert backend.streams[1].after == 9
+    assert control.state.facts.jobs_running == 0
+    assert view.job_lists[-1] == ()
 
 
 async def test_switching_threads_replaces_instead_of_leaking_previous_jobs(

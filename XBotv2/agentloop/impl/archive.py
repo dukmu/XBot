@@ -8,7 +8,11 @@ from XBotv2.agentloop.api.rollout import ForkProjected
 from XBotv2.agentloop.impl.artifacts import ArtifactStore, copy_objects
 from XBotv2.agentloop.impl.display import display_record
 from XBotv2.agentloop.impl.exchange import export_package, import_package
-from XBotv2.agentloop.impl.history_store import reassign_copied_head, session_has_messages
+from XBotv2.agentloop.impl.history_store import (
+    reassign_copied_head,
+    session_has_messages,
+    sessions_with_messages,
+)
 from XBotv2.agentloop.impl.inbox import content_digest
 from XBotv2.agentloop.impl.storage import FORK_RECORDS, SCHEMA, ConversationStore
 from XBotv2.core.api.artifacts import ArtifactKind, ArtifactPayload
@@ -69,8 +73,22 @@ class ArchiveService:
     async def _record_execution(self, session_id, thread_id, record, *, lease):
         await self._store(session_id, thread_id, lease=lease).executions.write(record)
 
-    async def session_has_messages(self, session_id: str) -> bool:
-        return await session_has_messages(self.domain, session_id)
+    async def session_has_messages(self, session_id: str, *, recover: bool = False) -> bool:
+        committed = await session_has_messages(self.domain, session_id)
+        if committed or not recover:
+            return committed
+        directory = self.paths.session(session_id).threads_dir
+        thread_ids = await run_file_io(
+            lambda: tuple(log.parent.name for log in directory.glob("*/rollout.jsonl"))
+        )
+        for thread_id in thread_ids:
+            store = await self._read_store(session_id, thread_id)
+            if await store.history.size(transcript=True):
+                return True
+        return False
+
+    async def sessions_with_messages(self, session_ids: tuple[str, ...]) -> set[str]:
+        return await sessions_with_messages(self.domain, session_ids)
 
     async def execution_for_turn(self, session_id, thread_id, turn_id):
         return await self._store(session_id, thread_id).executions.by_turn(turn_id)

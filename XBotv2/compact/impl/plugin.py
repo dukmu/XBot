@@ -12,6 +12,7 @@ from XBotv2.agentloop.api.events import Events
 from XBotv2.compact.api.contracts import CompactConfig
 from XBotv2.compact.impl.service import CompactService
 from XBotv2.compact.impl.tools import build_compact_tool
+from XBotv2.session.api.events import COLLECT_STATUS_SLOTS
 
 
 class CompactPlugin:
@@ -35,6 +36,7 @@ class CompactPlugin:
         ctx.on(Events.MODEL_REQUEST_ERROR, service._on_model_request_error)
         ctx.on(Events.MODEL_RESPONSE_OBSERVED, service._on_after_model_response)
         ctx.on(Events.TURN_END, service._on_turn_end)
+        ctx.on(COLLECT_STATUS_SLOTS, service.contribute_status)
         ctx.require(TOOLS).register(build_compact_tool(service))
         def register_command(scope: Context) -> None:
             scope.require(COMMANDS).register(Command(

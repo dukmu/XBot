@@ -940,16 +940,21 @@ class SessionManager(SessionsPort):
         rows = await self._repository.catalog(
             boundary, limit + 1, backwards, direction.endswith("_inclusive"), workspace_root
         )
+        more = len(rows) > limit
+        rows = rows[:limit]
+        archive = self._root.require(ARCHIVE)
+        has_messages = await archive.sessions_with_messages(tuple(row["id"] for row in rows))
         summaries = []
         for row in rows:
-            session_id = row['id']
+            session_id = row["id"]
             try:
-                summaries.append(await _build_session_summary(self, session_id, active))
+                summaries.append(await _build_session_summary(
+                    self, session_id, active, row=row,
+                    blank=False if session_id in has_messages else None,
+                ))
             except Exception as exc:
                 self._log.warning("session.catalog.unreadable", session_id=session_id, error_type=type(exc).__name__, error=str(exc) or type(exc).__name__)
                 summaries.append(await _unreadable_summary(self, session_id))
-        more = len(summaries) > limit
-        summaries = summaries[:limit]
         if backwards:
             summaries.reverse()
 
@@ -1403,21 +1408,27 @@ async def _build_session_summary(
     manager: SessionManager,
     session_id: str,
     active: Mapping[tuple[str, str], Context],
+    *,
+    row=None,
+    blank: bool | None = None,
 ) -> SessionSummary:
     active_by_thread = {
         thread_id: runtime
         for (active_session_id, thread_id), runtime in active.items()
         if active_session_id == session_id
     }
-    row = await manager._repository.row(session_id)
+    if row is None:
+        row = await manager._repository.row(session_id)
     if (row is None or not row["published"]) and not active_by_thread:
         raise SessionNotFound(session_id)
     thread_count = row["thread_count"] if row is not None else 0
     for tid in active_by_thread:
         if not await manager._repository.has_thread(session_id, tid):
             thread_count += 1
-    archive = manager._root.require(ARCHIVE)
-    blank = not await archive.session_has_messages(session_id)
+    if blank is None:
+        blank = not await manager._root.require(ARCHIVE).session_has_messages(
+            session_id, recover=not active_by_thread,
+        )
     main = active_by_thread.get("main")
     metadata = main.require(LOOP_STATE).metadata.value if main is not None else None
     return SessionSummary(

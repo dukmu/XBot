@@ -25,7 +25,12 @@ import time
 import json
 from dataclasses import dataclass, field, replace
 from typing import Mapping
-from XBotv2.compact.api.protocol import CompactionCompleted, CompactionFailed, CompactionStarted
+from XBotv2.compact.api.protocol import (
+    COMPACTION_STATUS_SLOT,
+    CompactionCompleted,
+    CompactionFailed,
+    CompactionStarted,
+)
 from XBotv2.agentloop.api.outputs import (
     AssistantReasoningDelta,
     AssistantTextDelta,
@@ -279,15 +284,15 @@ def reduce(state: SessionState, event: UiEvent, *, now: float | None = None) -> 
         state.title = event.title
         if event.status == "inactive":
             state.usage = event.usage
-            state.status_slots = dict(event.status_slots)
-        elif event.status_slots:
-            state.status_slots = dict(event.status_slots)
+        if event.status == "inactive" or event.status_slots:
+            state.status_slots = _visible_status_slots(event.status_slots)
         # Use the canonical turn count on attach, resume, undo, and compaction.
         state.turn = event.session_stats.turns
         state.facts = replace(
             state.facts,
             server_turn=turn_status,
             turn_open=turn_status is ServerTurn.RUNNING,
+            compaction=COMPACTION_STATUS_SLOT in event.status_slots,
         )
         if turn_status is not ServerTurn.RUNNING:
             # The server says this thread is not running, so anything still open
@@ -778,6 +783,10 @@ def _publish_user_message(state: SessionState, event: HumanInputRecord) -> None:
 # --- baseline adoption ----------------------------------------------------
 
 
+def _visible_status_slots(slots: Mapping[str, str]) -> dict[str, str]:
+    return {name: value for name, value in slots.items() if name != COMPACTION_STATUS_SLOT}
+
+
 def _adopt_snapshot(state: SessionState, snapshot: OpenSessionResponse) -> None:
     """Adopt a session descriptor as the new baseline.
 
@@ -791,7 +800,8 @@ def _adopt_snapshot(state: SessionState, snapshot: OpenSessionResponse) -> None:
     state.thread = None
     state.title = metadata.title
     state.runtime_selection = metadata.runtime_selection
-    state.status_slots = dict(opened.status_slots)
+    state.status_slots = _visible_status_slots(opened.status_slots)
+    state.facts = replace(state.facts, compaction=COMPACTION_STATUS_SLOT in opened.status_slots)
     state.usage = opened.usage
     state.queue = tuple(opened.pending_inputs)
     # Unanswered prompts arrive as ``pending_interactions``; the transport

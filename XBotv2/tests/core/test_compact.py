@@ -15,7 +15,7 @@ from XBotv2.agentloop.api.events import RUNTIME_EVENT
 from XBotv2.commands.api.contracts import EXECUTE_COMMAND, ExecuteCommand
 from XBotv2.compact.impl.history import compact_prefix_end, history_chars
 from XBotv2.compact.api.events import PRE_COMPACT
-from XBotv2.compact.api.protocol import CompactionCompleted, CompactionFailed
+from XBotv2.compact.api.protocol import COMPACTION_STATUS_SLOT, CompactionCompleted, CompactionFailed
 from XBotv2.compact.impl.summary import compacted_message, normalize_summary, strip_summary_heading, summary_request
 from XBotv2.core.api.artifacts import ArtifactKind, ArtifactRef
 from XBotv2.core.api.domain import (
@@ -47,6 +47,7 @@ from XBotv2.core.api.stream import ModelFailed
 from XBotv2.core.api.paths import RuntimePaths
 from XBotv2.core.api.tools import ToolCall, ToolCallRef, ToolOutput, ToolSucceeded
 from XBotv2.llm.impl.mock import MockLLM
+from XBotv2.session.api.snapshot import thread_snapshot
 
 
 async def _surface(scope):
@@ -189,11 +190,13 @@ async def _run_turn(engine, content: str) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("with_usage", [False, True])
+@pytest.mark.parametrize("with_usage,fail_observer", [(False, False), (True, False), (True, True)])
 async def test_compact_command_runs_through_application_and_persists_summary(
-    temp_data_dir, temp_workspace, with_usage,
+    temp_data_dir, temp_workspace, with_usage, fail_observer,
 ):
+    from XBotv2.compact.api.events import POST_COMPACT
     from XBotv2.llm.api.contracts import AUXILIARY_USAGE_OBSERVED
+    from XBotv2.session.api.contracts import HISTORY_CHANGED
 
     provider = MockLLM(responses=[
         {"content": "First answer"},
@@ -221,6 +224,7 @@ async def test_compact_command_runs_through_application_and_persists_summary(
     tools = engine_of(application).tools
     runtime_events = []
     observations = []
+    changes = []
     try:
         application.on(
             RUNTIME_EVENT,
@@ -231,6 +235,12 @@ async def test_compact_command_runs_through_application_and_persists_summary(
         assert application.commands.get("compact") is not None
         await _run_turn(engine_of(application), "Research X")
         await _run_turn(engine_of(application), "Remember decision Y")
+        application.on(HISTORY_CHANGED, changes.append)
+        if fail_observer:
+            def fail_after_commit(_event):
+                raise RuntimeError("compaction observer failed")
+
+            application.on(POST_COMPACT, fail_after_commit)
         await application.require(LOOP_STATE).history.record(
             TransactionStarted(transaction=TransactionRef(
                 kind="compaction", id="orphaned-compaction"
@@ -243,7 +253,7 @@ async def test_compact_command_runs_through_application_and_persists_summary(
             ExecuteCommand(command="compact", kind="server", raw_args=""),
         )
 
-        assert result.status == "ok"
+        assert result.status == "ok", result.message
         history = engine_of(application).messages
         summaries = [item for item in history if isinstance(item, CompactionSummaryMessage)]
         assert len(summaries) == 1
@@ -256,6 +266,7 @@ async def test_compact_command_runs_through_application_and_persists_summary(
         if with_usage:
             assert application.usage.snapshot().total_counters.input == 17
         assert await _surface(application) == tuple(history)
+        assert any(event.operation.startswith("compact:") for event in changes)
         assert await application.require(LOOP_STATE).history.open_transactions("compaction") == frozenset()
     finally:
         await application.root.close()
@@ -424,9 +435,13 @@ async def test_cancelled_precompact_listener_publishes_failure_and_aborts_transa
             ExecuteCommand(command="compact", kind="server", raw_args=""),
         ))
         await asyncio.wait_for(listener_started.wait(), timeout=2)
+        opened = await thread_snapshot(application, include_history=False)
+        assert opened.status_slots[COMPACTION_STATUS_SLOT] == "running"
         command.cancel()
         with pytest.raises(asyncio.CancelledError):
             await command
+        opened = await thread_snapshot(application, include_history=False)
+        assert COMPACTION_STATUS_SLOT not in opened.status_slots
 
         failures = [
             event for event in runtime_events

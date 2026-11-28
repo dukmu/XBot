@@ -57,7 +57,6 @@ def app_for(
         "session_id": SESSION,
         "thread_id": THREAD,
         "reconnect_delays": (),
-        "cursor_recoveries": 0,
         "baseline_rebuilds": 0,
         **overrides,
     }

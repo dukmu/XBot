@@ -56,7 +56,6 @@ def build(
             session_id=SESSION,
             thread_id=THREAD,
             reconnect_delays=reconnect_delays,
-            cursor_recoveries=0,
             baseline_rebuilds=0,
         ),
         emit=recorder,
@@ -304,15 +303,16 @@ async def test_switching_without_a_thread_uses_the_sessions_main_thread(
     backend: ScriptedBackend,
 ) -> None:
     """A session names its threads; the picker offers sessions, not threads."""
-    backend.session = snapshot(session_id=OTHER_SESSION, thread_id="")
-    backend.threads = (
-        thread(thread_id="side", kind="subagent"),
-        thread(thread_id="main", kind="main"),
-    )
     recorder = Recorder()
     transport = build(backend, recorder)
     await transport.connect()
     recorder.events.clear()
+
+    backend.session = snapshot(session_id=OTHER_SESSION, thread_id="main")
+    backend.threads = (
+        thread(thread_id="side", kind="subagent"),
+        thread(thread_id="main", kind="main"),
+    )
 
     await transport.switch(session_id=OTHER_SESSION, thread_id="")
 

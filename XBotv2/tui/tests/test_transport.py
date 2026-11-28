@@ -18,6 +18,7 @@ import pytest
 
 from XBotv2.agentloop.api.outputs import LoopTurnStarted, AssistantTextDelta, LoopError
 from XBotv2.client import XBotClientError
+from XBotv2.compact.api.protocol import COMPACTION_STATUS_SLOT
 from XBotv2.core.api.domain import TokenCounters, UsageSnapshot
 from XBotv2.core.api.tools import ToolCall
 from XBotv2.interactions.api.models import ClientNotice
@@ -110,7 +111,6 @@ def build(
         "session_id": SESSION,
         "thread_id": THREAD,
         "reconnect_delays": (0.0,),
-        "cursor_recoveries": 0,
         "baseline_rebuilds": 0,
         **overrides,
     }
@@ -255,28 +255,32 @@ async def test_run_applies_frames_in_order(backend: ScriptedBackend) -> None:
     assert transport.cursor == 3
 
 
-async def test_a_sequence_gap_is_reported_and_the_frame_still_applies(
+async def test_a_sequence_gap_rebuilds_before_applying_more_frames(
     backend: ScriptedBackend,
 ) -> None:
-    """Losing frames is not an excuse to lose the ones that did arrive."""
     backend.streams = [
         stream(
             frame("turn_started", {"turn": 1}, sequence=1),
-            frame("assistant_text_delta", {"text": "after the gap"}, sequence=9),
-        )
+            frame("assistant_text_delta", {"text": "before recovery"}, sequence=9),
+        ),
+        stream(frame("assistant_text_delta", {"text": "after recovery"}, sequence=11)),
     ]
     recorder = Recorder()
-    transport = await connected(backend, recorder)
+    transport = await connected(backend, recorder, baseline_rebuilds=1)
+    backend.session = snapshot(event_cursor=10)
     stop_on(recorder, transport, AssistantTextDelta)
+
     await transport.run()
+
     gap = recorder.only(StreamGapDetected)
     assert (gap.expected, gap.received) == (2, 9)
-    assert recorder.only(AssistantTextDelta).text == "after the gap"
+    assert recorder.only(AssistantTextDelta).text == "after recovery"
+    assert backend.streams[1].after == 10
+    assert backend.opened[-1]["mode"] == "resume"
 
 
 async def test_a_replayed_frame_is_not_applied_twice(backend: ScriptedBackend) -> None:
-    """Recovery rewinds the cursor, so the server replays frames the client
-    already applied; counting them again would inflate usage."""
+    """Applying duplicate frames would inflate usage."""
     backend.streams = [
         stream(
             frame(
@@ -436,49 +440,43 @@ async def test_cancelling_transport_closes_the_active_stream(backend: ScriptedBa
 # --- cursor recovery ------------------------------------------------------
 
 
-async def test_an_evicted_cursor_resubscribes_from_the_oldest_retained_frame(
-    backend: ScriptedBackend,
-) -> None:
-    backend.streams = [
-        StreamScript(fail_with=cursor_expired(oldest=42)),
-        stream(frame("turn_started", {"turn": 2}, sequence=42)),
-    ]
-    recorder = Recorder()
-    transport = await connected(backend, recorder, cursor_recoveries=1)
-    stop_on(recorder, transport, LoopTurnStarted)
-    await transport.run()
-    assert backend.streams[1].after == 41, "resume from the frame before the oldest retained"
-    assert recorder.of(LoopTurnStarted)
-
-
-async def test_the_rewind_budget_is_bounded(backend: ScriptedBackend) -> None:
-    """A cursor that is permanently behind must surface, not loop forever."""
-    backend.streams = [
-        StreamScript(fail_with=cursor_expired()),
-        StreamScript(fail_with=cursor_expired()),
-        StreamScript(fail_with=cursor_expired()),
-    ]
-    recorder = Recorder()
-    transport = await connected(backend, recorder, cursor_recoveries=1, reconnect_delays=())
-    await transport.run()
-    assert recorder.of(LoopError)
-    assert backend.stream_opens == 2
-
-
-async def test_exhausted_rewinds_rebuild_the_baseline(backend: ScriptedBackend) -> None:
+async def test_an_evicted_cursor_rebuilds_the_baseline(backend: ScriptedBackend) -> None:
     backend.session = snapshot(event_cursor=7)
     backend.streams = [
         StreamScript(fail_with=cursor_expired()),
         stream(frame("turn_started", {"turn": 3}, sequence=8)),
     ]
     recorder = Recorder()
-    transport = await connected(backend, recorder, cursor_recoveries=0, baseline_rebuilds=1)
+    transport = await connected(backend, recorder, baseline_rebuilds=1)
     stop_on(recorder, transport, LoopTurnStarted)
     await transport.run()
     assert any(opened.get("mode") == "resume" for opened in backend.opened)
     assert recorder.of(OpenSessionResponse)
     assert backend.streams[1].after == 7
     assert transport.cursor == 8
+
+
+@pytest.mark.parametrize("still_compacting", [False, True])
+async def test_rebuilding_repairs_compaction_status(
+    backend: ScriptedBackend, still_compacting: bool,
+) -> None:
+    running = {COMPACTION_STATUS_SLOT: "running"}
+    backend.session = snapshot(event_cursor=7, status_slots=running)
+    backend.threads = (thread(status_slots=running),)
+    state = SessionState()
+    recorder = Recorder(state)
+    transport = await connected(backend, recorder, baseline_rebuilds=1)
+    assert state.facts.compaction
+
+    backend.session = snapshot(event_cursor=9, status_slots=running if still_compacting else {})
+    backend.streams = [
+        StreamScript(fail_with=cursor_expired()),
+        stream(frame("turn_started", {"turn": 2}, sequence=10)),
+    ]
+    stop_on(recorder, transport, LoopTurnStarted)
+    await transport.run()
+
+    assert state.facts.compaction is still_compacting
 
 
 async def test_a_baseline_rebuild_is_bounded(backend: ScriptedBackend) -> None:
@@ -490,11 +488,35 @@ async def test_a_baseline_rebuild_is_bounded(backend: ScriptedBackend) -> None:
     ]
     recorder = Recorder()
     transport = await connected(
-        backend, recorder, cursor_recoveries=0, baseline_rebuilds=1, reconnect_delays=()
+        backend, recorder, baseline_rebuilds=1, reconnect_delays=()
     )
     await transport.run()
     assert recorder.of(LoopError)
     assert backend.stream_opens == 2, "one rebuild, then give up"
+
+
+async def test_later_cursor_expiry_can_rebuild_after_stream_progress(backend: ScriptedBackend) -> None:
+    backend.session = snapshot(event_cursor=7)
+    backend.streams = [
+        StreamScript(fail_with=cursor_expired()),
+        stream(frame("assistant_text_delta", {"text": "recovered"}, sequence=8)),
+        StreamScript(fail_with=cursor_expired()),
+        stream(frame("turn_started", {"turn": 2}, sequence=10)),
+    ]
+    recorder = Recorder()
+    transport = await connected(backend, recorder, baseline_rebuilds=1)
+
+    def advance_snapshot(event: UiEvent) -> None:
+        if isinstance(event, AssistantTextDelta):
+            backend.session = snapshot(event_cursor=9)
+        if isinstance(event, LoopTurnStarted):
+            transport.stop()
+
+    recorder.on_event = advance_snapshot
+    await transport.run()
+
+    assert [opened["mode"] for opened in backend.opened].count("resume") == 2
+    assert transport.cursor == 10
 
 
 # --- watchdog -------------------------------------------------------------
@@ -960,7 +982,7 @@ async def test_a_baseline_rebuild_keeps_the_window_bounded(
     ]
     recorder = Recorder()
     transport = await connected(
-        backend, recorder, cursor_recoveries=0, baseline_rebuilds=1, history_window=40,
+        backend, recorder, baseline_rebuilds=1, history_window=40,
     )
     stop_on(recorder, transport, LoopTurnStarted)
 

@@ -62,7 +62,7 @@ THREAD = Model(
     ("thread_id",),
     (Index(("parent_thread_id", "thread_id")),),
 )
-CATALOG_FIELDS = SESSION.fields[:5]
+CATALOG_FIELDS = (*SESSION.fields, Field("published", ValueType.BOOL))
 CATALOG = {
     (direction == "backward", scoped, inclusive): Query(
         "catalog_"
@@ -70,7 +70,8 @@ CATALOG = {
         + ("_workspace" if scoped else "")
         + ("_inclusive" if inclusive else ""),
         "global",
-        "SELECT s.id, s.title, s.workspace, s.created_at, s.updated_at FROM sessions s "
+        "SELECT s.id, s.title, s.workspace, s.created_at, s.updated_at, s.thread_count, "
+        "1 AS published FROM sessions s "
         "JOIN catalog_state c ON c.id=s.id WHERE c.phase='published'"
         + (" AND s.workspace=:workspace" if scoped else "")
         + f" AND s.id {op}{'=' if inclusive else ''} :boundary",
@@ -96,7 +97,7 @@ _CATALOG_ROW = Query(
     "SELECT s.id, s.title, s.workspace, s.created_at, s.updated_at, s.thread_count, "
     "c.phase='published' AS published FROM catalog_state c JOIN sessions s ON s.id=c.id "
     "WHERE c.id=:id",
-    (*SESSION.fields, Field("published", ValueType.BOOL)),
+    CATALOG_FIELDS,
     all_scopes=True,
 )
 _CATALOG_CHANGES = Query(

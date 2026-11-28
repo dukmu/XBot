@@ -20,7 +20,6 @@ from dataclasses import replace
 from typing import Any, Awaitable, Callable, Literal, Protocol, Sequence
 
 from XBotv2.jobs.api.contracts import JobView
-from XBotv2.jobs.api.protocol import JobListResponse
 from XBotv2.interactions.api.models import UserInputRequest
 from XBotv2.permissions.api.models import PermissionRequest
 from XBotv2.agentloop.api.models import PendingInputData, MediaInput
@@ -241,7 +240,6 @@ class TuiController:
         """Attach, then show what was adopted."""
         try:
             await self.transport.connect()
-            await self._refresh_jobs()
         finally:
             await self.flush()
 
@@ -253,17 +251,13 @@ class TuiController:
             await self.flush()
 
     async def watch(self, on_live: Callable[[], Awaitable[None]] | None = None) -> None:
-        async def refresh_live_thread() -> None:
-            await self._refresh_jobs()
-            if on_live is not None:
-                await on_live()
-
-        await self.transport.watch(self._watchdog_needed, refresh_live_thread)
+        await self.transport.watch(self._watchdog_needed, on_live)
 
     def _watchdog_needed(self) -> bool:
         facts = self.state.facts
         return (
             facts.turn_open
+            or facts.compaction
             or facts.server_turn is ServerTurn.RUNNING
             or self.state.submission_in_flight
         )
@@ -299,7 +293,6 @@ class TuiController:
         await self.transport.switch(
             session_id=session_id, thread_id=thread_id, mode=mode, workspace_root=workspace_root
         )
-        await self._refresh_jobs()
         await self.flush()
 
     async def sessions(self, *, cursor: str | None = None):
@@ -311,31 +304,7 @@ class TuiController:
         await self.transport.switch(
             session_id=self.state.session_id, thread_id=thread_id
         )
-        await self._refresh_jobs()
         await self.flush()
-
-    async def _refresh_jobs(self) -> None:
-        """Replace task state after attach; never retain another thread's jobs."""
-        if self.transport.archived:
-            return
-        identity = self.state.session_id, self.state.thread_id
-        try:
-            response = await self.transport.list_jobs()
-        except Exception as exc:  # noqa: BLE001 — the missing state must be visible
-            if identity != (self.state.session_id, self.state.thread_id):
-                return
-            self.dispatch(JobListResponse(
-                session_id=self.state.session_id,
-                thread_id=self.state.thread_id,
-            ))
-            self.dispatch(LocalNotice(
-                notice_kind="jobs",
-                text=f"Could not load background tasks: {exc}",
-                level="warning",
-            ))
-            return
-        if identity == (self.state.session_id, self.state.thread_id):
-            self.dispatch(response)
 
     async def configuration(self) -> ConfigurationCatalog:
         return await self.transport.configuration()

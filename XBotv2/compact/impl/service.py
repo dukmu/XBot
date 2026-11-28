@@ -21,7 +21,6 @@ from XBotv2.core.api.domain import (
     ResolvedModelSelection,
     RequestObservation,
     TransactionAborted,
-    TransactionCommitted,
     TransactionEnded,
     TransactionFailed,
     TransactionOutcome,
@@ -44,15 +43,18 @@ from XBotv2.core.api.artifacts import ArtifactStorePort
 from XBotv2.commands.api.contracts import CommandResult
 from XBotv2.llm.api.contracts import AUXILIARY_USAGE_OBSERVED, AuxiliaryUsageObserved, ModelPort
 from XBotv2.session.api.contracts import HISTORY_CHANGED, HistoryChanged
+from XBotv2.session.api.events import StatusSlots
 from XBotv2.compact.impl.commands import run_compact_command
 from XBotv2.compact.impl.compactor import build_compaction_plan
 from XBotv2.compact.api.contracts import CompactConfig, CompactionPlan
 from XBotv2.compact.api.protocol import (
+    COMPACTION_STATUS_SLOT,
     CompactionMetrics,
     CompactionReason,
     is_automatic_compaction,
     CompactionCompleted,
     CompactionFailed,
+    CompactionStarted,
 )
 from XBotv2.compact.api.events import (
     POST_COMPACT,
@@ -89,6 +91,7 @@ class CompactService:
         self._keep_recent_turns = config.keep_recent_turns
         self._summary_max_chars = config.summary_max_chars
         self._manual_requested = False
+        self._compacting = False
         self._overflow_retries = 0
         self._overflow_owner: tuple[str, str] | None = None
         self._compactions = 0
@@ -105,6 +108,10 @@ class CompactService:
 
     def request_manual_compaction(self) -> None:
         self._manual_requested = True
+
+    def contribute_status(self, slots: StatusSlots) -> None:
+        if self._compacting:
+            slots.add(COMPACTION_STATUS_SLOT, "running")
 
     def _consume_manual_request(self) -> bool:
         if not self._manual_requested:
@@ -130,9 +137,7 @@ class CompactService:
             context_tokens_before=estimate_messages_tokens(messages),
             estimate_source="estimated_history",
         )
-        result = await self._commit(proposal)
-        metrics = proposal.metrics if proposal is not None and result else None
-        return result, metrics
+        return proposal is not None, proposal.metrics if proposal is not None else None
 
     async def _on_before_context(self, event: BeforeContextBuild):
         manual = self._consume_manual_request()
@@ -148,8 +153,7 @@ class CompactService:
             estimate_source="estimated_history",
             request_estimate=estimate_request_tokens(messages, ()),
         )
-        committed = await self._commit(proposal)
-        if not committed:
+        if proposal is None:
             return KeepContextRequest()
         return ReplaceContextRequest(
             replace(request, history=tuple(self.state.messages))
@@ -173,7 +177,7 @@ class CompactService:
         )
         if context_tokens < context_limit:
             return None
-        proposal = await self._compact(
+        await self._compact(
             list(self.state.messages),
             reason="automatic",
             selection=selection,
@@ -184,8 +188,6 @@ class CompactService:
             max_context_tokens=selection.context_window,
             output_reservation=output_reservation,
         )
-        if proposal is not None:
-            await self._commit(proposal)
         # The engine observes the changed history revision after observers and
         # rebuilds this candidate request from the compacted surface.
         return None
@@ -225,9 +227,6 @@ class CompactService:
                 max_context_tokens=max_context,
                 output_reservation=request.selection.generation.max_output_tokens,
             )
-            if proposal is None:
-                return None
-            result = await self._commit(proposal)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -235,7 +234,7 @@ class CompactService:
                 "context-overflow compaction failed; preserving provider error"
             )
             return None
-        if result and self.state.history.ids() != source_ids:
+        if proposal is not None and self.state.history.ids() != source_ids:
             self._overflow_retries += 1
             return RetryRequest(request)
         return None
@@ -249,13 +248,10 @@ class CompactService:
 
     async def _commit(
         self,
-        proposal: CompactionPlan | None,
-    ) -> bool:
+        proposal: CompactionPlan,
+    ) -> None:
         """Commit one immutable plan at the history ownership boundary."""
-        if proposal is None:
-            return False
-
-        original_messages = list(self.state.messages)
+        previous_count = len(self.state.messages)
         if proposal.selection.expected_revision != self.state.history.surface_revision:
             message = "Selected history changed while compacting"
             await self._record_end(proposal, TransactionFailed(error=message))
@@ -309,49 +305,39 @@ class CompactService:
             raise RuntimeError(message)
         metrics = proposal.metrics
         prefix_end = len(source_ids)
-        previous_count = len(original_messages)
-        try:
-            await self.state.replace_message_range(
-                0,
-                prefix_end,
-                [proposal.summary],
-                operation=f"compact:{proposal.id}",
-                preserve_transcript=True,
-            )
-            current_messages = list(self.state.messages)
-            committed = AfterCompact(
+        await self.state.history.replace_range(
+            0,
+            prefix_end,
+            [proposal.summary],
+            operation=f"compact:{proposal.id}",
+            preserve_transcript=True,
+            complete_transaction=TransactionRef(kind="compaction", id=proposal.id),
+        )
+        self._record_committed(proposal.reason, metrics, session)
+        self._compacting = False
+        current_messages = tuple(self.state.messages)
+        for event, payload in (
+            (POST_COMPACT, AfterCompact(
                 plan=proposal,
-                messages=tuple(current_messages),
+                messages=current_messages,
                 session=session,
                 previous_message_count=previous_count,
                 current_message_count=len(current_messages),
-            )
-            await self._events.emit(POST_COMPACT, committed)
-            await self._events.emit(
-                HISTORY_CHANGED,
-                HistoryChanged(
-                    tuple(current_messages),
-                    operation=f"compact:{proposal.reason}",
-                ),
-            )
-        except BaseException as exc:
-            await self._record_end(
-                proposal,
-                TransactionFailed(error=_exception_text(exc)),
-            )
-            raise
-        await self._record_end(proposal, TransactionCommitted())
-
-        self._record_committed(proposal.reason, metrics, session)
-        await self._publish_runtime_event(
-            CompactionCompleted(
+            )),
+            (HISTORY_CHANGED, HistoryChanged(
+                current_messages, operation=f"compact:{proposal.reason}",
+            )),
+            (RUNTIME_EVENT, RuntimeEvent(event=CompactionCompleted(
                 reason=proposal.reason,
                 metrics=metrics,
                 automatic=is_automatic_compaction(proposal.reason),
                 summary=proposal.summary,
-            )
-        )
-        return True
+            ))),
+        ):
+            try:
+                await self._events.emit(event, payload)
+            except Exception:
+                logger.exception("compaction notification failed event=%s", event)
 
     async def _record_end(
         self,
@@ -367,9 +353,7 @@ class CompactService:
     async def _close_stale_compactions(self) -> None:
         """Close durable transactions a crash left without an end marker.
 
-        The surface is a fold of the trajectory, so a crashed attempt has
-        either replaced it or not; closing the bracket keeps the transaction
-        ledger truthful instead of blocking every later compaction.
+        A committed replacement closes its transaction in the same batch.
         """
         for compaction_id in sorted(
             await self.state.history.open_transactions("compaction")
@@ -403,30 +387,33 @@ class CompactService:
     ) -> CompactionPlan | None:
         await self._close_stale_compactions()
         source_ids = self.state.history.ids()
-        proposal = await build_compaction_plan(
-            model=self.model,
-            selection=selection,
-            record_usage=self._record_auxiliary_usage,
-            publish_runtime_event=self._publish_runtime_event,
-            session=self.state.session,
-            messages=messages,
-            history_revision=self.state.history.surface_revision,
-            source_ids=source_ids,
-            reason=reason,
-            keep_recent_turns=self._keep_recent_turns,
-            summary_max_chars=self._summary_max_chars,
-            context_tokens_before=context_tokens_before,
-            estimate_source=estimate_source,
-            request_estimate=request_estimate,
-            context_limit=context_limit,
-            max_context_tokens=max_context_tokens,
-            output_reservation=output_reservation,
-            artifacts=self._artifacts,
-            compiler=self._compiler,
-            record_trajectory=lambda event: self.state.history.record(
-                event, durable=True
-            ),
-        )
+        try:
+            proposal = await build_compaction_plan(
+                model=self.model,
+                selection=selection,
+                record_usage=self._record_auxiliary_usage,
+                publish_runtime_event=self._publish_runtime_event,
+                session=self.state.session,
+                messages=messages,
+                history_revision=self.state.history.surface_revision,
+                source_ids=source_ids,
+                reason=reason,
+                keep_recent_turns=self._keep_recent_turns,
+                summary_max_chars=self._summary_max_chars,
+                context_tokens_before=context_tokens_before,
+                estimate_source=estimate_source,
+                request_estimate=request_estimate,
+                context_limit=context_limit,
+                max_context_tokens=max_context_tokens,
+                output_reservation=output_reservation,
+                artifacts=self._artifacts,
+                compiler=self._compiler,
+                record_trajectory=lambda event: self.state.history.record(event, durable=True),
+            )
+            if proposal is not None:
+                await self._commit(proposal)
+        finally:
+            self._compacting = False
         return proposal
 
     async def _record_auxiliary_usage(
@@ -436,7 +423,8 @@ class CompactService:
     ) -> None:
         await self._events.emit(AUXILIARY_USAGE_OBSERVED, AuxiliaryUsageObserved(observation, usage))
 
-    async def _publish_runtime_event(self, event) -> None:
+    async def _publish_runtime_event(self, event: CompactionStarted | CompactionFailed) -> None:
+        self._compacting = isinstance(event, CompactionStarted)
         await self._events.emit(
             RUNTIME_EVENT,
             RuntimeEvent(event=event),

@@ -6,7 +6,7 @@ from pydantic import ValidationError
 from XBotv2.agentloop.api.contracts import HumanInput, InboxItem, Inserted
 from XBotv2.agentloop.impl.history_store import session_has_messages
 from XBotv2.agentloop.impl.storage import SCHEMA, ConversationStore
-from XBotv2.core.api.domain import InboxTarget
+from XBotv2.core.api.domain import InboxTarget, TransactionRef, TransactionStarted
 from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.history import HistoryCursorInvalid, HistoryRevisionConflict
 from XBotv2.core.api.messages import CompactionSummaryMessage, HumanInputMessage
@@ -135,4 +135,81 @@ async def test_recovers_synced_batch_after_projection_rollback_and_repairs_a_tor
         with pytest.raises(ValidationError):
             await repositories.journal.recover()
         assert log_path.read_bytes() == prefix + corrupt
+        sessions.release(scope.session_id, lease)
+
+
+async def test_display_page_counts_projected_message_bodies_in_both_directions(tmp_path, monkeypatch):
+    from XBotv2.agentloop.impl import history_store
+
+    scope = ThreadScope("session", "main")
+    log_path = tmp_path / "sessions" / "session" / "threads" / "main" / "rollout.jsonl"
+    messages = tuple(
+        HumanInputMessage(id=identity, parts=(TextPart(text="x" * 800),))
+        for identity in ("first", "second", "third")
+    )
+    with Store.open(tmp_path) as store:
+        sessions = SessionRepository(store)
+        lease = sessions.claim(scope.session_id)
+        thread = sessions.thread(scope.session_id, scope.thread_id)
+        await thread.remember(ThreadFacts(workspace_root=str(tmp_path)))
+        history = ConversationStore(store.bind(SCHEMA), scope, thread, log_path, lease).history
+        await history.append(messages, starts_turn=True)
+        monkeypatch.setattr(history_store, "_PAGE_BYTES", 1500)
+
+        def identity(message, _args):
+            return message.id
+
+        last = await history.display_page(identity, limit=10)
+        assert last.items == ("third",)
+        middle = await history.display_page(identity, limit=10, cursor=last.older_cursor)
+        assert middle.items == ("second",)
+        forward = await history.display_page(identity, limit=10, cursor=middle.newer_cursor)
+        assert forward.items == ("third",)
+
+        monkeypatch.setattr(history_store, "_PAGE_BYTES", 500)
+        oversized = await history.display_page(identity, limit=10)
+        assert oversized.items == ("third",)
+        older = await history.display_page(identity, limit=10, cursor=oversized.older_cursor)
+        assert older.items == ("second",)
+        sessions.release(scope.session_id, lease)
+
+
+async def test_replay_recovers_history_replacement_and_commit_together(tmp_path, monkeypatch):
+    scope = ThreadScope("session", "main")
+    log_path = tmp_path / "sessions" / "session" / "threads" / "main" / "rollout.jsonl"
+    original = HumanInputMessage(id="original", parts=(TextPart(text="Original"),))
+    summary = CompactionSummaryMessage(id="summary", summary="Kept summary")
+    transaction = TransactionRef(kind="compaction", id="interrupted")
+    with Store.open(tmp_path) as store:
+        sessions = SessionRepository(store)
+        lease = sessions.claim(scope.session_id)
+        thread = sessions.thread(scope.session_id, scope.thread_id)
+        await thread.remember(ThreadFacts(workspace_root=str(tmp_path)))
+        repositories = ConversationStore(store.bind(SCHEMA), scope, thread, log_path, lease)
+        history, journal = repositories.history, repositories.journal
+        await history.append((original,), starts_turn=True)
+        await history.record(TransactionStarted(transaction=transaction), durable=True)
+        checkpoint = await journal.committed_position()
+
+        def interrupt(*_args):
+            raise OSError("projection interrupted")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(journal, "_advance", interrupt)
+            with pytest.raises(OSError, match="projection interrupted"):
+                await history.replace_surface(
+                    (original.id,), (summary,), operation="compact:interrupted",
+                    preserve_transcript=True, complete_transaction=transaction,
+                )
+
+        assert await journal.committed_position() == checkpoint
+        assert await history.load_surface() == (original,)
+        assert await history.open_transactions("compaction") == {transaction.id}
+        await journal.recover()
+        assert await history.load_surface() == (summary,)
+        assert (await history.page_transcript(limit=2)).items == (original,)
+        assert not await history.open_transactions("compaction")
+        assert (await journal.committed_position())[1] == checkpoint[1] + 1
+        entry = (await history.page_trajectory(limit=1)).page.items[0]
+        assert entry.event.outcome.kind == "committed"
         sessions.release(scope.session_id, lease)

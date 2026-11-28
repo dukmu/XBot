@@ -15,6 +15,7 @@ from XBotv2.core.api.paths import RuntimePaths
 from XBotv2.llm.impl.mock import MockLLM
 from XBotv2.main import open_runtime
 from XBotv2.session.api.contracts import SESSIONS, OpenSession, SessionNotFound
+from XBotv2.session.api.storage import ThreadFacts
 
 
 async def _session(tmp_path, manager, session_id):
@@ -46,7 +47,15 @@ async def test_list_sessions_keeps_an_unreadable_session_visible(
     caplog.set_level("WARNING", logger="xbotv2.session")
     await _session(tmp_path, manager, "good")
     await _session(tmp_path, manager, "broken")
-    _fail_metadata_for(monkeypatch, manager, "broken")
+    catalog = manager._repository.catalog
+
+    async def unreadable_row(*args):
+        return tuple(
+            {**row, "title": None} if row["id"] == "broken" else row
+            for row in await catalog(*args)
+        )
+
+    monkeypatch.setattr(manager._repository, "catalog", unreadable_row)
 
     summaries = {summary.session_id: summary for summary in (await manager.list_sessions()).items}
 
@@ -54,6 +63,39 @@ async def test_list_sessions_keeps_an_unreadable_session_visible(
     assert summaries["good"].unreadable is False
     assert summaries["broken"].unreadable is True
     assert "session.catalog.unreadable" in caplog.text
+
+
+async def test_catalog_replays_a_synced_first_message_without_opening_the_thread(
+    tmp_path, manager, monkeypatch,
+):
+    session_id = "first-message"
+    repository = manager._repository
+    lease = repository.claim(session_id)
+    try:
+        thread = repository.thread(session_id, "main")
+        await thread.remember(ThreadFacts(workspace_root=str(tmp_path), title="Saved title"))
+        store = manager._root.require(ARCHIVE)._store(session_id, "main", lease=lease)
+
+        def interrupt(*_args):
+            raise OSError("projection interrupted")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(store.journal, "_advance", interrupt)
+            with pytest.raises(OSError, match="projection interrupted"):
+                await store.history.append((
+                    HumanInputMessage(id="first", parts=(TextPart(text="Synced"),)),
+                ), starts_turn=True)
+        assert await store.journal.committed_position() == (0, 0)
+    finally:
+        repository.release(session_id, lease)
+
+    summary, = (await manager.list_sessions()).items
+    assert summary.title == "Saved title"
+    assert summary.workspace_root == str(tmp_path)
+    assert summary.thread_count == 1
+    assert summary.status == "inactive"
+    assert not summary.blank
+    assert (await store.journal.committed_position())[1] == 1
 
 
 @pytest.mark.asyncio

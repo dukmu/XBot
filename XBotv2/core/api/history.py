@@ -13,6 +13,7 @@ from XBotv2.core.api.domain import (
     Cursor,
     HistoryRevision,
     TransactionEnded,
+    TransactionRef,
     TransactionStarted,
 )
 from XBotv2.core.api.messages import ConversationMessage
@@ -108,6 +109,7 @@ class HistorySink(Protocol):
         operation: str,
         preserve_transcript: bool,
         expected_version: int,
+        complete_transaction: TransactionRef | None = None,
     ) -> int: ...
 
     async def record(self, event: DurableEvent, *, durable: bool = False) -> None: ...
@@ -157,6 +159,7 @@ class History(Protocol):
         *,
         operation: str,
         preserve_transcript: bool = False,
+        complete_transaction: TransactionRef | None = None,
     ) -> None: ...
 
     async def record(self, event: DurableEvent, *, durable: bool = False) -> None: ...

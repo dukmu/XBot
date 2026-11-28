@@ -14,7 +14,9 @@ from XBotv2.agentloop.api.rollout import (
     HistoryContext, HistoryEdited, MessagesCommitted, ModelRequested, TransactionRecorded,
 )
 from XBotv2.agentloop.impl.journal import ThreadJournal
-from XBotv2.core.api.domain import HistoryRevision, TransactionStarted
+from XBotv2.core.api.domain import (
+    HistoryRevision, TransactionCommitted, TransactionEnded, TransactionRef, TransactionStarted,
+)
 from XBotv2.core.api.history import (
     DurableEvent,
     DurableEventRecorded,
@@ -194,6 +196,19 @@ _TRANSCRIPT_MESSAGES = tuple(
     )
     for direction, operator in (("older", "<"), ("newer", ">"))
 )
+_DISPLAY_MESSAGES = tuple(
+    Query(
+        f"display_messages_{direction}",
+        "thread",
+        "SELECT t.id AS id, t.position AS position, length(m.body) AS body_bytes "
+        "FROM transcript t JOIN messages m ON m.id = t.id "
+        f"WHERE t.position {operator} :bound",
+        (_ID, _POSITION, Field("body_bytes", ValueType.INT)),
+        order=("position",),
+        descending=operator == "<",
+    )
+    for direction, operator in (("older", "<"), ("newer", ">"))
+)
 _SURFACE_SPAN_STATS = Query(
     "workset_span_stats",
     "thread",
@@ -207,6 +222,19 @@ _SESSION_CONTENT = Query(
     "global",
     "SELECT id FROM history_head WHERE session_id=:session AND transcript_count>0 LIMIT 1",
     (_ID,),
+    all_scopes=True,
+)
+_SESSIONS_WITH_CONTENT = Query(
+    "sessions_with_content",
+    "global",
+    "WITH RECURSIVE requested(position, id) AS ("
+    "SELECT 0, json_extract(:sessions, '$[0]') UNION ALL "
+    "SELECT position + 1, json_extract(:sessions, '$[' || (position + 1) || ']') "
+    "FROM requested WHERE position + 1 < json_array_length(:sessions)) "
+    "SELECT DISTINCT session_id FROM history_head "
+    "WHERE session_id IN (SELECT id FROM requested) AND transcript_count>0",
+    (_SESSION_ID,),
+    order=("session_id",),
     all_scopes=True,
 )
 _TRANSCRIPT_RANGE = Query(
@@ -251,8 +279,10 @@ HISTORY_QUERIES = (
     *_ORDER[_TRANSCRIPT],
     _WORKSET,
     *_TRANSCRIPT_MESSAGES,
+    *_DISPLAY_MESSAGES,
     _SURFACE_SPAN_STATS,
     _SESSION_CONTENT,
+    _SESSIONS_WITH_CONTENT,
     _TRANSCRIPT_RANGE,
     _OPEN,
     _TRAJECTORY_PAGE,
@@ -287,6 +317,19 @@ async def session_has_messages(domain: Domain, session_id: str) -> bool:
         domain.at(Global()).read, lambda tx: tx.one(_SESSION_CONTENT, {"session": session_id})
     )
     return row is not None
+
+
+async def sessions_with_messages(domain: Domain, session_ids: Sequence[str]) -> set[str]:
+    if not session_ids:
+        return set()
+    params = {"sessions": json.dumps(session_ids)}
+    page = await run_file_io(
+        domain.at(Global()).read,
+        lambda tx: tx.page(
+            _SESSIONS_WITH_CONTENT, params, PageRequest(len(session_ids), _PAGE_BYTES),
+        ),
+    )
+    return {row["session_id"] for row in page.rows}
 
 
 async def reassign_copied_head(data: ScopedStore, session_id: str) -> None:
@@ -658,15 +701,31 @@ class HistoryRepository:
         )
 
     async def replace_surface(
-        self, source_ids, messages, *, operation, preserve_transcript, expected_version=None
+        self, source_ids, messages, *, operation, preserve_transcript, expected_version=None,
+        complete_transaction: TransactionRef | None = None,
     ) -> int:
-        return await self._journal.commit(
-            HistoryEdited(
-                source_ids=tuple(source_ids), messages=tuple(messages),
-                operation=operation, preserve_transcript=preserve_transcript,
-            ),
-            validate=lambda tx: _check_version(_head(tx), expected_version),
+        edit = HistoryEdited(
+            source_ids=tuple(source_ids), messages=tuple(messages),
+            operation=operation, preserve_transcript=preserve_transcript,
         )
+        events = (edit,)
+        if complete_transaction is not None:
+            events += (TransactionRecorded(
+                event=TransactionEnded(
+                    transaction=complete_transaction, outcome=TransactionCommitted(),
+                ),
+                timestamp=datetime.now(timezone.utc),
+            ),)
+
+        def validate(tx):
+            _check_version(_head(tx), expected_version)
+            if complete_transaction is not None:
+                key = (complete_transaction.kind, complete_transaction.id)
+                if tx.get(_TRANSACTION, key) is None:
+                    raise HistoryRevisionConflict("History transaction is no longer open")
+
+        version, *_ = await self._journal.commit_batch(events, validate=validate)
+        return version
 
     async def record(
         self, event: DurableEvent, *, durable: bool = False, timestamp: datetime | None = None
@@ -695,7 +754,6 @@ class HistoryRepository:
 
         def read(tx):
             revision = self._revision("transcript", _head(tx)[_TRANSCRIPT_VERSION])
-            _, _, older, newer, _ = _ORDER[_TRANSCRIPT]
             first = _edge(tx, _TRANSCRIPT, last=False)
             last = _edge(tx, _TRANSCRIPT, last=True)
             anchor = before_id if before_id is not None else after_id
@@ -715,11 +773,18 @@ class HistoryRepository:
             if not last:
                 return HistoryPage((), None)
             forwards = oldest or boundary < 0
-            query = (
-                _TRANSCRIPT_MESSAGES[forwards] if project is None else newer if forwards else older
-            )
+            query = (_TRANSCRIPT_MESSAGES if project is None else _DISPLAY_MESSAGES)[forwards]
             page = tx.page(query, {"bound": abs(boundary)}, PageRequest(limit, _PAGE_BYTES))
-            rows = page.rows if forwards else page.rows[::-1]
+            rows = page.rows
+            if project is not None:
+                budget = _PAGE_BYTES
+                for index, row in enumerate(rows):
+                    budget -= row["body_bytes"]
+                    if index and budget < 0:
+                        rows = rows[:index]
+                        break
+            if not forwards:
+                rows = rows[::-1]
             if not rows:
                 return HistoryPage((), None)
 

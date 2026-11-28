@@ -2,12 +2,9 @@
 
 It owns four things the rest of the client must not worry about:
 
-* **sequence continuity** -- frames are applied once, in order. A gap is reported
-  to the user and the frame is still applied; a replayed frame (which recovery
-  produces on purpose) is not applied twice.
-* **recovery** -- an evicted cursor resubscribes from the oldest retained frame,
-  and a rebuild re-opens the session for a fresh baseline. Both are bounded, and
-  running out of budget is reported instead of looping.
+* **sequence continuity** -- frames are applied once, in order. A gap or an
+  evicted cursor triggers a fresh baseline before applying later frames.
+* **recovery** -- a bounded rebuild re-opens the session for a fresh baseline.
 * **the watchdog** -- the thread summary is the server's own answer for whether a
   turn is running. The session descriptor has no such field, so this read is what
   keeps the status honest after a lost terminal frame or a mid-turn attach.
@@ -265,8 +262,11 @@ class TransportConfig:
     history_retention: int = DEFAULT_HISTORY_RETENTION
     watchdog_seconds: float = 5.0
     reconnect_delays: tuple[float, ...] = (0.05, 0.1, 0.25)
-    cursor_recoveries: int = 3
     baseline_rebuilds: int = 2
+
+
+class _EventSequenceGap(RuntimeError):
+    pass
 
 
 class TransportSession:
@@ -298,7 +298,6 @@ class TransportSession:
         self._cursor = 0
         self._stopped = False
         self._watchdog_failed = False
-        self._cursor_recoveries = 0
         self._baseline_rebuilds = 0
         self._archived: ThreadSummary | None = None
         self._switch_lock = asyncio.Lock()
@@ -419,13 +418,26 @@ class TransportSession:
         key = opened.data.key
         pending = replay_pending_interactions(opened.data.pending_interactions)
         page = await self._backend.list_display_messages(key.session_id, key.thread_id, limit=self._config.history_window)
+        jobs_error = None
+        try:
+            jobs = await self._backend.list_jobs(key.session_id, key.thread_id)
+        except Exception as exc:
+            jobs = JobListResponse(session_id=key.session_id, thread_id=key.thread_id)
+            jobs_error = LocalNotice(
+                notice_kind="jobs",
+                text=f"Could not load background tasks: {exc}",
+                level="warning",
+            )
         self._attached_to(key.session_id, key.thread_id)
         self._archived = None
+        self._cursor = opened.data.event_cursor
         self._emit(opened)
         self._emit(DisplayHistoryLoaded(page))
         for event in pending:
             self._emit(event)
-        self._cursor = opened.data.event_cursor
+        self._emit(jobs)
+        if jobs_error is not None:
+            self._emit(jobs_error)
 
     async def _open_view(
         self,
@@ -485,7 +497,6 @@ class TransportSession:
                 thread_id=thread_id,
                 workspace_root=workspace_root,
             )
-            self._cursor_recoveries = 0
             self._baseline_rebuilds = 0
             self._restart.set()
             if not self.archived:
@@ -506,10 +517,6 @@ class TransportSession:
     async def list_agents(self) -> AgentListResponse:
         """The agents this thread can switch to."""
         return await self._backend.list_agents(self._session_id, self._thread_id)
-
-    async def list_jobs(self) -> JobListResponse:
-        """The authoritative background jobs for the attached thread."""
-        return await self._backend.list_jobs(self._session_id, self._thread_id)
 
     async def configuration(self) -> ConfigurationCatalog:
         return await self._backend.list_configuration(
@@ -600,8 +607,6 @@ class TransportSession:
             except Exception as exc:
                 if self._stopped:
                     return
-                if self._rewind_cursor(exc):
-                    continue
                 try:
                     rebuilt = await self._rebuild_baseline(exc)
                 except Exception as recovery_error:
@@ -686,6 +691,8 @@ class TransportSession:
                     return applied
                 if self._apply(frame):
                     applied += 1
+                    if frame.sequence:
+                        self._baseline_rebuilds = 0
             return applied
         finally:
             child_tasks = [
@@ -701,13 +708,14 @@ class TransportSession:
     def _apply(self, frame: ServerEvent) -> bool:
         sequence = frame.sequence
         if sequence and sequence <= self._cursor:
-            # Recovery resubscribes behind the cursor on purpose, so the server
-            # replays frames already applied. Applying them again would double
-            # every counter they carry.
+            # Duplicated frames must not update counters twice.
             return False
         if sequence and self._cursor and sequence > self._cursor + 1:
             self._emit(
                 StreamGapDetected(expected=self._cursor + 1, received=sequence)
+            )
+            raise _EventSequenceGap(
+                f"Expected session event {self._cursor + 1}, received {sequence}"
             )
         try:
             events = self._translator.translate(frame)
@@ -722,24 +730,14 @@ class TransportSession:
             self._cursor = sequence
         return True
 
-    def _rewind_cursor(self, exc: BaseException) -> bool:
-        """Resubscribe from the oldest frame the server still retains."""
-        if not isinstance(exc, XBotClientError) or exc.code != CURSOR_EXPIRED:
-            return False
-        if self._cursor_recoveries >= self._config.cursor_recoveries:
-            return False
-        oldest = exc.details.get("oldest_sequence")
-        if not isinstance(oldest, int) or isinstance(oldest, bool) or oldest < 1:
-            return False
-        self._cursor = max(0, oldest - 1)
-        self._cursor_recoveries += 1
-        return True
-
     async def _rebuild_baseline(self, exc: BaseException) -> bool:
         """Re-open the session for a fresh cursor and history."""
-        if not isinstance(exc, XBotClientError) or exc.code not in {
-            CURSOR_EXPIRED, "thread_not_active", "invalid_session_event_cursor",
-        }:
+        if not (
+            isinstance(exc, _EventSequenceGap)
+            or isinstance(exc, XBotClientError) and exc.code in {
+                CURSOR_EXPIRED, "thread_not_active", "invalid_session_event_cursor",
+            }
+        ):
             return False
         if self._baseline_rebuilds >= self._config.baseline_rebuilds:
             return False
@@ -749,7 +747,6 @@ class TransportSession:
                 mode="resume", session_id=self._session_id or None,
                 thread_id=self._thread_id, workspace_root=None,
             )
-            self._cursor_recoveries = 0
         return True
 
     async def _open(

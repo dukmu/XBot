@@ -5,7 +5,7 @@ import asyncio
 from collections.abc import Iterable, Iterator, Sequence
 from typing import overload
 from uuid import uuid4
-from XBotv2.core.api.domain import Cursor, HistoryRevision
+from XBotv2.core.api.domain import Cursor, HistoryRevision, TransactionRef
 from XBotv2.core.api.messages import ConversationMessage, HumanInputMessage
 from XBotv2.core.api.history import (
     HistorySink,
@@ -121,6 +121,7 @@ class ConversationHistory(Sequence[ConversationMessage]):
         *,
         operation: str,
         preserve_transcript: bool = False,
+        complete_transaction: TransactionRef | None = None,
     ) -> None:
         """Replace a current span only if its pre-await revision still applies."""
         proposed_revision = self.surface_revision
@@ -146,6 +147,7 @@ class ConversationHistory(Sequence[ConversationMessage]):
                         operation=operation,
                         preserve_transcript=preserve_transcript,
                         expected_version=self._storage_version,
+                        complete_transaction=complete_transaction,
                     )
                 except BaseException as error:
                     try:
