@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import defaultdict
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import uvicorn
@@ -11,7 +12,23 @@ from XBotv2.main import open_runtime
 from XBotv2.loader.api.contracts import PluginOverlay
 from XBotv2.llm.api.contracts import LLM
 from XBotv2.core.api.paths import RuntimePaths
+from XBotv2.core.api.provider import ModelRequest
+from XBotv2.core.api.providers import ProviderCapabilities
+from XBotv2.core.api.runtime_logging import runtime_log_context
 from XBotv2.llm.impl.mock import MockLLM
+
+
+class ThreadMock:
+    """Keep each thread's scripted replies independent in one real test server."""
+
+    capabilities = ProviderCapabilities(frozenset({"text", "image"}))
+
+    def __init__(self, responses):
+        self._threads = defaultdict(lambda: MockLLM(responses, input_modalities=["text", "image"]))
+
+    def astream(self, request: ModelRequest):
+        context = runtime_log_context()
+        return self._threads[context["session_id"], context["thread_id"]].astream(request)
 
 
 async def main() -> None:
@@ -78,8 +95,44 @@ async def main() -> None:
                 "provider_name": "default", "workspace_root": str(workspace), "no_plugins": True,
             }}]),
         )
-        application.require(LLM).unregister("openai")
-        application.require(LLM).register("openai", lambda *_: MockLLM(responses=[{'tool_calls': [{'id': 'browser-read', 'name': 'read', 'args': {'path': str(workspace / 'sample.txt')}}]}, {'content': 'A real MockLLM response through the XBot HTTP stream.', 'reasoning': 'I am checking the real transport before replying.', 'chunks': [{'reasoning': 'I am checking the real '}, {'reasoning': 'transport before replying. '}, {'content': 'A real MockLLM response '}, {'content': 'through the XBot HTTP stream.'}], 'chunk_delay_ms': 1500, 'usage_metadata': {'input_tokens': 12, 'output_tokens': 10, 'total_tokens': 22}}, {'content': 'The clipboard image reached the real MockLLM.', 'chunks': [{'content': 'The clipboard image reached '}, {'content': 'the real MockLLM.'}], 'chunk_delay_ms': 90}, {'content': 'The second real turn stayed aligned with the first.', 'reasoning': 'I am comparing both persisted turns.', 'chunks': [{'reasoning': 'I am comparing both persisted turns. '}, {'content': 'The second real turn stayed '}, {'content': 'aligned with the first.'}], 'chunk_delay_ms': 90}], input_modalities=['text', 'image']))
+        responses = [
+            {
+                "tool_calls": [{
+                    "id": "browser-read", "name": "read",
+                    "args": {"path": str(workspace / "sample.txt")},
+                }],
+            },
+            {
+                "content": "A real MockLLM response through the XBot HTTP stream.",
+                "reasoning": "I am checking the real transport before replying.",
+                "chunks": [
+                    {"reasoning": "I am checking the real "},
+                    {"reasoning": "transport before replying. "},
+                    {"content": "A real MockLLM response "},
+                    {"content": "through the XBot HTTP stream."},
+                ],
+                "chunk_delay_ms": 1500,
+                "usage_metadata": {"input_tokens": 12, "output_tokens": 10, "total_tokens": 22},
+            },
+            {
+                "content": "The clipboard image reached the real MockLLM.",
+                "chunks": [{"content": "The clipboard image reached "}, {"content": "the real MockLLM."}],
+                "chunk_delay_ms": 90,
+            },
+            {
+                "content": "The second real turn stayed aligned with the first.",
+                "reasoning": "I am comparing both persisted turns.",
+                "chunks": [
+                    {"reasoning": "I am comparing both persisted turns. "},
+                    {"content": "The second real turn stayed "},
+                    {"content": "aligned with the first."},
+                ],
+                "chunk_delay_ms": 90,
+            },
+        ]
+        llm = application.require(LLM)
+        llm.unregister("openai")
+        llm.register("openai", lambda *_: ThreadMock(responses))
         server = uvicorn.Server(
             uvicorn.Config(
                 application.server,

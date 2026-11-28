@@ -23,8 +23,10 @@ test("real service: stream, tool, media and resume", async ({ page }) => {
   });
   await page.getByRole("button", { name: "Send" }).click();
   await expect(page.getByText("The clipboard image reached the real MockLLM.", { exact: true })).toBeVisible();
-  const sessionId = (await (await page.request.get("/api/sessions")).json()).sessions[0].session_id;
-  const history = await (await page.request.get(`/api/sessions/${sessionId}/threads/main/messages`)).json();
+  const session = await page.evaluate(() => JSON.parse(localStorage.getItem("xbotv2.openSession")!));
+  const history = await (await page.request.get(
+    `/api/sessions/${session.session_id}/threads/${session.thread_id}/messages`,
+  )).json();
   expect(history.items.some((item: { kind: string; media?: unknown[] }) => item.kind === "human_input" && item.media?.length)).toBe(true);
 
   await page.reload();
