@@ -59,11 +59,10 @@ def _write_config(data_dir: Path, provider_url: str, *, compact_recent: int | No
                     },
                 },
                 *([
-                    {"id": "team", "name": "team", "config": {"enabled": True}},
                     {"id": "permissions", "name": "permissions", "config": {
                         "default_decision": "ask",
                         "rules": [
-                            {"tool_pattern": "(?:task_create|task_update|team_publish|team_latest|shell)",
+                            {"tool_pattern": "(?:discover_tools|task_create|task_update|team|shell)",
                              "decision": "allow"},
                             {"tool_pattern": ".*", "param_patterns": {"command": "rm -rf /.*"},
                              "decision": "deny"},

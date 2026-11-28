@@ -3,7 +3,7 @@ from collections import Counter
 
 import pytest
 
-from scripts.stress.product import consume_until, process_details, sample
+from scripts.stress.product import consume_until, count_board, create_board, process_details, sample
 from scripts.stress.server import LiveMockServerHarness
 
 
@@ -13,12 +13,9 @@ async def test_real_provider_tool_steps_and_compaction(tmp_path):
         30, data_dir=tmp_path / "data", mock_tools=True, tool_steps=2,
         compact_recent=1, capture_requests=False, chunk_delay_ms=0,
     ) as harness:
-        from XBotv2.persistence.api.contracts import PERSISTENCE
         from XBotv2.session.api.replay import REPLAY_POOL
         client = harness.client
-        backend = harness.application.require(PERSISTENCE)
         replay = harness.application.require(REPLAY_POOL)
-        assert backend.record_cache_stats["budget_bytes"] > 0
         assert replay.stats["budget_bytes"] > 0
         opened = await client.open_session(session_id="s", thread_id="main", mode="new")
         cursor = opened.data.event_cursor
@@ -45,7 +42,7 @@ async def test_real_provider_tool_steps_and_compaction(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_product_todo_team_and_range_artifact(tmp_path):
+async def test_product_todo_and_team_board(tmp_path):
     import asyncio
     import httpx
     async with LiveMockServerHarness(
@@ -57,10 +54,9 @@ async def test_product_todo_team_and_range_artifact(tmp_path):
         opened = await client.open_session(session_id="s", thread_id="main", mode="new")
         cursor = opened.data.event_cursor
         async with httpx.AsyncClient(base_url=harness.base_url) as observer:
-            member = await observer.put("/sessions/s/threads/main/teams/stress/members/main")
-            assert member.status_code == 200 and member.json()["changed"]
+            team_id = await create_board(observer, "s")
         events = Counter()
-        await client.send_message("s", "main", "Product workload turn 1", request_id="first")
+        await client.send_message("s", "main", f"Product workload turn 1 team_id={team_id}", request_id="first")
         cursor = await asyncio.wait_for(consume_until(client, "s", cursor, "turn_ended", events), 30)
         async with httpx.AsyncClient(base_url=harness.base_url) as observer:
             first = await observer.get("/sessions/s/threads/main/todos")
@@ -70,28 +66,27 @@ async def test_product_todo_team_and_range_artifact(tmp_path):
             target = next(task["id"] for task in tasks if task["subject"] == "Workload task 2")
             for number in (2, 3, 4):
                 await client.send_message(
-                    "s", "main", f"Product workload turn {number}", request_id=f"r{number}",
+                    "s", "main", f"Product workload turn {number} team_id={team_id}", request_id=f"r{number}",
                 )
                 cursor = await asyncio.wait_for(
                     consume_until(client, "s", cursor, "turn_ended", events), 30,
                 )
             await client.send_message(
-                "s", "main", f"Product workload turn 8 complete_task={target} read_board=1",
+                "s", "main", f"Product workload turn 8 team_id={team_id} complete_task={target} read_board=1",
                 request_id="second",
             )
             await asyncio.wait_for(consume_until(client, "s", cursor, "turn_ended", events), 30)
             result = await observer.get("/sessions/s/threads/main/todos")
             assert result.json()["completed_count"] == 1
             assert len(result.json()["tasks"]) == 4
-            board = await observer.get("/sessions/s/threads/main/teams/stress/count")
-            assert board.json()["count"] == 5
-        assert harness.provider.agent_requests == 40
+            assert await count_board(observer, "s", team_id) == 5
+        assert harness.provider.agent_requests == 41
         assert harness.provider.product_notice_requests > 0
         assert events["tool.task_create"] == 5
         assert events["tool.task_update"] == 1
-        assert events["tool.team_publish"] == 5
-        assert events["tool.team_latest"] == 1
-        assert events["team_range_artifacts"] == 6
+        assert events["team_published"] == 5
+        assert events["team_read"] == 1
+        assert events["team_messages_read"] == 3
 
 
 @pytest.mark.asyncio
@@ -140,12 +135,11 @@ async def test_matching_execution_end_before_compaction_with_todo_reminder(tmp_p
             cursor = opened.data.event_cursor
             events = Counter()
             async with httpx.AsyncClient(base_url=harness.base_url) as observer:
-                member = await observer.put("/sessions/s/threads/main/teams/stress/members/main")
-                member.raise_for_status()
+                team_id = await create_board(observer, "s")
                 for number in range(1, 5):
                     input_id = f"input-{number}"
                     await client.send_message(
-                        "s", "main", f"Product workload turn {number}", request_id=input_id,
+                        "s", "main", f"Product workload turn {number} team_id={team_id}", request_id=input_id,
                     )
                     cursor = await asyncio.wait_for(
                         consume_until(
@@ -158,10 +152,10 @@ async def test_matching_execution_end_before_compaction_with_todo_reminder(tmp_p
                     consume_until(client, "s", cursor, "compaction_completed", events), 30,
                 )
             assert events["turn_ended"] == events["execution_ended"] == 4
-            assert events["tool_succeeded"] == 4
+            assert events["tool_succeeded"] == 5
             assert events["compaction_completed"] >= 1
             assert harness.provider.product_notice_requests > 0
-            assert harness.provider.tool_responses == 4
+            assert harness.provider.tool_responses == 5
         report = measurements.report()
         assert report["counts"]["model_json_encodes"] >= 8
         assert report["model_json_cpu_ns"] > 0

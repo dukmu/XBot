@@ -147,16 +147,13 @@ async def consume_until(
                 name = call.get("name", "") if isinstance(call, dict) else ""
                 if name:
                     counts[f"tool.{name}"] += 1
-                if name in {"team_publish", "team_latest"}:
-                    output = outcome.get("output", {})
-                    artifacts = output.get("artifacts", []) if isinstance(output, dict) else []
-                    if not artifacts or not all(
-                        isinstance(ref, dict) and ref.get("kind") == "context"
-                        and str(ref.get("id", "")).startswith("records/")
-                        for ref in artifacts
-                    ):
-                        raise RuntimeError(f"{name} did not return a record-range artifact")
-                    counts["team_range_artifacts"] += len(artifacts)
+                if name == "team":
+                    result = json.loads(outcome["output"]["parts"][0]["text"])
+                    if "message" in result:
+                        counts["team_published"] += 1
+                    else:
+                        counts["team_read"] += 1
+                        counts["team_messages_read"] += len(result["messages"])
                 timing = event.payload.get("timing", {})
                 if tool_latencies is not None and isinstance(timing, dict):
                     duration = timing.get("duration_ms")
@@ -179,6 +176,23 @@ async def consume_until(
                         raise RuntimeError("execution completed without its turn_ended event")
                 return cursor
     raise RuntimeError(f"event stream ended before {terminal}")
+
+
+async def _team_operation(observer, operation, session_id, **request):
+    response = await observer.post("/operations", json={
+        "operation": f"teams.{operation}",
+        "request": {"actor": {"session_id": session_id, "thread_id": "main"}, **request},
+    })
+    response.raise_for_status()
+    return response.json()
+
+
+async def create_board(observer, session_id):
+    return (await _team_operation(observer, "manage", session_id, action="create", name="stress"))["team_id"]
+
+
+async def count_board(observer, session_id, team_id):
+    return (await _team_operation(observer, "read", session_id, team_id=team_id, selection={"total": True}))["total"]
 
 
 def allocation(total, workers, index):
@@ -232,6 +246,7 @@ async def _run(args):
     compact_latencies = deque(maxlen=512)
     sessions = [f"product-{i}" for i in range(n)]
     cursors = [0] * n
+    team_ids = []
     task_ids = [[] for _ in range(n)]
     completed_turns = 0
     completed_compactions = 0
@@ -249,22 +264,14 @@ async def _run(args):
             client = harness.client
             assert client is not None and harness.data_dir is not None
             data_dir = harness.data_dir
-            from XBotv2.persistence.api.contracts import PERSISTENCE
             from XBotv2.session.api.replay import REPLAY_POOL
-            backend = harness.application.require(PERSISTENCE)
             replay = harness.application.require(REPLAY_POOL)
-            report["parameters"].update({
-                "connection_limit": backend.limits.connection_limit,
-                "record_cache_budget_bytes": backend.record_cache_stats["budget_bytes"],
-                "artifact_cache_budget_bytes": backend.artifact_cache.budget,
-                "replay_budget_bytes": replay.stats["budget_bytes"],
-            })
+            report["parameters"]["replay_budget_bytes"] = replay.stats["budget_bytes"]
 
             initial_write_bytes = process_io().get("write_bytes")
             if initial_write_bytes is None:
                 report["limitations"].append("Process write-byte budget unavailable on this platform.")
             started_sample = sample("server_started", data_dir)
-            started_sample["record_cache"] = backend.record_cache_stats
             started_sample["event_replay"] = replay.stats
             report["samples"].append(started_sample)
             print(json.dumps({"phase": "server_started", "data_dir": str(data_dir),
@@ -277,12 +284,7 @@ async def _run(args):
                 opened = await client.open_session(session_id=identity, thread_id="main", mode="new")
                 startup_latencies.append((time.perf_counter() - opened_at) * 1000)
                 cursors[i] = opened.data.event_cursor
-                membership = await observer.put(
-                    f"/sessions/{identity}/threads/main/teams/stress/members/main"
-                )
-                membership.raise_for_status()
-                if not membership.json()["changed"]:
-                    raise RuntimeError(f"team membership not created for {identity}")
+                team_ids.append(await create_board(observer, identity))
             if args.slow_sse:
                 slow_client = await cleanup.enter_async_context(httpx.AsyncClient(timeout=None))
                 slow_response = await cleanup.enter_async_context(slow_client.stream(
@@ -297,24 +299,21 @@ async def _run(args):
                 }
             async def record_stage(label):
                 threads = []
-                for identity in sessions:
+                for identity, team_id in zip(sessions, team_ids):
                     thread = await client.get_thread(identity, "main")
                     base = f"/sessions/{identity}/threads/main"
                     todo_response = await observer.get(base + "/todos")
                     todo_response.raise_for_status()
-                    board_response = await observer.get(base + "/teams/stress/count")
-                    board_response.raise_for_status()
                     todos = todo_response.json()
-                    board = board_response.json()
+                    board_messages = await count_board(observer, identity, team_id)
                     threads.append({
                         "session_id": identity, "status": thread.status,
                         "working_messages": thread.message_count,
                         "active_todos": len(todos["tasks"]),
                         "completed_todos": todos["completed_count"],
-                        "board_messages": board["count"],
+                        "board_messages": board_messages,
                     })
                 value = sample(label, data_dir)
-                value["record_cache"] = backend.record_cache_stats
                 value["event_replay"] = replay.stats
                 value.update({
                     "user_turns_completed": completed_turns,
@@ -351,7 +350,7 @@ async def _run(args):
             async def turn(i, number):
                 nonlocal completed_turns, completed_compactions
                 started = time.perf_counter()
-                prompt = f"Product workload turn {number}"
+                prompt = f"Product workload turn {number} team_id={team_ids[i]}"
                 stride = 2 if args.short else 8
                 if number in (stride, 2 * stride, 3 * stride, 4 * stride):
                     target = task_ids[i][number // stride]
@@ -431,7 +430,6 @@ async def _run(args):
                         "tool_successes": events["tool_succeeded"], "disk": disk,
                         "process_io": process_io(), "process": snapshot(),
                         "process_details": process_details(),
-                        "record_cache": backend.record_cache_stats,
                         "event_replay": replay.stats,
                         "tracemalloc_current_bytes": tracemalloc.get_traced_memory()[0],
                     }), flush=True)
@@ -488,8 +486,8 @@ async def _run(args):
                 raise RuntimeError("workload did not complete compaction or child targets")
             if (events["tool.task_create"] != n * 5
                 or events["tool.task_update"] != n * 4
-                or events["tool.team_publish"] != turns
-                or events["tool.team_latest"] < n * 4):
+                or events["team_published"] != turns
+                or events["team_read"] < n * 4):
                 raise RuntimeError("todo/team workload did not meet its targets")
             for i, identity in enumerate(sessions):
                 base = f"/sessions/{identity}/threads/main"
@@ -500,18 +498,14 @@ async def _run(args):
                     or todos["tasks"][0]["status"] != "pending"
                     or todos["completed_count"] != 4):
                     raise RuntimeError(f"unexpected todo state for {identity}: {todos}")
-                board_response = await observer.get(base + "/teams/stress/count")
-                board_response.raise_for_status()
-                if board_response.json()["count"] != quotas[i]:
+                if await count_board(observer, identity, team_ids[i]) != quotas[i]:
                     raise RuntimeError(f"unexpected board count for {identity}")
             for identity in sessions:
                 await client.close_session(identity)
             closed_sample = sample("sessions_closed", data_dir)
-            closed_sample["record_cache"] = backend.record_cache_stats
             closed_sample["event_replay"] = replay.stats
             report["samples"].append(closed_sample)
         closed_sample = sample("server_closed", data_dir)
-        closed_sample["record_cache"] = backend.record_cache_stats
         closed_sample["event_replay"] = replay.stats
         report["samples"].append(closed_sample)
     except Exception as exc:

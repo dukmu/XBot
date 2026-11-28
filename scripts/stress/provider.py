@@ -167,7 +167,7 @@ class NetworkMockLLM:
         saw_notice = False
         for message in reversed(payload["messages"]):
             role = message.get("role")
-            if role == "tool":
+            if role == "tool" and not message.get("tool_call_id", "").startswith("stress-discover_tools-"):
                 recent_tools += 1
             if role != "user":
                 continue
@@ -189,20 +189,28 @@ class NetworkMockLLM:
                 raise ValueError("product turn marker missing from provider request")
             if saw_notice:
                 self.product_notice_requests += 1
-        if self.mock_tools and payload.get("tools") and recent_tools < self.tool_steps:
+        available = {tool["function"]["name"] for tool in (payload.get("tools") or ())}
+        required = {"task_create", "task_update", "team"}
+        discover = self.product_workload and available and not required <= available
+        if self.mock_tools and available and (discover or recent_tools < self.tool_steps):
             self.tool_calls += 1
             name = "shell"
             arguments_data = {"command": self.shell_command}
-            if self.product_workload:
+            if discover:
+                name, arguments_data = "discover_tools", {"query": "task_create task_update team"}
+            elif self.product_workload:
+                team = re.search(r"team_id=([0-9a-f]+)", turn_text)
                 actions = []
                 if number == 1:
                     actions.extend(("task_create", {"subject": f"Workload task {i}"}) for i in range(1, 6))
                 target = re.search(r"complete_task=([A-Za-z0-9._-]+)", turn_text)
                 if target:
                     actions.append(("task_update", {"taskId": target.group(1), "status": "completed"}))
-                actions.append(("team_publish", {"team": "stress", "content": f"update {number}", "mentions": []}))
-                if "read_board=1" in turn_text:
-                    actions.append(("team_latest", {"team": "stress", "n": 3}))
+                if team:
+                    team_id = team.group(1)
+                    actions.append(("team", {"action": "publish", "team_id": team_id, "text": f"update {number}", "notify": "none"}))
+                    if "read_board=1" in turn_text:
+                        actions.append(("team", {"action": "read", "team_id": team_id, "selection": {"mode": "latest", "count": 3}}))
                 if recent_tools < len(actions):
                     name, arguments_data = actions[recent_tools]
             arguments = json.dumps(arguments_data)
