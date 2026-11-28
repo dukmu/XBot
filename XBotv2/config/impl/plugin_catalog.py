@@ -79,20 +79,6 @@ def plugin_config_catalog(
     )
 
 
-def update_plugin_config(
-    paths: RuntimePaths,
-    workspace_root: Path | str,
-    plugin_id: str,
-    patch: PatchPluginConfig,
-    session_id: str | None = None,
-    *, loader,
-) -> PluginConfigCatalog:
-    """Validate and replace one layer's config object for a declared plugin."""
-    draft = prepare_plugin_config(paths, workspace_root, plugin_id, patch, session_id, loader=loader)
-    write_overlay_document(paths, workspace_root, draft, session_id)
-    return plugin_config_catalog(paths, workspace_root, patch.scope, session_id, loader=loader)
-
-
 def prepare_plugin_config(
     paths: RuntimePaths,
     workspace_root: Path | str,
@@ -307,5 +293,4 @@ __all__ = [
     "PluginConfigConflict",
     "PluginConfigUnavailable",
     "plugin_config_catalog",
-    "update_plugin_config",
 ]

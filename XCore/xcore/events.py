@@ -27,6 +27,7 @@ import asyncio
 import inspect
 import logging
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass
 from contextvars import ContextVar
 from typing import Any, Callable
@@ -52,12 +53,6 @@ _ready_dispatch: ContextVar[_ReadyDispatch | None] = ContextVar("xcore_ready_dis
 def is_bailed(value: Any) -> bool:
     """Cordis ``isBailed``: only ``None`` and ``False`` continue the chain."""
     return value is not None and value is not False
-
-
-def _maybe_await(result: Any) -> Any:
-    if inspect.isawaitable(result):
-        return result
-    return None
 
 
 def _log_task_failure(task: asyncio.Task) -> None:
@@ -87,15 +82,6 @@ class Hook:
     once: bool = False
     disposed: bool = False
     on_remove: Callable[[], Any] | None = None
-
-
-def _match_event(event: EventKey | str, pattern: tuple[str, ...]) -> bool:
-    if pattern == ("*",):
-        return True
-    segments = event.split("/")
-    if len(segments) != len(pattern):
-        return False
-    return all(p == "*" or p == segment for p, segment in zip(pattern, segments))
 
 
 class EventBus:
@@ -223,20 +209,21 @@ class EventBus:
 
     def _matching_hooks(self, event: EventKey | str, scope: Any) -> list[Hook]:
         hooks = list(self._exact.get((scope, event), ()))
-        if isinstance(event, str):
-            for pattern, wildcard_hooks in self._wildcards.get(scope, {}).items():
-                if _match_event(event, pattern):
+        patterns = self._wildcards.get(scope)
+        if isinstance(event, str) and patterns:
+            segments = event.split("/")
+            for pattern, wildcard_hooks in patterns.items():
+                if pattern == ("*",) or (
+                    len(pattern) == len(segments)
+                    and all(part == "*" or part == segment for part, segment in zip(pattern, segments))
+                ):
                     hooks.extend(wildcard_hooks)
         return hooks
 
     # -- matching -----------------------------------------------------------
 
     def _match(self, event: EventKey | str, args: tuple[Any, ...], scope: Any = None, *, local_only: bool = False) -> list[Hook]:
-        """Collect live hooks for a dispatch, in registration order.
-
-        Marks ``once`` hooks as consumed *synchronously* (no awaits here), so a
-        concurrent dispatch cannot double-fire them.
-        """
+        """Collect live hooks for a dispatch, in registration order."""
         scope = self._scope if scope is None else scope
         internal = isinstance(event, str) and event.startswith("internal/")
         if internal:
@@ -265,10 +252,17 @@ class EventBus:
                     continue
             if local_only and hook.owner._scope is not scope:
                 continue
-            if hook.once:
-                self._remove_hook(hook)
             result.append(hook)
         return result
+
+    def _take(self, hook: Hook) -> bool:
+        """Claim a once listener immediately before it runs."""
+        return not hook.once or self._remove_hook(hook)
+
+    def _dispatch_hooks(
+        self, event: EventKey | str, args: tuple[Any, ...], scope: Any = None,
+    ) -> Iterator[Hook]:
+        return (hook for hook in self._match(event, args, scope) if self._take(hook))
 
     def _candidate_count(self, event: EventKey | str) -> int:
         """Count root diagnostics candidates without evaluating user filters."""
@@ -276,15 +270,11 @@ class EventBus:
 
     @staticmethod
     async def _invoke(hook: Hook, args: tuple[Any, ...]) -> Any:
-        started = time.perf_counter()
+        started = time.perf_counter() if logger.isEnabledFor(logging.DEBUG) else None
         owner = hook.owner.fiber.name
         callback = _callback_name(hook.callback)
-        logger.debug(
-            "event.handler.start event=%s owner=%s callback=%s",
-            hook.event,
-            owner,
-            callback,
-        )
+        if started is not None:
+            logger.debug("event.handler.start event=%s owner=%s callback=%s", hook.event, owner, callback)
         try:
             result = hook.callback(*args)
             if inspect.isawaitable(result):
@@ -314,40 +304,40 @@ class EventBus:
                 return None
             raise
         finally:
-            logger.debug(
-                "event.handler.finish event=%s owner=%s callback=%s duration_ms=%.3f",
-                hook.event,
-                owner,
-                callback,
-                (time.perf_counter() - started) * 1000,
-            )
+            if started is not None:
+                logger.debug(
+                    "event.handler.finish event=%s owner=%s callback=%s duration_ms=%.3f",
+                    hook.event, owner, callback, (time.perf_counter() - started) * 1000,
+                )
 
     # -- public (async) dispatch -------------------------------------------
 
     def _announce(self, mode: str, event: EventKey | str, args: tuple[Any, ...]) -> None:
         """Emit ``internal/dispatch`` diagnostics for non-internal events."""
         if not (isinstance(event, str) and event.startswith("internal/")):
-            logger.debug(
-                "event.dispatch mode=%s event=%s candidates=%d args=%d",
-                mode,
-                event,
-                self._candidate_count(event),
-                len(args),
-            )
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.debug(
+                    "event.dispatch mode=%s event=%s candidates=%d args=%d",
+                    mode, event, self._candidate_count(event), len(args),
+                )
             self._emit_sync("internal/dispatch", mode, event, args)
 
     async def emit(self, event: EventKey | str, *args: Any, scope: Any = None) -> None:
         """Serial dispatch; awaits every listener; propagates errors."""
         self._announce("emit", event, args)
-        for hook in self._match(event, args, scope):
+        for hook in self._dispatch_hooks(event, args, scope):
             await self._invoke(hook, args)
 
     async def parallel(self, event: EventKey | str, *args: Any, scope: Any = None) -> None:
         """Concurrent dispatch; aggregates failures into an ExceptionGroup."""
         self._announce("parallel", event, args)
-        hooks = self._match(event, args, scope)
+        async def invoke(hook: Hook) -> Any:
+            if self._take(hook):
+                return await self._invoke(hook, args)
+            return None
+
         results = await asyncio.gather(
-            *(self._invoke(hook, args) for hook in hooks),
+            *(invoke(hook) for hook in self._match(event, args, scope)),
             return_exceptions=True,
         )
         for result in results:
@@ -360,7 +350,7 @@ class EventBus:
     async def serial(self, event: EventKey | str, *args: Any, scope: Any = None) -> Any:
         """Serial dispatch; stops and returns at the first bail value."""
         self._announce("serial", event, args)
-        for hook in self._match(event, args, scope):
+        for hook in self._dispatch_hooks(event, args, scope):
             result = await self._invoke(hook, args)
             if is_bailed(result):
                 return result
@@ -373,7 +363,7 @@ class EventBus:
     async def chain(self, event: EventKey | str, value: Any, *args: Any, scope: Any = None) -> Any:
         """Value pipeline: each listener receives the previous listener's result."""
         self._announce("chain", event, args)
-        for hook in self._match(event, (value, *args), scope):
+        for hook in self._dispatch_hooks(event, (value, *args), scope):
             value = await self._invoke(hook, (value, *args))
         return value
 
@@ -392,17 +382,13 @@ class EventBus:
         if not callable(next):
             raise TypeError("waterfall() next= must be callable")
         self._announce("waterfall", event, args)
-        hooks = self._match(event, args, scope)
-        iterator = iter(hooks)
+        pending = self._dispatch_hooks(event, args, scope)
 
         async def run_next() -> Any:
-            # NOTE: the parameter `next` shadows the builtin here; use the
-            # iterator protocol explicitly (review C5).
-            try:
-                hook = iterator.__next__()
-            except StopIteration:
-                return await next()
-            return await self._invoke(hook, (*args, run_next))
+            for hook in pending:
+                return await self._invoke(hook, (*args, run_next))
+            result = next()
+            return await result if inspect.isawaitable(result) else result
 
         return await run_next()
 
@@ -414,7 +400,7 @@ class EventBus:
         Listener failures are logged; they must never break framework cleanup
         (mirrors vendored ``emitPluginDisposed``).
         """
-        for hook in self._match(event, args):
+        for hook in self._dispatch_hooks(event, args):
             try:
                 result = hook.callback(*args)
                 if inspect.isawaitable(result):
@@ -430,7 +416,7 @@ class EventBus:
 
     def _bail_sync(self, event: EventKey | str, *args: Any) -> Any:
         """Synchronous bail for ``internal/*`` interception (e.g. listener registration)."""
-        for hook in self._match(event, args):
+        for hook in self._dispatch_hooks(event, args):
             try:
                 result = hook.callback(*args)
             except Exception as exc:  # noqa: BLE001

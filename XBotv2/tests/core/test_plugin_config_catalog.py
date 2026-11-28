@@ -6,17 +6,27 @@ import pytest
 from functools import partial
 from XBotv2.loader.impl.runtime import Loader
 from XBotv2.config.api.contracts import PatchPluginConfig
-from XBotv2.config.impl.plugin_catalog import PluginConfigConflict, plugin_config_catalog as _catalog, update_plugin_config as _update
-
-loader = Loader()
-plugin_config_catalog = partial(_catalog, loader=loader)
-update_plugin_config = partial(_update, loader=loader)
+from XBotv2.config.impl.plugin_catalog import (
+    PluginConfigConflict,
+    plugin_config_catalog as _catalog,
+    prepare_plugin_config,
+    write_overlay_document,
+)
 from XBotv2.config.impl.seed import ensure_initial_config
 from XBotv2.core.api.paths import RuntimePaths
 from XBotv2.compact.api.contracts import CompactConfig
 from XBotv2.llm.api.contracts import ModelConfig, ProviderConfig
 from XBotv2.loader.api.contracts import PluginTree
 from XBotv2.loader.api.tree import DEFAULT_TREE
+
+loader = Loader()
+plugin_config_catalog = partial(_catalog, loader=loader)
+
+
+def write_fixture_config(paths, workspace, plugin_id, patch, session_id=None):
+    draft = prepare_plugin_config(paths, workspace, plugin_id, patch, session_id, loader=loader)
+    write_overlay_document(paths, workspace, draft, session_id)
+    return plugin_config_catalog(paths, workspace, patch.scope, session_id)
 
 
 def test_catalog_exposes_declared_schema_without_plugin_specific_rules(tmp_path):
@@ -70,7 +80,7 @@ def test_update_uses_scope_revision_and_validates_against_lower_layer(tmp_path):
     ensure_initial_config(paths)
 
     global_catalog = plugin_config_catalog(paths, workspace, "global")
-    updated_global = update_plugin_config(
+    updated_global = write_fixture_config(
         paths,
         workspace,
         "compact",
@@ -85,7 +95,7 @@ def test_update_uses_scope_revision_and_validates_against_lower_layer(tmp_path):
     assert compact.effective_config == CompactConfig(automatic=False).model_dump()
 
     workspace_catalog = plugin_config_catalog(paths, workspace, "workspace")
-    updated_workspace = update_plugin_config(
+    updated_workspace = write_fixture_config(
         paths,
         workspace,
         "compact",
@@ -100,7 +110,7 @@ def test_update_uses_scope_revision_and_validates_against_lower_layer(tmp_path):
     assert compact.effective_config == CompactConfig(automatic=False, keep_recent_turns=2).model_dump()
 
     with pytest.raises(PluginConfigConflict):
-        update_plugin_config(
+        write_fixture_config(
             paths,
             workspace,
             "compact",
@@ -131,7 +141,7 @@ def test_session_scope_uses_workspace_as_its_lower_layer(tmp_path):
     compact = next(item for item in catalog.plugins if item.plugin_id == "compact")
     assert compact.effective_config["automatic"] is False
 
-    updated = update_plugin_config(
+    updated = write_fixture_config(
         paths,
         workspace,
         "compact",
@@ -207,7 +217,7 @@ def test_user_context_follows_session_overlay_writes(tmp_path):
     assert service.user_context().user_name == "User"
 
     catalog = plugin_config_catalog(paths, workspace, "session", "s")
-    update_plugin_config(
+    write_fixture_config(
         paths,
         workspace,
         "config",

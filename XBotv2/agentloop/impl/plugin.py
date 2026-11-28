@@ -44,24 +44,24 @@ async def mount_state(ctx: Context) -> None:
     store = ctx.require(ARCHIVE)._store(
         launch.session_id, launch.thread_id, lease=ctx.require(SESSION_LEASE)
     )
-    state = LoopRuntimeState(
+    await store.journal.recover()
+    history = ConversationHistory(sink=store.history)
+    await history.synchronize()
+    LoopRuntimeState(
         ctx,
         key=SessionKey(launch.session_id, launch.thread_id),
+        history=history,
+        turn_count=await store.history.count_turns(),
+        resumed=await repository.persisted(),
         variables=ctx.variables,
     )
-    await store.journal.recover()
-    state.set_history(ConversationHistory(sink=store.history))
-    await state.history.synchronize()
-    state.restore_turn_count(await store.history.count_turns())
-    state.restore_resumed(await repository.persisted())
     await store.executions.interrupt_abandoned()
     pending_inputs = await store.inbox.load()
-    inbox_sink = store.inbox
     ctx.provide(
         INBOX,
         AgentInbox(
             events=ctx,
-            sink=inbox_sink,
+            sink=store.inbox,
             items=pending_inputs,
         ),
     )

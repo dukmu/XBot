@@ -74,9 +74,24 @@ async def test_once_is_concurrency_safe():
     ctx = Context()
     fired: list[int] = []
     ctx.once("evt", lambda s: fired.append(1))
-    await ctx.parallel("evt", None)
-    await ctx.parallel("evt", None)
+    await asyncio.gather(ctx.parallel("evt", None), ctx.parallel("evt", None))
     assert fired == [1]
+
+
+async def test_once_can_be_removed_by_identity_after_a_short_circuited_dispatch():
+    ctx = Context()
+    seen = []
+    remove_veto = ctx.on("q", lambda: "stop")
+
+    def once():
+        seen.append("ran")
+
+    ctx.once("q", once)
+    assert await ctx.serial("q") == "stop"
+    assert ctx.off("q", once)
+    remove_veto()
+    await ctx.emit("q")
+    assert seen == []
 
 
 async def test_off_removes_by_listener_identity():
@@ -163,6 +178,16 @@ async def test_waterfall_without_next_raises():
     ctx = Context()
     with pytest.raises(TypeError):
         await ctx.waterfall("evt", None)
+
+
+async def test_waterfall_runs_a_synchronous_continuation():
+    ctx = Context()
+
+    async def outer(proceed):
+        return (await proceed()) + 1
+
+    ctx.on("wf", outer)
+    assert await ctx.waterfall("wf", next=lambda: 2) == 3
 
 
 async def test_parallel_aggregates_all_failures():

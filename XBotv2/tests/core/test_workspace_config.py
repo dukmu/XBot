@@ -53,16 +53,17 @@ def test_config_edit_rejects_invalid_plugin_policy_without_writing(
     temp_data_dir, temp_workspace, plugin_id, config, error,
 ):
     from XBotv2.config.api.contracts import PatchPluginConfig
-    from XBotv2.config.impl.plugin_catalog import plugin_config_catalog, update_plugin_config
+    from XBotv2.config.impl.plugin_catalog import plugin_config_catalog, prepare_plugin_config
 
     paths = RuntimePaths.from_data_dir(temp_data_dir)
     from XBotv2.loader.impl.runtime import Loader
     loader = Loader()
     catalog = plugin_config_catalog(paths, temp_workspace, "global", loader=loader)
     with pytest.raises(ValueError, match=error):
-        update_plugin_config(
+        prepare_plugin_config(
             paths, temp_workspace, plugin_id,
             PatchPluginConfig(scope="global", revision=catalog.revision, config=config),
+            session_id=None,
             loader=loader,
         )
     assert not (paths.config_dir / "plugins.yaml").exists()

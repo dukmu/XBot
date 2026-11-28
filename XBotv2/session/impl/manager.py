@@ -8,8 +8,9 @@ import base64
 import json
 import shutil
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
+from itertools import groupby, islice
 from pathlib import Path
 from XBotv2.core.api.paths import RuntimePaths, SessionPaths
 from XBotv2.core.api.file_io import run_file_io
@@ -870,6 +871,17 @@ class SessionManager(SessionsPort):
         async with self._lock:
             return dict(self._sessions)
 
+    async def _active_by_session(
+        self, session_ids: tuple[str, ...],
+    ) -> dict[str, dict[str, Context]]:
+        grouped: dict[str, dict[str, Context]] = {session_id: {} for session_id in session_ids}
+        if grouped:
+            async with self._lock:
+                for (session_id, thread_id), scope in self._sessions.items():
+                    if (threads := grouped.get(session_id)) is not None:
+                        threads[thread_id] = scope
+        return grouped
+
     async def _runtime(
         self,
         session_id: str,
@@ -929,13 +941,7 @@ class SessionManager(SessionsPort):
     ) -> SessionPage:
         if not 1 <= limit <= 100:
             raise ValueError("limit must be between 1 and 100")
-        active = await self.active_threads()
-        try:
-            boundary, direction = (json.loads(base64.urlsafe_b64decode(cursor.encode())) if cursor else ("", "next"))
-            if not isinstance(boundary, str) or direction not in ("next", "previous", "next_inclusive", "previous_inclusive"):
-                raise ValueError
-        except (ValueError, TypeError, UnicodeError) as exc:
-            raise ValueError("Invalid page cursor") from exc
+        boundary, direction = _decode_catalog_cursor(cursor)
         backwards = direction.startswith("previous")
         rows = await self._repository.catalog(
             boundary, limit + 1, backwards, direction.endswith("_inclusive"), workspace_root
@@ -943,13 +949,15 @@ class SessionManager(SessionsPort):
         more = len(rows) > limit
         rows = rows[:limit]
         archive = self._root.require(ARCHIVE)
-        has_messages = await archive.sessions_with_messages(tuple(row["id"] for row in rows))
+        session_ids = tuple(row["id"] for row in rows)
+        active = await self._active_by_session(session_ids)
+        has_messages = await archive.sessions_with_messages(session_ids)
         summaries = []
         for row in rows:
             session_id = row["id"]
             try:
                 summaries.append(await _build_session_summary(
-                    self, session_id, active, row=row,
+                    self, session_id, active[session_id], row=row,
                     blank=False if session_id in has_messages else None,
                 ))
             except Exception as exc:
@@ -958,23 +966,9 @@ class SessionManager(SessionsPort):
         if backwards:
             summaries.reverse()
 
-        def encode(identity, direction):
-            return base64.urlsafe_b64encode(
-                json.dumps([identity, direction]).encode()
-            ).decode()
-
-        previous = None
-        next_cursor = None
-        if summaries:
-            if more if backwards else cursor is not None:
-                previous = encode(summaries[0].session_id, "previous")
-            if cursor is not None if backwards else more:
-                next_cursor = encode(summaries[-1].session_id, "next")
-        elif cursor:
-            if backwards:
-                next_cursor = encode(boundary, "next_inclusive")
-            else:
-                previous = encode(boundary, "previous_inclusive")
+        previous, next_cursor = _catalog_cursors(
+            [item.session_id for item in summaries], cursor, boundary, backwards, more,
+        )
         return SessionPage(
             items=tuple(summaries), next_cursor=next_cursor, previous_cursor=previous,
         )
@@ -997,11 +991,8 @@ class SessionManager(SessionsPort):
         return await self._repository.catalog_changes(after, limit)
 
     async def session_summary(self, session_id: str) -> SessionSummary:
-        return await _build_session_summary(
-            self,
-            session_id,
-            await self.active_threads(),
-        )
+        active = await self._active_by_session((session_id,))
+        return await _build_session_summary(self, session_id, active[session_id])
 
     async def rename_session(
         self,
@@ -1013,16 +1004,15 @@ class SessionManager(SessionsPort):
             raise ValueError("Session title must be non-empty")
         if len(value) > 200:
             raise ValueError("Session title must not exceed 200 characters")
-        active_threads = await self.active_threads()
-        summary = await _build_session_summary(self, session_id, active_threads)
+        active = (await self._active_by_session((session_id,)))[session_id]
+        if not active:
+            row = await self._repository.row(session_id)
+            if row is None or not row["published"]:
+                raise SessionNotFound(session_id)
         await self._repository.rename(session_id, value)
-        for (sid, _), scope in active_threads.items():
-            if sid == session_id:
-                await scope.require(LOOP_STATE).metadata.replace(
-                    scope.require(LOOP_STATE).metadata.value.model_copy(
-                        update={"title": value}
-                    )
-                )
+        for scope in active.values():
+            metadata = scope.require(LOOP_STATE).metadata
+            await metadata.replace(metadata.value.model_copy(update={"title": value}))
         self._log.info("session.renamed", session_id=session_id)
         renamed = await self.session_summary(session_id)
         await self._events.emit(
@@ -1156,9 +1146,8 @@ class SessionManager(SessionsPort):
 
     async def _delete_session(self, session_id: str) -> None:
         self._require_session(session_id)
-        active = await self.active_threads()
-        runtimes = _session_runtimes(active, session_id)
-        if any(runtime.require(AGENT_LOOP).busy for runtime in runtimes):
+        active = (await self._active_by_session((session_id,)))[session_id]
+        if any(runtime.require(AGENT_LOOP).busy for runtime in active.values()):
             raise OperationError(
                 "thread_busy",
                 "Cannot delete while a session thread has an active turn.",
@@ -1187,77 +1176,37 @@ class SessionManager(SessionsPort):
             raise ValueError("limit must be between 1 and 100")
         if kind not in (None, "main", "subagent"):
             raise ValueError("Invalid thread kind")
-        try:
-            boundary, direction = (
-                json.loads(base64.urlsafe_b64decode(cursor.encode()))
-                if cursor else ("", "next")
-            )
-            if not isinstance(boundary, str) or direction not in (
-                "next", "previous", "next_inclusive", "previous_inclusive",
-            ):
-                raise ValueError
-        except (ValueError, TypeError, UnicodeError) as exc:
-            raise ValueError("Invalid page cursor") from exc
+        boundary, direction = _decode_catalog_cursor(cursor)
         backwards = direction.startswith("previous")
         inclusive = direction.endswith("_inclusive")
         persisted = await self._repository.thread_page(
             session_id, boundary, limit=limit + 1, backwards=backwards,
             inclusive=inclusive, parent_thread_id=parent_thread_id, kind=kind,
         )
-        active = await self.active_threads()
+        active = (await self._active_by_session((session_id,)))[session_id]
         live = []
-        for (sid, identity), scope in active.items():
-            if sid != session_id:
-                continue
+        for identity, scope in active.items():
             parent = scope.require(THREAD_INFO).parent_thread_id
             if parent_thread_id is not None and parent != parent_thread_id:
                 continue
             if (kind == "main" and parent) or (kind == "subagent" and not parent):
                 continue
-            if identity == boundary:
-                if not inclusive:
-                    continue
-            elif backwards and identity > boundary:
+            if identity == boundary and not inclusive:
                 continue
-            elif not backwards and identity < boundary:
+            if (backwards and identity > boundary) or (not backwards and identity < boundary):
                 continue
             live.append(identity)
         live.sort(reverse=backwards)
-        ids = []
-        for identity in heapq.merge(
-            (row[0] for row in persisted), live, reverse=backwards,
-        ):
-            if ids and identity == ids[-1]:
-                continue
-            ids.append(identity)
-            if len(ids) > limit:
-                break
+        merged = heapq.merge((row[0] for row in persisted), live, reverse=backwards)
+        ids = list(islice((identity for identity, _ in groupby(merged)), limit + 1))
         more = len(ids) > limit
         ids = ids[:limit]
         if backwards:
             ids.reverse()
 
-        def encode(identity, direction):
-            return base64.urlsafe_b64encode(
-                json.dumps([identity, direction]).encode()
-            ).decode()
-
-        previous = None
-        next_cursor = None
-        if ids:
-            if more if backwards else cursor is not None:
-                previous = encode(ids[0], "previous")
-            if cursor is not None if backwards else more:
-                next_cursor = encode(ids[-1], "next")
-        elif cursor:
-            if backwards:
-                next_cursor = encode(boundary, "next_inclusive")
-            else:
-                previous = encode(boundary, "previous_inclusive")
+        previous, next_cursor = _catalog_cursors(ids, cursor, boundary, backwards, more)
         summaries = tuple([
-            await _thread_summary(
-                self, session_id, identity, active.get((session_id, identity)),
-            )
+            await _thread_summary(self, session_id, identity, active.get(identity))
             for identity in ids
         ])
         return ThreadPage(
@@ -1328,15 +1277,36 @@ class SessionManager(SessionsPort):
         )
 
 
-def _session_runtimes(
-    active: Mapping[tuple[str, str], Context],
-    session_id: str,
-) -> list[Context]:
-    return [
-        runtime
-        for (active_session_id, _), runtime in active.items()
-        if active_session_id == session_id
-    ]
+def _decode_catalog_cursor(cursor: str | None) -> tuple[str, str]:
+    if not cursor:
+        return "", "next"
+    try:
+        boundary, direction = json.loads(base64.urlsafe_b64decode(cursor.encode()))
+        if isinstance(boundary, str) and direction in (
+            "next", "previous", "next_inclusive", "previous_inclusive",
+        ):
+            return boundary, direction
+    except (TypeError, ValueError):
+        pass
+    raise ValueError("Invalid page cursor")
+
+
+def _catalog_cursors(
+    ids: Sequence[str], cursor: str | None, boundary: str, backwards: bool, more: bool,
+) -> tuple[str | None, str | None]:
+    def encode(identity, direction):
+        return base64.urlsafe_b64encode(json.dumps([identity, direction]).encode()).decode()
+
+    if ids:
+        anchored = cursor is not None
+        previous = encode(ids[0], "previous") if (more if backwards else anchored) else None
+        following = encode(ids[-1], "next") if (anchored if backwards else more) else None
+        return previous, following
+    if cursor:
+        if backwards:
+            return None, encode(boundary, "next_inclusive")
+        return encode(boundary, "previous_inclusive"), None
+    return None, None
 
 
 async def _thread_summary(
@@ -1407,16 +1377,11 @@ async def _thread_summary(
 async def _build_session_summary(
     manager: SessionManager,
     session_id: str,
-    active: Mapping[tuple[str, str], Context],
+    active_by_thread: Mapping[str, Context],
     *,
     row=None,
     blank: bool | None = None,
 ) -> SessionSummary:
-    active_by_thread = {
-        thread_id: runtime
-        for (active_session_id, thread_id), runtime in active.items()
-        if active_session_id == session_id
-    }
     if row is None:
         row = await manager._repository.row(session_id)
     if (row is None or not row["published"]) and not active_by_thread:

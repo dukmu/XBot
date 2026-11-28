@@ -332,10 +332,18 @@ class Context:
         descendants: bool = False,
     ) -> Disposer:
         """Register a listener; returns a disposer (also removed on unload)."""
+        return self._listen(event, listener, prepend, global_, descendants)
+
+    def _listen(
+        self, event: EventKey | str, listener: Callable[..., Any],
+        prepend: bool, global_: bool, descendants: bool, *, once: bool = False,
+    ) -> Disposer:
         self._assert_open()
         if isinstance(event, str) and event.startswith("internal/") and self._scope is not self.root:
             raise ValueError("internal events belong to the runtime root")
         options = {"prepend": prepend, "global_": global_}
+        if once:
+            options["once"] = True
         intercepted = self._bus._bail_sync(
             "internal/listener", self, event, listener, options
         )
@@ -349,6 +357,7 @@ class Context:
                 owner=self,
                 filters=filters,
                 global_=global_,
+                once=once,
                 prepend=prepend,
                 descendants=descendants,
                 on_remove=lambda: release(),
@@ -379,19 +388,7 @@ class Context:
         descendants: bool = False,
     ) -> Disposer:
         """Register a listener that fires at most once (concurrency-safe)."""
-        release: Disposer
-        fired = False
-
-        def wrapper(*args: Any) -> Any:
-            nonlocal fired
-            if fired:
-                return None
-            fired = True
-            release()
-            return listener(*args)
-
-        release = self.on(event, wrapper, prepend=prepend, global_=global_, descendants=descendants)
-        return release
+        return self._listen(event, listener, prepend, global_, descendants, once=True)
 
     def off(self, event: EventKey | str, listener: Callable[..., Any]) -> bool:
         """Remove a listener by identity; returns whether it was removed."""
@@ -695,6 +692,8 @@ class Context:
                 for hook in hooks:
                     seen.add(hook.seq)
                     if hook.owner.fiber.state is not FiberState.RUNNING:
+                        continue
+                    if not self._bus._take(hook):
                         continue
                     try:
                         await self._bus._invoke(hook, ())

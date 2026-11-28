@@ -665,22 +665,17 @@ class TransportSession:
             self._restarting = True
             return 0
         applied = 0
-        stream = self._backend.stream_events(
+        iterator = self._backend.stream_events(
             self._session_id, self._thread_id, after=self._cursor
         )
-        iterator = stream
         read: asyncio.Task | None = None
-        restart: asyncio.Task | None = None
+        restart = asyncio.create_task(self._restart.wait())
         try:
             while not self._stopped:
-                read = asyncio.create_task(iterator.__anext__())
-                restart = asyncio.create_task(self._restart.wait())
-                done, pending = await asyncio.wait(
+                read = asyncio.create_task(anext(iterator))
+                done, _ = await asyncio.wait(
                     {read, restart}, return_when=asyncio.FIRST_COMPLETED
                 )
-                for task in pending:
-                    task.cancel()
-                await asyncio.gather(*pending, return_exceptions=True)
                 if restart in done:
                     self._restart.clear()
                     self._restarting = True
@@ -695,14 +690,10 @@ class TransportSession:
                         self._baseline_rebuilds = 0
             return applied
         finally:
-            child_tasks = [
-                task for task in (read, restart) if task is not None
-            ]
+            child_tasks = (restart,) if read is None else (restart, read)
             for task in child_tasks:
-                if not task.done():
-                    task.cancel()
-            if child_tasks:
-                await asyncio.gather(*child_tasks, return_exceptions=True)
+                task.cancel()
+            await asyncio.gather(*child_tasks, return_exceptions=True)
             await iterator.aclose()
 
     def _apply(self, frame: ServerEvent) -> bool:

@@ -253,7 +253,7 @@ class MCPClient:
         if connection.initialize_result.capabilities.tools is None:
             return []
         tools = await _collect_pages(connection.session.list_tools, "tools")
-        return _validate_tool_list({"tools": tools})
+        return _validate_tool_list(tools)
 
     def _connection(self, server: str) -> _Connection:
         connection = self._transports.get(server)
@@ -298,14 +298,9 @@ def _normalize_mcp_result(result: dict[str, JsonValue]) -> str:
     return "\n".join(texts) if texts else json.dumps(result, ensure_ascii=False)
 
 
-def _validate_tool_list(result: JsonValue) -> list[dict[str, JsonValue]]:
-    if not isinstance(result, dict):
-        raise MCPConnectionError("MCP tools/list result must be an object")
-    tools = result.get("tools", [])
-    if not isinstance(tools, list):
-        raise MCPConnectionError("MCP tools/list 'tools' must be a list")
+def _validate_tool_list(tools: list[dict[str, JsonValue]]) -> list[dict[str, JsonValue]]:
     for index, tool in enumerate(tools):
-        if not isinstance(tool, dict) or not tool.get("name"):
+        if not tool.get("name"):
             raise MCPConnectionError(
                 f"MCP tools/list entry {index} must have a non-empty string name"
             )

@@ -5,7 +5,6 @@ from dataclasses import dataclass
 from xcore.api.context import Context
 from XBotv2.agentloop.api.state import LOOP_STATE
 from XBotv2.core.api.variables import RuntimeVariables
-from XBotv2.core.api.messages import ConversationMessage
 from XBotv2.agentloop.impl.history import ConversationHistory
 from XBotv2.agentloop.impl.metadata import ThreadMetadataState
 from XBotv2.session.api.contracts import SessionKey
@@ -30,17 +29,13 @@ class LoopRuntimeState:
         ctx: Context,
         *,
         key: SessionKey,
-        messages: list[ConversationMessage] | ConversationHistory | None = None,
-        turn_count: int = 0,
-        resumed: bool = False,
-        variables: RuntimeVariables = RuntimeVariables(),
+        history: ConversationHistory,
+        turn_count: int,
+        resumed: bool,
+        variables: RuntimeVariables,
     ) -> None:
         self.variables = variables
-        self.history = (
-            messages
-            if isinstance(messages, ConversationHistory)
-            else ConversationHistory(messages or ())
-        )
+        self.history = history
         self.metadata = ThreadMetadataState(
             ctx,
             session_id=key.session_id,
@@ -62,25 +57,6 @@ class LoopRuntimeState:
     @turn_count.setter
     def turn_count(self, value: int) -> None:
         self.session.turn_count = value
-
-    def restore_turn_count(self, count: int) -> None:
-        """Restore the lifetime counter from the append-only trace (hydration).
-
-        Only the loop driver increments it; hydration restores it once on a
-        resumed session.
-        """
-        self.turn_count = count
-
-    def restore_resumed(self, resumed: bool) -> None:
-        """Record whether this session resumed durable state (hydration)."""
-        self.resumed = resumed
-
-    def set_history(self, history: ConversationHistory) -> None:
-        self.history = history
-
-    async def replace_messages(self, messages: list[ConversationMessage]) -> None:
-        await self.history.replace(messages, operation="replace")
-
 
 @dataclass(slots=True)
 class SessionRuntimeState:

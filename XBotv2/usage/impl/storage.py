@@ -28,7 +28,10 @@ SCHEMA = OwnerSchema("usage", 1, (_SNAPSHOT,))
 
 
 def _read(tx: ReadTx) -> UsageSnapshot:
-    row = tx.get(_SNAPSHOT, _KEY)
+    return _decode(tx.get(_SNAPSHOT, _KEY))
+
+
+def _decode(row) -> UsageSnapshot:
     return UsageSnapshot.model_validate_json(row["body"]) if row is not None else UsageSnapshot()
 
 
@@ -41,9 +44,10 @@ class UsageRepository:
 
     async def add(self, observation: RequestObservation, usage: UsageDelta) -> UsageSnapshot:
         def write(tx):
-            snapshot = _read(tx).add(observation, usage)
+            row = tx.get(_SNAPSHOT, _KEY)
+            snapshot = _decode(row).add(observation, usage)
             body = snapshot.model_dump_json()
-            if tx.get(_SNAPSHOT, _KEY) is None:
+            if row is None:
                 tx.insert(_SNAPSHOT, {"id": _KEY[0], "body": body})
             else:
                 tx.update(_SNAPSHOT, _KEY, {"body": body})
