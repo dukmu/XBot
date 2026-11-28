@@ -5,6 +5,8 @@ from __future__ import annotations
 import importlib
 import inspect
 import logging
+import sys
+from threading import Lock
 from time import perf_counter
 from weakref import WeakKeyDictionary
 from importlib.metadata import entry_points
@@ -17,6 +19,8 @@ from XBotv2.loader.api.contracts import LoadError, PluginOverlay
 
 logger = logging.getLogger("xbotv2.loader")
 _PACKAGE_PLUGINS = "xbot.plugins.v1"
+_IMPORT_PATH_COUNTS: dict[str, int] = {}
+_IMPORT_PATH_LOCK = Lock()
 
 
 def _packaged_module(plugin_id: str) -> ModuleType:
@@ -59,16 +63,20 @@ class Loader:
     """Discover declared facets and mount them in independently owned scopes."""
 
     def __init__(self, *, plugin_dirs=(), allowed=None, overrides: PluginOverlay | None = None):
-        import sys
         self._import_paths = []
         self._modules: dict[str, ModuleType] = {}
         self._allowed = dict(allowed) if allowed is not None else None
         self._overrides = overrides
         self._child_requirements = WeakKeyDictionary()
-        for directory in plugin_dirs:
-            path = str(Path(directory).resolve())
-            if path not in sys.path:
-                sys.path.insert(0, path)
+        paths = dict.fromkeys(str(Path(directory).resolve()) for directory in plugin_dirs)
+        with _IMPORT_PATH_LOCK:
+            for path in paths:
+                if path not in _IMPORT_PATH_COUNTS:
+                    if path in sys.path:
+                        continue
+                    sys.path.insert(0, path)
+                    _IMPORT_PATH_COUNTS[path] = 0
+                _IMPORT_PATH_COUNTS[path] += 1
                 self._import_paths.append(path)
 
     @property
@@ -76,10 +84,14 @@ class Loader:
         return self._overrides
 
     def close(self):
-        import sys
-        for path in self._import_paths:
-            sys.path.remove(path)
-        self._import_paths.clear()
+        with _IMPORT_PATH_LOCK:
+            for path in self._import_paths:
+                _IMPORT_PATH_COUNTS[path] -= 1
+                if not _IMPORT_PATH_COUNTS[path]:
+                    del _IMPORT_PATH_COUNTS[path]
+                    if path in sys.path:
+                        sys.path.remove(path)
+            self._import_paths.clear()
         self._modules.clear()
 
     def _module(self, name: str) -> ModuleType:

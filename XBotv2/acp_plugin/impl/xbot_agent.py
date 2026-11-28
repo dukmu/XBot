@@ -15,6 +15,7 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 from xml.sax.saxutils import escape, quoteattr
 from acp import PROTOCOL_VERSION, RequestError, update_agent_message_text, run_agent
 from acp.schema import (
@@ -340,7 +341,7 @@ class XBotACPAgent:
                     "reason": "a prompt is already running",
                 }
             )
-        request_id = f"acp:{session_id}"
+        request_id = f"acp:{session_id}:{uuid4().hex}"
         prompt = ActivePrompt(
             request_id,
             ACPEventMapper(context_size=summary.context_window),
@@ -349,6 +350,11 @@ class XBotACPAgent:
         self._active_prompts[session_id] = prompt
         try:
             scope = await self.sessions.locate(session_id, "main")
+            event_task = self._event_tasks.get(session_id)
+            if event_task is None or event_task.done():
+                raise RequestError.internal_error(
+                    {"sessionId": session_id, "reason": "ACP session event stream is unavailable"}
+                )
             await scope.require(AGENT_LOOP).submit_message(
                 SendMessage(
                     session_id=session_id,

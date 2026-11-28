@@ -2,6 +2,7 @@
 import asyncio
 import json
 import os
+import sys
 import threading
 from pathlib import Path
 
@@ -30,6 +31,23 @@ def credentials(monkeypatch):
 
 def request(sid, workspace, *, mode="new", plugins=True, configs=None):
     return OpenSession(sid, "main", str(workspace), "minimax", mode, not plugins, model_override=MockLLM(), plugin_configs=configs)
+
+
+def test_shared_plugin_import_path_lives_until_last_loader_closes(tmp_path):
+    name = "xbot_shared_loader_fixture"
+    (tmp_path / f"{name}.py").write_text(
+        "def mount_thread(ctx, config):\n    pass\n", encoding="utf-8"
+    )
+    first = Loader(plugin_dirs=(tmp_path,))
+    second = Loader(plugin_dirs=(tmp_path,))
+    try:
+        first.close()
+        assert second.config_schema(PluginEntry(id=name, name=name)) is None
+    finally:
+        first.close()
+        second.close()
+        sys.modules.pop(name, None)
+    assert str(tmp_path.resolve()) not in sys.path
 
 
 async def test_runtime_plugin_overrides_are_shared_by_process_and_thread(tmp_path):

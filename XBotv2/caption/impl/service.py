@@ -87,7 +87,6 @@ class CaptionService:
         sessions,
         session_id: str,
         config: CaptionConfig,
-        is_subagent: bool = False,
     ) -> None:
         self._events = events
         self.model = model
@@ -95,8 +94,6 @@ class CaptionService:
         self._sessions = sessions
         self._session_id = session_id
         self.config = config
-        # Subagent threads are named by their parent session, never here.
-        self._is_subagent = is_subagent
         self._captioned = False
         self._last_attempted_turn: int | None = None
 
@@ -105,7 +102,7 @@ class CaptionService:
         return self.state.value.title
 
     def _needs_caption(self, event: BeforeContextBuild) -> bool:
-        if self._captioned or self._is_subagent:
+        if self._captioned:
             return False
         if self._last_attempted_turn == event.request.turn:
             return False

@@ -6,7 +6,7 @@ import socket
 from types import SimpleNamespace
 from typing import Any
 import yaml
-from acp import PROTOCOL_VERSION, connect_to_agent, run_agent, text_block
+from acp import PROTOCOL_VERSION, RequestError, connect_to_agent, run_agent, text_block
 from acp.schema import (
     AcceptElicitationResponse,
     AllowedOutcome,
@@ -228,7 +228,7 @@ class FakeSessions:
 
     async def send_message(self, request):
         assert request.content == "hello"
-        assert request.request_id == "acp:session-1"
+        assert request.request_id.startswith("acp:session-1:")
         assert not request.media
         turn_id = TurnId("turn-1")
         for event in self.events:
@@ -574,7 +574,11 @@ async def test_adapter_uses_real_xbot_session_runtime(tmp_path) -> None:
     context = await open_runtime(paths=RuntimePaths.from_data_dir(data_dir), profile="acp", overrides=PluginOverlay.parse([{"id": "acp", "config": {"provider_name": "default", "no_plugins": True}}]))
     providers = context.require(LLM)
     providers.unregister("openai")
-    providers.register("openai", lambda *_: MockLLM([{"content": "real runtime", "usage_metadata": {"input_tokens": 4, "output_tokens": 2, "total_tokens": 6}}]))
+    providers.register("openai", lambda *_: MockLLM([
+        {"content": "real runtime", "usage_metadata": {"input_tokens": 4, "output_tokens": 2, "total_tokens": 6}},
+        {"content": "second turn"},
+        {"content": "third turn"},
+    ]))
     agent = context.require(ACP_SERVER)
     connection = FakeConnection()
     agent.on_connect(connection)
@@ -593,6 +597,10 @@ async def test_adapter_uses_real_xbot_session_runtime(tmp_path) -> None:
             session.session_id,
             [text_block("hello")],
         )
+        async with asyncio.timeout(5):
+            for text in ("again", "again"):
+                next_response = await agent.prompt(session.session_id, [text_block(text)])
+                assert next_response.stop_reason == "end_turn"
         before_resume = len(connection.updates)
         resumed = await agent.resume_session(session.session_id, str(workspace))
         assert resumed.config_options
@@ -603,12 +611,19 @@ async def test_adapter_uses_real_xbot_session_runtime(tmp_path) -> None:
             update.content.text for _, update in connection.updates[before_resume:]
             if getattr(update, "content", None) is not None
         ]
-        assert replayed == ["hello", "real runtime"]
+        expected = ["hello", "real runtime", "again", "second turn", "again", "third turn"]
+        assert replayed == expected
         forked = await agent.fork_session(
             session.session_id,
             str(workspace),
         )
         forked_messages = await context.require(ARCHIVE).surface(forked.session_id, "main")
+        forwarding = agent._event_tasks[session.session_id]
+        forwarding.cancel()
+        await asyncio.gather(forwarding, return_exceptions=True)
+        async with asyncio.timeout(5):
+            with pytest.raises(RequestError):
+                await agent.prompt(session.session_id, [text_block("unavailable")])
     finally:
         await context.destroy()
 
@@ -621,10 +636,7 @@ async def test_adapter_uses_real_xbot_session_runtime(tmp_path) -> None:
         if getattr(update, "content", None) is not None
     ]
     assert content_updates[0].content.text == "real runtime"
-    assert [message.parts[0].text for message in forked_messages] == [
-        "hello",
-        "real runtime",
-    ]
+    assert [message.parts[0].text for message in forked_messages] == expected
 
 
 @pytest.mark.asyncio
