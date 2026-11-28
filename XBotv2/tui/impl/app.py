@@ -382,7 +382,7 @@ class TuiApp(App[None]):
         state = self.controller.state
         identity = state.session_id, state.thread_id
         try:
-            catalog = await self.controller.commands()
+            catalog = await self.controller.transport.list_commands()
         except Exception as exc:  # noqa: BLE001 — the user must see why discovery failed
             if identity == (state.session_id, state.thread_id):
                 self._notify("command", f"Could not list server commands: {exc}")
@@ -494,7 +494,7 @@ class TuiApp(App[None]):
     async def _run_server_command(self, parsed) -> None:
         assert self.controller is not None
         try:
-            result = await self.controller.run_command(f"/{parsed.name} {parsed.args}".strip())
+            result = await self.controller.transport.run_command(f"/{parsed.name} {parsed.args}".strip())
         except Exception as exc:  # noqa: BLE001 — a failed command must be visible
             self._notify(parsed.name, f"/{parsed.name} failed: {exc}", level="error")
             return
@@ -777,45 +777,46 @@ class TuiApp(App[None]):
         ]
         self._notify("help", "\n".join(lines))
 
-    async def _choose(
-        self,
-        *,
-        title: str,
-        load,
-        apply,
-        description: str = "",
-        initial_value: str | None = None,
-        placeholder: str = "Filter",
-        show_selected_detail: bool = False,
+    async def _choose_catalog(
+        self, *, title: str, load, rows, select, current: str,
+        filters: tuple[str, str], resource: str, notice_kind: str,
     ) -> None:
-        """Offer a selection and apply the chosen row.
+        default_filter, paged_filter = filters
 
-        Every picker in the client comes through here -- ``/session``,
-        ``/thread``, ``/provider``, ``/model``, ``/effort``, ``/agent``. Only two
-        things differ between them: where the rows come from (a pure function of
-        a model the server sent) and what a chosen row does. A command that
-        pushes its own screen would be a second implementation of this one.
-        """
-        try:
-            options = tuple(await load())
-        except Exception as exc:  # noqa: BLE001 — the user must see why it is empty
-            self._notify(title.lower(), f"Could not list {title.lower()}: {exc}")
-            return
-        if not options:
-            self._notify(title.lower(), f"Nothing to choose from in {title.lower()}.")
-            return
-        await self._show_panel(
-            self._selection_screen(
-                title,
-                options,
-                description=description,
-                initial_value=initial_value,
-                placeholder=placeholder,
-                show_selected_detail=show_selected_detail,
-                hint="↑↓ move · Enter select · Esc close",
-            ),
-            callback=lambda value: self._chosen(value, apply),
-        )
+        async def show_page(cursor: str | None = None) -> None:
+            try:
+                page = await load(cursor=cursor)
+            except Exception as exc:  # noqa: BLE001 — the user must see the failure
+                self._notify(notice_kind, f"Could not list {resource}: {exc}")
+                return
+            options = list(rows(page, current=current))
+            navigation = {}
+            if page.previous_cursor is not None:
+                navigation["\0previous"] = page.previous_cursor
+                options.insert(0, Option(value="\0previous", label="← Previous page"))
+            if page.next_cursor is not None:
+                navigation["\0next"] = page.next_cursor
+                options.append(Option(value="\0next", label="Next page →"))
+            if not options:
+                self._notify(title.lower(), f"Nothing to choose from in {title.lower()}.")
+                return
+
+            async def apply(value: str) -> None:
+                if value in navigation:
+                    await show_page(navigation[value])
+                else:
+                    await select(value)
+
+            await self._show_panel(
+                self._selection_screen(
+                    title, options, initial_value=current,
+                    placeholder=paged_filter if navigation else default_filter,
+                    show_selected_detail=True, hint="↑↓ move · Enter select · Esc close",
+                ),
+                callback=lambda value: self._chosen(value, apply),
+            )
+
+        await show_page()
 
     def _chosen(self, value, apply) -> None:
         if value is not None:
@@ -827,42 +828,15 @@ class TuiApp(App[None]):
         if target:
             await self._switch_session(target)
             return
-        async def show_page(cursor: str | None = None) -> None:
-            assert self.controller is not None
-            try:
-                page = await self.controller.sessions(cursor=cursor)
-            except Exception as exc:  # noqa: BLE001 — the user must see the failure
-                self._notify("sessions", f"Could not list sessions: {exc}")
-                return
-            options = list(session_options(page.sessions, current=self.controller.state.session_id))
-            if page.previous_cursor is not None:
-                options.insert(0, Option(value="\0previous", label="← Previous page"))
-            if page.next_cursor is not None:
-                options.append(Option(value="\0next", label="Next page →"))
-
-            async def load():
-                return options
-
-            async def apply(value: str) -> None:
-                if value == "\0previous":
-                    await show_page(page.previous_cursor)
-                elif value == "\0next":
-                    await show_page(page.next_cursor)
-                else:
-                    await self._switch_session(value)
-
-            await self._choose(
-                title="Resume a session", load=load, apply=apply,
-                placeholder=(
-                    "Filter this page by title, ID or workspace"
-                    if page.previous_cursor or page.next_cursor
-                    else "Filter by title, ID or workspace"
-                ),
-                initial_value=self.controller.state.session_id,
-                show_selected_detail=True,
-            )
-
-        await show_page()
+        assert self.controller is not None
+        await self._choose_catalog(
+            title="Resume a session",
+            load=self.controller.transport.list_sessions,
+            rows=lambda page, *, current: session_options(page.sessions, current=current),
+            select=self._switch_session, current=self.controller.state.session_id,
+            filters=("Filter by title, ID or workspace", "Filter this page by title, ID or workspace"),
+            resource="sessions", notice_kind="sessions",
+        )
 
     async def _cmd_new(self, args: str) -> None:
         try:
@@ -1100,9 +1074,6 @@ class TuiApp(App[None]):
         """Inspect the server's subagent threads through the shared picker."""
         await self._choose_threads()
 
-    async def _apply_thread(self, value: str) -> None:
-        await self._switch_thread(value)
-
     async def _cmd_thread(self, args: str) -> None:
         """Show what a session thread holds; a subagent thread is read-only.
 
@@ -1120,35 +1091,14 @@ class TuiApp(App[None]):
             return
         await self._choose_threads()
 
-    async def _choose_threads(self, cursor: str | None = None) -> None:
+    async def _choose_threads(self) -> None:
         assert self.controller is not None
-        try:
-            page = await self.controller.threads(cursor=cursor)
-        except Exception as exc:  # noqa: BLE001 — the user must see the failure
-            self._notify("subagents", f"Could not list threads: {exc}")
-            return
-        options = list(thread_options(page.threads, current=self.controller.state.thread_id))
-        if page.previous_cursor is not None:
-            options.insert(0, Option(value="\0previous", label="← Previous page"))
-        if page.next_cursor is not None:
-            options.append(Option(value="\0next", label="Next page →"))
-
-        async def load():
-            return options
-
-        async def apply(value: str) -> None:
-            if value == "\0previous":
-                await self._choose_threads(page.previous_cursor)
-            elif value == "\0next":
-                await self._choose_threads(page.next_cursor)
-            else:
-                await self._apply_thread(value)
-
-        await self._choose(
-            title="Threads", load=load, apply=apply,
-            placeholder="Filter this page" if page.previous_cursor or page.next_cursor else "Filter threads",
-            initial_value=self.controller.state.thread_id,
-            show_selected_detail=True,
+        await self._choose_catalog(
+            title="Threads",
+            load=self.controller.transport.list_threads,
+            rows=lambda page, *, current: thread_options(page.threads, current=current),
+            select=self._switch_thread, current=self.controller.state.thread_id,
+            filters=("Filter threads", "Filter this page"), resource="threads", notice_kind="subagents",
         )
 
     async def _switch_thread(self, thread_id: str) -> None:

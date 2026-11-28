@@ -26,7 +26,6 @@ import uuid
 from dataclasses import dataclass
 from collections.abc import Awaitable
 from typing import TYPE_CHECKING, AsyncGenerator, Callable, Literal, Protocol, Sequence
-from XBotv2.agents.api.protocol import AgentListResponse, AgentSelectionResponse
 from XBotv2.agentloop.api.outputs import LoopError
 from XBotv2.agentloop.api.protocol import RecoveryDraft, RecoveryDraftList
 from XBotv2.commands.api.contracts import CommandDescription, CommandExecution
@@ -36,8 +35,7 @@ from XBotv2.core.api.domain import Cursor
 from XBotv2.core.api.history import HistoryPage
 from XBotv2.interactions.api.protocol import InteractionResponse, PendingSessionInteractions
 from XBotv2.jobs.api.protocol import JobListResponse
-from XBotv2.llm.api.protocol import EffortSelectionResponse, ProviderSelectionResponse
-from XBotv2.llm.api.contracts import MODEL_SELECTION_ERROR_CODES, ProviderCatalog
+from XBotv2.llm.api.contracts import MODEL_SELECTION_ERROR_CODES
 from XBotv2.protocol.api.models import ServerEvent, HelloResponse
 from XBotv2.agentloop.api.models import AttachmentInput, MediaInput
 from XBotv2.agentloop.api.protocol import ImportedConversation
@@ -184,22 +182,6 @@ class SessionBackend(Protocol):
     async def read_artifact(self, session_id: str, thread_id: str, artifact_id: str) -> bytes: ...
 
     async def update_pending_input(self, session_id: str, thread_id: str, message_id: str, *, action: Literal["edit", "remove", "steer"], content: str = ""): ...
-
-    async def list_providers(self) -> ProviderCatalog: ...
-
-    async def list_agents(self, session_id: str, thread_id: str) -> AgentListResponse: ...
-
-    async def select_provider(
-        self, session_id: str, thread_id: str, name: str, model: str | None = None
-    ) -> ProviderSelectionResponse: ...
-
-    async def select_effort(
-        self, session_id: str, thread_id: str, effort: str
-    ) -> EffortSelectionResponse: ...
-
-    async def select_agent(
-        self, session_id: str, thread_id: str, name: str
-    ) -> AgentSelectionResponse: ...
 
     async def run_command(
         self, session_id: str, thread_id: str, *, raw: str
@@ -510,14 +492,6 @@ class TransportSession:
             raise ValueError(f"session {session_id!r} has no main thread to attach to")
         return listing.threads[0].thread_id
 
-    async def list_providers(self) -> ProviderCatalog:
-        """The provider/model catalogue, for the pickers."""
-        return await self._backend.list_providers()
-
-    async def list_agents(self) -> AgentListResponse:
-        """The agents this thread can switch to."""
-        return await self._backend.list_agents(self._session_id, self._thread_id)
-
     async def configuration(self) -> ConfigurationCatalog:
         return await self._backend.list_configuration(
             self._session_id, self._thread_id, overlay_only=self.archived,
@@ -530,19 +504,6 @@ class TransportSession:
 
     async def save_configuration(self, document: ConfigurationDocument) -> ConfigurationDocument:
         return await self._backend.save_configuration(self._session_id, self._thread_id, document)
-
-    async def select_provider(
-        self, name: str, model: str | None = None
-    ) -> ProviderSelectionResponse:
-        return await self._backend.select_provider(
-            self._session_id, self._thread_id, name, model
-        )
-
-    async def select_effort(self, effort: str) -> EffortSelectionResponse:
-        return await self._backend.select_effort(self._session_id, self._thread_id, effort)
-
-    async def select_agent(self, name: str) -> AgentSelectionResponse:
-        return await self._backend.select_agent(self._session_id, self._thread_id, name)
 
     async def list_commands(self) -> Sequence[CommandDescription]:
         """The commands the server offers for the attached thread."""

@@ -40,7 +40,7 @@ from XBotv2.tui.impl.view.entries import (
     prepare_entry_body,
     update_entry_widget,
 )
-from XBotv2.tui.impl.view.plan import ViewPlan, newer_anchor, older_anchor, plan_entries
+from XBotv2.tui.impl.view.plan import ViewPlan, plan_entries
 
 
 class TranscriptScroll(VerticalScroll):
@@ -618,14 +618,11 @@ class TranscriptView:
 
     async def page_older(self, state: SessionState) -> bool:
         """Move the window one page towards the oldest entry."""
-        ids = state.timeline.ids()
-        current = self.window(state).mounted
-        if not current:
-            return False
-        anchor = older_anchor(ids, current)
+        window = state.timeline.window(size=self.limit, end=self._anchor)
+        anchor = state.timeline.page_anchor(window, size=self.limit, newer=False)
         if anchor is None:
             return False
-        previous_first = current[0]
+        previous_first = window.ids[0]
         widget = self._widgets.get(previous_first)
         screen_y = widget.region.y if widget is not None else None
         self.container.suppress_navigation_edges()
@@ -639,18 +636,11 @@ class TranscriptView:
 
     async def page_newer(self, state: SessionState) -> bool:
         """Move the window one page towards the newest entry, or to the tail."""
-        ids = state.timeline.ids()
-        current = self.window(state).mounted
-        if not current:
+        window = state.timeline.window(size=self.limit, end=self._anchor)
+        if not window.ids or self._anchor is None:
             return False
-        anchor = newer_anchor(ids, current, limit=self.limit)
-        if anchor is None:
-            if self._anchor is None:
-                return False
-            self._anchor = None
-        else:
-            self._anchor = anchor
-        previous_last = current[-1]
+        self._anchor = state.timeline.page_anchor(window, size=self.limit, newer=True)
+        previous_last = window.ids[-1]
         self.container.suppress_navigation_edges()
         self.container.cancel_tail_follow()
         async with self._lock:

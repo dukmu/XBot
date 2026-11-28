@@ -3547,7 +3547,7 @@ async def test_the_real_catalogue_is_discovered_not_hardcoded(
     async with app.run_test(size=(100, 24)) as pilot:
         await wait_for(pilot, lambda: connected_and_idle(app), description="Ready")
         assert app.controller is not None
-        server_catalog = await app.controller.commands()
+        server_catalog = await app.controller.transport.list_commands()
         assert any(spec.name == "status" for spec in server_catalog)
         assert app.commands.client_command("status") is not None
         assert app.commands.get("status") is not None

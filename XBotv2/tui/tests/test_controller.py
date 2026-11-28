@@ -600,7 +600,7 @@ async def test_switching_back_to_main_reuses_the_server_listing(
 async def test_the_thread_list_comes_from_the_server(backend: ScriptedBackend) -> None:
     backend.threads = (thread(), thread(thread_id="child", kind="subagent"))
     control, _view = controller(backend)
-    threads = await control.threads()
+    threads = await control.transport.list_threads()
     assert [item.thread_id for item in threads.threads] == [THREAD, "child"]
 
 
@@ -637,23 +637,23 @@ async def test_an_empty_queue_is_rendered_as_empty(backend: ScriptedBackend) -> 
 # --- the server command catalogue -----------------------------------------
 
 
-async def test_the_controller_reads_the_catalogue(backend: ScriptedBackend) -> None:
+async def test_the_transport_reads_the_command_catalogue(backend: ScriptedBackend) -> None:
     from XBotv2.tui.tests.factories import command
 
     backend.commands = (command("status"), command("model"))
     control, _view = controller(backend)
     await control.connect()
-    assert [item.name for item in await control.commands()] == ["status", "model"]
+    assert [item.name for item in await control.transport.list_commands()] == ["status", "model"]
 
 
-async def test_the_controller_runs_a_server_command(backend: ScriptedBackend) -> None:
+async def test_the_transport_runs_a_server_command(backend: ScriptedBackend) -> None:
     from XBotv2.tui.tests.factories import command, execution
 
     backend.commands = (command("status"),)
     backend.command_result = execution(message="fine")
     control, _view = controller(backend)
     await control.connect()
-    result = await control.run_command("/status")
+    result = await control.transport.run_command("/status")
     assert result.message == "fine"
     assert backend.command_calls[-1]["raw"] == "/status"
 

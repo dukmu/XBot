@@ -11,8 +11,6 @@ tells the views to redraw. Two properties it is responsible for:
 
 from __future__ import annotations
 
-from XBotv2.config.api.resources import ConfigurationCatalog, ConfigurationDocument
-
 import asyncio
 from collections import deque
 import time
@@ -295,57 +293,12 @@ class TuiController:
         )
         await self.flush()
 
-    async def sessions(self, *, cursor: str | None = None):
-        """One page of sessions the server offers, for the picker."""
-        return await self.transport.list_sessions(cursor=cursor)
-
     async def switch_thread(self, thread_id: str) -> None:
         """Attach to another thread of this session (an empty id means the main one)."""
         await self.transport.switch(
             session_id=self.state.session_id, thread_id=thread_id
         )
         await self.flush()
-
-    async def configuration(self) -> ConfigurationCatalog:
-        return await self.transport.configuration()
-
-    async def configuration_document(self, resource_id: str, *, scope: str) -> ConfigurationDocument:
-        return await self.transport.configuration_document(resource_id, scope=scope)
-
-    async def save_configuration(self, document: ConfigurationDocument) -> ConfigurationDocument:
-        return await self.transport.save_configuration(document)
-
-    async def providers(self) -> Any:
-        """The provider/model catalogue, for the pickers."""
-        return await self.transport.list_providers()
-
-    async def agents(self) -> Any:
-        """The agents this thread can switch to."""
-        return await self.transport.list_agents()
-
-    async def select_provider(self, name: str, model: str | None = None) -> None:
-        await self.transport.select_provider(name, model)
-        await self.flush()
-
-    async def select_effort(self, effort: str) -> None:
-        await self.transport.select_effort(effort)
-        await self.flush()
-
-    async def select_agent(self, name: str) -> None:
-        await self.transport.select_agent(name)
-        await self.flush()
-
-    async def commands(self) -> list[Any]:
-        """The commands the server offers for the attached thread."""
-        return list(await self.transport.list_commands())
-
-    async def run_command(self, raw: str) -> Any:
-        """Run one server-owned command; the caller shows what it answered."""
-        return await self.transport.run_command(raw)
-
-    async def threads(self, *, cursor: str | None = None):
-        """One page of this session's threads for the picker."""
-        return await self.transport.list_threads(cursor=cursor)
 
     async def interrupt(self) -> None:
         await self.transport.interrupt()

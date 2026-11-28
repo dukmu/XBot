@@ -297,6 +297,23 @@ class Timeline:
             total=total,
         )
 
+    def page_anchor(self, window: TimelineWindow, *, size: int, newer: bool) -> str | None:
+        """Advance an overlapping page, returning None at the selected edge."""
+        if not window.ids:
+            return None
+        if newer:
+            index = window.end_index - 1 + max(1, size // 2)
+            if index >= window.total - 1:
+                return None
+        else:
+            if window.start_index == 0:
+                return None
+            index = window.start_index + len(window.ids) // 2 - 1
+        if index < window.total // 2:
+            return next(islice(self._entries, index, None))
+        return next(islice(reversed(self._entries), window.total - index - 1, None))
+
+
 def estimate_text_bytes(value: Any) -> int:
     if isinstance(value, str):
         return len(value) * 4
