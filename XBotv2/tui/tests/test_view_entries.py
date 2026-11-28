@@ -34,6 +34,7 @@ from XBotv2.tui.impl.timeline import (
     UserEntry,
 )
 from XBotv2.tui.impl.view.entries import (
+    _TranscriptMarkdown,
     EntryWidget,
     block_choice,
     entry_body,
@@ -249,6 +250,30 @@ def test_markdown_measurement_and_paint_reuse_identical_rich_output(monkeypatch)
     assert calls == 1, "measurement and painting reuse the same styled output"
     resized = options.update(width=40)
     assert list(console.render(cached, resized)) == list(console.render(reference, resized))
+
+
+def test_markdown_append_reuses_blocks_and_agrees_with_full_render():
+    console = Console(width=80, force_terminal=True)
+    markup = "## Heading\n\nFirst **paragraph**.\n\n- One\n- Two"
+    earlier = _TranscriptMarkdown(markup)
+    options = console.options.update_width(60)
+    earlier.prepare_lines(console, options)
+    for suffix in ("\n- Three\n\n", "```python\nprint('你好')\n```\n\n", "A | B\n---|---\nx | y"):
+        markup += suffix
+        updated = _TranscriptMarkdown(markup, earlier)
+        updated.prepare_lines(console, options, earlier)
+        assert updated.parsed[0] is earlier.parsed[0]
+        assert updated.lines_at(60)[0] is earlier.lines_at(60)[0]
+        reference = Markdown(markup, code_theme=updated.code_theme)
+        for width in (32, 60):
+            selected = options.update_width(width)
+            assert list(console.render(updated, selected)) == list(console.render(reference, selected))
+        earlier = updated
+
+    markup += "\n\nSee [details].\n\n[details]: https://example.com"
+    updated = _TranscriptMarkdown(markup, earlier)
+    assert updated.parsed[0] is not earlier.parsed[0]
+    assert list(console.render(updated, options)) == list(console.render(Markdown(markup, code_theme=updated.code_theme), options))
 
 
 def test_a_user_body_is_never_parsed_as_markdown() -> None:

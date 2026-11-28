@@ -361,7 +361,9 @@ class TranscriptView:
             if entry is None or (entry is previous and entry_id not in to_mount):
                 continue
             body = (
-                await prepare_entry_body(entry, self.container, details=self.details)
+                await prepare_entry_body(
+                    entry, self.container, details=self.details, mounted=self._widgets.get(entry_id),
+                )
                 if entry_id in to_mount or entry_body_changed(entry, previous, details=self.details)
                 else None
             )

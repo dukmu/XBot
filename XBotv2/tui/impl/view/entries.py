@@ -430,23 +430,48 @@ def entry_reasoning(entry: Entry) -> Text | None:
 class _TranscriptMarkdown(Markdown):
     """Reuse Rich's output when Textual measures and paints the same document."""
 
-    def __init__(self, markup: str) -> None:
-        super().__init__(markup, code_theme="ansi_dark")
+    def __init__(self, markup: str, previous: _TranscriptMarkdown | None = None) -> None:
+        # Reference definitions can change the meaning of earlier blocks. Let
+        # the full parser handle documents that can contain them.
+        prefix = []
+        offset = 0
+        if previous is not None and markup.startswith(previous.markup) and "[" not in markup:
+            offset, count = previous._stable_prefix
+            prefix = previous.parsed[:count]
+        tail = markup[offset:]
+        super().__init__(tail, code_theme="ansi_dark")
+        self._stable_prefix = offset, len(prefix)
+        # Leave the final top-level block mutable. At a blank-line boundary the
+        # previous blocks can be carried into the next parse without reparsing.
+        for index in range(len(self.parsed) - 1, -1, -1):
+            token = self.parsed[index]
+            if token.level == 0 and token.nesting >= 0 and token.map is not None:
+                line = token.map[0]
+                if line:
+                    lines = tail.splitlines(keepends=True)
+                    if not lines[line - 1].strip():
+                        self._stable_prefix = offset + sum(map(len, lines[:line])), len(prefix) + index
+                break
+        self.parsed[:0] = prefix
+        self.markup = markup
         self._render_cache: list[tuple[Console, ConsoleOptions, tuple[Segment, ...]]] = []
         self._line_cache: tuple[tuple[int, tuple[Strip, ...]], ...] = ()
 
-    def prepare_lines(self, console: Console, options: ConsoleOptions) -> None:
+    def prepare_lines(
+        self, console: Console, options: ConsoleOptions, previous: _TranscriptMarkdown | None = None,
+    ) -> None:
         width = max(1, options.max_width - 2)
-        lines = tuple(
-            Strip.join((Strip([Segment("● " if index == 0 else "  ")]), Strip(line)))
-            for index, line in enumerate(Segment.split_and_crop_lines(
+        prior = previous.lines_at(options.max_width) if previous and previous.has_width(options.max_width) else ()
+        rows = []
+        for index, line in enumerate(Segment.split_and_crop_lines(
                 console.render(self, options.update_width(width)), width, pad=False, include_new_lines=False,
-            ))
-        )
+        )):
+            row = Strip([Segment("● " if index == 0 else "  "), *line])
+            rows.append(prior[index] if index < len(prior) and row == prior[index] else row)
         # Publish complete immutable rows; the UI never reads a partially built
         # result. Two widths cover the scrollbar transition without keeping an
         # unbounded collection of resize results.
-        self._line_cache = (*self._line_cache[-1:], (options.max_width, lines))
+        self._line_cache = (*self._line_cache[-1:], (options.max_width, tuple(rows)))
 
     def has_width(self, width: int) -> bool:
         return any(cached_width == width for cached_width, _ in self._line_cache)
@@ -624,7 +649,7 @@ def entry_widget(
 
 async def prepare_entry_body(
     entry: Entry, viewport: Widget,
-    *, details: bool = True, body: str | None = None,
+    *, details: bool = True, body: str | None = None, mounted: EntryWidget | None = None,
 ) -> Text | Markdown | None:
     if isinstance(entry, ToolEntry):
         return None
@@ -639,10 +664,13 @@ async def prepare_entry_body(
     options = viewport.app.console_options.update(
         width=max(1, viewport.scrollable_content_region.width), highlight=False,
     )
+    widget = _child(mounted, ".body") if mounted is not None and entry.streaming else None
+    previous = widget.content if isinstance(widget, TranscriptBody) else None
 
     def prepare() -> Markdown:
-        renderable = _TranscriptMarkdown(body)
-        renderable.prepare_lines(console, options)
+        prior = previous if isinstance(previous, _TranscriptMarkdown) else None
+        renderable = _TranscriptMarkdown(body, prior)
+        renderable.prepare_lines(console, options, prior)
         return renderable
 
     return await asyncio.to_thread(prepare)

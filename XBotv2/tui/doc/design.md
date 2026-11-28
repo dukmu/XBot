@@ -91,7 +91,11 @@ The first text and reasoning fragments, turn changes, and interaction events
 request an immediate update. Consecutive text and reasoning fragments share a
 transcript refresh at the configured `render_interval` (0.25 seconds by default).
 Markdown updates that keep the same wrapped row count repaint without a new
-layout. Headless runs and custom terminal drivers use Textual's driver selection.
+layout. Appending to a live reply reuses parsed blocks before a stable blank-line
+boundary and keeps identical styled rows at the current width. Documents with
+bracket syntax use the full parser because later reference definitions may
+affect earlier blocks. Headless runs and custom terminal drivers use Textual's
+driver selection.
 
 The background disclosure reports running and queued counts above the composer.
 It disappears when the active list becomes empty. `/jobs history` shows results
