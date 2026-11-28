@@ -14,19 +14,17 @@ from XBotv2.core.api.domain import (
     ResolvedModelSelection,
     ResolvedRuntimeSelection,
     SessionScope,
-    StandardGenerationMode,
     TurnId,
     TurnScope,
-    UsageSnapshot,
 )
 from XBotv2.core.api.history import HistoryPage
 from XBotv2.core.api.timing import SessionStats
 from XBotv2.protocol.api.models import server_event
 from XBotv2.protocol.api.sse import SseDecodeError, SseDecoder, SseMessage, decode_server_event, encode_server_event
 from XBotv2.agentloop.api.models import HistoryMutation, PendingInputData
-from XBotv2.session.api.contracts import OpenedThread, SessionEventFrame, SessionKey, ThreadMetadata
+from XBotv2.session.api.contracts import SessionEventFrame
 from XBotv2.session.api.events import AgentConfiguredEvent, HistoryUpdatedEvent, InputAcceptedEvent
-from XBotv2.session.impl.protocol import _format_sse, _open_session_response
+from XBotv2.session.impl.protocol import _format_sse
 from XBotv2.session.api.records import HumanInputRecord
 from XBotv2.agentloop.impl.execution import TurnEventRouter
 
@@ -131,40 +129,12 @@ def test_history_mutation_response_carries_one_complete_page_and_stats_value():
         stats=SessionStats(turns=1),
     )
 
-    response = _open_session_response(
-        OpenedThread(
-            key=SessionKey(session_id="s1", thread_id="main"),
-            metadata=ThreadMetadata(
-                workspace_root="/w",
-                runtime_selection=ResolvedRuntimeSelection(
-                    agent_name="agent",
-                    prompt="",
-                    limits=AgentExecutionLimits(),
-                    enabled_tools=(),
-                    model=ResolvedModelSelection(
-                        route=ModelRoute(provider="openai", model="o4-mini"),
-                        generation=GenerationSettings(
-                            mode=StandardGenerationMode(),
-                            max_output_tokens=2048,
-                        ),
-                        context_window=64_000,
-                    ),
-                ),
-            ),
-            usage=UsageSnapshot(),
-            status_slots={},
-            event_cursor=0,
-            history=result.history,
-            pending_inputs=(),
-            pending_interactions=(),
-        ),
-        result.history,
-    )
-
-    assert [item.id for item in response.data.history.items] == ["input-1"]
-    assert response.data.history.older_cursor == result.history.older_cursor
-    assert response.data.key.session_id == "s1"
-    assert response.data.key.thread_id == "main"
+    adapter = TypeAdapter(HistoryMutation)
+    decoded = adapter.validate_json(adapter.dump_json(result))
+    assert decoded.removed_turns == 1
+    assert decoded.stats == SessionStats(turns=1)
+    assert [item.id for item in decoded.history.items] == ["input-1"]
+    assert decoded.history.older_cursor == Cursor("older")
 
 
 def test_agent_configuration_crosses_session_event_boundary_as_one_selection():

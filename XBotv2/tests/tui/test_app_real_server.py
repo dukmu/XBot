@@ -1155,7 +1155,8 @@ async def test_real_cli_tui_pty_completes_permission_and_user_input_round_trip(
         (captures / "follow-up.txt").write_text(
             follow_up_screen, encoding="utf-8"
         )
-        assert "▸ message" in follow_up_screen
+        assert "❯ follow-up question" in follow_up_screen
+        assert "word!" in follow_up_screen
         history = await real_client.list_messages(
             session_id,
             THREAD_ID,

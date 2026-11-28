@@ -1,23 +1,12 @@
-"""The queued-input panel.
-
-Rows are derived from the server's pending inputs (``PendingInputData``) and the
-widget reconciles them by message id, exactly as the job panel does by job id:
-rebuilding the list on every tick is what made rows flicker and lose their place.
-
-The panel shows *what is waiting*, not how much: the status line already carries
-the count, and a list of "3" is of no use to a reader.
-"""
+"""Render the queue panel from runtime snapshots."""
 
 from __future__ import annotations
 
 from typing import Sequence
 
-from rich.text import Text
-from textual.containers import VerticalScroll
-from textual.widgets import Static
-
 from XBotv2.agentloop.api.models import PendingInputData
 from XBotv2.tui.impl.view.display import clip_cells, terminal_label
+from XBotv2.tui.impl.view.rows import KeyedRows
 
 QUEUE_PANEL_CSS = """
 QueuePanel {
@@ -59,59 +48,15 @@ def queue_row(
     return clip_cells(head, width)
 
 
-class QueuePanel(VerticalScroll):
-    """A visible, reconciled list of queued inputs above the composer."""
-
+class QueuePanel(KeyedRows):
     DEFAULT_CSS = QUEUE_PANEL_CSS
-
-    def __init__(self, *args, **kwargs) -> None:
-        super().__init__(*args, **kwargs)
-        self._widgets: dict[str, Static] = {}
-        self._order: tuple[str, ...] = ()
-
-    @property
-    def rows(self) -> int:
-        return len(self._widgets)
-
-    @property
-    def order(self) -> tuple[str, ...]:
-        return self._order
-
-    def row_widget(self, message_id: str) -> Static | None:
-        return self._widgets.get(message_id)
-
-    def row_text(self, message_id: str) -> str:
-        widget = self._widgets.get(message_id)
-        if widget is None:
-            return ""
-        return str(widget.content)
+    row_class = "queue-row"
 
     def show(self, items: Sequence[PendingInputData], *, width: int) -> None:
-        """Render ``items`` in order, updating existing rows in place."""
-        wanted = {item.message_id for item in items}
-        for message_id in [key for key in self._widgets if key not in wanted]:
-            widget = self._widgets.pop(message_id)
-            widget.remove()
-        for index, item in enumerate(items, start=1):
-            text = queue_row(item, position=index, width=width)
-            widget = self._widgets.get(item.message_id)
-            if widget is None:
-                widget = Static(Text(text), classes="queue-row")
-                self._widgets[item.message_id] = widget
-                self.mount(widget)
-            elif str(widget.content) != text:
-                widget.update(Text(text))
-        self._order = tuple(item.message_id for item in items)
-        self._reorder()
-
-    def _reorder(self) -> None:
-        for index, message_id in enumerate(self._order):
-            widget = self._widgets.get(message_id)
-            if widget is None:
-                continue
-            if index < len(self.children) and self.children[index] is widget:
-                continue
-            self.move_child(widget, before=index)
+        self.update_rows(
+            (item.message_id, queue_row(item, position=index, width=width))
+            for index, item in enumerate(items, start=1)
+        )
 
 
 __all__ = ["QUEUE_PANEL_CSS", "QueuePanel", "queue_row"]

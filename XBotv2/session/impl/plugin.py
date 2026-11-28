@@ -25,7 +25,6 @@ from XBotv2.session.impl.replay import ReplayPool
 from XBotv2.session.api.replay import REPLAY_POOL
 from XBotv2.loader.api.service import LOADER
 from XBotv2.persistence.api.contracts import PERSISTENCE
-from XBotv2.agentloop.api.storage import ARCHIVE
 from XBotv2.session.impl.manager import SessionManager
 from XBotv2.session.api.storage import THREAD_REPOSITORY, SESSION_LEASE, ThreadFacts
 from XBotv2.core.api.metadata import (
@@ -105,7 +104,7 @@ def mount_process(ctx: Context, config: SessionConfig) -> None:
     manager.start_reaper()
     ctx.pre_stop(manager.close_all)
     ctx.inject(
-        ["server", SESSIONS, ARCHIVE],
+        ["server", SESSIONS],
         partial(mount_http, config=config),
     )
 
@@ -131,7 +130,6 @@ async def mount_http(ctx: Context, *, config: SessionConfig) -> None:
         router=build_session_router(
             sessions=ctx.sessions,
             options=config,
-            archive=ctx.require(ARCHIVE),
             events=ctx,
         ),
         exception_handlers=(

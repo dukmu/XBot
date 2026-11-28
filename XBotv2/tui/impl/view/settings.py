@@ -19,7 +19,7 @@ from textual.events import Resize
 from textual.widget import Widget
 from textual.widgets import Button, Checkbox, DataTable, Input, OptionList, Select, Static, TextArea
 
-from XBotv2.config.api.outline import OutlineNode, document_outline, edit_outline_value
+from XBotv2.config.api.outline import OutlineEdit, OutlineNode, document_outline, edit_outline_value
 from XBotv2.config.api.protocol import ListEditRequest, MappingEditRequest
 from XBotv2.config.api.collection_edit import edit_outline_list, edit_outline_mapping
 from XBotv2.tui.impl.view.display import terminal_body, terminal_label
@@ -165,10 +165,7 @@ class SettingsPanel(Widget):
         self._refresh_list()
         self.query_one("#settings-list", OptionList).focus()
         if self._filtered:
-            if self._filtered[0].scopes:
-                await self._load(self._filtered[0], self._filtered[0].scopes[0])
-            else:
-                self._message("This resource has no available scope.")
+            await self._select_resource(self._filtered[0])
 
     def on_resize(self, event: Resize) -> None:
         self.set_class(event.size.width < 60, "narrow")
@@ -194,7 +191,9 @@ class SettingsPanel(Widget):
     async def select_resource(self, event: OptionList.OptionSelected) -> None:
         if event.option_index >= len(self._filtered):
             return
-        resource = self._filtered[event.option_index]
+        await self._select_resource(self._filtered[event.option_index])
+
+    async def _select_resource(self, resource) -> None:
         if self.resource is not None and resource.id == self.resource.id:
             return
         if self._dirty() or self._invalid or self._scalar_index is not None:
@@ -278,7 +277,6 @@ class SettingsPanel(Widget):
             table.add_columns("Variable", "Value")
             for name, value in self.content.items():
                 table.add_row(Text(terminal_label(name), style="bold"), Text(terminal_label(str(value))))
-            table.focus()
         elif self.resource.format == "json" and isinstance(self.content, dict) and fields and not self._raw_mode:
             await editor.mount(*(self._field_row(index, field) for index, field in enumerate(fields)))
         else:
@@ -784,46 +782,22 @@ class SettingsPanel(Widget):
         if self._pending_edit != "value":
             await self._apply_mapping(index, self._pending_edit, event.value)
             return
-        node = self._outline[index]
-        span = node.scalar
-        assert span is not None
         result = edit_outline_value(self.content, index, event.value)
-        if result.error is not None:
-            self._message(result.error.message)
-            return
-        editor = self.query_one("#settings-text", TextArea)
-        data = self.content.encode("utf-8")
-        start = editor.document.get_location_from_index(len(data[: span.start].decode("utf-8")))
-        end = editor.document.get_location_from_index(len(data[: span.end].decode("utf-8")))
-        editor.replace(event.value, start, end, maintain_selection_offset=False)
-        self.content = editor.text
-        await self._close_scalar()
-        await self._open_yaml(node)
-        self._message("Value updated in the draft. Ctrl+S saves.")
+        await self._apply_outline_edit(index, result, "Value")
 
     async def _apply_list(self, index: int, operation: str, value: str = "") -> None:
         result = edit_outline_list(
-            ListEditRequest(
-                content=self.content,
-                index=index,
-                operation=operation,
-                value=value,
-            )
+            ListEditRequest(content=self.content, index=index, operation=operation, value=value)
         )
-        await self._apply_collection_edit(index, result, "List")
+        await self._apply_outline_edit(index, result, "List")
 
     async def _apply_mapping(self, index: int, operation: str, value: str = "") -> None:
         result = edit_outline_mapping(
-            MappingEditRequest(
-                content=self.content,
-                index=index,
-                operation=operation,
-                value=value,
-            )
+            MappingEditRequest(content=self.content, index=index, operation=operation, value=value)
         )
-        await self._apply_collection_edit(index, result, "Mapping")
+        await self._apply_outline_edit(index, result, "Mapping")
 
-    async def _apply_collection_edit(self, index: int, result, kind: str) -> None:
+    async def _apply_outline_edit(self, index: int, result: OutlineEdit, kind: str) -> None:
         if result.error is not None:
             self._message(result.error.message)
             return

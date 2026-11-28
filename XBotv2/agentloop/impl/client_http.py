@@ -148,8 +148,6 @@ class InputOperations:
             if await ctx.artifacts.reference(item.id) != item:
                 raise ValueError("Artifact reference does not match the scoped record")
 
-
-
     async def _locate(self, scope: OperationThreadScope) -> Context | JSONResponse:
         try:
             return await self.sessions.locate(scope.session_id, scope.thread_id)
@@ -233,7 +231,9 @@ class InputOperations:
         ctx = await self._locate(scope)
         if isinstance(ctx, JSONResponse):
             return ctx
-        runtime = ctx.require(AGENT_LOOP)
+        return await self._input_state(ctx.require(AGENT_LOOP), scope)
+
+    async def _input_state(self, runtime: AgentLoopPort, scope: OperationThreadScope) -> InputState:
         _, input_ids = await self._running_inputs(runtime, scope)
         items = tuple(
             PendingInput(message_id=item.id, target=item.target, input=item.input)
@@ -302,9 +302,8 @@ class InputOperations:
             if request.operation == "remove":
                 await runtime.update_pending_input(request.message_id, "remove")
             else:
-                payload = None
-                if request.input is not None:
-                    payload = HumanInput.model_validate(request.input.model_dump())
+                payload = request.input
+                if payload is not None:
                     await self._validate_artifacts(ctx, payload)
                 await runtime.replace_pending_input(request.message_id, payload, request.delivery)
         except OperationError as error:
@@ -315,7 +314,7 @@ class InputOperations:
             raise
         except (KeyError, FileNotFoundError, ValueError) as error:
             return InputProblem(status=400, code="invalid_input", message=str(error)).response()
-        return await self.inspect(request.scope)
+        return await self._input_state(runtime, request.scope)
 
     async def wait(self, request: WaitInputRequest) -> InputCompletion | JSONResponse:
         if not math.isfinite(request.timeout_seconds) or request.timeout_seconds < 0:
@@ -377,9 +376,9 @@ class InputOperations:
                 status=404, code="input_result_not_found", message=identity
             ).response()
         item, state = saved
-        execution = await self.archive.execution_for_input(sid, tid, identity)
         if state.status == "pending":
             return None
+        execution = await self.archive.execution_for_input(sid, tid, identity)
         if execution is None or execution.status == "running":
             if state.status in {"removed", "discarded"}:
                 return InputCompletion(

@@ -316,8 +316,7 @@ def reduce(state: SessionState, event: UiEvent, *, now: float | None = None) -> 
                 state.timeline.remove(item.message_id)
 
     elif isinstance(event, ClientNotice):
-        _append(
-            state,
+        state.timeline.upsert(
             NoticeEntry(
                 id=state.next_local_id("client_message"),
                 notice_kind="client_message",
@@ -332,7 +331,7 @@ def reduce(state: SessionState, event: UiEvent, *, now: float | None = None) -> 
         state.stream_entry_id = None
 
     elif isinstance(event, LocalNotice):
-        _append(state, NoticeEntry(
+        state.timeline.upsert(NoticeEntry(
             id=state.next_local_id(f"local:{event.notice_kind}"),
             notice_kind=event.notice_kind,
             text=event.text,
@@ -343,7 +342,7 @@ def reduce(state: SessionState, event: UiEvent, *, now: float | None = None) -> 
         view = event.view
         _update_job(state, view)
         outcome = view.state.partition("_")[0]
-        _append(state, NoticeEntry(
+        state.timeline.upsert(NoticeEntry(
             id=f"job:completed:{view.id}",
             notice_kind="completion_notice",
             text=f"Background task {outcome} · {view.label or view.id}",
@@ -352,7 +351,7 @@ def reduce(state: SessionState, event: UiEvent, *, now: float | None = None) -> 
     elif isinstance(event, TaskChanged):
         tasks = event.snapshot.tasks
         completed = event.snapshot.completed_count
-        _append(state, NoticeEntry(
+        state.timeline.upsert(NoticeEntry(
             id="tasks:active",
             notice_kind="tasks",
             text=f"Tasks {completed}/{completed + len(tasks)} completed",
@@ -365,8 +364,8 @@ def reduce(state: SessionState, event: UiEvent, *, now: float | None = None) -> 
         _refresh_interaction_facts(state)
 
     elif isinstance(event, InteractionOpened):
-        state.pending_interactions[_request_id(event.request)] = event.request
-        _append(state, NoticeEntry(
+        state.pending_interactions[str(event.request.interaction_id)] = event.request
+        state.timeline.upsert(NoticeEntry(
             id=_interaction_entry_id(event.request),
             notice_kind=f"interaction:{_interaction_kind(event.request)}",
             text=_interaction_text(event.request),
@@ -377,8 +376,7 @@ def reduce(state: SessionState, event: UiEvent, *, now: float | None = None) -> 
         opened = state.pending_interactions.pop(event.payload.interaction_id, None)
         if opened is not None:
             entry_id = _interaction_entry_id(opened)
-            existing = state.timeline.get(entry_id)
-            _append(state, NoticeEntry(
+            state.timeline.upsert(NoticeEntry(
                 id=entry_id,
                 notice_kind=f"interaction:{_interaction_kind(opened)}",
                 text=_interaction_text(opened, resolution=event),
@@ -386,7 +384,7 @@ def reduce(state: SessionState, event: UiEvent, *, now: float | None = None) -> 
         _refresh_interaction_facts(state)
 
     elif isinstance(event, StreamGapDetected):
-        _append(state, NoticeEntry(
+        state.timeline.upsert(NoticeEntry(
             id=state.next_local_id("gap"),
             notice_kind="stream_gap",
             text=(
@@ -431,14 +429,14 @@ def reduce(state: SessionState, event: UiEvent, *, now: float | None = None) -> 
             text = metrics.summary(verb=verb)
             if isinstance(outcome, CancelledOutcome):
                 text = f"{text} · {outcome.reason}"
-            _append(state, NoticeEntry(
+            state.timeline.upsert(NoticeEntry(
                 id=f"local:turn-summary:{state.turn}",
                 notice_kind="turn_summary",
                 text=text,
             ))
         elif isinstance(event, TurnCancelled):
             outcome = event.payload.outcome
-            _append(state, NoticeEntry(
+            state.timeline.upsert(NoticeEntry(
                 id=state.next_local_id("cancelled"),
                 notice_kind="turn_cancelled",
                 text=f"Turn interrupted ({outcome.reason})." if isinstance(outcome, CancelledOutcome) else "Turn interrupted.",
@@ -507,7 +505,7 @@ def reduce(state: SessionState, event: UiEvent, *, now: float | None = None) -> 
         message = event.message or event.code
         state.facts = replace(state.facts, last_error=message)
         _finalize_open_tools(state, "error", clock)
-        _append(state, ErrorEntry(
+        state.timeline.upsert(ErrorEntry(
             id=state.next_local_id("error"),
             message=message,
         ))
@@ -517,7 +515,7 @@ def reduce(state: SessionState, event: UiEvent, *, now: float | None = None) -> 
         if not (isinstance(existing, UserEntry) and existing.delivery is Delivery.ACCEPTED):
             # A message the server has already confirmed must not be pushed back
             # to "sending": the echo can arrive before the local bookkeeping.
-            _append(state, UserEntry(
+            state.timeline.upsert(UserEntry(
                 id=event.input_id,
                 content=event.content[:512],
                 delivery=Delivery.PENDING,
@@ -544,10 +542,9 @@ def reduce(state: SessionState, event: UiEvent, *, now: float | None = None) -> 
         state.pending_submissions.discard(event.input_id)
         existing = state.timeline.get(event.input_id)
         if isinstance(existing, UserEntry):
-            _append(state, replace(existing, delivery=Delivery.FAILED))
+            state.timeline.upsert(replace(existing, delivery=Delivery.FAILED))
         state.facts = replace(state.facts, last_error=event.error)
-        _append(
-            state,
+        state.timeline.upsert(
             ErrorEntry(
                 id=state.next_local_id("submit_error"),
                 message=f"Message not delivered: {event.error}",
@@ -559,7 +556,7 @@ def reduce(state: SessionState, event: UiEvent, *, now: float | None = None) -> 
         _publish_user_message(state, event)
 
     elif isinstance(event, RuntimeNoticeRecord):
-        _append(state, _context_notice(event))
+        state.timeline.upsert(_context_notice(event))
 
     elif isinstance(event, JobUpdatedEvent):
         _update_job(state, event.view)
@@ -591,7 +588,7 @@ def _apply_compaction(state: SessionState, payload: CompactionStarted | Compacti
         return
     state.facts = replace(state.facts, compaction=False)
     if isinstance(payload, CompactionFailed):
-        _append(state, NoticeEntry(
+        state.timeline.upsert(NoticeEntry(
             id=state.next_local_id("compaction_failed"),
             notice_kind="compaction",
             text=f"Compaction failed: {payload.message}",
@@ -599,7 +596,7 @@ def _apply_compaction(state: SessionState, payload: CompactionStarted | Compacti
         return
     if not isinstance(payload, CompactionCompleted):  # pragma: no cover - union
         raise TypeError(f"Unsupported compaction payload: {payload!r}")
-    _append(state, NoticeEntry(
+    state.timeline.upsert(NoticeEntry(
         id=state.next_local_id("compaction"),
         notice_kind="compaction",
         text="Conversation compacted",
@@ -608,10 +605,6 @@ def _apply_compaction(state: SessionState, payload: CompactionStarted | Compacti
 
 
 # --- timeline mutation ----------------------------------------------------
-
-
-def _append(state: SessionState, entry: Entry) -> None:
-    state.timeline.upsert(entry)
 
 
 def _append_delta(state: SessionState, content: str, reasoning: str) -> None:
@@ -623,7 +616,7 @@ def _append_delta(state: SessionState, content: str, reasoning: str) -> None:
         entry_id = state.next_local_id("assistant")
         state.stream_entry_id = entry_id
         existing = AssistantEntry(id=entry_id, completed=False)
-    _append(state, replace(
+    state.timeline.upsert(replace(
         existing,
         content=existing.content + content,
         reasoning=existing.reasoning + reasoning,
@@ -631,40 +624,23 @@ def _append_delta(state: SessionState, content: str, reasoning: str) -> None:
     ))
 
 
+def _upsert_durable_entry(state: SessionState, entry: Entry, placeholder: str | None) -> None:
+    if placeholder is not None and placeholder != entry.id:
+        if entry.id not in state.timeline:
+            state.timeline.replace_identity(placeholder, entry)
+            return
+        state.timeline.remove(placeholder)
+    state.timeline.upsert(entry)
+
+
 def _complete_assistant(state: SessionState, record: AssistantRecord) -> None:
     stream_id = state.stream_entry_id
-    streamed = state.timeline.get(stream_id) if stream_id is not None else None
-    if isinstance(streamed, AssistantEntry):
-        # Delta entries use a local identity; the completed record owns the
-        # durable identity. Replace the streaming placeholder rather than
-        # retaining both as separate transcript entries.
-        completed = replace(
-            streamed,
-            id=record.id,
-            content=record.content,
-            reasoning=record.reasoning,
-            body_ref=None,
-            reasoning_ref=None,
-            streaming=False,
-            completed=True,
-        )
-        if stream_id != record.id:
-            if record.id in state.timeline:
-                state.timeline.remove(stream_id)
-                _append(state, completed)
-            else:
-                state.timeline.replace_identity(stream_id, completed)
-        else:
-            _append(state, completed)
+    if stream_id is not None and isinstance(state.timeline.get(stream_id), AssistantEntry):
+        entry = AssistantEntry(id=record.id, content=record.content, reasoning=record.reasoning)
+        _upsert_durable_entry(state, entry, stream_id)
         state.stream_entry_id = None
-        return
-    _append(state, AssistantEntry(
-        id=record.id,
-        content=record.content[:512],
-        reasoning=record.reasoning[:512],
-        body_ref=DisplayBody(preview=record.content[:512], length=len(record.content)),
-        reasoning_ref=DisplayBody(preview=record.reasoning[:512], length=len(record.reasoning)),
-    ))
+    else:
+        state.timeline.upsert(_assistant_entry(record))
 
 
 def _close_stream(state: SessionState) -> None:
@@ -674,14 +650,14 @@ def _close_stream(state: SessionState) -> None:
         return
     streamed = state.timeline.get(stream_id)
     if isinstance(streamed, AssistantEntry) and streamed.streaming:
-        _append(state, replace(streamed, streaming=False))
+        state.timeline.upsert(replace(streamed, streaming=False))
     state.stream_entry_id = None
 
 
 def _finalize_open_tools(state: SessionState, status: ToolStatus, now: float) -> None:
     for entry in list(state.timeline):
         if isinstance(entry, ToolEntry) and entry.status in _UNFINISHED_TOOL_STATUSES:
-            _append(state, replace(entry, status=status, finished_at=now))
+            state.timeline.upsert(replace(entry, status=status, finished_at=now))
 
 
 def _start_tool_calls(state: SessionState, calls, now: float) -> None:
@@ -689,23 +665,11 @@ def _start_tool_calls(state: SessionState, calls, now: float) -> None:
         args_text = json.dumps(call.args, ensure_ascii=False, indent=2)
         args_ref = DisplayBody(preview=args_text[:512], length=len(args_text))
         existing = state.timeline.get(call.id)
-        if isinstance(existing, ToolEntry):
-            _append(state, replace(
-                existing,
-                name=call.name or existing.name,
-                call_id=str(call.id),
-                args=dict(call.args) if len(args_text) <= 512 else {},
-                args_ref=args_ref,
-            ))
-            continue
-        _append(state, ToolEntry(
-            id=call.id,
-            name=call.name,
-            call_id=str(call.id),
-            args=dict(call.args) if len(args_text) <= 512 else {},
-            args_ref=args_ref,
-            status="running",
-            started_at=now,
+        if not isinstance(existing, ToolEntry):
+            existing = ToolEntry(id=call.id, status="running", started_at=now)
+        state.timeline.upsert(replace(
+            existing, name=call.name or existing.name, call_id=str(call.id),
+            args=dict(call.args) if len(args_text) <= 512 else {}, args_ref=args_ref,
         ))
 
 
@@ -713,71 +677,66 @@ def _finish_tool_call(state: SessionState, record: ToolRecord, now: float) -> No
     call_id = str(record.call.id)
     existing = state.timeline.get(call_id)
     known = isinstance(existing, ToolEntry)
+    entry = _tool_entry(
+        record,
+        args=existing.args if known else {},
+        args_ref=existing.args_ref if known else DisplayBody(preview="", length=1),
+    )
+    entry = replace(entry, started_at=existing.started_at if known else now, finished_at=now)
+    _upsert_durable_entry(state, entry, call_id if known else None)
+
+
+def _tool_entry(record: ToolRecord, *, args, args_ref: DisplayBody | None) -> ToolEntry:
     outcome = record.outcome
-    if isinstance(outcome, ToolSucceeded):
-        status: ToolStatus = "success"
-        body = _tool_output_text(outcome.output.parts)
-    elif isinstance(outcome, ToolFailed):
-        status = "error"
-        body = _tool_output_text(outcome.output.parts) or outcome.error.message
-    elif isinstance(outcome, ToolDenied):
-        status = "denied"
-        body = outcome.reason
-    elif isinstance(outcome, ToolCancelled):
-        status = "cancelled"
+    parts = ()
+    artifacts = ()
+    if isinstance(outcome, (ToolSucceeded, ToolFailed)):
+        parts = outcome.output.parts
+        artifacts = outcome.output.artifacts
+        body = "".join(part.text for part in parts if isinstance(part, TextPart))
+        if isinstance(outcome, ToolFailed) and not body:
+            body = outcome.error.message
+    elif isinstance(outcome, (ToolDenied, ToolCancelled)):
         body = outcome.reason
     else:  # pragma: no cover - ToolOutcome is closed
         raise TypeError(f"Unsupported tool outcome: {type(outcome).__name__}")
-    completed = ToolEntry(
-        id=record.id,
-        name=record.call.name,
-        call_id=call_id,
-        args=existing.args if known else {},
-        args_ref=existing.args_ref if known else DisplayBody(preview="", length=1),
-        status=status,
-        result=body[:512],
-        result_ref=DisplayBody(preview=body[:512], length=len(body)),
-        artifacts=outcome.output.artifacts if isinstance(outcome, (ToolSucceeded, ToolFailed)) else (),
-        media=tuple(part.artifact for part in outcome.output.parts if isinstance(part, MediaPart)) if isinstance(outcome, (ToolSucceeded, ToolFailed)) else (),
-        started_at=existing.started_at if known else now,
-        finished_at=now,
+    result = _preview(body)
+    return ToolEntry(
+        id=record.id, name=record.call.name, call_id=str(record.call.id),
+        args=args, args_ref=args_ref, status=_tool_status(outcome.kind),
+        result=result.preview, result_ref=result, artifacts=artifacts,
+        media=tuple(part.artifact for part in parts if isinstance(part, MediaPart)),
     )
-    if known and call_id != record.id:
-        if record.id in state.timeline:
-            state.timeline.remove(call_id)
-            _append(state, completed)
-        else:
-            state.timeline.replace_identity(call_id, completed)
-    else:
-        _append(state, completed)
 
 
-def _tool_output_text(parts: tuple[object, ...]) -> str:
-    return "".join(part.text for part in parts if isinstance(part, TextPart))
+def _tool_status(outcome: str) -> ToolStatus:
+    return {"succeeded": "success", "failed": "error"}.get(outcome, outcome)
+
+
+def _preview(body: str) -> DisplayBody:
+    return DisplayBody(preview=body[:512], length=len(body))
+
+
+def _assistant_entry(record: AssistantRecord) -> AssistantEntry:
+    body, reasoning = _preview(record.content), _preview(record.reasoning)
+    return AssistantEntry(
+        id=record.id, content=body.preview, reasoning=reasoning.preview,
+        body_ref=body, reasoning_ref=reasoning,
+    )
+
+
+def _user_entry(record: HumanInputRecord) -> UserEntry:
+    body = _preview(record.content)
+    return UserEntry(
+        id=record.id, content=body.preview, body_ref=body, delivery=Delivery.ACCEPTED,
+        media=record.media, artifacts=record.artifacts,
+    )
 
 
 def _publish_user_message(state: SessionState, event: HumanInputRecord) -> None:
-    # I6: the streaming suffix is committed before the interjection lands, so a
-    # later delta opens a new entry below the user's message instead of growing
-    # the entry above it.
     _close_stream(state)
-    message_id = event.id
-    existing = state.timeline.get(message_id)
-    if isinstance(existing, UserEntry):
-        _append(state, replace(
-            existing, content=event.content[:512], delivery=Delivery.ACCEPTED,
-            body_ref=DisplayBody(preview=event.content[:512], length=len(event.content)),
-            media=event.media, artifacts=event.artifacts, media_labels=(),
-        ))
-    else:
-        _append(state, UserEntry(
-            id=message_id,
-            content=event.content[:512],
-            delivery=Delivery.ACCEPTED,
-            body_ref=DisplayBody(preview=event.content[:512], length=len(event.content)),
-            media=event.media, artifacts=event.artifacts,
-        ))
-    state.pending_submissions.discard(message_id)
+    state.timeline.upsert(_user_entry(event))
+    state.pending_submissions.discard(event.id)
 
 
 # --- baseline adoption ----------------------------------------------------
@@ -843,9 +802,7 @@ def _rebuild_from_items(
     state.stream_entry_id = None
     tool_args = _tool_args_in(items)
     for item in items:
-        entry = _entry_from_history_item(state, item, tool_args=tool_args)
-        if entry is not None:
-            state.timeline.upsert(entry)
+        state.timeline.upsert(_entry_from_history_item(item, tool_args))
 
 
 def _rebuild_display_items(state: SessionState, items) -> None:
@@ -861,7 +818,7 @@ def _rebuild_display_items(state: SessionState, items) -> None:
             entry = AssistantEntry(id=item.id, content=body.preview, reasoning=reasoning.preview, body_ref=body, reasoning_ref=reasoning)
         elif item.kind == "tool":
             args, result = fields["args"], fields["result"]
-            entry = ToolEntry(id=item.id, name=item.tool_name, call_id=item.call_id, status={"succeeded": "success", "failed": "error"}.get(item.outcome, item.outcome), result=result.preview, args_ref=args, result_ref=result, artifacts=item.artifacts, media=item.media, finished_at=item.duration_ms / 1000)
+            entry = ToolEntry(id=item.id, name=item.tool_name, call_id=item.call_id, status=_tool_status(item.outcome), result=result.preview, args_ref=args, result_ref=result, artifacts=item.artifacts, media=item.media, finished_at=item.duration_ms / 1000)
         elif item.kind == "runtime_notice":
             entry = NoticeEntry(
                 id=item.id,
@@ -900,76 +857,25 @@ def _context_notice(item: RuntimeNoticeRecord) -> NoticeEntry:
     )
 
 
-def _entry_from_history_item(
-    state: SessionState,
-    item: ConversationRecord,
-    *,
-    tool_args: Mapping[str, Mapping[str, object]] | None = None,
-) -> Entry | None:
-    """One replayed item as the entry it names.
-
-    ``item.id`` is the identity of the transcript node the record sits on, so a
-    page the client loads later names the same message the same way and upserts
-    the entry it already holds.
-    """
-    entry_id = item.id
+def _entry_from_history_item(item: ConversationRecord, tool_args: Mapping[str, Mapping[str, object]]) -> Entry:
     if isinstance(item, RuntimeNoticeRecord):
         return _context_notice(item)
     if isinstance(item, HumanInputRecord):
-        return UserEntry(
-            id=entry_id,
-            content=item.content[:512],
-            delivery=Delivery.ACCEPTED,
-            body_ref=DisplayBody(preview=item.content[:512], length=len(item.content)),
-            media=item.media, artifacts=item.artifacts,
-        )
+        return _user_entry(item)
     if isinstance(item, AssistantRecord):
-        return AssistantEntry(
-            id=entry_id,
-            content=item.content[:512],
-            reasoning=item.reasoning[:512],
-            body_ref=DisplayBody(preview=item.content[:512], length=len(item.content)),
-            reasoning_ref=DisplayBody(preview=item.reasoning[:512], length=len(item.reasoning)),
-        )
+        return _assistant_entry(item)
     if isinstance(item, CompactionSummaryRecord):
+        body = _preview(item.summary)
         return NoticeEntry(
-            id=entry_id,
-            notice_kind="compaction",
-            text=item.summary[:512],
-            body_ref=DisplayBody(preview=item.summary[:512], length=len(item.summary)),
-            body_field="summary",
+            id=item.id, notice_kind="compaction", text=body.preview, body_ref=body, body_field="summary",
         )
     if isinstance(item, ToolRecord):
-        outcome = item.outcome
-        result = ""
-        if isinstance(outcome, (ToolSucceeded, ToolFailed)):
-            result = "".join(
-                part.text for part in outcome.output.parts
-                if isinstance(part, TextPart)
-            )
-        args = (tool_args or {}).get(str(item.call.id))
-        args_ref = _args_preview(args)
-        return ToolEntry(
-            id=entry_id,
-            name=item.call.name,
-            call_id=str(item.call.id),
-            args=dict(args) if args is not None and args_ref.length <= 512 else {},
-            args_ref=args_ref,
-            artifacts=outcome.output.artifacts if isinstance(outcome, (ToolSucceeded, ToolFailed)) else (),
-            result_ref=DisplayBody(preview=result[:512], length=len(result)),
-            status={"succeeded": "success", "failed": "error"}.get(
-                outcome.kind, outcome.kind
-            ),
-            result=result[:512],
+        args = tool_args.get(str(item.call.id))
+        ref = DisplayBody(preview="", length=1) if args is None else _preview(
+            json.dumps(args, ensure_ascii=False, indent=2)
         )
+        return _tool_entry(item, args=args if args is not None and ref.length <= 512 else {}, args_ref=ref)
     raise TypeError(f"Unsupported conversation record: {type(item).__name__}")
-
-
-def _args_preview(args):
-    if args is None:
-        return DisplayBody(preview="", length=1)
-    text = json.dumps(args, ensure_ascii=False, indent=2)
-    return DisplayBody(preview=text[:512], length=len(text))
 
 
 def _tool_args_in(
@@ -985,10 +891,6 @@ def _tool_args_in(
 
 
 # --- interactions ---------------------------------------------------------
-
-
-def _request_id(request: InteractionRequest) -> str:
-    return str(request.interaction_id)
 
 
 def _interaction_entry_id(request: InteractionRequest) -> str:

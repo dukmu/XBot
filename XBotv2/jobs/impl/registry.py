@@ -392,7 +392,7 @@ class JobRegistry(JobsPort):
         event = self._completion_events.pop(job.id, None)
         if event is not None:
             event.set()
-        await self._notify_complete(job)
+        await self._notify(job, JOB_COMPLETED)
         self._runners.pop(job.id, None)
         self._tasks.pop(job.id, None)
         size = _completed_bytes(job) + result_bytes
@@ -407,23 +407,15 @@ class JobRegistry(JobsPort):
                 break
             self.remove(evict)
 
-    async def _notify(self, job: Job) -> None:
-        publisher = self._publishers.get(self._scopes.get(job.id), self._publisher)
-        if publisher is None or self._closing or self._scopes.get(job.id) in self._closing_scopes:
+    async def _notify(self, job: Job, event=JOB_UPDATED) -> None:
+        scope = self._scopes.get(job.id)
+        publisher = self._publishers.get(scope, self._publisher)
+        if publisher is None or self._closing or scope in self._closing_scopes:
             return
         try:
-            await publisher.emit(JOB_UPDATED, self.view(job))
+            await publisher.emit(event, self.view(job))
         except BaseException:
-            logger.exception("job update publish failed for %s", job.id)
-
-    async def _notify_complete(self, job: Job) -> None:
-        publisher = self._publishers.get(self._scopes.get(job.id), self._publisher)
-        if publisher is None or self._closing or self._scopes.get(job.id) in self._closing_scopes:
-            return
-        try:
-            await publisher.emit(JOB_COMPLETED, self.view(job))
-        except BaseException:
-            logger.exception("job completion publish failed for %s", job.id)
+            logger.exception("job event %s could not be published for %s", event.name, job.id)
 
     def view(self, job: Job, *, scope=_ALL_SCOPES) -> JobView:
         self._require(job.id, scope=scope)

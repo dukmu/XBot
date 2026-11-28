@@ -6,7 +6,6 @@ this module owns only HTTP request/response and SSE mapping.
 """
 
 from __future__ import annotations
-from XBotv2.session.api.records import conversation_replay
 from XBotv2.session.api.contracts import THREAD_EVENTS
 
 import asyncio
@@ -34,14 +33,12 @@ from XBotv2.agentloop.api.outputs import (
 )
 from XBotv2.core.api.domain import SessionScope
 from XBotv2.core.api.errors import OperationError
-from XBotv2.core.api.history import HistoryPage
 from XBotv2.llm.api.contracts import model_selection_failure
 from XBotv2.loader.api.tree import OverlayYamlError
 from XBotv2.session.impl.config import SessionConfig
 from XBotv2.session.api.events import MessagePublishedEvent, COLLECT_CATALOG_CURSOR, CollectCatalogCursor
 from XBotv2.session.api.contracts import (
     SessionsPort,
-    OpenedThread,
     OpenSession,
     OpenThread,
     SessionExists,
@@ -69,19 +66,6 @@ from XBotv2.session.api.protocol import (
     CloseResponse,
     OpenSessionResponse,
 )
-
-
-async def _open_session_response(
-    archive,
-    value: OpenedThread,
-    request: OpenSessionRequest | OpenThreadRequest,
-) -> OpenSessionResponse:
-    if request.include_history:
-        key = value.key
-        page = await archive.message_page(key.session_id, key.thread_id, limit=request.history_limit)
-        history = HistoryPage(items=conversation_replay(page.items), older_cursor=page.older_cursor)
-        value = value.model_copy(update={"history": history})
-    return OpenSessionResponse(data=value)
 
 
 def _session_event_payload(event: object) -> dict[str, JsonValue]:
@@ -221,7 +205,6 @@ def build_session_router(
     *,
     sessions: SessionsPort,
     options: SessionConfig,
-    archive,
     events,
 ) -> APIRouter:
     """Session and thread routes with history, events, and fork operations."""
@@ -259,7 +242,9 @@ def build_session_router(
                     no_plugins=options.no_plugins,
                 )
             )
-            opened = await thread_snapshot(opened_scope, include_history=False)
+            opened = await thread_snapshot(
+                opened_scope, include_history=payload.include_history, history_limit=payload.history_limit,
+            )
         except SessionNotFound as exc:
             raise HttpServerError("session_not_found", str(exc), status=404) from exc
         except SessionExists as exc:
@@ -288,7 +273,7 @@ def build_session_router(
                 "".join(format_exception_only(exc)).strip(),
                 status=500,
             ) from exc
-        return await _open_session_response(archive, opened, payload)
+        return OpenSessionResponse(data=opened)
 
     @router.get("/sessions", operation_id="list_sessions")
     async def list_sessions_endpoint(limit: int = Query(default=100, ge=1, le=100), cursor: str | None = None, workspace_root: str | None = None) -> SessionListResponse:
@@ -382,12 +367,14 @@ def build_session_router(
                     no_plugins=options.no_plugins,
                 )
             )
-            opened = await thread_snapshot(opened_scope, include_history=False)
+            opened = await thread_snapshot(
+                opened_scope, include_history=payload.include_history, history_limit=payload.history_limit,
+            )
         except SessionNotFound as exc:
             raise HttpServerError("session_not_found", str(exc), status=404) from exc
         except SessionExists as exc:
             raise HttpServerError("session_exists", str(exc), status=409) from exc
-        return await _open_session_response(archive, opened, payload)
+        return OpenSessionResponse(data=opened)
 
     @router.get(
         "/sessions/{session_id}/threads/{thread_id}",

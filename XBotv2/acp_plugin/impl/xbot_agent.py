@@ -2,21 +2,18 @@
 
 from __future__ import annotations
 from XBotv2.session.api.records import conversation_replay
-from XBotv2.interactions.api.contracts import CLIENT_EVENTS
-from XBotv2.session.api.snapshot import thread_snapshot
 from XBotv2.agentloop.api.contracts import AGENT_LOOP
-from XBotv2.session.api.contracts import THREAD_EVENTS
-from XBotv2.agentloop.api.models import InterruptResult
 
 import asyncio
 import re
 import time
-from collections.abc import AsyncIterator
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 from xml.sax.saxutils import escape, quoteattr
+from xcore.api.context import Context
 from acp import PROTOCOL_VERSION, RequestError, update_agent_message_text, run_agent
 from acp.schema import (
     AgentCapabilities,
@@ -70,11 +67,13 @@ from XBotv2.commands.api.contracts import (
 from pydantic import JsonValue
 from XBotv2.core.api.operations import EmptyRequest
 from XBotv2.core.api.domain import TokenCounters, TurnScope
-from XBotv2.interactions.api.contracts import InteractionRequest, InteractionResolution
+from XBotv2.interactions.api.contracts import (
+    CLIENT_EVENTS, InteractionNotPending, InteractionRequest, InteractionResolution,
+)
 from XBotv2.interactions.api.models import (
     Answered,
     InputCancelled,
-    InputTimedOut,
+    UserInputRecorded,
     UserInputRequest,
 )
 from XBotv2.permissions.api.models import (
@@ -84,13 +83,15 @@ from XBotv2.permissions.api.models import (
     PermissionRequest,
     ToolPermission,
 )
+from XBotv2.permissions.api.protocol import PermissionResponseRecorded
 from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.runtime_logging import DEFAULT_RUNTIME_LOG, RuntimeLog
 from XBotv2.llm.api.contracts import LIST_PROVIDERS, SELECT_PROVIDER, SelectProvider
 from XBotv2.mcp_plugin.api.models import MCP_PLUGIN_ID
 from XBotv2.agentloop.api.models import MediaInput, SendMessage
 from XBotv2.session.api.contracts import (
-    OpenedThread,
+    THREAD_EVENTS,
+    THREAD_INFO,
     OpenSession,
     SessionEventSubscription,
     SessionNotFound,
@@ -105,7 +106,6 @@ _MCP_NAME = re.compile(r"^[A-Za-z0-9._-]+$")
 
 @dataclass(slots=True)
 class ActivePrompt:
-    request_id: str
     mapper: ACPEventMapper
     completed: asyncio.Event
     failure: Exception | None = None
@@ -194,16 +194,17 @@ class XBotACPAgent:
     ) -> NewSessionResponse:
         self._reject_additional_directories(additional_directories)
         workspace = _workspace(cwd)
-        opened = await self._open_session(None, workspace, mcp_servers)
-        await self._prepare_session(opened.key.session_id, opened.event_cursor)
+        scope = await self._open_session(None, workspace, mcp_servers)
+        session_id = scope.require(THREAD_INFO).session_id
+        await self._prepare_session(session_id, scope)
         self._log.info(
             "acp.session.created",
-            session_id=opened.key.session_id,
+            session_id=session_id,
             workspace_root=workspace,
         )
         return NewSessionResponse(
-            session_id=opened.key.session_id,
-            config_options=await self._config_options(opened.key.session_id),
+            session_id=session_id,
+            config_options=await self._config_options(session_id),
         )
 
     async def resume_session(
@@ -343,7 +344,6 @@ class XBotACPAgent:
             )
         request_id = f"acp:{session_id}:{uuid4().hex}"
         prompt = ActivePrompt(
-            request_id,
             ACPEventMapper(context_size=summary.context_window),
             asyncio.Event(),
         )
@@ -394,15 +394,12 @@ class XBotACPAgent:
         )
 
     async def cancel(self, session_id: str, **_: Any) -> None:
-        result = InterruptResult(
-            cancelled=await (await self.sessions.locate(session_id, "main"))
-            .require(AGENT_LOOP)
-            .interrupt()
-        )
+        scope = await self.sessions.locate(session_id, "main")
+        cancelled = await scope.require(AGENT_LOOP).interrupt()
         self._log.info(
             "acp.session.cancelled",
             session_id=session_id,
-            cancelled=result.cancelled,
+            cancelled=cancelled,
         )
 
     async def set_session_mode(self, session_id: str, mode_id: str, **_: Any) -> None:
@@ -485,20 +482,17 @@ class XBotACPAgent:
     ) -> None:
         try:
             snapshot = await self.sessions.session_summary(session_id)
+            workspace = _workspace(cwd)
+            self._validate_workspace(session_id, cwd, workspace, snapshot.workspace_root)
+            scope = await self._open_session(session_id, workspace, mcp_servers)
         except SessionNotFound as exc:
             raise RequestError.resource_not_found(session_id) from exc
-        workspace = _workspace(cwd)
-        self._validate_workspace(session_id, cwd, workspace, snapshot.workspace_root)
-        try:
-            opened = await self._open_session(session_id, workspace, mcp_servers)
-        except SessionNotFound as exc:
-            raise RequestError.resource_not_found(session_id) from exc
-        await self._prepare_session(session_id, opened.event_cursor)
+        await self._prepare_session(session_id, scope)
 
     async def _open_session(
         self, session_id: str | None, workspace: str, mcp_servers: list[Any] | None,
-    ) -> OpenedThread:
-        opened_scope = await self.sessions.open(OpenSession(
+    ) -> Context:
+        return await self.sessions.open(OpenSession(
             session_id=session_id,
             thread_id="main",
             provider_name=self.provider_name,
@@ -508,7 +502,6 @@ class XBotACPAgent:
             no_plugins=self.no_plugins,
             plugin_configs=self._mcp_plugin_config(workspace, mcp_servers),
         ))
-        return await thread_snapshot(opened_scope)
 
     @staticmethod
     def _validate_workspace(
@@ -519,17 +512,13 @@ class XBotACPAgent:
                 "sessionId": session_id, "cwd": cwd, "expectedCwd": stored_workspace,
             })
 
-    async def _prepare_session(self, session_id: str, event_cursor: int) -> None:
+    async def _prepare_session(self, session_id: str, scope: Context) -> None:
         existing = self._event_tasks.get(session_id)
         if existing is not None:
             if not existing.done():
                 existing.cancel()
             await asyncio.gather(existing, return_exceptions=True)
-        events = (
-            (await self.sessions.locate(session_id, "main"))
-            .require(THREAD_EVENTS)
-            .subscribe(event_cursor)
-        )
+        events = scope.require(THREAD_EVENTS).subscribe()
         task = asyncio.create_task(
             self._forward_session_events(session_id, events),
             name=f"xbot-acp-events-{session_id}",
@@ -551,32 +540,34 @@ class XBotACPAgent:
             summary = await self._thread(session_id)
             mapper = ACPEventMapper(context_size=summary.context_window)
             fallback_window = summary.context_window
-            async for frame in events:
-                if isinstance(frame.event, (PermissionRequest, UserInputRequest)):
-                    await self._resolve_interaction(session_id, frame.event)
-                active = self._active_prompts.get(session_id)
-                # One prompt at a time owns a session, so every turn-scoped
-                # frame belongs to the running prompt.
-                active_prompt = (
-                    active
-                    if (active is not None and isinstance(frame.scope, TurnScope))
-                    else None
-                )
-                event_mapper = active_prompt.mapper if active_prompt else mapper
-                if isinstance(frame.event, AgentConfiguredEvent):
-                    # Track the live window locally: the mapper instance is
-                    # never mutated from outside.
-                    fallback_window = frame.event.runtime_selection.model.context_window
-                for update in event_mapper.updates(
-                    frame.event,
-                    fallback_context_size=fallback_window,
-                ):
-                    await self._update(session_id, update)
-                if active_prompt is not None:
-                    if isinstance(frame.event, (LoopTurnEnded, LoopError)):
-                        active_prompt.completed.set()
-        except asyncio.CancelledError:
-            raise
+            pending: dict[str, asyncio.Task[None]] = {}
+            async with asyncio.TaskGroup() as interactions:
+                try:
+                    async for frame in events:
+                        event = frame.event
+                        if isinstance(event, (PermissionRequest, UserInputRequest)):
+                            pending[event.interaction_id] = interactions.create_task(
+                                self._resolve_interaction(session_id, event)
+                            )
+                        elif isinstance(event, (PermissionResponseRecorded, UserInputRecorded)):
+                            if task := pending.pop(event.interaction_id, None):
+                                task.cancel()
+                        if isinstance(event, AgentConfiguredEvent):
+                            fallback_window = event.runtime_selection.model.context_window
+                        active = self._active_prompts.get(session_id) if isinstance(frame.scope, TurnScope) else None
+                        for update in (active.mapper if active else mapper).updates(
+                            event, fallback_context_size=fallback_window,
+                        ):
+                            await self._update(session_id, update)
+                        if isinstance(event, (LoopTurnEnded, LoopError)):
+                            for task in pending.values():
+                                task.cancel()
+                            pending.clear()
+                            if active is not None:
+                                active.completed.set()
+                finally:
+                    for task in pending.values():
+                        task.cancel()
         except Exception as exc:
             active = self._active_prompts.get(session_id)
             if active is not None:
@@ -590,16 +581,9 @@ class XBotACPAgent:
             raise
         finally:
             await events.aclose()
-            # The session stream can end without a turn terminal frame (the
-            # session closed, or the subscription stopped) and the task can be
-            # cancelled. An active prompt must be released either way, or its
-            # waiter — and the session's prompt slot — hang forever.
             active = self._active_prompts.get(session_id)
             if active is not None and not active.completed.is_set():
-                if active.failure is None:
-                    active.failure = RuntimeError(
-                        "session event stream ended before the turn completed"
-                    )
+                active.failure = RuntimeError("session event stream ended before the turn completed")
                 active.completed.set()
 
     async def _update(self, session_id: str, update: Any) -> None:
@@ -655,14 +639,11 @@ class XBotACPAgent:
         session_id: str,
     ) -> list[SessionConfigOptionSelect]:
         options: list[SessionConfigOptionSelect] = []
-        catalog = (
-            await (await self.sessions.locate(session_id, "main"))
-            .require(AGENT_LOOP)
-            .invoke(LIST_AGENTS, EmptyRequest())
-        )
-        definitions = catalog.agents
+        scope = await self.sessions.locate(session_id, "main")
+        loop = scope.require(AGENT_LOOP)
+        catalog = await loop.invoke(LIST_AGENTS, EmptyRequest())
         agents = [
-            definition for definition in definitions if definition.mode != "subagent"
+            definition for definition in catalog.agents if definition.mode != "subagent"
         ]
         if agents:
             options.append(
@@ -683,11 +664,7 @@ class XBotACPAgent:
                 )
             )
 
-        providers = (
-            await (await self.sessions.locate(session_id, "main"))
-            .require(AGENT_LOOP)
-            .invoke(LIST_PROVIDERS, EmptyRequest())
-        )
+        providers = await loop.invoke(LIST_PROVIDERS, EmptyRequest())
         if providers.providers:
             summary = await self._thread(session_id)
             options.append(
@@ -732,27 +709,9 @@ class XBotACPAgent:
             if cursor is None:
                 return
 
-    async def _handle_interaction(
-        self,
-        session_id: str,
-        event: InteractionRequest,
-        *,
-        timeout_seconds: float | None = None,
-        tool_call_id: str = "",
-    ) -> InteractionResolution:
-        try:
-            async with asyncio.timeout(timeout_seconds):
-                return await self._request_interaction(session_id, event, tool_call_id)
-        except TimeoutError:
-            if isinstance(event, PermissionRequest):
-                return Denied(reason="Permission request timed out")
-            return InputTimedOut(reason="User input timed out")
-
     async def _request_interaction(
-        self, session_id: str, event: InteractionRequest, tool_call_id: str,
+        self, session_id: str, event: InteractionRequest,
     ) -> InteractionResolution:
-        request_id = event.interaction_id
-        correlation_id = tool_call_id
         if self.connection is None:
             if isinstance(event, PermissionRequest):
                 return Denied(reason="ACP client disconnected")
@@ -764,7 +723,7 @@ class XBotACPAgent:
                 call_name = call.name
                 call_args = call.args
             elif isinstance(event.subject, NamedPermission):
-                call_id = correlation_id or request_id
+                call_id = event.interaction_id
                 call_name = event.subject.tool
                 call_args = event.subject.params
             else:  # pragma: no cover - PermissionSubject is closed
@@ -822,7 +781,6 @@ class XBotACPAgent:
 
         if not isinstance(event, UserInputRequest):
             raise TypeError(f"Unsupported interaction request: {event!r}")
-        correlation_id = event.tool_call_id or correlation_id
         options = event.options
         elicitation = getattr(self.client_capabilities, "elicitation", None)
         if getattr(elicitation, "form", None) is None:
@@ -830,7 +788,7 @@ class XBotACPAgent:
         labels = [option.label for option in options]
         mode = ElicitationFormSessionMode(
             session_id=session_id,
-            tool_call_id=correlation_id or None,
+            tool_call_id=event.tool_call_id or None,
             requested_schema=ElicitationSchema(
                 properties={
                     "answer": ElicitationStringPropertySchema(
@@ -856,14 +814,15 @@ class XBotACPAgent:
         session_id: str,
         event: InteractionRequest,
     ) -> None:
-        result = await self._handle_interaction(session_id, event)
-        request_id = event.interaction_id
         scope = await self.sessions.locate(session_id, "main")
         events = scope.require(CLIENT_EVENTS)
-        if isinstance(result, (Denied, InputCancelled, InputTimedOut)):
-            events.cancel(request_id, result.reason, expected_kind=event.kind)
-        else:
-            events.resolve(request_id, result)
+        result = await self._request_interaction(session_id, event)
+        # The runtime may have expired or cancelled the request while the editor replied.
+        with suppress(InteractionNotPending):
+            if isinstance(result, (Denied, InputCancelled)):
+                events.cancel(event.interaction_id, result.reason, expected_kind=event.kind)
+            else:
+                events.resolve(event.interaction_id, result)
 
     @staticmethod
     def _reject_additional_directories(

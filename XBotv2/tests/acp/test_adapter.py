@@ -19,7 +19,7 @@ from acp.schema import (
 )
 from XBotv2.acp_plugin.impl.xbot_agent import XBotACPAgent
 from XBotv2.acp_plugin.impl.events import ACPEventMapper, replay_history
-from XBotv2.session.api.contracts import OpenedThread, SessionEventFrame, SessionKey
+from XBotv2.session.api.contracts import SessionEventFrame, SessionKey
 from XBotv2.session.api.records import conversation_replay
 from XBotv2.main import open_runtime
 from XBotv2.acp_plugin.api.contracts import ACP_SERVER
@@ -29,7 +29,7 @@ from xcore.api.context import Context
 from XBotv2.agentloop.api.contracts import AGENT_LOOP
 from XBotv2.agentloop.api.state import LOOP_STATE
 from XBotv2.interactions.api.contracts import CLIENT_EVENTS
-from XBotv2.session.api.contracts import THREAD_EVENTS
+from XBotv2.session.api.contracts import THREAD_EVENTS, THREAD_INFO, ThreadInfo
 from XBotv2.usage.api.service import USAGE
 from XBotv2.agentloop.api.storage import ARCHIVE
 from XBotv2.core.api.artifacts import ArtifactRef
@@ -86,6 +86,7 @@ from XBotv2.agentloop.api.outputs import (
     ToolCallsStarted,
     ToolCompleted,
     TurnFinished,
+    TurnCancelled,
     UsageObserved,
     is_loop_event,
 )
@@ -197,6 +198,7 @@ class FakeSessions:
             self.scope.provide(ARCHIVE, self)
             self.scope.provide(AGENT_LOOP, Loop())
             self.scope.provide(THREAD_EVENTS, Events())
+            self.scope.provide(THREAD_INFO, ThreadInfo(session_id, thread_id, workspace))
             self.scope.provide(CLIENT_EVENTS, Clients())
             self.scope.provide(USAGE, SimpleNamespace(snapshot=lambda: UsageSnapshot()))
             self.scope.provide(LOOP_STATE, SimpleNamespace(session=SimpleNamespace(key=SessionKey(session_id, "main"), session_id=session_id, thread_id="main"), metadata=SimpleNamespace(value=ThreadMetadata(runtime_selection=_selection(), workspace_root=workspace)), history=SimpleNamespace(snapshot=lambda: tuple(self.messages))))
@@ -434,8 +436,8 @@ async def test_interactions_use_acp_permission_and_elicitation(tmp_path) -> None
             UserInputOption(label="second", description="the second"),
         ),
     )
-    permission = await agent._handle_interaction("session-1", permission_event)
-    answer = await agent._handle_interaction("session-1", user_input_event)
+    permission = await agent._request_interaction("session-1", permission_event)
+    answer = await agent._request_interaction("session-1", user_input_event)
     await agent._resolve_interaction("session-1", permission_event)
     await agent._resolve_interaction("session-1", user_input_event)
 
@@ -447,6 +449,41 @@ async def test_interactions_use_acp_permission_and_elicitation(tmp_path) -> None
         "permission",
         "user_input",
     ]
+
+
+async def test_turn_cancelled_while_editor_permission_is_pending(tmp_path) -> None:
+    request = PermissionRequest(
+        interaction_id="permission-1", source="tool", reason="run shell",
+        subject=ToolPermission(tool_call=ToolCall(id="call-1", name="shell", args={"command": "pwd"})),
+    )
+    agent, _ = _agent(tmp_path, [request])
+    host = agent.sessions
+    started, released = asyncio.Event(), asyncio.Event()
+
+    class PendingConnection(FakeConnection):
+        async def request_permission(self, **_):
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                released.set()
+
+    agent.on_connect(PendingConnection())
+    session = await agent.new_session(str(tmp_path))
+    prompt = asyncio.create_task(agent.prompt(session.session_id, [text_block("hello")]))
+    try:
+        async with asyncio.timeout(3):
+            await started.wait()
+            await host.event_queue.put(SessionEventFrame(
+                sequence=2, scope=TurnScope(TurnId("turn-1")),
+                event=LoopTurnEnded(turn=1, outcome=TurnCancelled(reason="interrupted")),
+            ))
+            assert (await prompt).stop_reason == "cancelled"
+            await released.wait()
+        assert host.interaction_responses == []
+    finally:
+        await agent.close()
+        await asyncio.gather(prompt, return_exceptions=True)
 
 
 class ProtocolClient:
@@ -655,7 +692,7 @@ async def test_prompt_is_released_when_the_session_stream_ends() -> None:
             return ThreadSummary()
 
     agent = XBotACPAgent(sessions=Sessions(), archive=None, provider_name="default")
-    prompt = ActivePrompt("acp:s", ACPEventMapper(context_size=4096), asyncio.Event())
+    prompt = ActivePrompt(ACPEventMapper(context_size=4096), asyncio.Event())
     agent._active_prompts["s"] = prompt
 
     class EmptySubscription:
@@ -714,16 +751,16 @@ async def test_prompt_notification_failure_closes_stream_and_releases_prompt() -
 
     agent = XBotACPAgent(sessions=Sessions(), archive=None, provider_name="default")
     agent.connection = FailingConnection()
-    prompt = ActivePrompt("acp:s", ACPEventMapper(context_size=4096), asyncio.Event())
+    prompt = ActivePrompt(ACPEventMapper(context_size=4096), asyncio.Event())
     agent._active_prompts["s"] = prompt
     events = OneFrameSubscription()
 
-    with pytest.raises(RuntimeError, match="client disconnected"):
+    with pytest.RaisesGroup(pytest.RaisesExc(RuntimeError, match="client disconnected")):
         await agent._forward_session_events("s", events)
 
     assert events.closed
     assert prompt.completed.is_set()
-    assert isinstance(prompt.failure, RuntimeError)
+    assert isinstance(prompt.failure, ExceptionGroup)
 
 
 @pytest.mark.asyncio
@@ -752,7 +789,7 @@ async def test_cancelled_event_forwarding_closes_stream_and_releases_prompt() ->
             self.closed = True
 
     agent = XBotACPAgent(sessions=Sessions(), archive=None, provider_name="default")
-    prompt = ActivePrompt("acp:s", ACPEventMapper(context_size=4096), asyncio.Event())
+    prompt = ActivePrompt(ACPEventMapper(context_size=4096), asyncio.Event())
     agent._active_prompts["s"] = prompt
     events = BlockingSubscription()
     task = asyncio.create_task(agent._forward_session_events("s", events))

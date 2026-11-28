@@ -68,7 +68,6 @@ async def test_session_baseline_cursor_precedes_the_snapshot_read():
     app = FastAPI()
     app.include_router(build_session_router(
         sessions=RacingSessions(),
-        archive=None,
         options=SimpleNamespace(),
         events=owner,
     ))

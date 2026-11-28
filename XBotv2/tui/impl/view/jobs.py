@@ -1,21 +1,12 @@
-"""The background job panel.
-
-Rows are derived from job snapshots (``order_jobs``/``job_row`` are pure) and the
-widget reconciles them by ``job_id``. Rebuilding the list on every tick is what
-made expanded rows flicker and collapse in the previous client, so rows are
-created once and updated in place.
-"""
+"""Render the job panel from runtime snapshots."""
 
 from __future__ import annotations
 
 from typing import Sequence
 
-from rich.text import Text
-from textual.containers import VerticalScroll
-from textual.widgets import Static
-
 from XBotv2.jobs.api.contracts import JobView
 from XBotv2.tui.impl.view.display import clip_cells, terminal_label
+from XBotv2.tui.impl.view.rows import KeyedRows
 
 _UNFINISHED = frozenset({"queued", "running"})
 
@@ -81,60 +72,14 @@ def _elapsed(job: JobView) -> str:
     return f"{job.elapsed_ms / 1000:.1f}s"
 
 
-class JobPanel(VerticalScroll):
-    """A reconciled list of job rows."""
-
+class JobPanel(KeyedRows):
     DEFAULT_CSS = JOB_PANEL_CSS
-
-    def __init__(self, *args, **kwargs) -> None:
-        super().__init__(*args, **kwargs)
-        self._widgets: dict[str, Static] = {}
-        self._order: tuple[str, ...] = ()
-
-    @property
-    def rows(self) -> int:
-        return len(self._widgets)
-
-    @property
-    def order(self) -> tuple[str, ...]:
-        return self._order
-
-    def row_widget(self, job_id: str) -> Static | None:
-        return self._widgets.get(job_id)
-
-    def row_text(self, job_id: str) -> str:
-        widget = self._widgets.get(job_id)
-        if widget is None:
-            return ""
-        return str(widget.content)
+    row_class = "job-row"
 
     def show(self, jobs: Sequence[JobView], *, width: int) -> None:
-        """Render ``jobs``, updating existing rows instead of rebuilding them."""
-        ordered = order_jobs(jobs)
-        wanted = {job.id for job in ordered}
-        for job_id in [job_id for job_id in self._widgets if job_id not in wanted]:
-            widget = self._widgets.pop(job_id)
-            widget.remove()
-        for job in ordered:
-            text = job_row(job, width=width)
-            widget = self._widgets.get(job.id)
-            if widget is None:
-                widget = Static(Text(text), classes="job-row")
-                self._widgets[job.id] = widget
-                self.mount(widget)
-            elif str(widget.content) != text:
-                widget.update(Text(text))
-        self._order = tuple(job.id for job in ordered)
-        self._reorder()
-
-    def _reorder(self) -> None:
-        for index, job_id in enumerate(self._order):
-            widget = self._widgets.get(job_id)
-            if widget is None:
-                continue
-            if index < len(self.children) and self.children[index] is widget:
-                continue
-            self.move_child(widget, before=index)
+        self.update_rows(
+            (job.id, job_row(job, width=width)) for job in order_jobs(jobs)
+        )
 
 
 __all__ = ["JOB_PANEL_CSS", "JobPanel", "job_row", "order_jobs"]

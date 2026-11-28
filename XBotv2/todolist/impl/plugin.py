@@ -192,6 +192,18 @@ class TaskService:
         """
         return await self._create(subject, description, active_form)
 
+    def _text_fields(self, **fields: str | None) -> dict[str, str]:
+        limits = {
+            "subject": self._config.max_subject_chars,
+            "description": self._config.max_description_chars,
+            "active_form": self._config.max_active_form_chars,
+            "owner": self._config.max_subject_chars,
+        }
+        return {
+            name: parse_task_text(value, field=name, limit=limits[name], required=name == "subject")
+            for name, value in fields.items() if value is not None
+        }
+
     async def _create(
         self,
         subject: str,
@@ -203,29 +215,8 @@ class TaskService:
         structured: bool = False,
     ) -> ToolOutcome:
         try:
-            parsed_subject = parse_task_text(
-                subject,
-                field="subject",
-                limit=self._config.max_subject_chars,
-                required=True,
-            )
-            parsed_description = parse_task_text(
-                description,
-                field="description",
-                limit=self._config.max_description_chars,
-                required=False,
-            )
-            parsed_active_form = parse_task_text(
-                active_form,
-                field="active_form",
-                limit=self._config.max_active_form_chars,
-                required=False,
-            )
-            parsed_owner = parse_task_text(
-                owner,
-                field="owner",
-                limit=self._config.max_subject_chars,
-                required=False,
+            fields = self._text_fields(
+                subject=subject, description=description, active_form=active_form, owner=owner,
             )
             task_id = parse_task_id(identity) if identity is not None else None
         except TaskValidationError as exc:
@@ -242,13 +233,7 @@ class TaskService:
             while await self._storage.get(str(candidate)) is not None:
                 candidate += 1
             task_id = str(candidate)
-        task = Task(
-            id=task_id,
-            subject=parsed_subject,
-            description=parsed_description,
-            active_form=parsed_active_form,
-            owner=parsed_owner,
-        )
+        task = Task(id=task_id, **fields)
         try:
             await self._storage.change(
                 expected_version=current.version,
@@ -356,38 +341,10 @@ class TaskService:
         task, existing_edges = found
 
         try:
-            changes: dict[str, object] = {}
-            new_status = None
-            if status is not None:
-                new_status = parse_task_status(status)
-            if subject is not None:
-                changes["subject"] = parse_task_text(
-                    subject,
-                    field="subject",
-                    limit=self._config.max_subject_chars,
-                    required=True,
-                )
-            if description is not None:
-                changes["description"] = parse_task_text(
-                    description,
-                    field="description",
-                    limit=self._config.max_description_chars,
-                    required=False,
-                )
-            if active_form is not None:
-                changes["active_form"] = parse_task_text(
-                    active_form,
-                    field="active_form",
-                    limit=self._config.max_active_form_chars,
-                    required=False,
-                )
-            if owner is not None:
-                changes["owner"] = parse_task_text(
-                    owner,
-                    field="owner",
-                    limit=self._config.max_subject_chars,
-                    required=False,
-                )
+            new_status = parse_task_status(status) if status is not None else None
+            changes: dict[str, object] = self._text_fields(
+                subject=subject, description=description, active_form=active_form, owner=owner,
+            )
             blocks = parse_task_ids(add_blocks, field="add_blocks")
             blocked_by = parse_task_ids(
                 add_blocked_by,
@@ -402,10 +359,12 @@ class TaskService:
             return failed_text(exc.code, str(exc))
 
         if new_status is not None:
-            if new_status == "in_progress" and not structured:
-                if not changes.get("owner") and not task.owner and self._agent_name:
-                    changes["owner"] = self._agent_name
             changes["status"] = new_status
+        if (
+            new_status == "in_progress" and not structured and self._agent_name
+            and not (changes.get("owner") or task.owner)
+        ):
+            changes["owner"] = self._agent_name
 
         if not (changes or blocks or blocked_by or unblocks or unblocked_by):
             return failed_text(
@@ -480,9 +439,7 @@ class TaskService:
         except TaskValidationError as exc:
             return failed_text(exc.code, str(exc))
         await self._changed()
-        return _result(
-            f"Deleted task #{parsed_id}.",
-        )
+        return succeeded_text(f"Deleted task #{parsed_id}.")
 
     async def task_list(
         self, after: int = 0, limit: int = 100, completed: bool = False
