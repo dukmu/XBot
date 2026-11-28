@@ -36,6 +36,7 @@ from openai.types.chat import ChatCompletionChunk
 from pydantic import BaseModel, ValidationError
 from XBotv2.jobs.api.contracts import Running
 from XBotv2.jobs.api.protocol import JobCompletedEvent
+from XBotv2.config.api.events import PLUGIN_CONFIG_CHANGED
 from XBotv2.config.api.protocol import OVERLAY_RESOURCE
 from XBotv2.core.api.paths import RuntimePaths
 from XBotv2.core.api.errors import OperationError
@@ -3082,7 +3083,7 @@ async def test_real_http_ask_user_timeout_is_recorded_and_turn_continues(
             "ask with a deadline",
             request_id="ask-timeout",
         ))
-        async for frame in client.stream_events(session_id, thread_id):
+        async for frame in client.stream_events(session_id, thread_id, after=0):
             events.append(frame)
             if frame.kind == "permission_request":
                 await client.respond_permission(
@@ -4297,7 +4298,29 @@ async def test_http_plugin_config_persists_sandbox_to_yaml(
     assert ctx.require(SANDBOX).network is False
     assert ctx.require(SANDBOX).external_read == "deny"
 
-    await replace_sandbox({"resources": resources})
+    def fail_refresh(_event):
+        raise RuntimeError("temporary sandbox refresh failure")
+
+    current = (await client.get(base, params=scope)).json()["revision"]
+    payload = {"revision": current, "config": {"resources": resources}}
+    remove = ctx.on(PLUGIN_CONFIG_CHANGED, fail_refresh, prepend=True)
+    try:
+        incomplete = await client.patch(f"{base}/sandbox", params=scope, json=payload)
+    finally:
+        remove()
+    assert incomplete.status_code == 503
+    error = incomplete.json()
+    assert error["code"] == "configuration_refresh_failed"
+    assert error["retryable"]
+    saved_revision = error["details"]["revision"]
+    assert saved_revision != current
+    assert ctx.require(SANDBOX).network is False
+    assert (await client.patch(f"{base}/sandbox", params=scope, json=payload)).status_code == 409
+    refreshed = await client.patch(
+        f"{base}/sandbox", params=scope, json={**payload, "revision": saved_revision},
+    )
+    assert refreshed.status_code == 200, refreshed.text
+    assert refreshed.json()["revision"] == saved_revision
     assert ctx.require(SANDBOX).network is True
     assert ctx.require(SANDBOX).external_read == "readonly"
 
@@ -5706,12 +5729,14 @@ async def test_pending_queue_is_authoritative_editable_and_removable_over_http(
             "message_id": "req-queued",
             "content": "edited draft",
             "target": "next-step",
+            "kind": "human",
             "media_count": 0,
             "artifact_count": 0,
         }, {
             "message_id": "req-discarded",
             "content": "discarded draft",
             "target": "next-turn",
+            "kind": "human",
             "media_count": 0,
             "artifact_count": 0,
         }]

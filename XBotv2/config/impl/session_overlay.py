@@ -59,5 +59,6 @@ async def save_overlay(
                     "configuration_refresh_failed",
                     "Configuration was saved. Retry to refresh active threads.",
                     retryable=True,
+                    details={"revision": saved.revision},
                 )
         return saved

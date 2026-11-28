@@ -165,3 +165,52 @@ TUI、日志、provider 与 Skills 联合回归 983 项通过。最后一次针�
 真实 tmux 检查覆盖窄屏状态栏预览、只读变量、服务迟启动以及原会话在服务重启后完成下一回合。空闲 SSE 上接收 SIGTERM 后，进程约 225 毫秒退出，写租约可重新取得。验收脚本已修正为当前 SessionScope 调用。
 
 OpenAI 适配器模块导入检查确认未加载 Anthropic SDK。模型输出和超时回归使用本地 SDK 与回环测试端点。真 provider 缓存指标、长会话 RSS、逐帧渲染和多进程轮转尚未复测。
+
+## 8. Python 全栈清理复审
+
+复审基线为已推送到 dev-prod 的 7d5a4649。四路 Terra 分别检查运行时、存储、插件和客户端。以随包插件注册与实际消费者为入口核对，发现问题后回到可达路径复查，再针对已确认的变更做回归。
+
+| 范围 | 复查路径 |
+| --- | --- |
+| 启动与核心运行时 | CLI profile、XCore 事件分派、Loader 生命周期、线程挂载和卸载、AgentLoop 输入与恢复、provider 装载、工具发现与提示注入、compact 事务 |
+| 存储与任务 | JSONL 追加与 SQLite 投影、断点恢复、目录元信息、工作集和显示分页、原文 artifact、后台任务等待与取消 |
+| 插件边界 | Coretools、Agents、Browser、Caption、Config、Content Cache、Goal、Interactions、MCP、Permissions、Sandbox、Skills、Subagents、Team、Todolist、Usage。重点确认子代理挂载声明、审批、插件自己的数据和提示 |
+| 客户端与载体 | ACP 多轮对话和事件流、TUI 会话与历史恢复、HTTP/SSE 事件及配置版本、Web 设置编辑和保存。Web 其余视图与命令只有套件覆盖和局部静态复查 |
+
+### 已修正
+
+| 问题 | 变更与验收方式 |
+| --- | --- |
+| ACP 多轮输入共用请求 ID | 每次 prompt 生成独立 ID。事件转发任务已经结束时，提交前立即报告错误。本地完整运行时连续发送三轮，包含相同的后两轮，并检查历史、分叉和无订阅时拒绝提交。[实现](XBotv2/acp_plugin/impl/xbot_agent.py) · [回归](XBotv2/tests/acp/test_adapter.py) |
+| 两个 Loader 使用同一目录，先退出的一方移除了共享导入路径 | 只对 Loader 自己加入的路径计数，最后一个持有者退出时移除。用两实例和真实临时模块验证延迟导入。[实现](XBotv2/loader/impl/runtime.py) · [回归](XBotv2/loader/tests/test_runtime_scopes.py) |
+| 压缩成功后，监听器抛错导致事务报告失败 | 历史替换后先记录提交，再发出压缩与历史通知。一次事件派发失败会记录错误，后续事件类型继续派发。全量消息快照由两份收敛成一份。回归覆盖压缩后监听器抛错及后续历史变更事件。[实现](XBotv2/compact/impl/service.py) · [回归](XBotv2/tests/core/test_compact.py) |
+| 历史显示页按元数据体积选行，实际正文可能远超预算 | 先读取记录位置和正文大小，按累积正文大小决定页边界，再解码入页记录。旧数据里的单条超限记录仍可读取。回归覆盖正反向游标和超限单条数据。[实现](XBotv2/agentloop/impl/history_store.py) · [回归](XBotv2/agentloop/tests/test_history_store.py) |
+| TUI 事件出现断号或游标过期时可能越过缺口 | 先重建历史、未决交互和活动任务，再从新游标恢复。首次接入、切线程和自动恢复共用任务读取。连续失败有上限，应用到后续编号事件后重新获得恢复预算。回归覆盖连续失败、两次独立断线，以及断线期间结束的任务移出活动区。实走服务重启后原会话继续下一轮。[实现](XBotv2/tui/impl/transport.py) · [游标回归](XBotv2/tui/tests/test_transport.py) · [任务回归](XBotv2/tui/tests/test_controller.py) |
+| TUI 重连后可能继续显示已经结束的压缩 | Compact 通过现有状态收集事件提供正在压缩的状态。TUI 重建基线及读线程状态时据此恢复，分别验证掉线期间完成与重连时仍在执行。[插件](XBotv2/compact/impl/service.py) · [状态归约](XBotv2/tui/impl/state.py) |
+| 浏览器工作台的插件配置表单遮住保存错误 | 表单编辑全局、工作区或会话对单个插件的配置覆盖，例如 Compact 的自动压缩开关和阈值。文件保存请求失败后，表单显示失败原因并保留编辑内容。单测覆盖请求失败后重试。[实现](XBotv2/web/src/components/PluginConfigPanel.tsx) · [回归](XBotv2/web/src/components/PluginConfigPanel.test.tsx) |
+| 会话插件配置已写盘，运行中的线程刷新失败 | 服务返回已经写入的版本，浏览器显示已保存到磁盘以及重试刷新入口。重试使用已写入版本，遇到更新的文件版本仍返回冲突。[写入](XBotv2/config/impl/session_overlay.py) · [表单](XBotv2/web/src/components/PluginConfigPanel.tsx) |
+| 浏览器工作台切换插件、配置层或关闭对话框会丢草稿 | 草稿按实际配置层和插件保留在页面内存，保留编辑时读取的版本。切换另一插件、切换配置层、关闭后重新打开均可继续编辑。真实浏览器验证了 Compact 配置草稿跨层及重新打开。[对话框](XBotv2/web/src/components/SettingsDialog.tsx) · [浏览器回归](XBotv2/web/e2e/real-workbench.spec.ts) |
+| 会话目录重复读取元信息，首次消息写入中断后也可能误标 Empty | 目录复用分页取得的标题、工作区和线程数，用一条索引查询识别本页已有已提交消息的会话。对计数缺失的未激活会话，才检查其日志是否有未入索引的尾部。故障回归验证直接调用目录能恢复漏掉的第一条消息，且线程保持未激活。[目录](XBotv2/session/impl/manager.py) · [归档](XBotv2/agentloop/impl/archive.py) |
+| 压缩在两次写入之间中断后，工作集已替换却被记为中止 | 工作集替换与提交标记写入同一 JSONL 批次，共用一次 SQLite 事务。从日志写完、SQLite 提交前中断的注入点恢复后，压缩摘要和提交标记一并生效，原始对话历史仍可读取。[压缩](XBotv2/compact/impl/service.py) · [故障回归](XBotv2/agentloop/tests/test_history_store.py) |
+| Caption 进入时重复判断子代理身份 | 由插件的挂载声明负责，删除服务内部的重复判断和状态。[实现](XBotv2/caption/impl/plugin.py) |
+| 集成用例存在时序和契约漂移 | YAML 语法测试用位置固定的非法字符验证行列。HTTP 的短时提问用例从已知游标读取，避免并发提交走在订阅前而漏事件。队列编辑用例核对现有的人工输入类型字段。[配置回归](XBotv2/tests/core/test_server_plugin.py) · [HTTP 回归](XBotv2/tests/integration/test_http_transport.py) |
+
+输入哈希和 Team 消息标识用于检索原文、幂等、冲突识别或去重。Permissions 负责审批，Sandbox 负责执行约束，两者分别生效。Goal 与 Todolist 各自拥有持久数据和提示注入，继续沿各自的插件边界运行。
+
+### 剩余缺口
+
+- **大正文读取仍有边界。** 大正文的分段读依然可能解码整条记录，显示工具结果时为补齐调用参数也可能读取额外正文。当前修到显示页的主正文预算，单条大对象和这些次级读仍需要独立数据验证。[归档读路径](XBotv2/agentloop/impl/archive.py) · [历史存储](XBotv2/agentloop/impl/history_store.py)
+- **同事件投递边界。** 同一事件类型的较早监听者抛错仍能阻止该类型的后续监听者，关键监听者的投递约定仍需单独验证。[XCore 事件分派](XCore/xcore/events.py)
+- **产品性能还有未实测项。** Anthropic 默认请求未显式提供缓存标记，实际 provider 命中率待验证。长会话 RSS、长 Markdown 的逐帧排版延迟和多进程日志轮转也缺本轮数据。扩展 Job runner 的取消异常、递归任务过滤目前只有静态发现，生产内置调用未命中这些边界。[Anthropic 适配](XBotv2/llm/impl/anthropic.py) · [任务注册表](XBotv2/jobs/impl/registry.py)
+
+### 本轮验证
+
+- TUI 全套 954 项通过。真实 tmux 接入延迟启动的服务，服务重启后保留同一会话的上轮回答并完成下一轮。
+- ACP、Loader、归档、Compact、Caption 联合回归 86 项通过。启动与插件生命周期 55 项通过，服务器插件 10 项通过。架构边界检查通过。
+- 独立复跑全部 HTTP 集成测试，115 项通过，覆盖真实本地 HTTP、审批和提问超时、队列、后台任务与 Goal 续跑。
+- Web 49 个测试文件、258 项通过，TypeScript 编译检查通过。
+- 压缩落盘、目录元信息及首次消息恢复的后续回归共 47 项通过。配置 HTTP 回归 5 项通过，覆盖 503 返回已保存版本、旧版本冲突和正确版本重试；浏览器工作台更新后 259 项和 TypeScript 检查通过。
+- TUI 断线恢复、线程状态和 Compact 的联合回归 219 项通过。Web 后续 261 项与 TypeScript 检查通过，已有 Chromium 端到端用例实际切换配置层，关闭后重新打开并确认草稿。
+- 真实 JSONL 和 SQLite 的合成分页探针使用每条 512 KiB 正文，独立启动读进程，每组读九次。历史由 20 增至 96、160 条时，首个显示页分别为 20、63、63 条，读取中位数约为 130、501、576 毫秒，读进程峰值 RSS 比开始读取前增加约 5.3、5.5、5.3 MiB。这一组验证了页面的正文预算；大正文密集页的延迟仍可感知。该样本只测显示分页，整会话长期运行和工具参数次级读取不在其范围内。
+- 全量 Python 聚合运行超过时间预算。首次执行浏览器测试使用默认缓存，六项未能启动 Chromium。复查找到工作区已有 Playwright 缓存，复用其中与 Python Playwright 对应的 Chromium 后，Browser 插件与核心集成共 41 项全部通过。真实 provider 未验收。
+- 浏览器工作台使用 Chromium 连接本机 Python 服务。四个端到端用例首次并行执行时，目录翻页通过，其他三项失败。截图显示不同测试拿到了同一串 MockLLM 的不同阶段回复，测试服务按相同模型复用有状态的模拟客户端。分别启动服务后，审批恢复、活动流重连均通过。工作台工具与图片用例的首个响应需要约 6 秒，其原有断言只等 5 秒；将这条断言与测试模型的延迟对齐后，独立运行通过。并行测试服务仍需要隔离各用例的回复状态。[测试服务](XBotv2/web/e2e/real_server.py) · [工作台用例](XBotv2/web/e2e/real-workbench.spec.ts)

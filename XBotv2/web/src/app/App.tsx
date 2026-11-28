@@ -546,20 +546,19 @@ export function App() {
         />
       )}
 
-      {settingsOpen && (
-        <SettingsDialog
-          themePreference={themePreference}
-          onThemeChange={(preference) => {
-            setThemePreference(preference);
-            window.localStorage.setItem("xbot.theme", preference);
-          }}
-          sessionId={state.current?.session_id}
-          threadId={state.current?.thread_id}
-          loadPluginConfig={runtime.loadPluginConfig}
-          updatePluginConfig={runtime.updatePluginConfig}
-          onClose={closeSettings}
-        />
-      )}
+      <SettingsDialog
+        open={settingsOpen}
+        themePreference={themePreference}
+        onThemeChange={(preference) => {
+          setThemePreference(preference);
+          window.localStorage.setItem("xbot.theme", preference);
+        }}
+        sessionId={state.current?.session_id}
+        threadId={state.current?.thread_id}
+        loadPluginConfig={runtime.loadPluginConfig}
+        updatePluginConfig={runtime.updatePluginConfig}
+        onClose={closeSettings}
+      />
 
       {helpQuery !== null && (
         <CommandHelpDialog

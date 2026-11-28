@@ -32,6 +32,7 @@ export class XBotApiError extends Error {
     readonly code: string,
     message: string,
     readonly retryable = false,
+    readonly details: JsonObject = {},
   ) {
     super(message);
     this.name = "XBotApiError";
@@ -523,6 +524,7 @@ async function throwResponse(response: Response): Promise<never> {
     body?.code || String(response.status),
     body?.message || response.statusText || "XBot request failed",
     body?.retryable || false,
+    body?.details,
   );
 }
 

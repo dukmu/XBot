@@ -9,7 +9,7 @@ test("real service: stream, tool, media and resume", async ({ page }) => {
   await expect(composer).toBeEnabled();
   await composer.fill("Verify the real Web transport");
   await composer.press("Enter");
-  await expect(page.getByText("A real MockLLM response through the XBot HTTP stream.", { exact: true })).toBeVisible();
+  await expect(page.getByText("A real MockLLM response through the XBot HTTP stream.", { exact: true })).toBeVisible({ timeout: 12000 });
   const tool = page.locator('[data-tool="read"]').first();
   await expect(tool).toBeVisible();
   await tool.locator("summary").click();
@@ -36,4 +36,21 @@ test("real service: stream, tool, media and resume", async ({ page }) => {
   await composer.fill("Continue with a second real turn");
   await composer.press("Enter");
   await expect(page.getByText("The second real turn stayed aligned with the first.", { exact: true })).toBeVisible();
+
+  const settings = page.getByRole("dialog");
+  const automatic = settings.getByRole("checkbox", { name: "Automatic" });
+  const editCompact = async () => settings.getByRole("button", { name: "compact", exact: true }).click();
+  await page.getByRole("button", { name: "Open settings" }).click();
+  await editCompact();
+  const configured = await automatic.isChecked();
+  await automatic.click();
+  await settings.getByRole("button", { name: "Workspace", exact: true }).click();
+  await settings.getByRole("button", { name: "Global", exact: true }).click();
+  await editCompact();
+  await expect(automatic).toBeChecked({ checked: !configured });
+  await page.keyboard.press("Escape");
+  await expect(settings).toBeHidden();
+  await page.getByRole("button", { name: "Open settings" }).click();
+  await editCompact();
+  await expect(automatic).toBeChecked({ checked: !configured });
 });

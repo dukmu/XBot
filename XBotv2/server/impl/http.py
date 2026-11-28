@@ -226,6 +226,7 @@ def create_app(
             content=error_payload(
                 exc.code,
                 exc.message,
+                details=exc.details,
                 retryable=exc.retryable,
             ),
         )

@@ -279,9 +279,9 @@ async def test_shared_http_configuration_edits_use_the_disk_revision(booted_serv
         assert mapping_edit["content"] == draft["content"] + "      providers: {}\n"
         assert (await call("configuration.validate", draft)).json()["document"] == before
         assert path.read_text(encoding="utf-8") == before["content"]
-        syntax = (await call("configuration.validate", {**draft, "content": "plugins: ["})).json()
+        syntax = (await call("configuration.validate", {**draft, "content": "plugins: ]"})).json()
         assert syntax["error"]["code"] == "invalid_document"
-        assert "line 1, column" in syntax["error"]["message"]
+        assert "line 1, column 10" in syntax["error"]["message"]
         assert path.read_text(encoding="utf-8") == before["content"]
 
         saved = (await call("configuration.apply", draft)).json()["document"]
