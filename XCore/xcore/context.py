@@ -713,12 +713,7 @@ class Context:
         """Settle pending fibers and changed bindings before startup returns."""
         while True:
             progressed = False
-            for fiber in list(self._registry._all_fibers()):
-                ancestor = fiber.ctx
-                while ancestor is not None and ancestor is not self:
-                    ancestor = ancestor.parent
-                if ancestor is None:
-                    continue
+            for fiber in self._registry._fibers_in_scope(self):
                 if (
                     fiber.state is FiberState.LOADING
                     and fiber._settle_task is not asyncio.current_task()

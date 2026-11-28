@@ -36,6 +36,7 @@ class ServiceStore:
 
     def __init__(self) -> None:
         self._impls: dict[tuple[Any, str], Impl] = {}
+        self._by_owner: dict[int, dict[tuple[Any, str], None]] = {}
 
     def __len__(self) -> int:
         return len(self._impls)
@@ -50,6 +51,7 @@ class ServiceStore:
         if existing is not None and existing.value is not None:
             raise ServiceConflictError(name)
         self._impls[key] = Impl(name=name, value=value, owner=owner)
+        self._by_owner.setdefault(id(owner), {})[key] = None
 
     def get(self, label: Any, name: str, *, strict: bool = True) -> Any:
         """Resolve a service. ``strict`` hides values whose owner is inactive."""
@@ -75,22 +77,22 @@ class ServiceStore:
         if value is not None and impl.value is not value:
             return False
         del self._impls[key]
+        owned = self._by_owner[id(impl.owner)]
+        del owned[key]
+        if not owned:
+            del self._by_owner[id(impl.owner)]
         return True
 
     def unset_by_owner(self, owner: Any) -> list[tuple[object, str]]:
         """Release every service owned by a fiber; returns the released bindings."""
-        removed: list[tuple[object, str]] = []
-        for key, impl in list(self._impls.items()):
-            if impl.owner is owner:
-                del self._impls[key]
-                removed.append(key)
-        return removed
+        bindings = self._by_owner.pop(id(owner), {})
+        for key in bindings:
+            del self._impls[key]
+        return list(bindings)
 
     def bindings_provided_by(self, owner: Any) -> list[tuple[object, str]]:
         """Bindings currently provided by a fiber (for state-transition notify)."""
-        return [
-            key for key, impl in self._impls.items() if impl.owner is owner
-        ]
+        return list(self._by_owner.get(id(owner), {}))
 
 
 class Service:

@@ -376,6 +376,7 @@ class _Runtime:
     """Shared per-plugin record; one per registry key (design §6.2)."""
 
     definition: PluginDef
+    order: int
     fibers: list["Fiber"] = field(default_factory=list)
 
 
@@ -426,11 +427,11 @@ class Registry:
             )
         parent = parent_ctx if parent_ctx is not None else self.ctx
         parent.fiber.assert_active()
+        self._counter += 1
         runtime = self._runtimes.get(definition.key)
         if runtime is None:
-            runtime = _Runtime(definition=definition)
+            runtime = _Runtime(definition=definition, order=self._counter)
             self._runtimes[definition.key] = runtime
-        self._counter += 1
         fiber = Fiber(
             parent=parent,
             definition=definition,
@@ -512,6 +513,24 @@ class Registry:
             for runtime in self._runtimes.values()
             for fiber in runtime.fibers
         ]
+
+    def _fibers_in_scope(self, scope: Any) -> list["Fiber"]:
+        if scope is self.ctx:
+            return self._all_fibers()
+        fibers = []
+        pending = [scope]
+        while pending:
+            context = pending.pop()
+            pending.extend(context._children)
+            fiber = context.fiber
+            if (
+                fiber.ctx is context
+                and fiber.uid is not None
+                and self._runtimes.get(fiber.definition.key) is fiber.runtime
+            ):
+                fibers.append(fiber)
+        # Keep the same order as registry iteration, even for repeated plugins.
+        return sorted(fibers, key=lambda fiber: (fiber.runtime.order, fiber.uid))
 
     def _remove_dependencies(self, fiber: "Fiber") -> None:
         for name in fiber.inject:
@@ -646,11 +665,7 @@ class Fiber(EffectOwner):
         if old_state is new_state:
             return
         self.state = new_state
-        log = logger.info if new_state in {
-            FiberState.RUNNING,
-            FiberState.FAILED,
-            FiberState.DISPOSED,
-        } else logger.debug
+        log = logger.warning if new_state is FiberState.FAILED else logger.debug
         log(
             "plugin.state name=%s from=%s to=%s",
             self.name,
@@ -816,7 +831,7 @@ class Fiber(EffectOwner):
             self.ctx.registry._remove_dependencies(self)
             if self in self.runtime.fibers:
                 self.runtime.fibers.remove(self)
-            if not self.runtime.fibers:
+            if not self.runtime.fibers and self.ctx.registry._runtimes.get(self.definition.key) is self.runtime:
                 self.ctx.registry._runtimes.pop(self.runtime.definition.key, None)
         else:
             self._set_state(FiberState.PENDING)
