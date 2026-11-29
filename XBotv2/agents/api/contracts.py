@@ -10,14 +10,16 @@ from XBotv2.core.api.operations import EmptyRequest, Operation
 from XBotv2.core.api.providers import Provider
 from XBotv2.core.api.variables import RuntimeVariables
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
-from XBotv2.core.api.domain import AgentExecutionLimits, GenerationMode, ModelRoute
+from XBotv2.core.api.domain import (
+    AgentExecutionLimits, GenerationMode, ModelRoute, ResolvedModelSelection,
+)
 from XBotv2.agentloop.api.contracts import AllTools
 
 if TYPE_CHECKING:
     from XBotv2.agentloop.api.contracts import AgentLoopPort
     from XBotv2.session.api.contracts import ThreadInfo
     from XBotv2.config.api.contracts import RuntimeConfig
-    from XBotv2.llm.api.contracts import EffortSelection, ProviderSelection
+    from XBotv2.llm.api.contracts import EffortSelection, ModelSelectionOverride, ProviderSelection
 
 AgentMode = Literal["primary", "subagent", "all"]
 
@@ -79,6 +81,8 @@ class AgentCreateOptions:
     selected_agent: str | None = None
     agent_definition: AgentDefinition | None = None
     model_override: Provider | None = None
+    parent_model: ResolvedModelSelection | None = None
+    selection_override: ModelSelectionOverride | None = None
 
 
 @dataclass(frozen=True, slots=True)

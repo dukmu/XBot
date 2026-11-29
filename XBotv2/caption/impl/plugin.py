@@ -1,7 +1,7 @@
 """Session captioning plugin registration."""
 
 from __future__ import annotations
-from XBotv2.llm.api.contracts import MODEL
+from XBotv2.llm.api.contracts import LLM, MODEL
 from XBotv2.session.api.contracts import SESSIONS
 
 from XBotv2.agentloop.api.contracts import TOOLS
@@ -14,7 +14,7 @@ from XBotv2.caption.impl.tools import build_caption_tool
 
 
 class CaptionPlugin:
-    inject = (TOOLS, MODEL, LOOP_STATE, "thread_info", SESSIONS)
+    inject = (TOOLS, LLM, MODEL, LOOP_STATE, "thread_info", SESSIONS)
     name = "caption"
     Config = CaptionConfig
 
@@ -22,6 +22,7 @@ class CaptionPlugin:
         service = CaptionService(
             events=ctx,
             model=ctx.require(MODEL),
+            providers=ctx.require(LLM),
             state=ctx.require(LOOP_STATE).metadata,
             sessions=ctx.require(SESSIONS),
             session_id=ctx.thread_info.session_id,

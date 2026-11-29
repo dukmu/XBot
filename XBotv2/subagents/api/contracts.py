@@ -5,7 +5,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 from xcore.api.services import ServiceKey
 
-from XBotv2.core.api.domain import OperationThreadScope, StrictModel
+from XBotv2.core.api.domain import ModelRoute, OperationThreadScope, StrictModel
 
 
 class SubagentsConfig(BaseModel):
@@ -13,6 +13,9 @@ class SubagentsConfig(BaseModel):
 
     timeout_seconds: float = Field(default=600.0, ge=0, allow_inf_nan=False)
     max_live_threads: int | None = Field(default=None, ge=0)
+    allowed_model_routes: tuple[ModelRoute, ...] = Field(
+        default=(), description="Routes a caller may explicitly select. Empty allows the parent's route.",
+    )
 
 
 class SubagentAgentError(RuntimeError):
@@ -34,6 +37,9 @@ class ChildSpawn(StrictModel):
     parent_thread_id: str = ""
     background: bool = True
     timeout_seconds: float | None = None
+    provider: str = ""
+    model: str = ""
+    reasoning_effort: str = ""
 
 
 class ChildList(StrictModel):
@@ -58,6 +64,9 @@ class ChildState(StrictModel):
     state: Literal["idle", "running", "error", "closed"]
     session_id: str
     parent_thread_id: str
+    provider: str = ""
+    model: str = ""
+    reasoning_effort: str = ""
 
 
 class ChildError(StrictModel):

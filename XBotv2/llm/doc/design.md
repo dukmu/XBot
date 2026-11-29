@@ -28,6 +28,13 @@ Use `llm/tests/test_llm_client.py` to assert exact request and usage normalizati
 
 The LLM plugin owns provider configuration, adapter construction, model binding and provider selection. `LLM` exposes the provider directory and `MODEL` the active model stream via `api/contracts.py`. `api/invoke.py` executes a complete auxiliary request against a `ModelPort`; HTTP models are in `api/protocol.py`.
 
+`discover_tools(query="list_models")` exposes one read-only model catalog tool.
+Call `list_models` with no arguments for provider names and defaults, with a
+`provider` for its models, or with `provider` and `model` for one entry. The
+tool reads the calling thread's provider directory and returns capability
+metadata. Registration and catalog changes do not put provider data into the
+system prompt. Delegation applies its own explicit route policy.
+
 It depends on core provider and stream contracts and on Agent runtime selection for commands. Provider adapters in `impl/` own vendor request formatting, streaming, errors and SDK connections. Scopes with identical provider catalogs share one directory. A process-wide pool shares clients with matching selected provider and model config, including expanded request headers. Each thread and active model stream holds its own use. The last use closes the client, and root shutdown drains the remaining streams before closing their clients. `LlmConfig` defaults to provider name `default` and an empty provider mapping. Each configured provider needs a default model listed in its models; its protocol defaults to `openai` and transport inactivity timeout to 60 seconds. Each model defaults to a 32,000-token context, no output limit and text input. The tree is resolved before plugin configuration is applied; selecting a provider or model changes the active thread binding.
 
 `LLM.acquire(provider_config, model_config)` returns a caller-owned `ProviderUse`; release it with `await use.close()`, or transfer it with `await MODEL.replace(use)`. Replacement consumes the supplied use even when it fails. Once the new binding has been installed, a failure while releasing the old client leaves the new binding in place; Agent selection records that choice before propagating the error or cancellation. `await MODEL.replace_override(provider)` binds an external provider whose cleanup remains the caller's responsibility. Partially consumed streams must be closed; their cleanup completes before the request's use is released.

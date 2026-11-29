@@ -301,7 +301,7 @@
       - {tool_pattern: '(?:job|list_shells|wait_shell|read_shell|cancel_shell|job_history)', decision: allow}
       - {tool_pattern: '(?:subagent|interact|spawn_subagent|list_subagents|wait_subagent|read_subagent|cancel_subagent|close_subagent)', decision: allow}
       - {tool_pattern: '(?:notify_user|send_message|followup_task|ask_user|request_permission)', decision: allow}
-      - {tool_pattern: '(?:search|discover_tools)', decision: allow}
+      - {tool_pattern: '(?:search|discover_tools|list_models)', decision: allow}
       - {tool_pattern: '(?:web_search|web_fetch|browser_open|browser_snapshot|browser_screenshot|browser_close)', decision: allow}
       - tool_pattern: todo
         param_patterns: {action: '(?:add|update|list|depends|stats)'}
@@ -346,6 +346,7 @@
   config:
     timeout_seconds: 600
     max_live_threads: null
+    allowed_model_routes: []
 
 - id: goal
   optional: true
@@ -391,6 +392,7 @@
   name: compact
   config:
     automatic: true
+    model_route: null
     # The trigger leaves room for this reservation, using the model budget when null.
     output_reservation: null
     trigger_ratio: 0.8
@@ -439,6 +441,7 @@
   config:
     auto: true
     model_caption: false
+    model_route: null
     allow_access: true
     max_chars: 60
     output_tokens: 96

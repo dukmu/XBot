@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pydantic import BaseModel, ConfigDict, Field
 from XBotv2.compact.api.protocol import CompactionMetrics, CompactionReason
-from XBotv2.core.api.domain import HistoryRevision, MessageId
+from XBotv2.core.api.domain import HistoryRevision, MessageId, ModelRoute
 from XBotv2.core.api.messages import CompactionSummaryMessage
 
 
@@ -14,6 +14,7 @@ class CompactConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     automatic: bool = Field(default=True, description="Compact automatically as the model context fills.")
+    model_route: ModelRoute | None = Field(default=None, description="Null follows the active conversation route.")
     output_reservation: int | None = Field(
         default=None, ge=0, description="Tokens reserved for output. Unset uses the model's output budget.",
     )

@@ -51,6 +51,9 @@ def thread_state(summary, status=None):
         state=state,
         session_id=summary.session_id,
         parent_thread_id=summary.parent_thread_id,
+        provider=summary.provider,
+        model=summary.model,
+        reasoning_effort=summary.model_mode,
     )
 
 
@@ -137,9 +140,13 @@ class ChildControl:
             return ChildError(code="invalid_spawn", message="Provide a prompt and parent scope")
         identity = request.thread_id
         try:
-            agent = self._launcher._definition(
+            definition = self._launcher._definition(
                 request.agent or self._launcher.default_child(self._agent())
-            ).name
+            )
+            agent = definition.name
+            selection = self._launcher.model_selection(
+                definition, request.provider, request.model, request.reasoning_effort,
+            )
             if identity:
                 try:
                     await self._launcher._sessions.thread_summary(self.scope.session_id, identity)
@@ -159,6 +166,7 @@ class ChildControl:
                 request.prompt,
                 create=True,
                 timeout_seconds=timeout,
+                selection_override=selection,
             )
             if not request.background:
                 await self._wait([identity], "any", None)
@@ -290,17 +298,24 @@ class ChildControl:
 
     async def subagent(
         self,
-        action: Literal["spawn", "list", "agents"],
+        action: Literal["spawn", "list", "agents", "inspect"],
         prompt: str = "",
         agent: str = "",
         thread_id: str = "",
         timeout_seconds: float | None = None,
+        provider: str = "",
+        model: str = "",
+        reasoning_effort: str = "",
     ):
         """Create a child thread or inspect direct children and available agent definitions.
 
-        Spawn takes a prompt and optional agent, thread_id, and timeout_seconds.
-        A child starts with fresh context and shares the session workspace.
-        List returns child identities and states. Agents lists visible definitions.
+        Spawn takes a prompt and starts a fresh context in the session workspace.
+        Omit the model fields to use the role policy and inherit the parent model.
+        Explicit provider and model must be supplied together. Reasoning effort
+        can also override the default for the selected route on its own.
+        List returns direct children. Agents lists visible roles. Inspect with a
+        thread_id shows the child's binding; with an agent name it shows the role
+        policy and selectable routes. Inspect with neither lists selectable routes.
         """
         if action == "agents":
             return _tool_json(
@@ -318,6 +333,22 @@ class ChildControl:
                 ),
             )
             return _tool_json([child.model_dump() for child in children])
+        if action == "inspect":
+            try:
+                if thread_id:
+                    summary = await self._launcher.resolve(thread_id)
+                    return _tool_json((await describe(self._launcher._sessions, summary)).model_dump())
+                result = {"allowed_model_routes": [
+                    route.model_dump() for route in self._launcher.allowed_model_routes()
+                ]}
+                if agent:
+                    definition = self._launcher._definition(agent)
+                    result["agent"] = definition.model_dump(
+                        include={"name", "description", "mode", "model_policy", "tool_policy", "limits"},
+                    )
+                return _tool_json(result)
+            except (ValueError, RuntimeError, SessionNotFound) as error:
+                return _tool_reply(_failure(error, thread_id, "subagent_inspect_failed"))
         return _tool_reply(
             await self.spawn(
                 ChildSpawn(
@@ -327,6 +358,9 @@ class ChildControl:
                     session_id=self.scope.session_id,
                     parent_thread_id=self.scope.thread_id,
                     timeout_seconds=timeout_seconds,
+                    provider=provider,
+                    model=model,
+                    reasoning_effort=reasoning_effort,
                 )
             )
         )

@@ -12,13 +12,14 @@ from weakref import WeakValueDictionary
 from XBotv2.agentloop.api.contracts import AGENT_LOOP, InboxItem, RuntimeInput, ToolsPort
 from XBotv2.agentloop.api.outputs import ExecutionEnded
 from XBotv2.agentloop.api.wait import wait_for_targets
-from XBotv2.agents.api.contracts import AgentDefinition, AgentCatalogPort
+from XBotv2.agents.api.contracts import AgentDefinition, AgentCatalogPort, AgentSelection
 from XBotv2.agentloop.api.context import BuiltContext, InlinePromptComponent
-from XBotv2.core.api.domain import InboxTarget
+from XBotv2.core.api.domain import InboxTarget, ModelRoute
 from XBotv2.core.api.messages import AssistantMessage
 from XBotv2.core.api.parts import TextPart
 from XBotv2.core.api.prompts import prompt_container, prompt_element
 from XBotv2.core.api.tools import ToolOutcome, failed_text, succeeded_text
+from XBotv2.llm.api.contracts import ModelSelectionOverride
 from XBotv2.session.api.contracts import (
     OpenThread, THREAD_EVENTS, THREAD_INFO, SessionNotFound, ThreadNotActive,
     SessionEventCursorExpired,
@@ -55,12 +56,16 @@ class SubagentCoordinator:
 
 
 class SubagentLauncher:
-    def __init__(self, *, catalog, session, sessions, coordinator, provider_name: Callable[[], str], no_plugins, archive, inbox):
+    def __init__(
+        self, *, catalog, session, sessions, coordinator, current_model: Callable[[], AgentSelection],
+        no_plugins, archive, inbox, allowed_model_routes: tuple[ModelRoute, ...] = (),
+    ):
         self._catalog = catalog
         self._session = session
         self._sessions = sessions
         self._coordinator = coordinator
-        self._provider_name = provider_name
+        self._current_model = current_model
+        self._allowed_model_routes = allowed_model_routes
         self._no_plugins = no_plugins
         self._archive = archive
         self._inbox = inbox
@@ -89,6 +94,36 @@ class SubagentLauncher:
             return names[0]
         raise SubagentAgentError("No subagent role is available")
 
+    def allowed_model_routes(self) -> tuple[ModelRoute, ...]:
+        if self._allowed_model_routes:
+            return self._allowed_model_routes
+        parent = self._current_model()
+        return (ModelRoute(provider=parent.provider, model=parent.model),)
+
+    def model_selection(
+        self, definition: AgentDefinition, provider: str, model: str, reasoning_effort: str,
+    ) -> ModelSelectionOverride | None:
+        provider, model, reasoning_effort = provider.strip(), model.strip(), reasoning_effort.strip()
+        if not (provider or model or reasoning_effort):
+            return None
+        if bool(provider) != bool(model):
+            raise SubagentAgentError("Specify provider and model together.", "invalid_model_route")
+        allowed = self.allowed_model_routes()
+        route = ModelRoute(provider=provider, model=model) if provider else None
+        role_route = definition.model_policy.route
+        parent = self._current_model()
+        effective = route or (
+            role_route if isinstance(role_route, ModelRoute) else
+            ModelRoute(provider=parent.provider, model=parent.model)
+        )
+        if effective not in allowed:
+            raise SubagentAgentError(
+                f"The caller may not select {effective.provider}/{effective.model}. "
+                "Use subagent(action='inspect') to inspect permitted routes.",
+                "model_route_not_allowed",
+            )
+        return ModelSelectionOverride(route=effective, reasoning_effort=reasoning_effort or None)
+
     async def resolve(self, thread_id):
         try:
             summary = await self._sessions.thread_summary(self._session.session_id, thread_id)
@@ -104,7 +139,7 @@ class SubagentLauncher:
             )
         return summary
 
-    async def ensure_open(self, thread_id, agent, *, create=False):
+    async def ensure_open(self, thread_id, agent, *, create=False, selection_override=None):
         definition = self._definition(agent)
         if not create:
             summary = await self.resolve(thread_id)
@@ -113,8 +148,9 @@ class SubagentLauncher:
         await self._sessions.open_thread(OpenThread(
             session_id=self._session.session_id, thread_id=thread_id,
             parent_thread_id=self.parent_thread_id, workspace_root=self._session.workspace_root,
-            provider_name=self._provider_name(), mode="new" if create else "resume",
+            provider_name=None, mode="new" if create else "resume",
             no_plugins=self._no_plugins, selected_agent=definition.name,
+            selection_override=selection_override,
         ))
 
     async def submit(self, thread_id, item, *, wake):
@@ -130,10 +166,11 @@ class SubagentLauncher:
         create=False,
         reopen=True,
         timeout_seconds=0,
+        selection_override=None,
     ):
         async with self._coordinator.lock(thread_id):
             if create or reopen:
-                await self.ensure_open(thread_id, agent, create=create)
+                await self.ensure_open(thread_id, agent, create=create, selection_override=selection_override)
             scope = await self._sessions.locate(self._session.session_id, thread_id)
             loop = scope.require(AGENT_LOOP)
             current = self._coordinator.turns.get(thread_id)
@@ -376,14 +413,19 @@ class SubagentTools:
     def __init__(self, *, launcher):
         self._launcher = launcher
 
-    async def spawn_subagent(self, agent: str, prompt: str) -> ToolOutcome:
+    async def spawn_subagent(
+        self, agent: str, prompt: str, provider: str = "", model: str = "", reasoning_effort: str = "",
+    ) -> ToolOutcome:
         """Start a child task and return its stable thread ID."""
         if not prompt.strip():
             return failed_text("invalid_prompt", "Subagent prompt cannot be empty")
         try:
             definition = self._launcher._definition(agent)
+            selection = self._launcher.model_selection(definition, provider, model, reasoning_effort)
             thread_id = await self._launcher._coordinator.allocate(definition.name)
-            turn = await self._launcher.start(thread_id, agent, prompt, create=True)
+            turn = await self._launcher.start(
+                thread_id, agent, prompt, create=True, selection_override=selection,
+            )
         except Exception as exc:
             return failed_text("subagent_start_failed", str(exc))
         return succeeded_text(f"Subagent thread {thread_id}: {turn.status}")

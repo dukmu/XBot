@@ -26,7 +26,7 @@ Persisted identities and records survive runtime unload. The coordinator opens a
 
 Use `subagents/tests/test_subagents.py` for lifecycle and reuse, plus `tests/tui/test_app_real_server.py` for read-only inspection across restart.
 
-The `subagents` tool group exposes `subagent` and `interact`. Use `subagent` to spawn a child with a stable thread ID, list direct children, or browse visible Agent definitions. Use `interact` to send a message, wait for child state, interrupt, close, or resume. `send` accepts `queue` or `steer`, and wait accepts `any` or `all`. Wait, interrupt, close, and resume operate on direct children. Live threads in the same session can exchange messages. Closing a child releases its live slot and preserves its history for resume or `/thread` inspection.
+The `subagents` tool group exposes `subagent` and `interact`. Use `subagent` to spawn a child with a stable thread ID, list direct children, or browse visible Agent definitions. `subagent(action="inspect", thread_id=...)` reports a direct child's model binding, including when it is closed. Pass `agent` to inspect a role's model policy, tool policy and limits. Inspect without either name lists allowed model routes. Use `interact` to send a message, wait for child state, interrupt, close, or resume. `send` accepts `queue` or `steer`, and wait accepts `any` or `all`. Wait, interrupt, close, and resume operate on direct children. Live threads in the same session can exchange messages. Closing a child releases its live slot and preserves its history for resume or `/thread` inspection.
 
 Clients can call `subagent.spawn`, `subagent.list`, and `subagent.interact` through `/operations`. The list request accepts `session_id` and `parent_thread_id`. Spawn and interaction return the scoped thread record with `thread_id`, `agent`, `state`, `session_id`, and `parent_thread_id`. A wait returns `reason` and the selected `threads`. The operations belong to the `subagents` capability, version 8.
 
@@ -39,8 +39,13 @@ for its own canonical JSONL records. Verify any workspace effects before using
 Subagents provides continuous child threads through the standard tool registry. The session owns each child runtime, its inbox and conversation archive. Inputs use the ordinary AgentLoop submission path; child tasks are not jobs.
 
 Delegation accepts Agent definitions with `mode: subagent` or `mode: all`.
-A new child starts with the parent's current provider unless its definition
-specifies a route. A resumed child uses its saved selection. A thread facet
+A new child inherits the parent's provider, model and effort where its role
+leaves them unspecified. Spawn can provide `provider` and `model` together or
+override `reasoning_effort` for the effective route. An explicit route change
+without an effort uses the selected model's default. Configure explicit
+choices in `subagents.config.allowed_model_routes` as `{provider, model}` pairs.
+An empty list permits explicit selection of the parent's current route. A
+resumed child uses its saved selection. A thread facet
 opts in to delegation in its plugin declaration. The loader preserves any
 parent facet declared mandatory for descendants. Active plugins validate the
 Agent-level `plugin_config` they own.

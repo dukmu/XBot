@@ -393,6 +393,7 @@ def test_auto_caption_retries_after_provider_failure_on_a_later_turn():
         service = CaptionService(
             events=events,
             model=model,
+            providers=None,
             state=state,
             sessions=Sessions(),
             session_id="session-1",
@@ -425,6 +426,7 @@ def test_auto_caption_retries_after_provider_failure_on_a_later_turn():
         untouched_service = CaptionService(
             events=events,
             model=untouched_model,
+            providers=None,
             state=state,
             sessions=Sessions(),
             session_id="session-1",

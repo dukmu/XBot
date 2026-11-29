@@ -28,10 +28,10 @@ from XBotv2.core.api.domain import (
     MessageId,
 )
 from XBotv2.core.api.parts import TextPart
-from XBotv2.core.api.provider import ModelRequest
+from XBotv2.core.api.provider import ModelRequest, ProviderMessage
 from XBotv2.core.api.tools import ToolCall
 from XBotv2.core.api.timing import conversation_stats
-from XBotv2.llm.api.contracts import ModelPort
+from XBotv2.llm.api.contracts import ModelPort, ProviderUse
 from XBotv2.agentloop.api.state import ThreadExecution
 from XBotv2.compact.impl.history import (
     compact_prefix_end,
@@ -62,17 +62,12 @@ TrajectoryRecorder = Callable[[TransactionStarted | TransactionEnded], Awaitable
 
 def _fit_summary_prefix(
     messages: list[ConversationMessage],
-    split: int,
+    request: Sequence[ProviderMessage],
     *,
-    compiler: ContextCompiler,
-    summary_max_chars: int,
-    max_context_tokens: int | None,
+    max_context_tokens: int,
     output_reservation: int,
-    artifacts: ArtifactStorePort | None = None,
 ) -> int:
     """Fit the complete auxiliary request envelope at a safe surface cut."""
-    if max_context_tokens is None:
-        return split
     reserve = max(0, int(output_reservation))
     available = max_context_tokens - reserve
     if available < 1:
@@ -83,9 +78,6 @@ def _fit_summary_prefix(
     # The envelope is a fixed prefix plus a monotonic contribution from each
     # selected message.  Fold it once and remember the largest safe cut that
     # fits; repeatedly estimating every candidate made large histories O(n²).
-    request = summary_request(
-        messages[:split], summary_max_chars, artifacts=artifacts, compiler=compiler,
-    )
     boundaries = tool_pairing_boundaries(messages)
     estimate = estimate_messages_tokens((request[0], request[-1]))
     best = 0 if estimate <= available else None
@@ -106,11 +98,12 @@ def _fit_summary_prefix(
 async def build_compaction_plan(
     *,
     compiler: ContextCompiler,
-    model: ModelPort,
+    model: ModelPort | ProviderUse,
     selection: ResolvedModelSelection,
     record_usage: UsageRecorder,
     publish_runtime_event: RuntimePublisher,
     session: ThreadExecution,
+    resources: AsyncExitStack,
     messages: list[ConversationMessage],
     history_revision: HistoryRevision,
     source_ids: tuple[MessageId, ...],
@@ -134,19 +127,21 @@ async def build_compaction_plan(
         messages,
         1 if reason == "context-overflow" else keep_recent_turns,
     )
+    if split == 0:
+        return None
     try:
+        await compiler.pin_components(
+            BuiltContext([HistoryComponent(message) for message in messages[:split]]),
+            resources, artifacts=artifacts,
+        )
+        candidate = summary_request(
+            messages[:split], summary_max_chars, artifacts=artifacts, compiler=compiler,
+        )
         split = _fit_summary_prefix(
             messages,
-            split,
-            summary_max_chars=summary_max_chars,
-            max_context_tokens=max_context_tokens,
-            output_reservation=(
-                output_reservation
-                if output_reservation is not None
-                else selection.generation.max_output_tokens
-            ),
-            artifacts=artifacts,
-            compiler=compiler,
+            candidate,
+            max_context_tokens=selection.context_window,
+            output_reservation=selection.generation.max_output_tokens,
         )
     except RuntimeError:
         if reason == "manual":
@@ -199,41 +194,29 @@ async def build_compaction_plan(
         await record_trajectory(TransactionStarted(transaction=transaction))
 
     try:
-        async with AsyncExitStack() as resources:
-            await compiler.pin_components(
-                BuiltContext([HistoryComponent(message) for message in prefix_messages]),
-                resources, artifacts=artifacts,
-            )
-            request_messages = tuple(
-                summary_request(
-                    prefix_messages, summary_max_chars,
-                    artifacts=artifacts, compiler=compiler,
-                )
-            )
-            auxiliary_selection = selection
-            model_request = ModelRequest(
-                messages=request_messages,
-                tools=(),
-                selection=auxiliary_selection,
-            )
-            response = await invoke_llm(model, model_request)
-            await record_usage(
-                RequestObservation(
-                    selection=auxiliary_selection,
-                    purpose=AuxiliaryRequest(
-                        owner="compact",
-                        operation_id=compaction_id,
-                    ),
-                    estimated_input_tokens=estimate_model_request_tokens(model_request),
-                    observed_context=response.observed_context,
+        model_request = ModelRequest(
+            messages=(*candidate[:split + 1], candidate[-1]),
+            tools=(),
+            selection=selection,
+        )
+        response = await invoke_llm(model, model_request)
+        await record_usage(
+            RequestObservation(
+                selection=selection,
+                purpose=AuxiliaryRequest(
+                    owner="compact",
+                    operation_id=compaction_id,
                 ),
-                response.usage,
-            )
-            if any(isinstance(part, ToolCall) for part in response.parts):
-                raise RuntimeError("Compaction model must not call tools")
-            summary = normalize_summary(
-                "".join(part.text for part in response.parts if isinstance(part, TextPart)),
-            )
+                estimated_input_tokens=estimate_model_request_tokens(model_request),
+                observed_context=response.observed_context,
+            ),
+            response.usage,
+        )
+        if any(isinstance(part, ToolCall) for part in response.parts):
+            raise RuntimeError("Compaction model must not call tools")
+        summary = normalize_summary(
+            "".join(part.text for part in response.parts if isinstance(part, TextPart)),
+        )
     except asyncio.CancelledError:
         if record_trajectory is not None:
             await record_trajectory(

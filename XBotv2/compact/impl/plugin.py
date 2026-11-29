@@ -1,7 +1,7 @@
 """Conversation history compaction plugin registration."""
 
 from __future__ import annotations
-from XBotv2.llm.api.contracts import MODEL
+from XBotv2.llm.api.contracts import LLM, MODEL
 
 from XBotv2.agentloop.api.contracts import TOOLS
 from XBotv2.agentloop.api.state import LOOP_STATE
@@ -16,7 +16,7 @@ from XBotv2.session.api.events import COLLECT_STATUS_SLOTS
 
 
 class CompactPlugin:
-    inject = (TOOLS, MODEL, LOOP_STATE, "artifacts", CONTEXT_BUILDER)
+    inject = (TOOLS, LLM, MODEL, LOOP_STATE, "artifacts", CONTEXT_BUILDER)
     name = "compact"
     Config = CompactConfig
 
@@ -24,6 +24,7 @@ class CompactPlugin:
         service = CompactService(
             events=ctx,
             model=ctx.require(MODEL),
+            providers=ctx.require(LLM),
             state=ctx.require(LOOP_STATE),
             config=config,
             artifacts=ctx.artifacts,

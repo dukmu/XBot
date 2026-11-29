@@ -12,7 +12,10 @@ from XBotv2.core.api.provider import ModelRequest, ProviderMessage, ToolSchema
 from XBotv2.core.api.stream import ModelStreamEvent
 from XBotv2.core.api.operations import EmptyRequest, Operation
 from XBotv2.core.api.providers import Provider
-from XBotv2.core.api.domain import RequestObservation, UsageDelta
+from XBotv2.core.api.domain import (
+    GenerationSettings, ModelRoute, ReasoningGenerationMode, RequestObservation,
+    ResolvedModelSelection, StandardGenerationMode, UsageDelta,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,6 +69,24 @@ class ModelConfig(BaseModel):
     @property
     def model_mode(self) -> str:
         return self.reasoning_effort or ""
+
+    def selection(self, provider: str) -> ResolvedModelSelection:
+        if self.max_output_tokens is None:
+            raise InvalidProviderConfig(
+                f"Model {provider}/{self.model} must declare max_output_tokens before it can be selected"
+            )
+        mode = (ReasoningGenerationMode(effort=self.reasoning_effort)
+                if self.reasoning_effort else StandardGenerationMode())
+        return ResolvedModelSelection(
+            route=ModelRoute(provider=provider, model=self.model),
+            generation=GenerationSettings(
+                mode=mode, temperature=self.temperature, max_output_tokens=self.max_output_tokens,
+            ),
+            context_window=self.max_context_tokens,
+        )
+
+    def supports_effort(self, effort: str) -> bool:
+        return effort in (self.effort or ()) or effort == self.reasoning_effort
 
 
 class ProviderConfig(BaseModel):
@@ -235,6 +256,14 @@ class SelectProvider:
 
 
 @dataclass(frozen=True, slots=True)
+class ModelSelectionOverride:
+    """A route selected for a new thread, with an optional reasoning override."""
+
+    route: ModelRoute
+    reasoning_effort: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class ProviderSelection:
     provider: str
     model: str
@@ -288,6 +317,7 @@ __all__ = [
     "LlmServicePort",
     "ModelDescription",
     "ModelPort",
+    "ModelSelectionOverride",
     "ProviderCatalog",
     "ProviderDescription",
     "ProviderSelection",

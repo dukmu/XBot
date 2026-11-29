@@ -32,6 +32,12 @@ The plugin observes context-build, model-request-ready, model-request-error, mod
 
 The bundled `xcore.yaml` enables automatic compaction at `trigger_ratio: 0.8` and keeps four recent turns. With `output_reservation: null`, the active request's maximum output is reserved. The trigger is the smaller of 80% of the context window and the context window minus that reservation. For OpenCode Go's default preset, the trigger is 800,000 estimated input tokens. `summary_max_chars: 8000` is the summarizer's length target. Values are resolved when the plugin is applied.
 
+`model_route: null` uses the active conversation route. A
+`model_route: {provider: opencode-go, model: deepseek-v4.1-flash}` selects a fixed
+summarizer. The conversation route still determines when to compact. The
+summarizer's context and output budget bound the history segment sent for
+summarization. The borrowed model client is released after the request.
+
 For example, `/compact` starts manual compaction while idle, and the following plugin configuration sets the number of recent turns retained at application time:
 
 ```yaml

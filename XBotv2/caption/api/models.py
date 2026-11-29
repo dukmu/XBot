@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pydantic import BaseModel, ConfigDict, Field
+from XBotv2.core.api.domain import ModelRoute
 from XBotv2.core.api.messages import ConversationMessage
 
 
@@ -15,6 +16,7 @@ class CaptionConfig(BaseModel):
     auto: bool = True
     # Opt in to an auxiliary model request instead of using a local preview.
     model_caption: bool = False
+    model_route: ModelRoute | None = Field(default=None, description="Null follows the active thread model.")
     # Whether the main agent is granted the caption tool. Exposed means
     # writable; when disabled the title is human-facing only.
     allow_access: bool = True

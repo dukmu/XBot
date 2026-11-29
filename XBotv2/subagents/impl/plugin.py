@@ -49,10 +49,11 @@ class SubagentsRuntimeComponent:
             session=ctx.thread_info,
             sessions=ctx.sessions,
             coordinator=ctx.require(SUBAGENTS),
-            provider_name=lambda: runtime.current_selection().provider,
+            current_model=runtime.current_selection,
             no_plugins=ctx.no_plugins,
             archive=ctx.require(ARCHIVE),
             inbox=ctx.require(INBOX),
+            allowed_model_routes=config.allowed_model_routes,
         )
         handlers = SubagentTools(
             launcher=launcher,

@@ -2,7 +2,7 @@
 
 import pytest
 
-from XBotv2.agents.api.contracts import AgentDefinition
+from XBotv2.agents.api.contracts import AgentDefinition, AgentSelection
 from XBotv2.session.api.contracts import ThreadSummary
 from XBotv2.subagents.api.contracts import SubagentAgentError, SubagentsConfig
 from XBotv2.subagents.impl.service import SubagentLauncher, SubagentCoordinator
@@ -68,7 +68,7 @@ def _launcher(definition=None, *, threads=()):
         session=_Session(),
         sessions=sessions,
         coordinator=SubagentCoordinator(_Session(), sessions),
-        provider_name=lambda: "mock",
+        current_model=lambda: AgentSelection("default", "mock", "test", "", 4096),
         no_plugins=False,
         archive=None,
         inbox=None,
@@ -91,7 +91,7 @@ async def test_launcher_creates_child_through_the_session_owner():
     assert request.thread_id == "child-explorer"
     assert request.parent_thread_id == "parent-thread"
     assert request.workspace_root == "/workspace"
-    assert request.provider_name == "mock"
+    assert request.provider_name is None
     assert request.mode == "new"
     assert request.selected_agent == "explorer"
 

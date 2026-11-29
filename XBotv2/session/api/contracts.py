@@ -22,6 +22,7 @@ from XBotv2.session.api.records import ConversationRecord
 
 if TYPE_CHECKING:
     from XBotv2.core.api.providers import Provider
+    from XBotv2.llm.api.contracts import ModelSelectionOverride
     from XBotv2.persistence.api.contracts import WriteLease
     from XBotv2.session.api.storage import StagedThread, ThreadFacts, ThreadRepository
 
@@ -124,6 +125,7 @@ class OpenThread:
     no_plugins: bool
     selected_agent: str | None = None
     model_override: Provider | None = None
+    selection_override: ModelSelectionOverride | None = None
 
 
 class OpenedThread(BaseModel):

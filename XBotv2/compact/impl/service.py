@@ -6,6 +6,7 @@ from xcore.api.events import EventDispatch
 import asyncio
 import logging
 from collections.abc import Callable
+from contextlib import AsyncExitStack
 from dataclasses import replace
 from pydantic import JsonValue
 from XBotv2.agentloop.api.events import RUNTIME_EVENT
@@ -41,7 +42,10 @@ from XBotv2.agentloop.api.events import (
 from XBotv2.agentloop.api.state import LoopState, ThreadExecution
 from XBotv2.core.api.artifacts import ArtifactStorePort
 from XBotv2.commands.api.contracts import CommandResult
-from XBotv2.llm.api.contracts import AUXILIARY_USAGE_OBSERVED, AuxiliaryUsageObserved, ModelPort
+from XBotv2.llm.api.contracts import (
+    AUXILIARY_USAGE_OBSERVED, AuxiliaryUsageObserved, LlmSelectionError, LlmServicePort, ModelPort,
+)
+from XBotv2.llm.api.invoke import auxiliary_model
 from XBotv2.session.api.contracts import HISTORY_CHANGED, HistoryChanged
 from XBotv2.session.api.events import StatusSlots
 from XBotv2.compact.impl.commands import run_compact_command
@@ -75,6 +79,7 @@ class CompactService:
         *,
         events: EventDispatch,
         model: ModelPort,
+        providers: LlmServicePort,
         state: LoopState,
         config: CompactConfig,
         artifacts: ArtifactStorePort,
@@ -82,6 +87,8 @@ class CompactService:
     ) -> None:
         self._events = events
         self.model = model
+        self._providers = providers
+        self._model_route = config.model_route
         self.state = state
         self._artifacts = artifacts
         self._compiler = compiler
@@ -388,30 +395,42 @@ class CompactService:
         await self._close_stale_compactions()
         source_ids = self.state.history.ids()
         try:
-            proposal = await build_compaction_plan(
-                model=self.model,
-                selection=selection,
-                record_usage=self._record_auxiliary_usage,
-                publish_runtime_event=self._publish_runtime_event,
-                session=self.state.session,
-                messages=messages,
-                history_revision=self.state.history.surface_revision,
-                source_ids=source_ids,
-                reason=reason,
-                keep_recent_turns=self._keep_recent_turns,
-                summary_max_chars=self._summary_max_chars,
-                context_tokens_before=context_tokens_before,
-                estimate_source=estimate_source,
-                request_estimate=request_estimate,
-                context_limit=context_limit,
-                max_context_tokens=max_context_tokens,
-                output_reservation=output_reservation,
-                artifacts=self._artifacts,
-                compiler=self._compiler,
-                record_trajectory=lambda event: self.state.history.record(event, durable=True),
-            )
+            async with AsyncExitStack() as resources, auxiliary_model(
+                self._providers, self.model, selection, self._model_route,
+            ) as (model, summary_selection):
+                proposal = await build_compaction_plan(
+                    model=model,
+                    selection=summary_selection,
+                    record_usage=self._record_auxiliary_usage,
+                    publish_runtime_event=self._publish_runtime_event,
+                    session=self.state.session,
+                    resources=resources,
+                    messages=messages,
+                    history_revision=self.state.history.surface_revision,
+                    source_ids=source_ids,
+                    reason=reason,
+                    keep_recent_turns=self._keep_recent_turns,
+                    summary_max_chars=self._summary_max_chars,
+                    context_tokens_before=context_tokens_before,
+                    estimate_source=estimate_source,
+                    request_estimate=request_estimate,
+                    context_limit=context_limit,
+                    max_context_tokens=max_context_tokens,
+                    output_reservation=output_reservation,
+                    artifacts=self._artifacts,
+                    compiler=self._compiler,
+                    record_trajectory=lambda event: self.state.history.record(event, durable=True),
+                )
             if proposal is not None:
                 await self._commit(proposal)
+        except LlmSelectionError as exc:
+            if reason == "manual":
+                raise
+            logger.warning("Compaction model unavailable: %s", exc)
+            await self._publish_runtime_event(CompactionFailed(
+                reason=reason, message=str(exc), automatic=is_automatic_compaction(reason),
+            ))
+            return None
         finally:
             self._compacting = False
         return proposal

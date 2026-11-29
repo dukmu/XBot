@@ -41,6 +41,7 @@ from XBotv2.session.api.storage import (
 from XBotv2.loader.api.service import LOADER
 from XBotv2.loader.api.contracts import LoadError
 from XBotv2.config.api.tree import load_plugin_tree
+from XBotv2.llm.api.contracts import ModelSelectionOverride
 from XBotv2.session.api.contracts import (
     SESSION_INFO,
     THREAD_INFO,
@@ -444,6 +445,7 @@ class SessionManager(SessionsPort):
         llm_override: Provider | None = None,
         parent_thread_id: str = "",
         interactive: bool = True,
+        selection_override: ModelSelectionOverride | None = None,
     ) -> Context:
         if thread_id.startswith("__"):
             raise OperationError("invalid_request", "Thread IDs beginning with '__' are reserved")
@@ -550,6 +552,7 @@ class SessionManager(SessionsPort):
                         llm_override=llm_override,
                         parent_thread_id=parent_thread_id,
                         interactive=interactive,
+                        selection_override=selection_override,
                     ),
                     name=f"xbotv2-open-{session_id}-{thread_id}",
                 )
@@ -572,6 +575,7 @@ class SessionManager(SessionsPort):
         llm_override: Provider | None,
         parent_thread_id: str,
         interactive: bool,
+        selection_override: ModelSelectionOverride | None,
     ) -> Context:
         session_id, thread_id = key
         started = time.perf_counter()
@@ -633,6 +637,9 @@ class SessionManager(SessionsPort):
                         provider_name=provider_name,
                         model_override=llm_override,
                         selected_agent=selected_agent,
+                        parent_model=parent_thread.require(LOOP_STATE).metadata.value.runtime_selection.model
+                        if parent_thread is not None and mode == "new" else None,
+                        selection_override=selection_override,
                     ),
                 )
                 scope.set("plugin_overrides", extra_plugins)
@@ -1261,6 +1268,7 @@ class SessionManager(SessionsPort):
             llm_override=request.model_override,
             parent_thread_id=parent_thread_id,
             interactive=parent.require("interactive"),
+            selection_override=request.selection_override,
         )
         return runtime
 

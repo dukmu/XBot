@@ -23,8 +23,10 @@ from XBotv2.core.api.provider import (
 from XBotv2.core.api.metadata import Metadata
 from XBotv2.core.api.domain import AuxiliaryRequest, RequestObservation
 from XBotv2.core.api.tokens import estimate_request_tokens
-from XBotv2.llm.api.invoke import invoke_llm
-from XBotv2.llm.api.contracts import AUXILIARY_USAGE_OBSERVED, AuxiliaryUsageObserved, ModelPort
+from XBotv2.llm.api.invoke import auxiliary_model, invoke_llm
+from XBotv2.llm.api.contracts import (
+    AUXILIARY_USAGE_OBSERVED, AuxiliaryUsageObserved, LlmServicePort, ModelPort,
+)
 
 logger = logging.getLogger("xbotv2.caption")
 
@@ -83,6 +85,7 @@ class CaptionService:
         *,
         events: Context,
         model: ModelPort,
+        providers: LlmServicePort,
         state: Metadata,
         sessions,
         session_id: str,
@@ -90,6 +93,7 @@ class CaptionService:
     ) -> None:
         self._events = events
         self.model = model
+        self._providers = providers
         self.state = state
         self._sessions = sessions
         self._session_id = session_id
@@ -132,23 +136,17 @@ class CaptionService:
             caption,
             self.config.max_chars,
         )
-        selection = self.state.value.runtime_selection.model
-        selection = selection.model_copy(
-            update={
-                "generation": selection.generation.model_copy(
-                    update={
-                        "max_output_tokens": self.config.output_tokens,
-                    }
-                ),
-            }
-        )
-        model_request = ModelRequest(
-            messages=request,
-            tools=(),
-            selection=selection,
-        )
         try:
-            response = await invoke_llm(self.model, model_request)
+            async with auxiliary_model(
+                self._providers, self.model, self.state.value.runtime_selection.model,
+                self.config.model_route,
+            ) as (client, selection):
+                output_tokens = min(self.config.output_tokens, selection.generation.max_output_tokens)
+                selection = selection.model_copy(update={
+                    "generation": selection.generation.model_copy(update={"max_output_tokens": output_tokens}),
+                })
+                model_request = ModelRequest(messages=request, tools=(), selection=selection)
+                response = await invoke_llm(client, model_request)
         except Exception:  # noqa: BLE001 — a caption must never break the turn
             logger.exception("caption.request.failed")
             return

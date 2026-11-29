@@ -44,9 +44,8 @@ from XBotv2.core.api.domain import (
     AgentExecutionLimits,
     ReasoningGenerationMode,
     StandardGenerationMode,
-    GenerationSettings,
+    GenerationMode,
     ModelRoute,
-    ResolvedModelSelection,
     ResolvedRuntimeSelection,
 )
 from XBotv2.core.api.runtime_logging import RuntimeLog
@@ -122,53 +121,64 @@ class AgentsService(AgentRuntimePort):
         effort_override = (
             stored_metadata.effort_override if stored_metadata is not None else None
         )
-        if (
-            stored_metadata is None
-            and options.provider_name is not None
-            and not (
-                definition is not None
-                and isinstance(definition.model_policy.route, ModelRoute)
-            )
-        ):
-            provider_override = options.provider_name
+        role_route = definition.model_policy.route if definition is not None else None
+        fixed_role = isinstance(role_route, ModelRoute)
+        use_model_default = False
+        if stored_metadata is None:
+            parent = options.parent_model
+            inherited_route = role_route if fixed_role else None
+            if not fixed_role and options.provider_name is not None:
+                provider_override = options.provider_name
+            elif not fixed_role and parent is not None:
+                inherited_route = parent.route
+                provider_override, model_override = parent.route.provider, parent.route.model
+                if definition is None or isinstance(definition.model_policy.generation, InheritGeneration):
+                    mode = parent.generation.mode
+                    effort_override = mode.effort if isinstance(mode, ReasoningGenerationMode) else ""
+            requested = options.selection_override
+            if requested is not None:
+                provider_override, model_override = requested.route.provider, requested.route.model
+                if requested.route != inherited_route:
+                    effort_override = None
+                    use_model_default = True
+                if requested.reasoning_effort is not None:
+                    effort_override = requested.reasoning_effort
         provider_name = provider_override or self._resolve_provider(
             launch, definition, None
         )
         provider = self._providers.provider_config(provider_name)
+        model_name = model_override
+        if model_name is None and fixed_role and role_route.provider != provider_name:
+            model_name = provider.default_model
         model_config = self._resolve_model_config(
-            provider, definition, model=model_override
+            provider, definition, model=model_name,
         )
+        if use_model_default and effort_override is None:
+            effort_override = model_config.model_mode
+        generation_mode = None
         if effort_override is not None:
-            if effort_override not in (model_config.effort or ()):
+            if effort_override and not model_config.supports_effort(effort_override):
                 raise ValueError(
-                    f"Saved effort {effort_override!r} is unavailable for {provider_name}/{model_config.model}"
+                    f"Effort {effort_override!r} is unavailable for {provider_name}/{model_config.model}"
                 )
             model_config = model_config.model_copy(
-                update={"reasoning_effort": effort_override}
+                update={"reasoning_effort": effort_override or None}
             )
+            generation_mode = (ReasoningGenerationMode(effort=effort_override)
+                               if effort_override else StandardGenerationMode())
         self._restrict_tools(self._tools, config, definition)
         runtime_selection = self._resolved_runtime_selection(
             config=config,
             definition=definition,
             provider_name=provider_name,
             model_config=model_config,
+            generation_mode=generation_mode,
         )
-        if effort_override is not None:
-            runtime_selection = runtime_selection.model_copy(
-                update={
-                    "model": runtime_selection.model.model_copy(
-                        update={
-                            "generation": runtime_selection.model.generation.model_copy(
-                                update={
-                                    "mode": ReasoningGenerationMode(
-                                        effort=effort_override
-                                    )
-                                }
-                            )
-                        }
-                    )
-                }
-            )
+        if stored_metadata is None and options.parent_model is not None:
+            provider_override = runtime_selection.model.route.provider
+            model_override = runtime_selection.model.route.model
+            mode = runtime_selection.model.generation.mode
+            effort_override = mode.effort if isinstance(mode, ReasoningGenerationMode) else ""
         metadata = ThreadMetadata(
             runtime_selection=runtime_selection,
             provider_override=provider_override,
@@ -633,17 +643,18 @@ class AgentsService(AgentRuntimePort):
         definition: AgentDefinition | None,
         provider_name: str,
         model_config: ModelConfig,
+        generation_mode: GenerationMode | None = None,
     ) -> ResolvedRuntimeSelection:
-        if model_config.max_output_tokens is None:
-            raise ValueError(
-                f"Model {provider_name}/{model_config.model} must declare "
-                "max_output_tokens before it can become a runtime selection"
-            )
-        mode = (
-            ReasoningGenerationMode(effort=model_config.model_mode)
-            if model_config.model_mode
-            else StandardGenerationMode()
-        )
+        selection = model_config.selection(provider_name)
+        role = definition.model_policy if definition is not None else None
+        if generation_mode is None and role is not None and not isinstance(role.generation, InheritGeneration):
+            generation_mode = role.generation
+        if generation_mode is not None:
+            selection = selection.model_copy(update={
+                "generation": selection.generation.model_copy(update={"mode": generation_mode})
+            })
+        if role is not None and role.context_window is not None:
+            selection = selection.model_copy(update={"context_window": role.context_window})
         return ResolvedRuntimeSelection(
             agent_name=(definition.name if definition is not None else "XBotv2"),
             prompt=self._resolved_prompt(config, definition),
@@ -651,33 +662,7 @@ class AgentsService(AgentRuntimePort):
                 definition.limits if definition is not None else AgentExecutionLimits()
             ),
             enabled_tools=tuple(tool.name for tool in self._tools.enabled()),
-            model=ResolvedModelSelection(
-                route=ModelRoute(provider=provider_name, model=model_config.model),
-                generation=GenerationSettings(
-                    mode=(
-                        definition.model_policy.generation
-                        if definition is not None
-                        and not isinstance(
-                            definition.model_policy.generation,
-                            InheritGeneration,
-                        )
-                        else mode
-                    ),
-                    temperature=(
-                        definition.model_policy.temperature
-                        if definition is not None
-                        and definition.model_policy.temperature is not None
-                        else model_config.temperature
-                    ),
-                    max_output_tokens=model_config.max_output_tokens,
-                ),
-                context_window=(
-                    definition.model_policy.context_window
-                    if definition is not None
-                    and definition.model_policy.context_window is not None
-                    else model_config.max_context_tokens
-                ),
-            ),
+            model=selection,
         )
 
     @staticmethod
@@ -687,15 +672,7 @@ class AgentsService(AgentRuntimePort):
         *,
         model: str | None = None,
     ) -> ModelConfig:
-        """Resolve the catalog model for an Agent definition.
-
-        A concrete Agent route selects one catalog entry (default when inherited);
-        Agent-level sampling overrides apply on top of that entry.  A model
-        declared by the Agent frontmatter but absent from the catalog
-        inherits the provider default entry's settings (with the frontmatter
-        overrides applied); explicit provider/model selection stays
-        fail-closed (see ``select_provider``).
-        """
+        """Apply role sampling settings to the selected catalog model."""
         route = definition.model_policy.route if definition is not None else None
         model_config = provider.resolve(
             model

@@ -11,13 +11,17 @@ provider-neutral port to the loop.
 
 from __future__ import annotations
 
+from dataclasses import replace
+import json
 import logging
 
 from xcore.api.context import Context
 from xcore.api.services import ServiceKey
+from XBotv2.agentloop.api.contracts import TOOLS
 from XBotv2.llm.impl.service import LlmService, ModelService, ProviderPool
 from XBotv2.llm.impl.config import MountLlmConfig
 from XBotv2.core.api.operations import EmptyRequest
+from XBotv2.core.api.tools import Tool, ToolOutcome, failed_text, succeeded_text
 from XBotv2.llm.api.contracts import LlmConfig, LIST_PROVIDERS, ProviderCatalog, LLM, MODEL
 
 logger = logging.getLogger("xbotv2.llm")
@@ -133,7 +137,15 @@ def mount_thread(ctx, config):
     ctx.dispose(close)
     ctx.provide(LLM, service)
     ctx.provide(MODEL, model)
-    ctx.on(LIST_PROVIDERS.name, ProviderCatalogHandler(service).list_providers)
+    catalog = ProviderCatalogHandler(service)
+    ctx.on(LIST_PROVIDERS.name, catalog.list_providers)
+
+    def register_catalog(scope: Context) -> None:
+        scope.require(TOOLS).register(replace(
+            Tool.from_function(catalog.list_models), kind="search", disclosure_group="models",
+        ))
+
+    ctx.inject((TOOLS,), register_catalog)
 
 mount_thread.supports_subagents = True
 mount_thread.inject = (PROVIDER_DIRECTORY,)
@@ -147,3 +159,30 @@ class ProviderCatalogHandler:
 
     def list_providers(self, _request: EmptyRequest) -> ProviderCatalog:
         return self._service.catalog()
+
+    def list_models(self, provider: str = "", model: str = "") -> ToolOutcome:
+        """Look up configured model providers and their capabilities.
+
+        Omit both fields to list provider names and default models. Set provider
+        to list its models, or set both to see one model and its reasoning tiers.
+        """
+        catalog = self._service.catalog()
+        if not provider:
+            if model:
+                return failed_text("provider_required", "Specify the provider of the model.")
+            return succeeded_text(json.dumps({
+                "default": catalog.default,
+                "providers": [entry.model_dump(mode="json", exclude={"models"})
+                              for entry in catalog.providers],
+            }, ensure_ascii=False))
+        name = catalog.default if provider == "default" else provider
+        for entry in catalog.providers:
+            if entry.name != name:
+                continue
+            if not model:
+                return succeeded_text(entry.model_dump_json())
+            for candidate in entry.models:
+                if candidate.model == model:
+                    return succeeded_text(candidate.model_dump_json())
+            return failed_text("model_not_found", f"Unknown model {name}/{model}.")
+        return failed_text("provider_not_found", f"Unknown configured provider {provider!r}.")
