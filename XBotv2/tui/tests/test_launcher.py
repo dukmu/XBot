@@ -3,6 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import re
+import select
+import subprocess
+import sys
+from time import monotonic
 
 import pytest
 
@@ -10,6 +16,61 @@ import XBotv2.tui.impl.terminal as terminal_module
 from XBotv2.commands.impl.plugin import CommandsService
 from XBotv2.tui.impl.config import TextualTuiConfig
 from XBotv2.tui.impl.transport import DEFAULT_HISTORY_RETENTION, DEFAULT_HISTORY_WINDOW
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Requires the Linux terminal driver")
+def test_fullscreen_keyboard_keeps_working_after_first_key() -> None:
+    import fcntl
+    import pty
+    import struct
+    import termios
+
+    source = (
+        "from XBotv2.tui.tests.factories import ScriptedBackend, tui_app\n"
+        "tui_app(ScriptedBackend()).run()\n"
+    )
+    env = dict(os.environ, TERM="xterm-256color")
+    env.pop("TEXTUAL_DRIVER", None)
+    env.pop("TEXTUAL_DISABLE_KITTY_KEY", None)
+    master, slave = pty.openpty()
+    output = bytearray()
+
+    def read_until(marker: bytes) -> None:
+        deadline = monotonic() + 5
+        while marker not in re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", output):
+            remaining = deadline - monotonic()
+            assert remaining > 0 and select.select([master], [], [], remaining)[0], marker
+            output.extend(os.read(master, 65536))
+
+    try:
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+        with subprocess.Popen(
+            [sys.executable, "-c", source], stdin=slave, stdout=slave, stderr=slave, env=env,
+        ) as child:
+            try:
+                read_until(b"Ask XBot anything")
+                negotiation = re.search(rb"\x1b\[>(\d+)u", output)
+                assert negotiation is not None
+                flags = int(negotiation[1])
+                assert not termios.tcgetattr(slave)[3] & termios.ECHO
+                output.clear()
+                os.write(master, b"q")
+                read_until(b"q")
+                if flags & 2:
+                    os.write(master, b"\x1b[113;1:3u")
+                output.clear()
+                os.write(master, b"z")
+                read_until(b"z")
+                assert flags == 1
+            finally:
+                child.terminate()
+                try:
+                    child.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+    finally:
+        os.close(slave)
+        os.close(master)
 
 
 class FakeBackend:

@@ -58,7 +58,9 @@ class LinuxTerminalDriver(LinuxDriver):
             self.write("\x1b[?1049h")
         self.write("\x1b[?25l\x1b[?1004h")
         if not constants.DISABLE_KITTY_KEY:
-            self.write("\x1b[>1u" if self.is_inline else "\x1b[>7u")
+            # Textual's parser handles key disambiguation but expects plain
+            # integer fields for the key and modifiers.
+            self.write("\x1b[>1u")
         self._enable_mouse_support()
         self._enable_bracketed_paste()
         if self.is_inline:
