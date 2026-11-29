@@ -11,7 +11,7 @@ from fastapi import APIRouter, Query
 from fastapi.responses import JSONResponse, Response
 from xcore.api.context import Context
 
-from XBotv2.agentloop.api.contracts import AGENT_LOOP, AgentLoopPort, HumanInput, InputPayload
+from XBotv2.agentloop.api.contracts import AGENT_LOOP, LIST_TOOLS, AgentLoopPort, HumanInput, InputPayload
 from XBotv2.agentloop.api.models import HistoryMutation, SendMessage
 from XBotv2.agentloop.api.outputs import ExecutionEnded
 from XBotv2.agentloop.api.protocol import (
@@ -19,12 +19,15 @@ from XBotv2.agentloop.api.protocol import (
     RecoveryDraft,
     RecoveryDraftList,
     RecoveryDraftSummary,
+    ToolInfo,
+    ToolListResponse,
 )
 from XBotv2.agentloop.api.storage import ARCHIVE, ConversationArchive, ExecutionRecord
 from XBotv2.core.api.domain import InboxTarget
 from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.messages import AssistantMessage
 from XBotv2.core.api.parts import TextPart
+from XBotv2.core.api.operations import EmptyRequest
 from XBotv2.protocol.api.http_util import HttpServerError
 from XBotv2.protocol.api.models import OperationThreadScope, WireModel
 from XBotv2.server.api.contracts import contribute_operations, operation
@@ -484,8 +487,29 @@ async def mount_input_operations(ctx: Context) -> None:
     )
 
 
-def build_router(*, sessions):
+def build_router(*, sessions: SessionsPort):
     router = APIRouter()
+
+    @router.get(
+        "/sessions/{session_id}/threads/{thread_id}/tools",
+        operation_id="list_tools",
+    )
+    async def list_tools_endpoint(
+        session_id: str,
+        thread_id: str,
+    ) -> ToolListResponse:
+        catalog = await (await sessions.locate(session_id, thread_id)).require(AGENT_LOOP).invoke(LIST_TOOLS, EmptyRequest())
+        return ToolListResponse(tools=[
+            ToolInfo(
+                name=tool.name,
+                registered_name=tool.registered_name,
+                namespace=tool.namespace,
+                description=tool.description,
+                parameters=tool.parameters,
+                timeout_seconds=tool.timeout_seconds,
+            )
+            for tool in catalog.tools
+        ])
 
     @router.post(
         "/sessions/{session_id}/threads/{thread_id}/history/clear",

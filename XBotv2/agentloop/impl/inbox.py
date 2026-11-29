@@ -7,7 +7,7 @@ import hashlib
 import json
 from contextlib import AsyncExitStack
 from collections import deque
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from XBotv2.agentloop.api.contracts import (
     Claimed,
     Consumed,
@@ -26,6 +26,7 @@ from xcore.api.events import EventDispatch
 from XBotv2.agentloop.api.events import Events, ObserveInbox, PrepareInput
 from XBotv2.core.api.domain import InboxTarget
 from XBotv2.core.api.errors import OperationError
+from XBotv2.core.api.messages import ConversationMessage, HumanInputMessage, RuntimeNoticeMessage
 
 
 class AgentInbox:
@@ -118,9 +119,6 @@ class AgentInbox:
         wake: bool,
         resources: AsyncExitStack | None = None,
     ) -> bool:
-        return await self._submit(item, wake=wake, resources=resources)
-
-    async def _submit(self, item, *, wake, resources):
         async with self._lock:
             restored = await self._synchronize()
             content_sha256 = content_digest(item.input.content)
@@ -203,17 +201,21 @@ class AgentInbox:
             self._claimed_ids.difference_update(committed)
             await self._record(change)
 
-    async def reconcile(self, committed_ids: set[str]) -> None:
+    async def reconcile(self, find_message: Callable[[str], ConversationMessage | None]) -> None:
         """Release all outstanding claims at the end of the owning loop turn."""
         async with self._lock:
-            durable = self._claimed_ids & committed_ids
-            consumed = tuple(item for item in self._items() if item.id in durable)
-            if durable:
-                await self._persist(Consumed(ids=tuple(item.id for item in consumed)))
-                self._remove_ids(durable)
+            consumed = tuple(
+                item.id for item in self._items()
+                if item.id in self._claimed_ids
+                and isinstance(find_message(item.id), (HumanInputMessage, RuntimeNoticeMessage))
+            ) if self._claimed_ids else ()
+            if consumed:
+                change = Consumed(ids=consumed)
+                await self._persist(change)
+                self._remove_ids(set(consumed))
             self._claimed_ids.clear()
             if consumed:
-                await self._record(Consumed(ids=tuple(item.id for item in consumed)))
+                await self._record(change)
 
     async def edit(self, input_id: str, content: str) -> InboxItem:
         if not content.strip():

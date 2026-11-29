@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 from typing import Sequence
+from xcore.api.context import Context
+
+from XBotv2.agentloop.api.context_events import BUILD_CONTEXT, CONTEXT_COMPONENTS_BUILT, ContextBuildRequest
 from XBotv2.core.api.domain import UserContext
 from XBotv2.agentloop.api.context import (
     BuiltContext,
+    CONTEXT_BUILDER,
+    CompiledContext,
     ContextComponent,
     FilePromptComponent,
     HistoryComponent,
@@ -195,6 +200,65 @@ class ContextBuilder:
             for note in notes if note.text.strip()
         )
         return result
+
+
+
+def mount_context(ctx: Context) -> None:
+    builder = ContextBuilder(ctx.artifacts)
+    ctx.provide(CONTEXT_BUILDER, builder)
+    log = ctx.runtime_log.bind("context")
+
+    async def compile_context(event: ContextBuildRequest) -> CompiledContext:
+        context = builder.build_components(
+            history=event.history,
+            runtime_selection=event.runtime_selection,
+            user_identity=event.user_identity,
+            memory=event.memory,
+            runtime_paths=event.runtime_paths,
+            turn=event.turn,
+        )
+        await ctx.emit(CONTEXT_COMPONENTS_BUILT, context)
+        await builder.pin_components(context, event.resources, artifacts=builder.artifacts)
+        messages = builder.messages_from_components(context, artifacts=builder.artifacts)
+        sources: dict[str, int] = {}
+        prompt_sources: dict[str, None] = {}
+        plugin_sources: list[str] = []
+        history = []
+        summaries = 0
+        canonical = True
+        for item in context.components:
+            if isinstance(item, HistoryComponent):
+                message = item.message
+                index = len(history)
+                canonical = canonical and index < len(event.history) and message is event.history[index]
+                history.append(message)
+                summaries += isinstance(message, CompactionSummaryMessage)
+                source = "history"
+            else:
+                source = item.source
+                prompt_sources[source] = None
+                if source not in _NAMED_PROMPT_SOURCES:
+                    plugin_sources.append(source)
+            sources[source] = sources.get(source, 0) + 1
+        log.debug("context.components", sources=sources, plugin_components=sorted(plugin_sources))
+        log.info(
+            "context.built",
+            turn=event.turn,
+            history_messages=len(event.history),
+            components=len(context.components),
+            component_sources=sources,
+            output_messages=len(messages),
+            system_chars=sum(len(part.text) for part in messages[0].parts)
+            if messages and messages[0].role == "system" else 0,
+        )
+        history_count = len(history)
+        return CompiledContext(
+            tuple(messages), tuple(prompt_sources), summaries,
+            history_count if canonical and history_count == len(event.history) else 0,
+            tuple(history),
+        )
+
+    ctx.on(BUILD_CONTEXT, compile_context)
 
 
 def _render_system_component(component: ContextComponent) -> str:

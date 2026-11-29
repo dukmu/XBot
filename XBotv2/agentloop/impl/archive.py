@@ -3,6 +3,7 @@
 from contextlib import aclosing
 import os
 
+from XBotv2.core.api.tools import failed_text, succeeded_text
 from XBotv2.agentloop.api.contracts import HumanInput
 from XBotv2.agentloop.api.rollout import ForkProjected
 from XBotv2.agentloop.impl.artifacts import ArtifactStore, copy_objects
@@ -46,6 +47,36 @@ class ArchiveService:
             async with self.sessions.storage_lease(session_id) as lease:
                 await self._store(session_id, thread_id, lease=lease).journal.recover()
         return store
+
+    def records_tool(self, info):
+        async def archive_records(
+            after_seq: int = 0,
+            through_seq: int | None = None,
+            record_ids: list[str] | None = None,
+        ):
+            """Attach canonical JSONL records from this conversation as a managed file.
+
+            Sequence selection returns all records after after_seq through a fixed
+            confirmed upper bound (inclusive); omit through_seq to capture the
+            current durable head. Later writes do not extend the selection.
+            Alternatively record_ids takes decimal trajectory positions in caller order,
+            including duplicates. Missing IDs fail; an empty selection is an empty
+            file. Use read(path="artifact:<artifact_id>") or the attachment's
+            absolute path to inspect it. Raw record payloads retain logical refs.
+            """
+            try:
+                ref = await self.record_selection(
+                    info.session_id, info.thread_id,
+                    after_seq=after_seq, through_seq=through_seq, record_ids=record_ids,
+                )
+            except ValueError as error:
+                return failed_text("archive_selection_invalid", str(error))
+            return succeeded_text(
+                f"Fixed canonical record selection: {ref.id} ({ref.size} bytes).",
+                artifacts=(ref,),
+            )
+
+        return archive_records
 
     async def copy_session(self, event: CopySession) -> None:
         if SCHEMA.owner not in event.owners:

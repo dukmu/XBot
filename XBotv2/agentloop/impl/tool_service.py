@@ -20,6 +20,8 @@ from functools import partial
 from typing import Literal
 from XBotv2.agentloop.api.contracts import (
     AllTools,
+    ToolCatalog,
+    ToolDescription,
     ToolGuard,
     ToolRegistration,
     ToolSelection,
@@ -32,6 +34,7 @@ from XBotv2.agentloop.impl.tool_runtime import execute_tools
 from XBotv2.core.api.runtime_logging import DEFAULT_RUNTIME_LOG, RuntimeLog
 from XBotv2.core.api.domain import MessageId
 from XBotv2.core.api.provider import ToolSchema
+from XBotv2.core.api.operations import EmptyRequest
 from XBotv2.core.api.tools import Tool, ToolCall, ToolExecution
 from xcore.api.plugins import bound_effect, current_plugin_name
 from xcore.api.context import Context
@@ -42,8 +45,8 @@ class ToolsService(ToolsPort):
 
     Holds the tool registry plus the execution-pipeline guards.  A guard
     receives the ``ToolCall`` and its ``ToolEntry`` and returns ``None`` to
-    let the call through, or a final :class:`GuardDecision`. Guards run in
-    registration order and own any dependencies needed to reach that result.
+    let the call through, or a final :class:`GuardDecision`. Enforcement guards
+    run before approval guards, in registration order within each group.
     """
 
     def __init__(
@@ -64,7 +67,8 @@ class ToolsService(ToolsPort):
         # (test harnesses, embedding hosts).
         self._ownership = ownership
         self._owner = owner
-        self._guards: list[tuple[object, ToolGuard, bool]] = []
+        self._guards: dict[object, ToolGuard] = {}
+        self._approval_guards: dict[object, ToolGuard] = {}
         self._closing = False
         self._calls = set()
 
@@ -89,7 +93,8 @@ class ToolsService(ToolsPort):
         if self._closing or (self._owner is not None and not self._owner.is_active):
             raise RuntimeError("tool registry is closing")
         token = object()
-        remove = partial(self._remove_guard, token)
+        guards = self._approval_guards if approval else self._guards
+        remove = partial(guards.pop, token, None)
         if owner is not None:
             owner.effect(lambda: remove)
         elif bound_effect(remove) is False and (cleanup or self._ownership) != "caller":
@@ -97,7 +102,7 @@ class ToolsService(ToolsPort):
                 "Tool guards must be registered from within a plugin "
                 "apply() or with an owner; pass cleanup='caller' when the caller owns release"
             )
-        self._guards.append((token, guard, approval))
+        guards[token] = guard
         self._log.debug(
             "tool.guard.registered",
             owner=owner.fiber.name if owner is not None else current_plugin_name(),
@@ -106,17 +111,11 @@ class ToolsService(ToolsPort):
         )
         return True
 
-    def _remove_guard(self, token: object) -> None:
-        self._guards[:] = [entry for entry in self._guards if entry[0] is not token]
-
     def guards(self) -> tuple[ToolGuard, ...]:
-        # Finish enforcement before a guard can open a permission prompt.
-        return tuple(guard for _, guard, approval in self._guards if not approval) + tuple(
-            guard for _, guard, approval in self._guards if approval
-        )
+        return (*self._guards.values(), *self._approval_guards.values())
 
     def approval_layer_active(self) -> bool:
-        return any(approval for _, _, approval in self._guards)
+        return bool(self._approval_guards)
 
     def register(
         self,
@@ -177,6 +176,16 @@ class ToolsService(ToolsPort):
 
     def enabled(self) -> tuple[Tool, ...]:
         return tuple(self._registry.get_all())
+
+    def catalog(self, _request: EmptyRequest) -> ToolCatalog:
+        return ToolCatalog(tools=tuple(
+            ToolDescription(
+                name=entry.tool.name, registered_name=entry.registered_name,
+                namespace=entry.namespace, description=entry.tool.description,
+                parameters=dict(entry.tool.parameters), timeout_seconds=entry.timeout_seconds,
+            )
+            for entry in self._registry.visible_entries()
+        ))
 
     def schemas(self) -> tuple[ToolSchema, ...]:
         return self.presentation.schemas()

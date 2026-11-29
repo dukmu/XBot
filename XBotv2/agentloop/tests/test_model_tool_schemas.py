@@ -31,19 +31,17 @@ async def test_requests_reuse_schemas_and_follow_tool_changes():
         metadata=SimpleNamespace(value=SimpleNamespace(runtime_selection=SimpleNamespace(model=selection))),
         history=SimpleNamespace(surface_revision=0),
     )
-    engine = Engine(model_client=object(), tools=tools, events=object(), state=state, user_identity=object(), memory="", inbox=object())
-
     async def dispatch(*args, **kwargs):
         return None
 
-    async def observe(request):
-        return request
-
-    engine._dispatch = dispatch
-    engine._observe_model_request = observe
+    engine = Engine(
+        model_client=object(), tools=tools,
+        events=SimpleNamespace(serial=dispatch, emit=dispatch), state=state,
+        user_identity=object(), memory="", inbox=object(),
+    )
 
     async def request():
-        return await engine._prepare_model_request([], finalizing=False)
+        return (await engine._prepare_model_request([], finalizing=False)).request
 
     one = await request()
     two = await request()

@@ -24,7 +24,8 @@ from XBotv2.core.api.provider import ToolSchema
 class ToolRegistry:
     def __init__(self, parent_allows=None) -> None:
         self._entries: dict[str, ToolRegistration] = {}
-        self._selection: ToolSelection = AllTools()
+        self._by_name: dict[str, ToolRegistration] = {}
+        self._selection: frozenset[str] | None = None
         self._schemas: dict[str, ToolSchema] = {}
         self._enabled_schemas: tuple[ToolSchema, ...] | None = None
         self._parent_allows = parent_allows
@@ -42,38 +43,33 @@ class ToolRegistry:
         full_name = name if ns == "builtin" else f"{ns}:{name}"
         if full_name in self._entries:
             raise ValueError(f"Tool {full_name!r} is already registered")
-        duplicate = next(
-            (
-                entry.registered_name
-                for entry in self._entries.values()
-                if entry.tool.name == name
-            ),
-            None,
-        )
+        duplicate = self._by_name.get(name)
         if duplicate is not None:
             raise ValueError(
-                f"Tool name {name!r} is already registered as {duplicate!r}"
+                f"Tool name {name!r} is already registered as {duplicate.registered_name!r}"
             )
         schema = ToolSchema(
             name=tool.name,
             description=tool.description,
             parameters=tool.parameters,
         )
-        self._entries[full_name] = ToolRegistration(
+        entry = ToolRegistration(
             tool=tool,
             registered_name=full_name,
             namespace=ns,
             model_visible=model_visible,
             timeout_seconds=timeout_seconds,
         )
+        self._entries[full_name] = self._by_name[name] = entry
         self._schemas[full_name] = schema
         self._enabled_schemas = None
         return full_name
 
     def unregister(self, name: str) -> bool:
-        if name not in self._entries:
+        entry = self._entries.pop(name, None)
+        if entry is None:
             return False
-        del self._entries[name]
+        del self._by_name[entry.tool.name]
         del self._schemas[name]
         self._enabled_schemas = None
         # Selection belongs to the Agent and survives a tool owner's remount.
@@ -97,18 +93,18 @@ class ToolRegistry:
         return name in self._entries and self._is_enabled(name)
 
     def get_all(self) -> list[Tool]:
-        return [
-            entry.tool
-            for name, entry in self._entries.items()
-            if entry.model_visible and self._is_enabled(name)
-        ]
+        return [entry.tool for entry in self.visible_entries()]
+
+    def visible_entries(self) -> Iterator[ToolRegistration]:
+        return (
+            entry for entry in self._entries.values()
+            if entry.model_visible and self._is_enabled(entry.registered_name)
+        )
 
     def schemas(self) -> tuple[ToolSchema, ...]:
         if self._enabled_schemas is None or self._parent_allows is not None:
             self._enabled_schemas = tuple(
-                self._schemas[name]
-                for name, entry in self._entries.items()
-                if entry.model_visible and self._is_enabled(name)
+                self._schemas[entry.registered_name] for entry in self.visible_entries()
             )
         return self._enabled_schemas
 
@@ -123,46 +119,27 @@ class ToolRegistry:
         return tuple(self._entries.values())
 
     def restrict(self, selection: ToolSelection) -> list[str]:
-        if isinstance(selection, AllTools):
-            if not isinstance(self._selection, AllTools):
-                self._enabled_schemas = None
-            self._selection = selection
-            return self.names()
-
-        expanded: set[str] = set()
-        for selector in selection:
-            matches = self._expand_selector(selector)
-            expanded.update(matches)
-        selected = tuple(sorted(expanded))
-        if selected != self._selection:
-            self._enabled_schemas = None
-        self._selection = selected
-        return self.names()
+        return self._select(None if isinstance(selection, AllTools) else self._expand(selection))
 
     def exclude(self, tool_names: list[str]) -> list[str]:
         """Hide tools matching selectors from the currently enabled set."""
-        disabled = {
-            name
-            for selector in tool_names
-            for name in self._expand_selector(selector)
-        }
-        selected = tuple(
-            name for name in self._entries
-            if name not in disabled and (isinstance(self._selection, AllTools) or name in self._selection)
-        )
-        if selected != self._selection:
-            self._enabled_schemas = None
-        self._selection = selected
-        return self.names()
+        return self._select(self._local_selection() - self._expand(tool_names))
 
     def narrow(self, selectors: tuple[str, ...]) -> tuple[str, ...]:
-        allowed = {name for selector in selectors for name in self._expand_selector(selector)}
-        self._selection = tuple(
-            name for name in self._entries
-            if name in allowed and (isinstance(self._selection, AllTools) or name in self._selection)
-        )
-        self._enabled_schemas = None
-        return tuple(self.names())
+        return tuple(self._select(self._local_selection() & self._expand(selectors)))
+
+    def _select(self, names: frozenset[str] | None) -> list[str]:
+        if names != self._selection:
+            self._selection = names
+            self._enabled_schemas = None
+        return self.names()
+
+    def _local_selection(self) -> frozenset[str]:
+        names = frozenset(self._entries)
+        return names if self._selection is None else names & self._selection
+
+    def _expand(self, selectors) -> frozenset[str]:
+        return frozenset(name for selector in selectors for name in self._expand_selector(selector))
 
     def __len__(self) -> int:
         return len(self.names())
@@ -191,18 +168,16 @@ class ToolRegistry:
         return sorted(n for n in self._entries if n.endswith(f":{selector}"))
 
     def _is_enabled(self, name: str) -> bool:
-        selected = isinstance(self._selection, AllTools) or name in self._selection
+        selected = self._selection is None or name in self._selection
         return selected and (self._parent_allows is None or self._parent_allows(name))
 
     def _matches(self, name: str) -> Iterator[ToolRegistration]:
         exact = self._entries.get(name)
         if exact is not None:
             yield exact
-        yield from (
-            entry
-            for entry in self._entries.values()
-            if entry is not exact and entry.tool.name == name
-        )
+        bare = self._by_name.get(name)
+        if bare is not None and bare is not exact:
+            yield bare
 
 
 def _wildcard_to_regex(pattern: str) -> str:

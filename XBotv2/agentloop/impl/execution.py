@@ -462,7 +462,7 @@ class AgentLoop:
             # own wake intent until it is claimed, even when the thread was idle.
             self._wake_inputs.add(input_id)
             try:
-                await start_turn(self, item=None, request_id=request_id)
+                await self._start_turn(request_id=request_id)
             except BaseException:
                 self._wake_inputs.discard(input_id)
                 raise
@@ -575,7 +575,7 @@ class AgentLoop:
             )
             if not self._wake_inputs:
                 return
-            await start_turn(self, item=None)
+            await self._start_turn()
             task = self._turn_task
             if task is not None:
                 await task
@@ -641,7 +641,35 @@ class AgentLoop:
         return message
 
     async def regenerate(self, request_id: str) -> None:
-        await start_regenerate_turn(self, request_id=request_id)
+        async with self._submission_lock:
+            await self._start_turn(request_id=request_id, regenerate=True)
+
+    async def _start_turn(self, *, request_id: str = "", regenerate: bool = False) -> None:
+        if self._context.require(LOOP_STATE).session.status != "active":
+            raise OperationError("session_closing", "Cannot start a turn while the session is closing.")
+        if self._turn_lock.locked():
+            raise SessionBusy(self.session_id)
+        await self._turn_lock.acquire()
+        ready = None if regenerate else asyncio.Event()
+        try:
+            item = None
+            if regenerate:
+                record = project_human_input(await self._regenerate_history())
+                item = InboxItem(
+                    id=request_id or f"input-{uuid.uuid4().hex}",
+                    target=InboxTarget.NEXT_TURN,
+                    input=HumanInput(content=record.content, media=record.media, artifacts=record.artifacts),
+                )
+            router = TurnEventRouter(self, TurnId(uuid.uuid4().hex))
+            self._turn_task = asyncio.create_task(
+                _execute_turn(self, router, item=item, request_id=request_id, ready=ready)
+            )
+        except BaseException:
+            self._turn_lock.release()
+            raise
+        self._active_router = router
+        if ready is not None:
+            await ready.wait()
 
     async def drain(self) -> None:
         async with self._submission_lock:
@@ -718,8 +746,7 @@ async def _execute_turn(
     *,
     item: InboxItem | None,
     request_id: str,
-    interactive: bool | None,
-    ready: asyncio.Event | None = None,
+    ready: asyncio.Event | None,
 ) -> None:
     """Run one turn independently of any transport response consumer."""
     turn_open = False
@@ -732,14 +759,10 @@ async def _execute_turn(
         await router.record_running(item.id for item in claimed)
 
     try:
+        options = dict(request_id=request_id, on_claimed=on_claimed, interactive=runtime.interactive)
         turn_stream = (
-            runtime._engine.run_turn(
-                item,
-                request_id=request_id, on_claimed=on_claimed,
-                interactive=runtime.interactive if interactive is None else interactive,
-            )
-            if item is not None
-            else runtime._engine.run_pending(request_id=request_id, on_claimed=on_claimed, interactive=runtime.interactive if interactive is None else interactive)
+            runtime._engine.run_pending(**options) if item is None
+            else runtime._engine.run_turn(item, **options)
         )
         async with aclosing(turn_stream):
             async for event in turn_stream:
@@ -816,87 +839,6 @@ async def _execute_turn(
                 router.emit(ExecutionEnded(execution=record))
             if runtime._wake_inputs and runtime.wakeup_task is None:
                 runtime._start_wakeup()
-
-
-async def start_turn(
-    runtime: AgentLoop,
-    *,
-    item: InboxItem | None,
-    request_id: str = "",
-    interactive: bool | None = None,
-) -> None:
-    """Start a turn whose authoritative output is the Session event stream."""
-    if runtime._context.require(LOOP_STATE).session.status != "active":
-        raise OperationError(
-            "session_closing",
-            "Cannot start a turn while the session is closing.",
-        )
-    if runtime._turn_lock.locked():
-        raise SessionBusy(runtime.session_id)
-    await runtime._turn_lock.acquire()
-    try:
-        router = TurnEventRouter(runtime, TurnId(uuid.uuid4().hex))
-        runtime._active_router = router
-        ready = asyncio.Event()
-        task = asyncio.create_task(
-            _execute_turn(
-                runtime,
-                router,
-                item=item,
-                request_id=request_id,
-                interactive=interactive,
-                ready=ready,
-            )
-        )
-    except BaseException:
-        runtime._turn_lock.release()
-        raise
-    runtime._turn_task = task
-    await ready.wait()
-
-
-async def start_regenerate_turn(
-    runtime: AgentLoop,
-    *,
-    request_id: str,
-    interactive: bool | None = None,
-) -> None:
-    """Start regeneration with output published on the Session event stream."""
-    async with runtime._submission_lock:
-        if runtime._context.require(LOOP_STATE).session.status != "active":
-            raise OperationError(
-                "session_closing",
-                "Cannot regenerate while the session is closing.",
-            )
-        if runtime._turn_lock.locked():
-            raise SessionBusy(runtime.session_id)
-        await runtime._turn_lock.acquire()
-        try:
-            message = await runtime._regenerate_history()
-            record = project_human_input(message)
-            router = TurnEventRouter(runtime, TurnId(uuid.uuid4().hex))
-            runtime._active_router = router
-        except BaseException:
-            runtime._turn_lock.release()
-            raise
-        task = asyncio.create_task(
-            _execute_turn(
-                runtime,
-                router,
-                item=InboxItem(
-                    id=request_id or f"input-{uuid.uuid4().hex}",
-                    target=InboxTarget.NEXT_TURN,
-                    input=HumanInput(
-                        content=record.content,
-                        media=record.media,
-                        artifacts=record.artifacts,
-                    ),
-                ),
-                request_id=request_id,
-                interactive=interactive,
-            )
-        )
-        runtime._turn_task = task
 
 
 def _upload_bytes(value):
