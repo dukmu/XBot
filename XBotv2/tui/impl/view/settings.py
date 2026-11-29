@@ -8,17 +8,18 @@ import math
 import re
 from collections.abc import Awaitable, Callable
 from difflib import unified_diff
-from typing import TYPE_CHECKING, Any
+from typing import ClassVar, TYPE_CHECKING, Any
 
 from rich.text import Text
 from textual import on
 from textual.app import ComposeResult
-from textual.binding import Binding
+from textual.binding import Binding, BindingType
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.events import Resize
 from textual.widget import Widget
 from textual.widgets import Button, Checkbox, DataTable, Input, OptionList, Select, Static, TextArea
 
+from XBotv2.client import XBotClientError
 from XBotv2.config.api.outline import OutlineEdit, OutlineNode, document_outline, edit_outline_value
 from XBotv2.config.api.protocol import ListEditRequest, MappingEditRequest
 from XBotv2.config.api.collection_edit import edit_outline_list, edit_outline_mapping
@@ -81,7 +82,7 @@ class SettingsPanel(Panel[None]):
     """Browse and edit server-described configuration without resource-specific logic."""
 
     DEFAULT_CSS = SETTINGS_CSS
-    BINDINGS = [
+    BINDINGS: ClassVar[list[BindingType]] = [
         ("ctrl+s", "save", "Save"),
         Binding("ctrl+d", "discard", "Discard", priority=True),
         ("ctrl+o", "outline", "Nodes"),
@@ -478,15 +479,15 @@ class SettingsPanel(Panel[None]):
         try:
             updated = await self.save(self.document.model_copy(update={"content": copy.deepcopy(self.content)}))
         except Exception as exc:
-            if getattr(exc, "status_code", None) == 409:
+            if isinstance(exc, XBotClientError) and exc.status_code == 409:
                 self._conflict = True
                 self._message(
                     "Configuration changed on the server. Draft retained. "
                     "Discard clears the draft and reloads the latest version."
                 )
             else:
-                message = getattr(exc, "message", str(exc)).rstrip(".")
-                self._message(f"Save failed. {message}. Draft retained.")
+                message = exc.message if isinstance(exc, XBotClientError) else str(exc)
+                self._message(f"Save failed. {message.rstrip('.')}. Draft retained.")
         else:
             self.document = updated
             self.content = copy.deepcopy(updated.content)
@@ -498,8 +499,9 @@ class SettingsPanel(Panel[None]):
             ):
                 description = "Close settings and run /reload to apply the change."
             self._message("Saved. " + description)
-        self._busy = False
-        self._refresh_actions()
+        finally:
+            self._busy = False
+            self._refresh_actions()
 
     def _message(self, message: str) -> None:
         self.query_one("#settings-message", Static).update(message)

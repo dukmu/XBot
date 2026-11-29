@@ -54,13 +54,15 @@ def test_catalog_uses_one_overlay_revision_even_if_file_changes(tmp_path, monkey
     overlay = paths.config_dir / "plugins.yaml"
     original = b"- id: compact\n  config: {keep_recent_turns: 2}\n"
     overlay.write_bytes(original)
-    inherited_tree = catalog_module._layer_tree
+    read_overlay = catalog_module.read_overlay_file
 
-    def replace_during_read(*args, **options):
+    def replace_during_read(path, scope):
+        document = read_overlay(path, scope)
+        assert path == overlay
         overlay.write_text("- id: compact\n  config: {keep_recent_turns: 3}\n")
-        return inherited_tree(*args, **options)
+        return document
 
-    monkeypatch.setattr(catalog_module, "_layer_tree", replace_during_read)
+    monkeypatch.setattr(catalog_module, "read_overlay_file", replace_during_read)
     catalog = plugin_config_catalog(paths, tmp_path, "global")
     compact = next(item for item in catalog.plugins if item.plugin_id == "compact")
     assert compact.scope_config["keep_recent_turns"] == compact.effective_config["keep_recent_turns"] == 2
@@ -255,3 +257,25 @@ def test_user_context_follows_session_overlay_writes(tmp_path):
     refreshed = service.user_context()
     assert refreshed.user_name == "live-user"
     assert refreshed.user_id == "live-id"
+
+
+async def test_settings_catalog_reads_each_layer_once(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from XBotv2.config.impl import plugin_catalog as catalog_module
+    from XBotv2.config.impl.resources import ConfigResources
+
+    paths = RuntimePaths.from_data_dir(tmp_path / "data")
+    workspace = tmp_path / "workspace"
+    info = SimpleNamespace(workspace_root=workspace, session_id="example")
+    seen = []
+    read_overlay = catalog_module.read_overlay_file
+
+    def count_read(path, scope):
+        seen.append(scope)
+        return read_overlay(path, scope)
+
+    monkeypatch.setattr(catalog_module, "read_overlay_file", count_read)
+    resources = await ConfigResources(paths, loader).catalog(SimpleNamespace(thread_info=info))
+    compact = next(resource for resource in resources if resource.id == "config:plugin.compact")
+    assert compact.scopes == ("global", "workspace", "session")
+    assert seen == list(compact.scopes)

@@ -18,7 +18,7 @@ from pydantic import JsonValue
 from XBotv2.core.api.variables import RuntimeVariables
 from XBotv2.core.api.tools import GuardDecision, ToolCall
 from XBotv2.agentloop.api.contracts import ToolRegistration
-from XBotv2.core.api.filesystem import PATH_ACCESS
+from XBotv2.core.api.filesystem import PATH_ACCESS, resolve_operation_paths, workspace_path
 from XBotv2.core.api.filesystem_worker import WORKER_PATH
 from XBotv2.coretools.api.filesystem import resolve_operation
 from XBotv2.sandbox.impl.bwrap import (
@@ -178,7 +178,7 @@ class SandboxPolicy(SandboxPort):
     async def filesystem(self, operation: str, args: dict[str, JsonValue]) -> str:
         resolved = self.resolve_filesystem_args(operation, args)
         grants = self._matching_once(operation, resolved)
-        if self.check_filesystem_access(operation, resolved, once=grants):
+        if self.enabled and self._check_resolved_access(operation, resolved, grants):
             raise PermissionError("Sandbox access denied for filesystem operation")
         request = json.dumps({"operation": operation, "args": resolved}, ensure_ascii=False)
         mounts = self._filesystem_mount_specs(operation, resolved, once=grants)
@@ -380,25 +380,17 @@ class SandboxPolicy(SandboxPort):
         return str(p.resolve() if p.is_absolute() else (self.data_root / p).resolve())
 
     def resolve_read_path(self, path: str) -> Path:
-        p = Path(path)
-        if p.is_absolute():
-            return _absolute_path(p)
-        return _absolute_path(self.workspace_root / p)
+        return workspace_path(path, self.workspace_root)
 
     def resolve_filesystem_args(
         self,
         operation: str,
         args: dict[str, JsonValue],
     ) -> dict[str, JsonValue]:
-        resolved = dict(args)
-        for field, _ in PATH_ACCESS.get(operation, ()):
-            value = args.get(field)
-            if not isinstance(value, str):
-                continue
-            if self.artifacts is not None:
-                value = self.artifacts.resolve_model_path(value)
-            resolved[field] = str(self.resolve_read_path(value))
-        return resolved
+        return resolve_operation_paths(
+            operation, args, self.workspace_root,
+            resolve_reference=self.artifacts.resolve_model_path if self.artifacts is not None else None,
+        )
 
     def check_filesystem_access(
         self,
@@ -412,6 +404,14 @@ class SandboxPolicy(SandboxPort):
         resolved = self.resolve_filesystem_args(operation, args)
         if once is None:
             once = self._matching_once(operation, resolved)
+        return self._check_resolved_access(operation, resolved, once)
+
+    def _check_resolved_access(
+        self,
+        operation: str,
+        resolved: dict[str, JsonValue],
+        once: tuple[SandboxResourceRule, ...],
+    ) -> list[dict[str, JsonValue]]:
         decisions = []
         for field, access in PATH_ACCESS.get(operation, ()):
             value = resolved.get(field)

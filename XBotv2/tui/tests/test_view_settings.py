@@ -7,12 +7,10 @@ import pytest
 from textual.app import App, ComposeResult
 from textual.widgets import Button, Checkbox, Input, OptionList, Select, Static, TextArea
 
+from XBotv2.client import XBotClientError
+from XBotv2.protocol.api.models import ErrorResponse
 from XBotv2.config.api.resources import ConfigurationCatalog, ConfigurationDocument, ConfigurationResource
 from XBotv2.tui.impl.view.settings import SettingsPanel
-
-
-class Conflict(Exception):
-    status_code = 409
 
 
 class Backend:
@@ -37,7 +35,7 @@ class Backend:
     async def save(self, document):
         self.calls.append(("save", document.id, document.scope, copy.deepcopy(document.content), document.revision))
         if self.conflict:
-            raise Conflict("stale")
+            raise XBotClientError(409, ErrorResponse(code="configuration_conflict", message="stale"))
         if self.error:
             raise ValueError("invalid content")
         updated = document.model_copy(update={"revision": "new"}, deep=True)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator
+from typing import AsyncIterator
 from pydantic import JsonValue
 from XBotv2.core.api.domain import (
     CompletedStop,

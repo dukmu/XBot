@@ -11,6 +11,7 @@ from XBotv2.config.api.contracts import (
     PluginConfigUnavailable,
 )
 from XBotv2.core.api.paths import RuntimePaths
+from XBotv2.loader.api.tree import OverlayYamlError
 from XBotv2.config.impl.plugin_catalog import plugin_config_catalog, prepare_plugin_config
 from XBotv2.config.impl.session_overlay import save_overlay
 from XBotv2.protocol.api.http_util import HttpServerError
@@ -35,7 +36,7 @@ def build_router(*, sessions: SessionsPort, paths: RuntimePaths, loader, resourc
             return await resources.read(ctx, resource_id, scope)
         except ConfigurationResourceNotFound as exc:
             raise HttpServerError("configuration_not_found", str(exc), status=404) from exc
-        except ValueError as exc:
+        except (ValueError, OverlayYamlError) as exc:
             raise HttpServerError("invalid_configuration", str(exc), status=400) from exc
 
     @router.put("/sessions/{session_id}/threads/{thread_id}/configuration/{resource_id}", operation_id="save_configuration")
@@ -49,7 +50,7 @@ def build_router(*, sessions: SessionsPort, paths: RuntimePaths, loader, resourc
             raise HttpServerError("configuration_conflict", str(exc), status=409) from exc
         except ConfigurationResourceNotFound as exc:
             raise HttpServerError("configuration_not_found", str(exc), status=404) from exc
-        except ValueError as exc:
+        except (ValueError, OverlayYamlError) as exc:
             raise HttpServerError("invalid_configuration", str(exc), status=400) from exc
 
     @router.get(
@@ -66,7 +67,7 @@ def build_router(*, sessions: SessionsPort, paths: RuntimePaths, loader, resourc
             return plugin_config_catalog(
                 paths, thread.workspace_root, scope, session_id, loader=loader
             )
-        except ValueError as exc:
+        except (ValueError, OverlayYamlError) as exc:
             raise HttpServerError("invalid_plugin_config", str(exc), status=400) from exc
 
     @router.patch(
@@ -102,7 +103,7 @@ def build_router(*, sessions: SessionsPort, paths: RuntimePaths, loader, resourc
             raise HttpServerError("plugin_config_conflict", str(exc), status=409) from exc
         except PluginConfigUnavailable as exc:
             raise HttpServerError("plugin_config_unavailable", str(exc), status=400) from exc
-        except ValueError as exc:
+        except (ValueError, OverlayYamlError) as exc:
             raise HttpServerError("invalid_plugin_config", str(exc), status=400) from exc
 
     return router

@@ -1,6 +1,7 @@
 """Owner-contributed configuration documents exposed to clients."""
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from typing import Literal, Protocol
 from pydantic import BaseModel, ConfigDict, JsonValue
 from xcore.api.services import ServiceKey
@@ -43,8 +44,16 @@ class ConfigurationProvider(Protocol):
     async def save(self, thread_ctx, document: ConfigurationDocument) -> ConfigurationDocument: ...
 
 
+ResourceResolver = Callable[..., Awaitable[ConfigurationResource | None]]
+ResourceValidator = Callable[..., Awaitable[ConfigurationDocument]]
+
+
 class ConfigurationResourcesPort(Protocol):
-    def register(self, namespace: str, provider: ConfigurationProvider) -> None: ...
+    def register(
+        self, namespace: str, provider: ConfigurationProvider, *,
+        resolve: ResourceResolver | None = None,
+        validate: ResourceValidator | None = None,
+    ) -> None: ...
     async def catalog(self, thread_ctx) -> ConfigurationCatalog: ...
     async def read(self, thread_ctx, resource_id: str, scope: PluginConfigScope) -> ConfigurationDocument: ...
     async def validate(self, thread_ctx, document: ConfigurationDocument) -> ConfigurationDocument: ...

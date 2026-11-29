@@ -211,7 +211,7 @@ class ProviderPool:
 
 
 class _Client:
-    def __init__(self, provider):
+    def __init__(self, provider: Provider):
         self.provider = provider
         self.references = 0
         self.streams = 0
@@ -221,11 +221,7 @@ class _Client:
 
     async def close(self):
         if self.close_task is None:
-            async def close_provider():
-                close = getattr(self.provider, "close", None)
-                if close is not None:
-                    await close()
-            self.close_task = asyncio.create_task(close_provider())
+            self.close_task = asyncio.create_task(self.provider.close())
         try:
             await asyncio.shield(self.close_task)
         except asyncio.CancelledError:

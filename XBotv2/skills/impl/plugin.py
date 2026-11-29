@@ -27,6 +27,7 @@ from XBotv2.commands.api.contracts import Command
 from .permission_scope import SkillPermissionScope
 from .registry import Skill, SkillRegistry
 from .skill_tool import load_skill
+from XBotv2.loader.api.facets import facet
 
 
 class SkillToolHandler:
@@ -51,7 +52,6 @@ class SkillToolHandler:
 
 
 class SkillsPlugin:
-    inject = (TOOLS, "variables", "runtime_paths")
     name = "skills"
 
     def __init__(self) -> None:
@@ -286,10 +286,6 @@ class SkillsPlugin:
         }
 
 
+@facet(inject=(TOOLS, 'variables', 'runtime_paths'), optional=(SANDBOX,), supports_subagents=True)
 def mount_thread(ctx, config):
     SkillsPlugin().apply(ctx, config)
-
-
-mount_thread.supports_subagents = True
-mount_thread.inject = SkillsPlugin.inject
-mount_thread.provide = ()

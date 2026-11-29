@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from XBotv2.jobs.api.contracts import JobsCommandPort
+from XBotv2.jobs.api.contracts import ACTIVE_JOB_STATES, JobsCommandPort
 
 from XBotv2.commands.api.contracts import (
     Command,
@@ -36,7 +36,7 @@ def build_jobs_commands(jobs: JobsCommandPort, review) -> tuple[Command, ...]:
             message, ok = await review(job_id, int(offset_text))
             return CommandResult(message, status="ok" if ok else "error")
         if parts in ([], ["ps"]):
-            views = [job for job in jobs.views() if job.state in {"queued", "running"}]
+            views = [job for job in jobs.views() if job.state in ACTIVE_JOB_STATES]
             message = (
                 "No active background jobs."
                 if not views

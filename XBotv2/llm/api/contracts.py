@@ -8,7 +8,7 @@ from xcore.api.events import EventKey
 from xcore.api.services import ServiceKey
 from typing import Literal, Protocol
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
-from XBotv2.core.api.provider import ModelRequest, ProviderMessage, ToolSchema
+from XBotv2.core.api.provider import ModelRequest
 from XBotv2.core.api.stream import ModelStreamEvent
 from XBotv2.core.api.operations import EmptyRequest, Operation
 from XBotv2.core.api.providers import Provider

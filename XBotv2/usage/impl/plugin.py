@@ -16,6 +16,7 @@ from XBotv2.session.api.storage import COPY_SESSION, SESSION_LEASE, THREAD_REPOS
 from XBotv2.usage.api.events import UsageUpdated
 from XBotv2.usage.api.service import USAGE, USAGE_ARCHIVE
 from XBotv2.usage.impl.storage import SCHEMA, UsageArchive, UsageRepository
+from XBotv2.loader.api.facets import facet
 
 
 class UsageService:
@@ -47,6 +48,11 @@ class UsageService:
             event.value = self._snapshot
 
 
+@facet(
+    inject=(USAGE_ARCHIVE, THREAD_INFO, SESSION_LEASE, THREAD_REPOSITORY),
+    provide=(USAGE,),
+    supports_subagents=True,
+)
 async def mount_thread(ctx: Context, config) -> None:
     info = ctx.require(THREAD_INFO)
     archive = ctx.require(USAGE_ARCHIVE)
@@ -62,11 +68,7 @@ async def mount_thread(ctx: Context, config) -> None:
     ctx.on(AUXILIARY_USAGE_OBSERVED, service.observe_auxiliary_usage)
 
 
-mount_thread.supports_subagents = True
-mount_thread.inject = (USAGE_ARCHIVE, THREAD_INFO, SESSION_LEASE, THREAD_REPOSITORY)
-mount_thread.provide = (USAGE,)
-
-
+@facet(inject=(PERSISTENCE,), provide=(USAGE_ARCHIVE,))
 def mount_process(ctx: Context, config) -> None:
     archive = UsageArchive(ctx.require(PERSISTENCE).bind(SCHEMA))
     ctx.provide(USAGE_ARCHIVE, archive)
@@ -78,7 +80,3 @@ def mount_process(ctx: Context, config) -> None:
     ctx.on(COLLECT_USAGE, collect)
     # The fork's usage starts with its own provider requests.
     ctx.on(COPY_SESSION, lambda event: event.completed.add(SCHEMA.owner))
-
-
-mount_process.inject = (PERSISTENCE,)
-mount_process.provide = (USAGE_ARCHIVE,)

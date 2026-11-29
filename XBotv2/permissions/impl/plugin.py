@@ -68,6 +68,7 @@ from XBotv2.permissions.api.protocol import PermissionResponseRecorded
 from XBotv2.permissions.impl.http import build_router
 from XBotv2.server.api.contracts import contribute_router
 from XBotv2.agentloop.api.events import Events
+from XBotv2.loader.api.facets import facet
 
 
 _GRANTS_DATA = ServiceKey[Domain]("permissions.grants")
@@ -229,117 +230,117 @@ class PermissionsService(PermissionsPort):
             return count
 
 
-class PermissionsComponent:
-    """Register the permission system as ``ctx.permissions`` and its guard."""
-
-    inject = {"required": (
+@facet(
+    inject=(
         THREAD_REPOSITORY,
-        "thread_info",
-        "interactive",
+        'thread_info',
+        'interactive',
         SESSIONS,
         TOOLS,
-        "variables",
+        'variables',
         SETTINGS,
         _GRANTS_DATA,
         SESSION_LEASE,
-        "artifacts",
+        'artifacts',
         AGENT_CATALOG,
-    ), "optional": (CLIENT_EVENTS, INTERACTIONS, COMMANDS)}
-
-    name = "xbot.permissions"
-    Config = PermissionConfig
-
-    async def apply(self, ctx: Context, config: PermissionConfig) -> None:
-        info = ctx.thread_info
-        parent = None
-        if info.parent_thread_id:
-            parent_scope = await ctx.require(SESSIONS).locate(
-                info.session_id, info.parent_thread_id
+    ),
+    optional=(CLIENT_EVENTS, INTERACTIONS, COMMANDS),
+    provide=(APPROVAL, PERMISSIONS, _REVIEWER),
+    config=PermissionConfig,
+    supports_subagents=True,
+    required_in_subagents=True,
+)
+async def mount_thread(ctx: Context, config: PermissionConfig) -> None:
+    info = ctx.thread_info
+    parent = None
+    if info.parent_thread_id:
+        parent_scope = await ctx.require(SESSIONS).locate(
+            info.session_id, info.parent_thread_id
+        )
+        parent = parent_scope.require(PERMISSIONS)
+        reviewer = parent_scope.require(_REVIEWER)
+    else:
+        reviewer = PermissionReviewer(ctx, config.review)
+    ctx.set(_REVIEWER, reviewer)
+    client = ctx.get(CLIENT_EVENTS, strict=False)
+    interactions = ctx.get(INTERACTIONS, strict=False)
+    approval = ApprovalService(
+        client if interactions is not None else None, reviewer=reviewer, origin=ctx,
+    )
+    ctx.set(APPROVAL, approval)
+    if client is not None and interactions is not None:
+        waiter = interactions.create_waiter(
+            timed_out=lambda reason: Denied(reason=reason),
+            cancelled=lambda reason: Denied(reason=reason),
+        )
+        ctx.dispose(client.register_interaction(
+            InteractionRegistration(
+                kind="permission_request",
+                request_type=PermissionRequest,
+                resolution_types=(Allowed, Denied),
+                waiter=waiter,
+                timeout_seconds=lambda _request: None,
+                recorded_event=_permission_response_recorded,
             )
-            parent = parent_scope.require(PERMISSIONS)
-            reviewer = parent_scope.require(_REVIEWER)
-        else:
-            reviewer = PermissionReviewer(ctx, config.review)
-        ctx.set(_REVIEWER, reviewer)
-        client = ctx.get(CLIENT_EVENTS, strict=False)
-        interactions = ctx.get(INTERACTIONS, strict=False)
-        approval = ApprovalService(
-            client if interactions is not None else None, reviewer=reviewer, origin=ctx,
-        )
-        ctx.set(APPROVAL, approval)
-        if client is not None and interactions is not None:
-            waiter = interactions.create_waiter(
-                timed_out=lambda reason: Denied(reason=reason),
-                cancelled=lambda reason: Denied(reason=reason),
-            )
-            ctx.dispose(client.register_interaction(
-                InteractionRegistration(
-                    kind="permission_request",
-                    request_type=PermissionRequest,
-                    resolution_types=(Allowed, Denied),
-                    waiter=waiter,
-                    timeout_seconds=lambda _request: None,
-                    recorded_event=_permission_response_recorded,
-                )
-            ))
-            ctx.on(Events.SESSION_CLOSE, lambda _event: waiter.cancel_all("session_closed"))
-        settings = ctx.require(SETTINGS)
-        grants = PermissionGrants(
-            ctx.require(_GRANTS_DATA).at(
-                ThreadScope(info.session_id, info.thread_id), ctx.require(SESSION_LEASE)
-            ),
-            ctx.require(THREAD_REPOSITORY),
-        )
-        permissions = PermissionsService(
-            (config,),
-            ctx.variables,
-            grants,
-            parent=parent,
-            tools=ctx.require(TOOLS),
-            artifacts=ctx.artifacts,
-        )
-        ctx.set(PERMISSIONS, permissions)
-        if ctx.has(COMMANDS):
-            commands = ctx.require(COMMANDS)
-            for command in build_permissions_commands(settings, permissions):
-                commands.register(command)
-        handlers = PermissionHandlers(
-            permissions, ctx.emit, ctx.require(AGENT_CATALOG), settings, config,
-            reviewer=reviewer if not info.is_subagent else None,
-        )
+        ))
+        ctx.on(Events.SESSION_CLOSE, lambda _event: waiter.cancel_all("session_closed"))
+    settings = ctx.require(SETTINGS)
+    grants = PermissionGrants(
+        ctx.require(_GRANTS_DATA).at(
+            ThreadScope(info.session_id, info.thread_id), ctx.require(SESSION_LEASE)
+        ),
+        ctx.require(THREAD_REPOSITORY),
+    )
+    permissions = PermissionsService(
+        (config,),
+        ctx.variables,
+        grants,
+        parent=parent,
+        tools=ctx.require(TOOLS),
+        artifacts=ctx.artifacts,
+    )
+    ctx.set(PERMISSIONS, permissions)
+    if ctx.has(COMMANDS):
+        commands = ctx.require(COMMANDS)
+        for command in build_permissions_commands(settings, permissions):
+            commands.register(command)
+    handlers = PermissionHandlers(
+        permissions, ctx.emit, ctx.require(AGENT_CATALOG), settings, config,
+        reviewer=reviewer if not info.is_subagent else None,
+    )
 
-        async def sandbox_enabled() -> bool:
-            executor = await ctx.serial(SELECT_SHELL_EXECUTOR, SelectShellExecutor())
-            return executor is not None and executor.enabled
+    async def sandbox_enabled() -> bool:
+        executor = await ctx.serial(SELECT_SHELL_EXECUTOR, SelectShellExecutor())
+        return executor is not None and executor.enabled
 
-        guard = PermissionGuard(
-            permissions,
+    guard = PermissionGuard(
+        permissions,
+        approval,
+        ctx.emit,
+        handlers.apply_decision,
+        workspace=info.workspace_root,
+        artifacts=ctx.artifacts,
+        sandbox_enabled=sandbox_enabled,
+    )
+    ctx.require(TOOLS).guard(guard.check, approval=True)
+    ctx.on(THREAD_INITIALIZED, handlers.configure_initial, prepend=True)
+    ctx.on(COLLECT_AGENT_PLUGIN_SETTINGS,
+           lambda support: support.validators.update(permissions=PermissionPolicy.model_validate))
+    ctx.on(AGENT_CONFIGURED, handlers.configure_agent, prepend=True)
+    ctx.on(PLUGIN_CONFIG_CHANGED, handlers.update_policy)
+
+    if ctx.interactive and client is not None and interactions is not None:
+        from XBotv2.permissions.impl.tools import RequestPermissionTool
+
+        tool = RequestPermissionTool(
             approval,
-            ctx.emit,
             handlers.apply_decision,
+            tools=ctx.require(TOOLS),
+            permissions=permissions,
             workspace=info.workspace_root,
             artifacts=ctx.artifacts,
-            sandbox_enabled=sandbox_enabled,
         )
-        ctx.require(TOOLS).guard(guard.check, approval=True)
-        ctx.on(THREAD_INITIALIZED, handlers.configure_initial, prepend=True)
-        ctx.on(COLLECT_AGENT_PLUGIN_SETTINGS,
-               lambda support: support.validators.update(permissions=PermissionPolicy.model_validate))
-        ctx.on(AGENT_CONFIGURED, handlers.configure_agent, prepend=True)
-        ctx.on(PLUGIN_CONFIG_CHANGED, handlers.update_policy)
-
-        if ctx.interactive and client is not None and interactions is not None:
-            from XBotv2.permissions.impl.tools import RequestPermissionTool
-
-            tool = RequestPermissionTool(
-                approval,
-                handlers.apply_decision,
-                tools=ctx.require(TOOLS),
-                permissions=permissions,
-                workspace=info.workspace_root,
-                artifacts=ctx.artifacts,
-            )
-            ctx.require(TOOLS).register(tool.as_tool())
+        ctx.require(TOOLS).register(tool.as_tool())
 
 
 class PermissionHandlers:
@@ -453,17 +454,7 @@ class PermissionHandlers:
             self._configure_agent(self._agents.get(self._agent_name))
 
 
-async def mount_thread(ctx, config):
-    await PermissionsComponent().apply(ctx, config)
-
-
-mount_thread.supports_subagents = True
-mount_thread.required_in_subagents = True
-mount_thread.inject = PermissionsComponent.inject
-mount_thread.provide = (APPROVAL, PERMISSIONS, _REVIEWER)
-mount_thread.Config = PermissionsComponent.Config
-
-
+@facet(inject=(PERSISTENCE,), provide=(_GRANTS_DATA,))
 def mount_process(ctx, config):
     ctx.provide(_GRANTS_DATA, ctx.require(PERSISTENCE).bind(SCHEMA))
     # Approved scoped grants stay with the thread the user approved.
@@ -475,7 +466,3 @@ async def mount_http(ctx: Context) -> None:
     await contribute_router(
         ctx, owner="xbot.permissions.http", router=build_router(sessions=ctx.require(SESSIONS))
     )
-
-
-mount_process.inject = (PERSISTENCE,)
-mount_process.provide = (_GRANTS_DATA,)

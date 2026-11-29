@@ -38,7 +38,6 @@ from XBotv2.tui.impl.view.entries import (
     EntryWidget,
     block_choice,
     entry_body,
-    entry_body_renderable,
     entry_classes,
     entry_header,
     entry_widget,
@@ -190,10 +189,12 @@ def test_unicode_payloads_are_not_escaped() -> None:
     assert "中文" in format_payload({"note": "中文"})
 
 
-def test_terminal_output_preserves_literals_and_removes_embedded_styling() -> None:
+async def test_terminal_output_preserves_literals_and_removes_embedded_styling() -> None:
     source = "\x1b[31m中文\x1b[0m\r\n[red] `code` " + r"\n" + "\x07"
     assert format_payload(source) == "中文\n[red] `code` " + r"\n\x07"
-    assert entry_body_renderable(user(content=source)).plain == "❯ 中文\n  [red] `code` " + r"\n\x07"
+    async with App().run_test() as pilot:
+        body = await prepare_entry_body(user(content=source), pilot.app.screen)
+    assert body.plain == "❯ 中文\n  [red] `code` " + r"\n\x07"
 
 
 # --- markdown heuristic ---------------------------------------------------
@@ -211,9 +212,11 @@ def test_plain_prose_is_not_treated_as_markdown() -> None:
     assert not looks_like_markdown("just a sentence about things")
 
 
-def test_an_assistant_body_is_parsed_only_when_it_has_markup() -> None:
-    assert isinstance(entry_body_renderable(assistant("## hi")), Markdown)
-    assert isinstance(entry_body_renderable(assistant("plain words")), Text)
+async def test_an_assistant_body_is_parsed_only_when_it_has_markup() -> None:
+    async with App().run_test() as pilot:
+        screen = pilot.app.screen
+        assert isinstance(await prepare_entry_body(assistant("## hi"), screen), Markdown)
+        assert isinstance(await prepare_entry_body(assistant("plain words"), screen), Text)
 
 
 def test_markdown_measurement_and_paint_reuse_identical_rich_output(monkeypatch):
@@ -223,7 +226,7 @@ def test_markdown_measurement_and_paint_reuse_identical_rich_output(monkeypatch)
         "> quote with [link](https://example.com)\n\n"
         "```python\nprint('你好')\n```\n\n| A | B |\n|---|---|\n| x | y |"
     )
-    cached = entry_body_renderable(assistant(markup))
+    cached = _TranscriptMarkdown(markup)
     reference = Markdown(cached.markup, code_theme=cached.code_theme)
     options = console.options.update(width=80, highlight=False)
     painting = options.update(height=12)
@@ -269,9 +272,10 @@ def test_markdown_append_reuses_blocks_and_agrees_with_full_render():
     assert list(console.render(updated, options)) == list(console.render(Markdown(markup, code_theme=updated.code_theme), options))
 
 
-def test_a_user_body_is_never_parsed_as_markdown() -> None:
-    """What the human typed is shown as typed, not reflowed."""
-    assert isinstance(entry_body_renderable(user(content="## not a heading")), Text)
+async def test_a_user_body_is_never_parsed_as_markdown() -> None:
+    async with App().run_test() as pilot:
+        body = await prepare_entry_body(user(content="## not a heading"), pilot.app.screen)
+    assert isinstance(body, Text)
 
 
 # --- an update that cannot be applied must be visible --------------------

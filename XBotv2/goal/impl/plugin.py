@@ -63,6 +63,7 @@ from XBotv2.goal.api.models import (
     PausedGoal,
 )
 from XBotv2.jobs.api.contracts import JOBS, JOB_COMPLETED, JobView, JobsCommandPort
+from XBotv2.loader.api.facets import facet
 
 _GOAL_SNAPSHOT = Model(
     "snapshots", "thread", (Field("id", ValueType.TEXT), Field("document", ValueType.TEXT)), ("id",)
@@ -791,17 +792,6 @@ def _tool_outcome_text(result: ToolOutcome) -> str:
 
 
 class GoalPlugin:
-    inject = {
-        "required": [
-            AGENT_LOOP,
-            PERSISTENCE,
-            SESSION_LEASE,
-            TOOLS,
-            THREAD_REPOSITORY,
-            THREAD_INFO,
-        ],
-        "optional": [COMMANDS, JOBS, "interactive"],
-    }
     name = "goal"
 
     def apply(self, ctx: Context, config: object | None = None) -> None:
@@ -869,20 +859,18 @@ class GoalPlugin:
         }
 
 
+@facet(
+    inject=(AGENT_LOOP, PERSISTENCE, SESSION_LEASE, TOOLS, THREAD_REPOSITORY, THREAD_INFO),
+    optional=(COMMANDS, JOBS, 'interactive'),
+    provide=('goal',),
+    supports_subagents=True,
+)
 def mount_thread(ctx, config):
     GoalPlugin().apply(ctx, config)
 
 
-mount_thread.supports_subagents = True
-mount_thread.inject = GoalPlugin.inject
-mount_thread.provide = ("goal",)
-
-
+@facet()
 def mount_process(ctx, config):
     from XBotv2.session.api.storage import COPY_SESSION
 
     ctx.on(COPY_SESSION, lambda event: event.completed.add(_GOAL_SCHEMA.owner))
-
-
-mount_process.inject = ()
-mount_process.provide = ()

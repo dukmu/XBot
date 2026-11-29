@@ -31,6 +31,7 @@ from XBotv2.coretools.api.execution import (
     check_network_access,
 )
 from XBotv2.coretools.impl.shell import shell_tool
+from XBotv2.loader.api.facets import facet
 
 _HOOK_EVENTS = {
     event.name: event
@@ -49,90 +50,86 @@ _HOOK_EVENTS = {
 }
 
 
-class CoreToolsComponent:
-    """Register base tools and workspace extensions at thread scope."""
+@facet(
+    inject=(TOOLS, 'artifacts', 'workspace_root'),
+    config=CoreToolsConfig,
+    supports_subagents=True,
+)
+def mount_thread(ctx: Context, config: CoreToolsConfig) -> None:
+    artifacts = ctx.artifacts
+    workspace_xbot = Path(ctx.workspace_root) / ".xbot"
+    hooks = [
+        _declaration(
+            item,
+            base_dir=workspace_xbot,
+            hook=True,
+        )
+        for item in config.hooks
+    ]
+    workspace_tools = [
+        _declaration(
+            item,
+            base_dir=workspace_xbot,
+        )
+        for item in config.workspace_tools
+    ]
+    from XBotv2.coretools.impl.filesystem import filesystem_tools
 
-    inject = {"required": [TOOLS, "artifacts", "workspace_root"]}
+    async def select_executor():
+        return await ctx.serial(SELECT_FILESYSTEM_EXECUTOR, SelectFilesystemExecutor())
 
-    name = "xbot.coretools"
+    async def select_shell_executor():
+        return await ctx.serial(SELECT_SHELL_EXECUTOR, SelectShellExecutor())
 
-    Config = CoreToolsConfig
+    async def authorize_media_url(url: str) -> str | None:
+        return await check_network_access(ctx, url)
 
-    def apply(self, ctx: Context, config: CoreToolsConfig) -> None:
-        artifacts = ctx.artifacts
-        workspace_xbot = Path(ctx.workspace_root) / ".xbot"
-        hooks = [
-            _declaration(
-                item,
-                base_dir=workspace_xbot,
-                hook=True,
-            )
-            for item in config.hooks
-        ]
-        workspace_tools = [
-            _declaration(
-                item,
-                base_dir=workspace_xbot,
-            )
-            for item in config.workspace_tools
-        ]
-        from XBotv2.coretools.impl.filesystem import filesystem_tools
-
-        async def select_executor():
-            return await ctx.serial(SELECT_FILESYSTEM_EXECUTOR, SelectFilesystemExecutor())
-
-        async def select_shell_executor():
-            return await ctx.serial(SELECT_SHELL_EXECUTOR, SelectShellExecutor())
-
-        async def authorize_media_url(url: str) -> str | None:
-            return await check_network_access(ctx, url)
-
-        tools = filesystem_tools(
-            artifacts,
-            workspace=Path(ctx.workspace_root),
-            select_executor=select_executor,
-            authorize_media_url=authorize_media_url,
-        ) + (
-            shell_tool(
-                default_cwd=str(ctx.workspace_root),
-                artifacts=artifacts,
-                select_executor=select_shell_executor,
-                max_timeout_seconds=config.shell_max_timeout_seconds,
+    tools = filesystem_tools(
+        artifacts,
+        workspace=Path(ctx.workspace_root),
+        select_executor=select_executor,
+        authorize_media_url=authorize_media_url,
+    ) + (
+        shell_tool(
+            default_cwd=str(ctx.workspace_root),
+            artifacts=artifacts,
+            select_executor=select_shell_executor,
+            max_timeout_seconds=config.shell_max_timeout_seconds,
+        ),
+    )
+    timed_tools = {tool.name for tool in tools if tool.name != "shell"}
+    unknown = config.tool_timeouts.keys() - timed_tools
+    if unknown:
+        raise ValueError(
+            f"tool_timeouts contains unsupported tools: {', '.join(sorted(unknown))}"
+        )
+    for tool in tools:
+        ctx.require(TOOLS).register(
+            tool,
+            timeout_seconds=(
+                None
+                if tool.name == "shell"
+                else config.tool_timeouts.get(tool.name, config.tool_timeout_seconds)
             ),
         )
-        timed_tools = {tool.name for tool in tools if tool.name != "shell"}
-        unknown = config.tool_timeouts.keys() - timed_tools
-        if unknown:
-            raise ValueError(
-                f"tool_timeouts contains unsupported tools: {', '.join(sorted(unknown))}"
-            )
-        for tool in tools:
-            ctx.require(TOOLS).register(
-                tool,
-                timeout_seconds=(
-                    None
-                    if tool.name == "shell"
-                    else config.tool_timeouts.get(tool.name, config.tool_timeout_seconds)
-                ),
-            )
 
-        for declaration in hooks:
-            ctx.on(
-                _HOOK_EVENTS.get(declaration.stage, declaration.stage),
-                _resolve_hook_target(declaration),
-            )
-        for declaration in workspace_tools:
-            exported = _resolve_workspace_target(declaration, directory="tools")
-            tools = exported if isinstance(exported, (list, tuple)) else (exported,)
-            if not tools:
-                raise ValueError(f"Workspace Tool export is empty: {declaration.target}")
-            for tool in tools:
-                if not isinstance(tool, Tool):
-                    raise TypeError(
-                        f"Workspace Tool export {declaration.target!r} must contain "
-                        "XBotv2.core.Tool values"
-                    )
-                ctx.require(TOOLS).register(tool, namespace="workspace")
+    for declaration in hooks:
+        ctx.on(
+            _HOOK_EVENTS.get(declaration.stage, declaration.stage),
+            _resolve_hook_target(declaration),
+        )
+    for declaration in workspace_tools:
+        exported = _resolve_workspace_target(declaration, directory="tools")
+        tools = exported if isinstance(exported, (list, tuple)) else (exported,)
+        if not tools:
+            raise ValueError(f"Workspace Tool export is empty: {declaration.target}")
+        for tool in tools:
+            if not isinstance(tool, Tool):
+                raise TypeError(
+                    f"Workspace Tool export {declaration.target!r} must contain "
+                    "XBotv2.core.Tool values"
+                )
+            ctx.require(TOOLS).register(tool, namespace="workspace")
 
 
 @dataclass(frozen=True)
@@ -209,13 +206,3 @@ def _resolve_workspace_target(
         return getattr(module, attr_name)
     except AttributeError as exc:
         raise ImportError(f"Workspace target {declaration.target!r} does not exist") from exc
-
-
-def mount_thread(ctx, config):
-    CoreToolsComponent().apply(ctx, config)
-
-
-mount_thread.supports_subagents = True
-mount_thread.inject = CoreToolsComponent.inject
-mount_thread.provide = ()
-mount_thread.Config = CoreToolsComponent.Config

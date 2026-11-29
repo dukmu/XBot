@@ -1,4 +1,4 @@
-"""The transport: one place that talks to the server and reports what happened.
+"""Own the attached thread, the event stream and live user input.
 
 It owns four things the rest of the client must not worry about:
 

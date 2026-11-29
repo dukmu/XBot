@@ -50,6 +50,7 @@ from XBotv2.session.api.contracts import PREPARE_FORK, PrepareFork
 from XBotv2.session.api.events import DEFER_IDLE_UNLOAD
 from XBotv2.agentloop.api.state import LOOP_STATE
 from XBotv2.server.api.contracts import contribute_router
+from XBotv2.loader.api.facets import facet
 
 
 async def mount_http(ctx: Context) -> None:
@@ -60,63 +61,59 @@ async def mount_http(ctx: Context) -> None:
     )
 
 
-class JobsRuntimeComponent:
-    """Bind job lifecycle and tools to one thread."""
-
-    inject = {
-        "required": [
-            AGENT_LOOP,
-            JOB_REGISTRY,
-            LOOP_STATE,
-            _HISTORY,
-            SESSION_LEASE,
-            THREAD_REPOSITORY,
-            "artifacts",
-            "workspace_root",
-            TOOLS,
-        ],
-        "optional": [COMMANDS],
+@facet(
+    inject=(AGENT_LOOP, JOB_REGISTRY, LOOP_STATE, _HISTORY, SESSION_LEASE,
+            THREAD_REPOSITORY, "artifacts", "workspace_root", TOOLS),
+    optional=(COMMANDS,),
+    provide=(JOBS,),
+    config=JobsConfig,
+    supports_subagents=True,
+)
+def mount_thread(ctx: Context, config: JobsConfig) -> None:
+    registry = ctx.require(JOB_REGISTRY)
+    budgets = {
+        "completed_limit": registry.completed_limit,
+        "completed_bytes": registry.completed_bytes,
     }
+    for field, value in config.model_dump(exclude_unset=True).items():
+        if value != budgets[field]:
+            raise ValueError(f"jobs.{field} is process-scoped and cannot be overridden per thread")
 
-    name = "xbot.jobs"
-    Config = JobsConfig
+    scope = ctx.require(LOOP_STATE).session.key
+    history = JobHistory(
+        ctx.require(_HISTORY).at(
+            ThreadScope(scope.session_id, scope.thread_id), ctx.require(SESSION_LEASE)
+        ),
+        ctx.require(THREAD_REPOSITORY),
+    )
+    registry = ctx.require(JOB_REGISTRY).bind(
+        scope, ctx, ctx.require(AGENT_LOOP).inbox, history=history
+    )
+    ctx.set(JOBS, registry)
+    artifacts = ctx.require("artifacts")
+    review = partial(history.review, live=registry, artifacts=artifacts)
 
-    def apply(self, ctx: Context, config: JobsConfig) -> None:
-        scope = ctx.require(LOOP_STATE).session.key
-        history = JobHistory(
-            ctx.require(_HISTORY).at(
-                ThreadScope(scope.session_id, scope.thread_id), ctx.require(SESSION_LEASE)
-            ),
-            ctx.require(THREAD_REPOSITORY),
-        )
-        registry = ctx.require(JOB_REGISTRY).bind(
-            scope, ctx, ctx.require(AGENT_LOOP).inbox, history=history
-        )
-        ctx.set(JOBS, registry)
-        artifacts = ctx.require("artifacts")
-        review = partial(history.review, live=registry, artifacts=artifacts)
+    if commands := ctx.get(COMMANDS, strict=False):
+        for command in build_jobs_commands(registry, review):
+            commands.register(command)
 
-        if commands := ctx.get(COMMANDS, strict=False):
-            for command in build_jobs_commands(registry, review):
-                commands.register(command)
+    async def select_shell_executor():
+        return await ctx.serial(SELECT_SHELL_EXECUTOR, SelectShellExecutor())
 
-        async def select_shell_executor():
-            return await ctx.serial(SELECT_SHELL_EXECUTOR, SelectShellExecutor())
-
-        tools = ctx.require(TOOLS)
-        tools.register(build_job_tool(registry, artifacts, review))
-        tools.register(shell_job_tool(
-            registry, str(ctx.workspace_root), artifacts, select_shell_executor
-        ))
-        handlers = JobHandlers(registry, ctx.require(AGENT_LOOP), ctx)
-        ctx.on(JOB_UPDATED, handlers.publish_update)
-        ctx.on(JOB_COMPLETED, handlers.publish_completion)
-        ctx.on(LIST_JOBS.name, handlers.list_jobs)
-        ctx.on(STOP_JOB.name, handlers.stop_job)
-        ctx.on(STOP_ALL_JOBS.name, handlers.stop_all)
-        ctx.on(PREPARE_FORK, handlers.prepare_fork)
-        ctx.on(DEFER_IDLE_UNLOAD, handlers.defer_idle_unload)
-        ctx.pre_stop(registry.shutdown)
+    tools = ctx.require(TOOLS)
+    tools.register(build_job_tool(registry, artifacts, review))
+    tools.register(shell_job_tool(
+        registry, str(ctx.workspace_root), artifacts, select_shell_executor
+    ))
+    handlers = JobHandlers(registry, ctx.require(AGENT_LOOP), ctx)
+    ctx.on(JOB_UPDATED, handlers.publish_update)
+    ctx.on(JOB_COMPLETED, handlers.publish_completion)
+    ctx.on(LIST_JOBS.name, handlers.list_jobs)
+    ctx.on(STOP_JOB.name, handlers.stop_job)
+    ctx.on(STOP_ALL_JOBS.name, handlers.stop_all)
+    ctx.on(PREPARE_FORK, handlers.prepare_fork)
+    ctx.on(DEFER_IDLE_UNLOAD, handlers.defer_idle_unload)
+    ctx.pre_stop(registry.shutdown)
 
 
 class JobHandlers:
@@ -190,24 +187,7 @@ class JobHandlers:
         return "background work is still active" if self._registry.is_busy() else None
 
 
-async def mount_thread(ctx, config):
-    registry = ctx.require(JOB_REGISTRY)
-    budgets = {
-        "completed_limit": registry.completed_limit,
-        "completed_bytes": registry.completed_bytes,
-    }
-    for field, value in config.model_dump(exclude_unset=True).items():
-        if value != budgets[field]:
-            raise ValueError(f"jobs.{field} is process-scoped and cannot be overridden per thread")
-    await ctx.plugin(JobsRuntimeComponent(), config)
-
-
-mount_thread.supports_subagents = True
-mount_thread.inject = (JOB_REGISTRY,)
-mount_thread.provide = (JOBS,)
-mount_thread.Config = JobsConfig
-
-
+@facet(inject=(PERSISTENCE,), provide=(JOB_REGISTRY, _HISTORY), config=JobsConfig)
 def mount_process(ctx, config):
     registry = JobRegistry(
         completed_limit=config.completed_limit,
@@ -218,8 +198,3 @@ def mount_process(ctx, config):
     ctx.on(COPY_SESSION, lambda event: event.completed.add(SCHEMA.owner))
     ctx.dispose(registry.shutdown)
     ctx.inject(["server", "sessions"], mount_http)
-
-
-mount_process.inject = (PERSISTENCE,)
-mount_process.provide = (JOB_REGISTRY, _HISTORY)
-mount_process.Config = JobsConfig

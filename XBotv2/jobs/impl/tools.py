@@ -17,6 +17,7 @@ from XBotv2.jobs.api.contracts import (
     JobStateName,
     JobToolResult,
     JobsPort,
+    ToolReadableJobResult,
     WaitMode,
 )
 from XBotv2.jobs.impl.shell import ShellJobResult, read_output_page
@@ -116,8 +117,7 @@ def build_job_tool(
 
 
 def _describe(output: JobResult | None) -> JobToolResult | None:
-    describe = getattr(output, "tool_result", None)
-    return describe() if describe is not None else None
+    return output.tool_result() if isinstance(output, ToolReadableJobResult) else None
 
 
 def _job_view(job: Job) -> dict[str, JsonValue]:

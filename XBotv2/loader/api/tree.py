@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Literal
+from typing import Literal, TextIO
 
 import yaml
 from pydantic import JsonValue
@@ -31,14 +31,18 @@ class OverlayYamlError(LoadError):
 def read_overlay_yaml(path: Path, scope: OverlayScope):
     """Read raw YAML before resolving any declaration or environment reference."""
     with path.open(encoding="utf-8") as stream:
-        try:
-            return load_plugin_yaml(stream)
-        except yaml.MarkedYAMLError as exc:
-            mark = exc.problem_mark
-            location = f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""
-            raise OverlayYamlError(path, scope, f"Invalid YAML{location}: {exc.problem}") from exc
-        except yaml.YAMLError as exc:
-            raise OverlayYamlError(path, scope, f"Invalid YAML: {exc}") from exc
+        return parse_overlay_yaml(stream, path, scope)
+
+
+def parse_overlay_yaml(source: str | TextIO, path: Path, scope: OverlayScope):
+    try:
+        return load_plugin_yaml(source)
+    except yaml.MarkedYAMLError as exc:
+        mark = exc.problem_mark
+        location = f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""
+        raise OverlayYamlError(path, scope, f"Invalid YAML{location}: {exc.problem}") from exc
+    except yaml.YAMLError as exc:
+        raise OverlayYamlError(path, scope, f"Invalid YAML: {exc}") from exc
 
 
 def resolve_agent_tree(
@@ -135,12 +139,7 @@ def load_process_tree(
     bundled = PluginTree.from_yaml(DEFAULT_TREE)
     tree = PluginTree([*bundled.entries, *_external_entries(plugin_dirs)])
     tree = _patch_file(tree, paths.config_dir / "plugins.yaml", "global", frozenset(), True)
-    # Carrier profile selects process facets; thread facets use scope overlays.
-    if profile == "client":
-        tree = tree.for_profile(profile)
-    else:
-        tree = PluginTree([
-            entry for entry in tree.entries
-            if entry.profiles is None or profile in entry.profiles or "agent" in entry.profiles
-        ])
-    return tree.patched_with(overrides, allow_new=False) if overrides is not None else tree
+    if overrides is not None:
+        tree = tree.patched_with(overrides, allow_new=False)
+    # Server and ACP carry the Agent runtime. The UI client runs independently.
+    return tree.for_profile(profile) if profile == "client" else tree.for_profile(profile, "agent")

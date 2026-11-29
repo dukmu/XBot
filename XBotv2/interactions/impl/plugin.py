@@ -37,6 +37,7 @@ from XBotv2.interactions.api.models import (
     UserInputRequest,
     UserInputRecorded,
 )
+from XBotv2.loader.api.facets import facet
 
 
 def _user_input_recorded(receipt: InteractionReceipt) -> UserInputRecorded:
@@ -115,66 +116,56 @@ class InteractionsService(InteractionsPort):
         return result
 
 
-class InteractionsComponent:
-    """Register the interactions service as ``ctx.interactions``."""
+@facet(
+    inject=(TOOLS, 'interactive'),
+    provide=('client_events', 'interactions'),
+    supports_subagents=True,
+)
+async def mount_thread(ctx: Context, config: dict[str, JsonValue] | None = None) -> None:
+    client_events = ClientEventRouter(owner=ctx)
+    ctx.set("client_events", client_events)
 
-    inject = (TOOLS, "interactive")
-    name = "xbot.interactions"
+    async def turn_started(event):
+        client_events.interactive = event.interactive
 
-    async def apply(self, ctx: Context, config: dict[str, JsonValue] | None = None) -> None:
-        client_events = ClientEventRouter(owner=ctx)
-        ctx.set("client_events", client_events)
+    async def turn_ended(event):
+        client_events.interactive = False
 
-        async def turn_started(event):
-            client_events.interactive = event.interactive
+    ctx.on(Events.TURN_START, turn_started)
+    ctx.on(Events.TURN_END, turn_ended)
+    ctx.on(Events.ON_STOP_FAILURE, turn_ended, prepend=True)
+    from XBotv2.session.api.events import COLLECT_PENDING_INTERACTIONS
 
-        async def turn_ended(event):
-            client_events.interactive = False
+    async def collect_pending(event):
+        event.values.extend(
+            item.model_dump(mode="json") for item in client_events.pending_interactions()
+        )
 
-        ctx.on(Events.TURN_START, turn_started)
-        ctx.on(Events.TURN_END, turn_ended)
-        ctx.on(Events.ON_STOP_FAILURE, turn_ended, prepend=True)
-        from XBotv2.session.api.events import COLLECT_PENDING_INTERACTIONS
+    ctx.on(COLLECT_PENDING_INTERACTIONS, collect_pending)
+    service = InteractionsService(ctx, client_events)
+    ctx.set(INTERACTIONS, service)
 
-        async def collect_pending(event):
-            event.values.extend(
-                item.model_dump(mode="json") for item in client_events.pending_interactions()
-            )
+    async def drain():
+        service.session_closed(SessionLifecycle())
+        await client_events.close()
 
-        ctx.on(COLLECT_PENDING_INTERACTIONS, collect_pending)
-        service = InteractionsService(ctx, client_events)
-        ctx.set(INTERACTIONS, service)
-
-        async def drain():
-            service.session_closed(SessionLifecycle())
-            await client_events.close()
-
-        ctx.pre_stop(drain)
-        ctx.dispose(
-            client_events.register_interaction(
-                InteractionRegistration(
-                    kind="user_input_required",
-                    request_type=UserInputRequest,
-                    resolution_types=(Answered, InputTimedOut, InputCancelled),
-                    waiter=service.waiter,
-                    timeout_seconds=_user_input_timeout,
-                    recorded_event=_user_input_recorded,
-                )
+    ctx.pre_stop(drain)
+    ctx.dispose(
+        client_events.register_interaction(
+            InteractionRegistration(
+                kind="user_input_required",
+                request_type=UserInputRequest,
+                resolution_types=(Answered, InputTimedOut, InputCancelled),
+                waiter=service.waiter,
+                timeout_seconds=_user_input_timeout,
+                recorded_event=_user_input_recorded,
             )
         )
-        ctx.require(TOOLS).register(notify_user)
-        if ctx.interactive:
-            ctx.require(TOOLS).register(build_ask_user_tool(service))
-        ctx.on(Events.SESSION_CLOSE, service.session_closed)
-
-
-async def mount_thread(ctx, config):
-    await InteractionsComponent().apply(ctx, config)
-
-
-mount_thread.supports_subagents = True
-mount_thread.inject = InteractionsComponent.inject
-mount_thread.provide = ("client_events", "interactions")
+    )
+    ctx.require(TOOLS).register(notify_user)
+    if ctx.interactive:
+        ctx.require(TOOLS).register(build_ask_user_tool(service))
+    ctx.on(Events.SESSION_CLOSE, service.session_closed)
 
 
 async def mount_client_http(ctx):
@@ -185,9 +176,6 @@ async def mount_client_http(ctx):
     )
 
 
+@facet()
 def mount_process(ctx, config):
     ctx.inject(["server", "sessions"], mount_client_http)
-
-
-mount_process.inject = ()
-mount_process.provide = ()

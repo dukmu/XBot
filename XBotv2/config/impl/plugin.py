@@ -14,6 +14,7 @@ from XBotv2.config.impl.seed import ensure_initial_config
 from XBotv2.loader.api.service import LOADER
 from XBotv2.session.api.storage import COPY_SESSION, SESSION_DISCARDING, CopySession
 from XBotv2.core.api.file_io import read_text_document, run_file_io, write_bytes_atomic
+from XBotv2.loader.api.facets import facet
 
 
 async def mount_http(ctx: Context) -> None:
@@ -34,6 +35,12 @@ async def mount_http(ctx: Context) -> None:
     )
 
 
+@facet(
+    inject=('runtime_paths', 'thread_info', LOADER, 'plugin_overrides', 'plugin_dirs', 'no_plugins'),
+    provide=(SETTINGS,),
+    config=ConfigPluginConfig,
+    supports_subagents=True,
+)
 def mount_thread(ctx: Context, config: ConfigPluginConfig) -> None:
     """Mount policy operations only in an actual Agent session."""
     settings = ConfigService(
@@ -51,11 +58,11 @@ def mount_thread(ctx: Context, config: ConfigPluginConfig) -> None:
 
 
 def mount_resources(ctx: Context) -> None:
-    ctx.require(CONFIG_RESOURCES).register(
-        "config", ConfigResources(ctx.runtime_paths, ctx.require(LOADER))
-    )
+    resources = ConfigResources(ctx.runtime_paths, ctx.require(LOADER))
+    ctx.require(CONFIG_RESOURCES).register("config", resources, resolve=resources.resolve_resource)
 
 
+@facet(inject=('runtime_paths',), provide=(CONFIG_RESOURCES,), config=ConfigPluginConfig)
 def mount_process(ctx, config):
     ctx.set(CONFIG_RESOURCES, ConfigurationResources())
     ctx.inject(["runtime_paths", LOADER, CONFIG_RESOURCES], mount_resources)
@@ -78,21 +85,3 @@ def mount_process(ctx, config):
         ["server", "sessions", "runtime_paths", "workspace_root", LOADER, CONFIG_RESOURCES],
         mount_http,
     )
-
-
-mount_process.inject = ("runtime_paths",)
-mount_process.provide = (CONFIG_RESOURCES,)
-mount_process.Config = ConfigPluginConfig
-
-
-mount_thread.supports_subagents = True
-mount_thread.inject = (
-    "runtime_paths",
-    "thread_info",
-    LOADER,
-    "plugin_overrides",
-    "plugin_dirs",
-    "no_plugins",
-)
-mount_thread.provide = (SETTINGS,)
-mount_thread.Config = ConfigPluginConfig

@@ -7,10 +7,12 @@ The screen only renders it and reports the chosen value.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from typing import Callable, Sequence
+from typing import ClassVar, Callable, Sequence
 
 from rich.cells import cell_len
 from rich.text import Text
+from textual.binding import BindingType
+
 from textual.app import ComposeResult
 from textual.containers import VerticalScroll
 from textual.events import Click, Key, MouseScrollDown, MouseScrollUp, Resize
@@ -143,7 +145,7 @@ class SelectionPanel(Panel[str]):
     can_focus = True
 
     DEFAULT_CSS = SELECTION_CSS
-    BINDINGS = [
+    BINDINGS: ClassVar[list[BindingType]] = [
         ("pageup", "page_body(-1)", "Page up"),
         ("pagedown", "page_body(1)", "Page down"),
     ]

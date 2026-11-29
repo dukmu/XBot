@@ -99,7 +99,6 @@ class AgentInbox:
         )
         if (
             candidate.model_copy(update={"input": item.input}) != item
-            or type(candidate.input) is not type(item.input)
             or original_payload != item.input
         ):
             raise ValueError("PREPARE_INPUT may only change content and artifacts")

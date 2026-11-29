@@ -57,7 +57,6 @@ def normalize_sdk_provider_error(error: Exception) -> ProviderError:
     payload = _provider_error_payload(error)
     code = _payload_text(payload, "code")
     error_type = _payload_text(payload, "type")
-    message = _payload_text(payload, "message")
     if not code:
         code = error_type
     if not code:
@@ -146,12 +145,9 @@ def _status_code(error: Exception) -> int | None:
 
 def _provider_error_payload(error: Exception) -> Mapping[str, JsonValue] | None:
     """Read and validate a known SDK error envelope before interpretation."""
-    if isinstance(error, OpenAIAPIError):
-        body = error.body
-    elif isinstance(error, AnthropicAPIError):
-        body = error.body
-    else:
+    if not isinstance(error, (OpenAIAPIError, AnthropicAPIError)):
         return None
+    body = error.body
     if body is None or not isinstance(body, Mapping):
         return None
     try:

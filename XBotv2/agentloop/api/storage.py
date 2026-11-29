@@ -3,12 +3,12 @@
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Protocol
-from pydantic import BaseModel, ConfigDict, JsonValue
+from pydantic import BaseModel, ConfigDict
 
 from xcore.api.services import ServiceKey
 
 from XBotv2.agentloop.api.contracts import InboxItem
-from XBotv2.core.api.domain import Cursor, HistoryRevision, InboxTarget
+from XBotv2.core.api.domain import Cursor, InboxTarget
 from XBotv2.core.api.history import HistoryPage, TrajectoryRead
 from XBotv2.core.api.messages import ConversationMessage
 from XBotv2.core.api.timing import SessionStats

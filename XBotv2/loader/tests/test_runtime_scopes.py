@@ -11,6 +11,7 @@ from xcore.api.context import Context
 from xcore.api.services import ServiceKey
 from XBotv2.runtime import open_runtime
 from XBotv2.loader.api.contracts import LoadError, PluginEntry, PluginOverlay, PluginTree
+from XBotv2.loader.api.tree import load_process_tree
 from XBotv2.config.api.contracts import SETTINGS
 from XBotv2.loader.impl.runtime import Loader
 from XBotv2.session.api.contracts import OpenSession, OpenThread, SESSIONS, THREAD_EVENTS
@@ -36,7 +37,9 @@ def request(sid, workspace, *, mode="new", plugins=True, configs=None):
 def test_shared_plugin_import_path_lives_until_last_loader_closes(tmp_path):
     name = "xbot_shared_loader_fixture"
     (tmp_path / f"{name}.py").write_text(
-        "def mount_thread(ctx, config):\n    pass\n", encoding="utf-8"
+        "def mount_thread(ctx, config):\n    pass\n"
+        "mount_thread.inject = ()\nmount_thread.provide = ()\n",
+        encoding="utf-8"
     )
     first = Loader(plugin_dirs=(tmp_path,))
     second = Loader(plugin_dirs=(tmp_path,))
@@ -979,3 +982,13 @@ from XBotv2.core.api.tools import Tool
         assert "broken_tool" not in selected
     finally:
         await root.close()
+
+
+def test_process_profile_uses_final_overrides(tmp_path):
+    paths = RuntimePaths.from_data_dir(tmp_path)
+    override = PluginOverlay.parse([{"id": "permissions", "profiles": ["client"]}])
+    for profile in ("agent", "server", "acp"):
+        assert load_process_tree(paths=paths, profile=profile).entry("permissions")
+        assert load_process_tree(paths=paths, profile=profile, overrides=override).entry("permissions") is None
+    assert load_process_tree(paths=paths, profile="client").entry("permissions") is None
+    assert load_process_tree(paths=paths, profile="client", overrides=override).entry("permissions")

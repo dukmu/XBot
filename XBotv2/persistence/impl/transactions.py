@@ -14,7 +14,6 @@ from XBotv2.persistence.api.contracts import (
     Global,
     Page,
     SessionScope,
-    ThreadScope,
     ValueType,
 )
 from XBotv2.persistence.impl import schema
@@ -37,9 +36,10 @@ def _value(field, value):
             return None
     elif field.type is ValueType.BOOL and type(value) is bool:
         return int(value)
-    elif field.type is ValueType.INT and type(value) is int and -(2**63) <= value < 2**63:
-        return value
-    elif field.type is ValueType.FLOAT and type(value) is float and math.isfinite(value):
+    elif (
+        (field.type is ValueType.INT and type(value) is int and -(2**63) <= value < 2**63)
+        or (field.type is ValueType.FLOAT and type(value) is float and math.isfinite(value))
+    ):
         return value
     elif field.type is ValueType.TEXT and type(value) is str:
         value.encode("utf-8")

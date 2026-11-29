@@ -38,6 +38,7 @@ from XBotv2.llm.api.contracts import (
     SelectEffort,
     SelectProvider,
 )
+from XBotv2.loader.api.facets import facet
 
 
 _AGENT_SOURCES: ServiceKey[AgentSources] = ServiceKey("agents.sources")
@@ -165,6 +166,12 @@ class AgentRuntimeOperations:
         ctx.on(SELECT_EFFORT.name, self.select_effort)
 
 
+@facet(
+    inject=tuple(_CATALOG_DEPENDENCIES),
+    provide=(AGENT_CATALOG, AGENT_RUNTIME),
+    config=AgentsConfig,
+    supports_subagents=True,
+)
 def mount_thread(ctx: Context, config: AgentsConfig) -> None:
     mount_catalog(ctx)
     if config.workspace_instructions and not (ctx.no_plugins or ctx.core_only):
@@ -173,23 +180,17 @@ def mount_thread(ctx: Context, config: AgentsConfig) -> None:
     ctx.inject(_RUNTIME_DEPENDENCIES, mount_runtime)
 
 
-mount_thread.supports_subagents = True
-mount_thread.inject = tuple(_CATALOG_DEPENDENCIES)
-mount_thread.provide = (AGENT_CATALOG, AGENT_RUNTIME)
-mount_thread.Config = AgentsConfig
-
-
 def mount_resources(ctx: Context) -> None:
-    ctx.require(CONFIG_RESOURCES).register("agent", AgentResources(ctx.sessions))
+    resources = AgentResources(ctx.sessions)
+    ctx.require(CONFIG_RESOURCES).register(
+        "agent", resources, resolve=resources.resolve_resource, validate=resources.validate,
+    )
 
 
+@facet(provide=(_AGENT_SOURCES,))
 def mount_process(ctx, config):
     sources = AgentSources()
     ctx.set(_AGENT_SOURCES, sources)
     ctx.dispose(sources.close)
     ctx.inject([CONFIG_RESOURCES, "sessions"], mount_resources)
     ctx.inject(["server", "sessions"], mount_http)
-
-
-mount_process.inject = ()
-mount_process.provide = (_AGENT_SOURCES,)

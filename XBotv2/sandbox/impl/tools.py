@@ -140,7 +140,7 @@ class RequestSandboxAccessTool:
             return ToolFailed(
                 error=ToolError(
                     code="sandbox_access_denied",
-                    message=getattr(decision, "reason", "") or "Sandbox access request was denied.",
+                    message=decision.reason or "Sandbox access request was denied.",
                 ),
                 output=ToolOutput(),
             )

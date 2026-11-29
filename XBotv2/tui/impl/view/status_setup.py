@@ -1,10 +1,10 @@
 """Inline selection, ordering, and preview of footer items."""
 
-from typing import get_args
+from typing import ClassVar, get_args
 
 from rich.text import Text
 from textual.app import ComposeResult
-from textual.binding import Binding
+from textual.binding import Binding, BindingType
 from textual.events import Resize
 from textual.widgets import OptionList, Static
 from textual.widgets.option_list import Option
@@ -29,7 +29,7 @@ class StatusLineSetup(Panel[tuple[StatusLineItem, ...]]):
     #status-line-preview { color: ansi_default; width: 100%; max-height: 2; }
     #status-line-controls { color: $text-muted; }
     """
-    BINDINGS = [
+    BINDINGS: ClassVar[list[BindingType]] = [
         Binding("space", "toggle", "Toggle"),
         Binding("left", "reorder(-1)", "Move earlier", priority=True),
         Binding("right", "reorder(1)", "Move later", priority=True),

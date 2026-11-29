@@ -6,7 +6,7 @@ import asyncio
 import logging
 import sys
 import time
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict
 from dataclasses import dataclass
 from uuid import uuid4
 from XBotv2.jobs.api.contracts import (
@@ -190,16 +190,27 @@ class JobRegistry(JobsPort):
         scope=_ALL_SCOPES,
     ) -> list[JobView]:
         jobs = self.all(scope=scope)
+        if parent_job_id is not None:
+            if recursive:
+                children: dict[JobId, list[Job]] = defaultdict(list)
+                for job in jobs:
+                    if job.parent_job_id is not None:
+                        children[job.parent_job_id].append(job)
+                jobs = []
+                pending = list(children.get(parent_job_id, ()))
+                visited = {parent_job_id}
+                while pending:
+                    job = pending.pop()
+                    if job.id not in visited:
+                        visited.add(job.id)
+                        jobs.append(job)
+                        pending.extend(children.get(job.id, ()))
+            else:
+                jobs = [job for job in jobs if job.parent_job_id == parent_job_id]
         if kind is not None:
             jobs = [job for job in jobs if job.kind == kind]
         if status is not None:
             jobs = [job for job in jobs if job.status == status]
-        if parent_job_id is not None:
-            jobs = [
-                job for job in jobs
-                if (recursive and job.parent_job_id is not None)
-                or (not recursive and job.parent_job_id == parent_job_id)
-            ]
         jobs.sort(key=lambda job: job.created_at, reverse=True)
         return [self.view(job) for job in jobs[:max_results]]
 
@@ -265,20 +276,16 @@ class JobRegistry(JobsPort):
             if runner is not None:
                 await runner.cancel(job)
         finally:
-            if task is not None:
-                await asyncio.gather(task, return_exceptions=True)
-        self._cancel_pending.discard(job_id)
-        # A task cancelled before its coroutine is first scheduled never
-        # enters _execute, so its exception handler/finally block cannot
-        # publish a terminal state or release waiters.  Cancellation owns
-        # that narrow pre-start transition after the task is known done.
-        if not job.terminal:
-            now = time.time()
-            if isinstance(job.state, Running):
-                job.state = CancelledRunning(job.state.started_at, now, "cancelled")
-            else:
-                job.state = CancelledBeforeStart(now, "cancelled")
-            await self._complete(job)
+            try:
+                if task is not None:
+                    await asyncio.gather(task, return_exceptions=True)
+            finally:
+                self._cancel_pending.discard(job_id)
+                # A task cancelled before its first execution never enters
+                # _execute and must be completed here, even if its hook fails.
+                if not job.terminal:
+                    job.state = CancelledBeforeStart(time.time(), "cancelled")
+                    await self._complete(job)
         cancelled = isinstance(job.state, (CancelledBeforeStart, CancelledRunning))
         return CancelResult(job_id, job.status, cancelled)
 

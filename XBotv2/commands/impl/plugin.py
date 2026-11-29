@@ -25,6 +25,7 @@ from XBotv2.commands.api.contracts import (
 )
 from XBotv2.commands.impl.protocol import mount_http
 from XBotv2.core.api.operations import EmptyRequest
+from XBotv2.loader.api.facets import facet
 
 
 class CommandsService(CommandsPort):
@@ -154,6 +155,7 @@ class CommandsComponent:
         ctx.on(EXECUTE_COMMAND.name, operations.execute_command)
 
 
+@facet(provide=(COMMANDS,), supports_subagents=True)
 def mount_thread(ctx, config):
     CommandsComponent().apply(ctx, config)
     from XBotv2.agentloop.api.contracts import AGENT_LOOP
@@ -180,15 +182,9 @@ def mount_thread(ctx, config):
     ctx.inject([AGENT_LOOP], register_loop_commands)
     ctx.inject([AGENT_RUNTIME, LLM], register_llm_commands)
 
-mount_thread.supports_subagents = True
-mount_thread.inject = ()
-mount_thread.provide = (COMMANDS,)
 
-
+@facet(provide=(COMMANDS,))
 def mount_process(ctx, config):
     ctx.inject(["server", "sessions"], mount_http)
     # Client roots own their command registry at process scope.
     CommandsComponent().apply(ctx, config)
-
-mount_process.inject = ()
-mount_process.provide = (COMMANDS,)

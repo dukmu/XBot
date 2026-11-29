@@ -6,7 +6,7 @@ from collections.abc import AsyncIterator
 from fastapi import APIRouter, Query
 from fastapi.responses import StreamingResponse
 from pydantic import JsonValue
-from XBotv2.protocol.api.models import WireModel, server_event
+from XBotv2.protocol.api.models import server_event
 from XBotv2.protocol.api.http_util import _SSE_RESPONSE, _sse_response, HttpServerError
 from XBotv2.protocol.api.sse import encode_server_event
 from XBotv2.core.api.domain import SessionScope
@@ -16,11 +16,9 @@ from XBotv2.workspaces.api.contracts import (
     DirectoryListing,
     DirectoryNotFound,
     DirectoryNotReadable,
-    WorkspaceListing,
     WorkspaceNotFound,
     WorkspaceSessionMoveInvalid,
     WorkspaceSessionNotFound,
-    WorkspaceView,
     WorkspaceEventSubscription,
     WorkspaceEventsPort,
     WorkspacesPort,

@@ -9,7 +9,7 @@ import time
 import uuid
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager
 from dataclasses import dataclass, field
-from typing import AsyncIterator, Literal
+from typing import Literal
 from XBotv2.agentloop.api.contracts import (
     Claimed,
     Consumed,

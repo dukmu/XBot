@@ -47,6 +47,7 @@ from XBotv2.todolist.impl.parsing import (
     parse_task_text,
 )
 from XBotv2.todolist.impl.http import board_operation, build_router
+from XBotv2.loader.api.facets import facet
 
 _TASK_DATA = ServiceKey[Domain]("todolist.data")
 _COMPACT_OPERATION = "compact:"
@@ -501,60 +502,49 @@ def _render_compaction_reminder(tasks: TaskList, unfinished: list[Task]) -> str:
     )
 
 
-class TodolistRuntimeComponent:
-    inject = {
-        "required": [TOOLS, AGENT_LOOP, LOOP_STATE, THREAD_REPOSITORY, SESSION_LEASE, _TASK_DATA],
-        "optional": [COMMANDS],
-    }
-    name = "todolist"
-    Config = TaskConfig
-
-    def apply(self, ctx: Context, config: TaskConfig | None = None) -> None:
-        engine: AgentLoopPort = ctx.require(AGENT_LOOP)
-        resolved = config or TaskConfig()
-        state = ctx.require(LOOP_STATE)
-        storage = TaskStorage(
-            ctx.require(_TASK_DATA).at(
-                ThreadScope(state.session.session_id, state.session.thread_id),
-                ctx.require(SESSION_LEASE),
-            ),
-            ctx.require(THREAD_REPOSITORY),
-        )
-        service = TaskService(
-            storage,
-            agent_name=state.metadata.value.runtime_selection.agent_name,
-            engine=engine,
-            events=ctx,
-            config=resolved,
-        )
-        ctx.set("todolist", service)
-        ctx.on(GET_TODOS.name, service.get_snapshot)
-        ctx.on(GET_COMPLETED_TODOS.name, service.completed_page)
-        ctx.on(Events.TURN_START, service.on_turn_start)
-        ctx.on(HISTORY_CHANGED, service.on_compaction)
-        if commands := ctx.get(COMMANDS, strict=False):
-            commands.register(
-                Command(
-                    name="tasks",
-                    description="Show active tasks and blockers",
-                    handler=service.tasks_command,
-                    usage="/tasks",
-                    exclusive=False,
-                )
+@facet(
+    inject=(TOOLS, AGENT_LOOP, LOOP_STATE, THREAD_REPOSITORY, SESSION_LEASE, _TASK_DATA),
+    optional=(COMMANDS,),
+    provide=("todolist",),
+    config=TaskConfig,
+    supports_subagents=True,
+)
+def mount_thread(ctx: Context, config: TaskConfig) -> None:
+    engine: AgentLoopPort = ctx.require(AGENT_LOOP)
+    state = ctx.require(LOOP_STATE)
+    storage = TaskStorage(
+        ctx.require(_TASK_DATA).at(
+            ThreadScope(state.session.session_id, state.session.thread_id),
+            ctx.require(SESSION_LEASE),
+        ),
+        ctx.require(THREAD_REPOSITORY),
+    )
+    service = TaskService(
+        storage,
+        agent_name=state.metadata.value.runtime_selection.agent_name,
+        engine=engine,
+        events=ctx,
+        config=config,
+    )
+    ctx.set("todolist", service)
+    ctx.on(GET_TODOS.name, service.get_snapshot)
+    ctx.on(GET_COMPLETED_TODOS.name, service.completed_page)
+    ctx.on(Events.TURN_START, service.on_turn_start)
+    ctx.on(HISTORY_CHANGED, service.on_compaction)
+    if commands := ctx.get(COMMANDS, strict=False):
+        commands.register(
+            Command(
+                name="tasks",
+                description="Show active tasks and blockers",
+                handler=service.tasks_command,
+                usage="/tasks",
+                exclusive=False,
             )
-        ctx.require(TOOLS).register(_task_tool(service.todo, resolved))
+        )
+    ctx.require(TOOLS).register(_task_tool(service.todo, config))
 
 
-async def mount_thread(ctx, config):
-    await ctx.plugin(TodolistRuntimeComponent(), config)
-
-
-mount_thread.supports_subagents = True
-mount_thread.inject = ()
-mount_thread.provide = ("todolist",)
-mount_thread.Config = TaskConfig
-
-
+@facet(inject=(PERSISTENCE,), provide=(_TASK_DATA,))
 def mount_process(ctx, config):
     domain = ctx.require(PERSISTENCE).bind(SCHEMA)
     ctx.provide(_TASK_DATA, domain)
@@ -570,7 +560,3 @@ def mount_process(ctx, config):
 
     ctx.on(COPY_SESSION, copy_session)
     ctx.inject(["server", "sessions"], mount_http)
-
-
-mount_process.inject = (PERSISTENCE,)
-mount_process.provide = (_TASK_DATA,)

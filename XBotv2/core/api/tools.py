@@ -184,6 +184,7 @@ class Tool:
         *,
         name: str | None = None,
         excluded_parameters: frozenset[str] = frozenset(),
+        parameter_schemas: dict[str, dict[str, Any]] | None = None,
     ) -> "Tool":
         signature = inspect.signature(function)
         description = (inspect.getdoc(function) or "").strip()
@@ -212,15 +213,20 @@ class Tool:
             raise TypeError("a Tool may declare only one ToolInvocation parameter")
         if invocation_parameters and signature.parameters[invocation_parameters[0]].kind is not inspect.Parameter.KEYWORD_ONLY:
             raise TypeError("a ToolInvocation parameter must be keyword-only")
+        parameters = _parameters_schema(
+            signature, type_hints,
+            excluded=frozenset(tool_call_parameters) | frozenset(invocation_parameters) | excluded_parameters,
+        )
+        if parameter_schemas:
+            properties = parameters["properties"]
+            if unknown := parameter_schemas.keys() - properties.keys():
+                raise TypeError(f"Unknown tool schema parameters: {sorted(unknown)}")
+            properties.update(parameter_schemas)
         return cls(
             name=name or function.__name__,
             description=description,
             function=function,
-            parameters=_parameters_schema(
-                signature,
-                type_hints,
-                excluded=frozenset(tool_call_parameters) | frozenset(invocation_parameters) | excluded_parameters,
-            ),
+            parameters=parameters,
             tool_call_parameter=(
                 tool_call_parameters[0] if tool_call_parameters else None
             ),

@@ -18,10 +18,10 @@ from functools import partial
 from pathlib import Path
 import os
 import sys
-from typing import Awaitable, Callable, Literal, Sequence
+from typing import ClassVar, Awaitable, Callable, Literal, Sequence
 
 from textual.app import App, ComposeResult
-from textual.binding import Binding
+from textual.binding import Binding, BindingType
 from textual.widget import Widget
 from textual.containers import Horizontal, Vertical
 from textual import on
@@ -181,7 +181,7 @@ class TuiApp(App[None]):
     # Textual ships its own ctrl+p palette; the client's own catalogue owns that
     # binding, so the built-in one is turned off.
     ENABLE_COMMAND_PALETTE = False
-    BINDINGS = [
+    BINDINGS: ClassVar[list[BindingType]] = [
         Binding("ctrl+c", "copy_or_quit", "Copy / quit", priority=True),
         Binding("ctrl+d", "quit", "Quit"),
         Binding("escape", "interrupt", "Interrupt the turn"),

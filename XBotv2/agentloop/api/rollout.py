@@ -70,6 +70,8 @@ class LiteralContext(_Event):
 
 
 class ModelRequested(_Event):
+    """Original request record written by the v1 rollout format."""
+
     kind: Literal["model_requested"] = "model_requested"
     turn: int = Field(ge=1)
     step: int = Field(ge=1)
@@ -117,6 +119,8 @@ class RequestStarted(_Event):
 
 
 class ModelRequestFailed(_Event):
+    """Diagnostic record. The indexed thread execution has its own outcome."""
+
     kind: Literal["model_request_failed"] = "model_request_failed"
     response_id: str
     error_type: str

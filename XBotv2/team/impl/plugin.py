@@ -17,6 +17,7 @@ from XBotv2.team.impl.http import mount_operations
 from XBotv2.team.impl.service import TeamService
 from XBotv2.team.impl.storage import FORK_RECORDS, SCHEMA
 from XBotv2.team.impl.tools import ReadParameters, TeamTools
+from XBotv2.loader.api.facets import facet
 
 
 _DATA = ServiceKey[Domain]("teams.data")
@@ -26,6 +27,7 @@ async def mount_http(ctx):
     await mount_operations(ctx, ctx.require(_DATA))
 
 
+@facet(inject=(PERSISTENCE,), provide=(_DATA,))
 def mount_process(ctx, config):
     domain = ctx.require(PERSISTENCE).bind(SCHEMA)
     ctx.provide(_DATA, domain)
@@ -43,10 +45,7 @@ def mount_process(ctx, config):
     ctx.inject(["server", SESSIONS, ARCHIVE], mount_http)
 
 
-mount_process.inject = (PERSISTENCE,)
-mount_process.provide = (_DATA,)
-
-
+@facet(inject=(_DATA, SESSION_LEASE, SESSIONS, SESSION_INFO, ARCHIVE), provide=(TEAM,))
 def mount_session(ctx, config):
     ctx.provide(TEAM, TeamService(
         ctx.require(_DATA), ctx.require(SESSION_INFO).session_id,
@@ -54,19 +53,12 @@ def mount_session(ctx, config):
     ))
 
 
-mount_session.inject = (_DATA, SESSION_LEASE, SESSIONS, SESSION_INFO, ARCHIVE)
-mount_session.provide = (TEAM,)
-
-
+@facet(inject=(TEAM, THREAD_INFO, TOOLS), supports_subagents=True)
 def mount_thread(ctx, config):
     info = ctx.require(THREAD_INFO)
     actor = OperationThreadScope(session_id=info.session_id, thread_id=info.thread_id)
     tools = TeamTools(ctx.require(TEAM), actor)
-    tool = Tool.from_function(tools.team)
-    tool.parameters["properties"]["selection"] = ReadParameters.model_json_schema()
-    ctx.require(TOOLS).register(replace(tool, kind="other", disclosure_group="subagents"))
-
-
-mount_thread.supports_subagents = True
-mount_thread.inject = (TEAM, THREAD_INFO, TOOLS)
-mount_thread.provide = ()
+    tool = Tool.from_function(
+        tools.team, parameter_schemas={"selection": ReadParameters.model_json_schema()},
+    )
+    ctx.require(TOOLS).register(replace(tool, disclosure_group="subagents"))

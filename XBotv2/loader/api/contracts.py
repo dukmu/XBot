@@ -277,15 +277,12 @@ class PluginTree:
         """Return one resolved declaration by id without exposing a mapping."""
         return next((item for item in self.entries if item.id == plugin_id), None)
 
-    def for_profile(self, profile: str) -> "PluginTree":
+    def for_profile(self, profile: str, *shared_profiles: str) -> "PluginTree":
+        active = {profile, *shared_profiles}
         return PluginTree([
             entry
             for entry in self.entries
-            if (
-                profile in entry.profiles
-                if entry.profiles is not None
-                else profile == "agent"
-            )
+            if active.intersection(entry.profiles if entry.profiles is not None else ("agent",))
         ])
 
 

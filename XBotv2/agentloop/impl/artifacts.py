@@ -436,15 +436,6 @@ class ArtifactStore:
             ref.media_type, ref.name, available if limit is None else min(available, limit),
         )
 
-    async def import_file(self, source: Path, artifact: ArtifactRef) -> None:
-        target = self._paths.artifact_file(artifact.id)
-        async with self.spool_file() as temporary:
-            digest, size = await self._spool(temporary, _file_chunks(source))
-            if digest != target.name or digest != artifact.sha256 or size != artifact.size:
-                raise ValueError("Artifact hash or size mismatch.")
-            async with self._commit_object(temporary, target, artifact):
-                pass
-
     async def export_file(self, artifact: ArtifactRef, destination: Path) -> None:
         path = Path(destination)
         descriptor, temporary_name = mkstemp(prefix=f".{path.name}.", dir=path.parent)

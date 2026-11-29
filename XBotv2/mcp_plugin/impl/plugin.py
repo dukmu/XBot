@@ -19,6 +19,7 @@ from pydantic import JsonValue
 from typing import TYPE_CHECKING
 from XBotv2.mcp_plugin.api.models import MCPConfig, MCP_PLUGIN_ID
 import logging
+from XBotv2.loader.api.facets import facet
 
 if TYPE_CHECKING:
     from .mcp_client import MCPClient
@@ -102,9 +103,7 @@ class MCPCompletionHandler:
 
 
 class MCPPlugin:
-    inject = (TOOLS, MODEL, "thread_info", LOOP_STATE)
     name = MCP_PLUGIN_ID
-    Config = MCPConfig
 
     def __init__(self) -> None:
         from .mcp_client import MCPClient
@@ -373,12 +372,7 @@ def _protocol_result(data: dict[str, JsonValue]) -> ToolOutcome:
     return succeeded_text(json.dumps(data, ensure_ascii=False))
 
 
+@facet(inject=(TOOLS, MODEL, 'thread_info', LOOP_STATE), config=MCPConfig, supports_subagents=True)
 def mount_thread(ctx, config):
     if any(server.enabled for server in config.servers.values()):
         MCPPlugin().apply(ctx, config)
-
-
-mount_thread.supports_subagents = True
-mount_thread.inject = MCPPlugin.inject
-mount_thread.provide = ()
-mount_thread.Config = MCPPlugin.Config

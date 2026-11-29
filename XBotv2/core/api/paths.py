@@ -40,10 +40,6 @@ class RuntimePaths:
         return self.data_dir / "memory"
 
     @property
-    def logs_dir(self) -> Path:
-        return self.data_dir / "logs"
-
-    @property
     def memory_file(self) -> Path:
         return self.memory_dir / "MEMORY.md"
 
@@ -73,10 +69,6 @@ class SessionPaths:
 
     def thread(self, thread_id: str) -> ThreadPaths:
         return ThreadPaths(self, _identifier("thread_id", thread_id))
-
-    def has_thread(self, thread_id: str) -> bool:
-        thread = self.thread(thread_id)
-        return thread.root.exists()
 
 
 @dataclass(frozen=True, slots=True)

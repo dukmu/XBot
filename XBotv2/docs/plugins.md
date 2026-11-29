@@ -6,8 +6,9 @@ facades. External consumers import the owning `api` contract.
 
 Built-in names resolve to `XBotv2.<owner>.impl.plugin`. External entries can name an
 installed module or a `pip:<entry-point>` from the `xbot.plugins.v1` group.
-Modules export `mount_process`, `mount_session` and/or `mount_thread` as functions
-with explicit `inject` and `provide` declarations. Missing facets are skipped. Missing
+Modules export `mount_process`, `mount_session` and/or `mount_thread` with
+`@facet` from `XBotv2.loader.api.facets` and explicit service declarations.
+Missing facets are skipped. Missing
 required services, cycles and configuration/activation failures prevent opening.
 An optional entry rolls back only itself; it cannot bypass a required guard.
 

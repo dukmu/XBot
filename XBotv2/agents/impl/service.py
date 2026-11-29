@@ -26,7 +26,6 @@ from XBotv2.agentloop.api.contracts import (
     AGENT_LOOP,
     AgentLoopPort,
     ToolsPort,
-    Inbox,
 )
 from XBotv2.agentloop.api.state import LoopState
 from XBotv2.config.api.contracts import RuntimeConfig, SettingsPort
@@ -34,9 +33,7 @@ from XBotv2.config.api.contracts import ConfigPluginConfig
 from XBotv2.coretools.api.models import CoreToolsConfig
 from XBotv2.loader.api.contracts import PluginTree
 from XBotv2.core.api.errors import OperationError
-from XBotv2.core.api.artifacts import ArtifactStorePort
 from XBotv2.core.api.metadata import (
-    MetadataReady,
     MetadataUninitialized,
     ThreadMetadata,
 )
@@ -334,7 +331,6 @@ class AgentsService(AgentRuntimePort):
         engine = self._require_engine()
         state = self._state
         config = self.runtime_config()
-        current = state.metadata.value.runtime_selection
         policy_route = definition.model_policy.route
         saved = state.metadata.value
         provider_name = (
@@ -544,7 +540,7 @@ class AgentsService(AgentRuntimePort):
         definition = self.definition(name)
         if definition is None or not definition.supports_thread(subagent=False):
             raise OperationError("agent_not_found", f"Unknown primary Agent: {name}")
-        engine = self._require_engine()
+        self._require_engine()
         if definition.name != self._state.metadata.value.runtime_selection.agent_name:
             await self.activate(definition.name)
         return self.current_selection()

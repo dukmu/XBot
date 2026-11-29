@@ -16,6 +16,12 @@ from XBotv2.persistence.impl.jsonl import Jsonl
 from XBotv2.persistence.impl.store import Store
 from XBotv2.session.api.storage import ThreadFacts
 from XBotv2.session.impl.storage import SessionRepository
+from XBotv2.agentloop.impl.inbox import content_digest, input_fingerprint
+
+
+def _inserted(item, *, wake):
+    digest = content_digest(item.input.content)
+    return Inserted(item, wake, input_fingerprint(item.input, content_sha256=digest), digest)
 
 
 async def test_compact_reopen_and_read_transcript_by_key(tmp_path):
@@ -33,8 +39,8 @@ async def test_compact_reopen_and_read_transcript_by_key(tmp_path):
         repositories = ConversationStore(store.bind(SCHEMA), scope, thread, Jsonl(log_path), lease)
         await repositories.journal.recover()
         history, inbox = repositories.history, repositories.inbox
-        assert await inbox.append(Inserted(item, wake=False))
-        assert not await inbox.append(Inserted(item, wake=False))
+        assert await inbox.append(_inserted(item, wake=False))
+        assert not await inbox.append(_inserted(item, wake=False))
         assert await inbox.load() == [item]
 
         assert await history.append((first, last), expected_version=0, starts_turn=True) == (2, 1)
@@ -77,10 +83,10 @@ async def test_compact_reopen_and_read_transcript_by_key(tmp_path):
         assert older.items == (first,)
         assert (await history.page_transcript(limit=1, cursor=older.newer_cursor)).items == (last,)
         assert (await history.page_trajectory(limit=10)).newest_position == 3
-        assert not await inbox.append(Inserted(item, wake=True))
+        assert not await inbox.append(_inserted(item, wake=True))
         conflicting = item.model_copy(update={"input": HumanInput(content="Different")})
         with pytest.raises(OperationError) as error:
-            await inbox.append(Inserted(conflicting, wake=True))
+            await inbox.append(_inserted(conflicting, wake=True))
         assert error.value.code == "input_id_conflict"
 
         await history.replace_surface(

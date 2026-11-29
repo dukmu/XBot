@@ -39,10 +39,10 @@ async def mount_operations(ctx, domain: Domain):
         *(
             operation(CAPABILITY, f"teams.{action}", CAPABILITY, VERSION, request, handler(method))
             for action, request, method in (
-                ("manage", ManageRequest, lambda team, request: team.manage(request)),
-                ("list", OperationThreadScope, lambda team, request: team.list(request)),
-                ("publish", PublishRequest, lambda team, request: team.publish(request)),
-                ("read", ReadRequest, lambda team, request: team.read(request)),
+                ("manage", ManageRequest, TeamService.manage),
+                ("list", OperationThreadScope, TeamService.list),
+                ("publish", PublishRequest, TeamService.publish),
+                ("read", ReadRequest, TeamService.read),
             )
         ),
     )

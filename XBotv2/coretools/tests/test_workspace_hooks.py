@@ -44,7 +44,7 @@ async def test_workspace_tool_hook_receives_typed_event_only_in_its_thread(tmp_p
             tools_by_thread.append(tools)
         first_tools, second_tools = tools_by_thread
         hook = first.plugin(
-            mount_thread,
+            mount_thread.definition,
             {"hooks": [{"stage": "before/tool-call", "target": "hooks/rewrite.py:rewrite"}]},
         )
         await hook

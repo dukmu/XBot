@@ -36,7 +36,7 @@ from XBotv2.core.api.tools import (
     ToolOutput,
     ToolSucceeded,
 )
-from XBotv2.core.api.filesystem import PATH_ACCESS
+from XBotv2.core.api.filesystem import resolve_operation_paths
 from XBotv2.core.api.filesystem_worker import execute
 from XBotv2.coretools.api.execution import FilesystemExecutor as SandboxPort
 
@@ -651,18 +651,15 @@ async def search(
 # ----------------------------------------------------------------------
 
 
-class _WorkspaceExecutor:
+class _WorkspacePaths:
     enabled = False
 
     def __init__(self, workspace: Path):
         self.workspace = workspace.resolve()
 
     def resolve_filesystem_args(self, operation, args):
-        resolved = dict(args)
-        for field, _access in PATH_ACCESS.get(operation, ()):
-            path = Path(str(args[field])).expanduser()
-            resolved[field] = str(path if path.is_absolute() else self.workspace / path)
-        return resolved
+        return resolve_operation_paths(operation, args, self.workspace)
+
 
 def filesystem_tools(
     artifacts: ArtifactStorePort,
@@ -702,7 +699,7 @@ def filesystem_tools(
             )
         return invoke
 
-    base_executor = _WorkspaceExecutor(workspace)
+    base_executor = _WorkspacePaths(workspace)
     return tuple(
         replace(
             Tool.from_function(function, name=name),
@@ -780,12 +777,7 @@ def _resolved_args(
 ) -> dict[str, JsonValue]:
     if sandbox is not None:
         return sandbox.resolve_filesystem_args(operation, args)
-    resolved = dict(args)
-    for field, _access in PATH_ACCESS.get(operation, ()):
-        resolved[field] = str(
-            Path(str(args[field])).expanduser().absolute()
-        )
-    return resolved
+    return resolve_operation_paths(operation, args, Path.cwd())
 
 
 def _parse_result(value: str) -> dict[str, JsonValue]:

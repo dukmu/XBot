@@ -8,7 +8,7 @@ from XBotv2.core.api.artifacts import ArtifactRef, ArtifactStorePort
 from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.file_io import run_file_io
 from XBotv2.jobs.api.contracts import Job, JobView, JobsPort, MAX_SUMMARY_CHARS
-from XBotv2.jobs.impl.shell import read_output_page
+from XBotv2.jobs.impl.shell import ShellJobResult, read_output_page
 from XBotv2.persistence.api.contracts import (
     Field,
     Index,
@@ -46,14 +46,13 @@ class JobHistory:
         self._thread = thread
 
     async def record(self, job: Job, view: JobView) -> None:
-        describe = getattr(job.result, "tool_result", None)
-        result = describe() if job.kind == "shell" and describe else None
-        outputs = result.artifacts if result else ()
+        result = job.result
+        shell = result if isinstance(result, ShellJobResult) else None
         view = view.model_copy(update={"label": view.label[:MAX_SUMMARY_CHARS]})
         values = {
             "view": view.model_dump_json().encode(),
-            "output": outputs[0].model_dump_json().encode() if outputs else None,
-            "exit_code": result.fields.get("exit_code") if result else None,
+            "output": shell.output_ref.model_dump_json().encode() if shell is not None else None,
+            "exit_code": shell.exit_code if shell is not None else None,
         }
 
         def write(tx):

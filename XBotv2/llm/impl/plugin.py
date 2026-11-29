@@ -23,6 +23,7 @@ from XBotv2.llm.impl.config import MountLlmConfig
 from XBotv2.core.api.operations import EmptyRequest
 from XBotv2.core.api.tools import Tool, ToolOutcome, failed_text, succeeded_text
 from XBotv2.llm.api.contracts import LlmConfig, LIST_PROVIDERS, ProviderCatalog, LLM, MODEL
+from XBotv2.loader.api.facets import facet
 
 logger = logging.getLogger("xbotv2.llm")
 
@@ -109,6 +110,7 @@ class ProviderDirectories:
 PROVIDER_DIRECTORY = ServiceKey[ProviderDirectories]("llm.directory")
 
 
+@facet(inject=('runtime_log',), provide=(LLM, PROVIDER_DIRECTORY), config=MountLlmConfig)
 def mount_process(ctx, config):
     directory = ProviderDirectories()
     ctx.dispose(directory.close)
@@ -118,11 +120,13 @@ def mount_process(ctx, config):
     ctx.on(LIST_PROVIDERS.name, ProviderCatalogHandler(service).list_providers)
     ctx.inject(["server", "sessions"], mount_http)
 
-mount_process.inject = ("runtime_log",)
-mount_process.provide = (LLM, PROVIDER_DIRECTORY)
-mount_process.Config = MountLlmConfig
 
-
+@facet(
+    inject=(PROVIDER_DIRECTORY,),
+    provide=(LLM, MODEL),
+    config=MountLlmConfig,
+    supports_subagents=True,
+)
 def mount_thread(ctx, config):
     directory = ctx.require(PROVIDER_DIRECTORY)
     service = directory.acquire(config)
@@ -146,11 +150,6 @@ def mount_thread(ctx, config):
         ))
 
     ctx.inject((TOOLS,), register_catalog)
-
-mount_thread.supports_subagents = True
-mount_thread.inject = (PROVIDER_DIRECTORY,)
-mount_thread.provide = (LLM, MODEL)
-mount_thread.Config = MountLlmConfig
 
 
 class ProviderCatalogHandler:

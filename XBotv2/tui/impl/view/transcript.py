@@ -109,6 +109,7 @@ class TranscriptScroll(VerticalScroll):
         self._tail_follow_remaining = 0
         self._tail_follow_generation = 0
         self._reader_restore_generation = 0
+        self._reader_restore_pending = False
         self._anchor_refresh_pending = False
         self._archive_refresh_pending = False
 
@@ -140,6 +141,8 @@ class TranscriptScroll(VerticalScroll):
         if old_value == new_value:
             return
         self.load_visible_archive_after_refresh()
+        if self._reader_restore_pending:
+            return
         if self.is_vertical_scroll_end:
             self._reader_anchor = None
         elif not self._anchor_refresh_pending:
@@ -148,7 +151,7 @@ class TranscriptScroll(VerticalScroll):
 
     def _refresh_reader_anchor(self) -> None:
         self._anchor_refresh_pending = False
-        if not self.is_vertical_scroll_end:
+        if not self._reader_restore_pending and not self.is_vertical_scroll_end:
             self._remember_reader_anchor()
 
     def on_resize(self) -> None:
@@ -159,9 +162,8 @@ class TranscriptScroll(VerticalScroll):
         anchor = self._reader_anchor
         y = self._reader_anchor_y
         if anchor is not None and anchor.parent is self and y is not None:
-            self.call_after_refresh(lambda: self.scroll_relative(
-                y=anchor.region.y - self.region.y - y, animate=False, immediate=True
-            ))
+            if not self._reader_restore_pending:
+                self.restore_reader_after_refresh(anchor, y)
         elif self.following_tail:
             self.call_after_refresh(self.scroll_to_tail)
 
@@ -190,28 +192,35 @@ class TranscriptScroll(VerticalScroll):
 
     def preserve_reader_position(self) -> None:
         """Keep the same transcript row at the same screen coordinate."""
-        self._reader_restore_generation += 1
-        generation = self._reader_restore_generation
+        if self._reader_restore_pending:
+            return
         self._remember_reader_anchor()
         anchor = self._reader_anchor
-        if anchor is None or anchor.parent is not self:
-            return
-        visible_y = anchor.region.y
+        if anchor is not None and anchor.parent is self:
+            self.restore_reader_after_refresh(anchor, anchor.region.y - self.region.y)
+
+    def restore_reader_after_refresh(self, anchor: EntryWidget, row: int) -> None:
+        self._reader_restore_generation += 1
+        generation = self._reader_restore_generation
+        self._reader_restore_pending = True
+        self._reader_anchor = anchor
+        self._reader_anchor_y = row
 
         def restore() -> None:
             if generation != self._reader_restore_generation:
                 return
-            if anchor.parent is not self:
-                return
-            delta = anchor.region.y - visible_y
-            if delta:
-                self.scroll_relative(y=delta, animate=False, immediate=True)
+            if anchor.parent is self:
+                self.scroll_to(
+                    y=anchor.virtual_region.y - row, animate=False, immediate=True,
+                )
+            self._reader_restore_pending = False
 
         self.call_after_refresh(restore)
 
     def cancel_reader_restore(self) -> None:
         """Invalidate deferred anchor restores before explicit navigation."""
         self._reader_restore_generation += 1
+        self._reader_restore_pending = False
 
     def scroll_to_tail(self) -> None:
         """Show the tail without preserving an invalid offset after shrink."""
@@ -639,7 +648,7 @@ class TranscriptView:
         self._anchor = anchor
         async with self._lock:
             await self._render_locked(state)
-        self._keep_reader_place(state, previous_first, screen_y)
+        self._keep_reader_place(previous_first, screen_y)
         return True
 
     async def page_newer(self, state: SessionState | HistoryWindow) -> bool:
@@ -656,7 +665,7 @@ class TranscriptView:
         if widget is not None:
             self.container.cancel_tail_follow()
             self.container.cancel_reader_restore()
-            self._schedule(lambda: self.container.scroll_to(
+            self.container.app.call_after_refresh(lambda: self.container.scroll_to(
                 y=max(0, widget.virtual_region.bottom - self.container.size.height),
                 animate=False, immediate=True,
             ))
@@ -680,12 +689,7 @@ class TranscriptView:
         target = self._widgets.get(boundary_id)
         if target is not None:
             self.container.cancel_tail_follow()
-            self.container.cancel_reader_restore()
-            self._schedule(
-                lambda: self.container.scroll_to(
-                    y=target.virtual_region.y, animate=False, immediate=True
-                )
-            )
+            self.container.restore_reader_after_refresh(target, 0)
 
     async def go_to_tail(self, state: SessionState | HistoryWindow) -> None:
         self._anchor = None
@@ -697,32 +701,14 @@ class TranscriptView:
         # the newest one and only a surrounding layout change moved the
         # viewport.
         self.container.cancel_reader_restore()
-        self._schedule(
+        self.container.app.call_after_refresh(
             self.container.scroll_to_tail
         )
 
-    def _keep_reader_place(self, state: SessionState | HistoryWindow, anchor_entry: str, screen_y: int | None) -> None:
-        """After paging up, hold the entry that was at the top of the viewport.
-
-        Anchoring that entry to the top needs no height arithmetic, so it cannot
-        drift the way a measured compensation did.
-        """
+    def _keep_reader_place(self, anchor_entry: str, screen_y: int | None) -> None:
         widget = self._widgets.get(anchor_entry)
-        if widget is None:
-            return
-        if screen_y is not None:
-            self.container.cancel_reader_restore()
-            self._schedule(lambda: self.container.scroll_relative(
-                y=widget.region.y - screen_y, animate=False, immediate=True
-            ))
-
-    def _schedule(self, callback) -> None:
-        app = getattr(self.container, "app", None)
-        schedule = getattr(app, "call_after_refresh", None)
-        if callable(schedule):
-            schedule(callback)
-        else:  # pragma: no cover - only before the widget is attached to an app
-            callback()
+        if widget is not None and screen_y is not None:
+            self.container.restore_reader_after_refresh(widget, screen_y - self.container.region.y)
 
 
 __all__ = ["TranscriptScroll", "TranscriptView"]

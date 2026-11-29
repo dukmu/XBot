@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Generic, TypeVar
+from typing import ClassVar, Generic, TypeVar
+
+from textual.binding import BindingType
 
 from textual import on
 from textual.containers import Horizontal
@@ -23,7 +25,7 @@ class Panel(Widget, Generic[Result]):
     .panel-title { width: 1fr; text-style: bold; }
     .panel-close { height: 1; width: auto; text-style: dim; border: none !important; }
     """
-    BINDINGS = [("escape", "cancel", "Close")]
+    BINDINGS: ClassVar[list[BindingType]] = [("escape", "cancel", "Close")]
 
     def __init__(self, **kwargs) -> None:
         super().__init__(**kwargs)

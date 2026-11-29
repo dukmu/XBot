@@ -90,8 +90,8 @@ class Inserted:
     kind: Literal["inserted"] = field(default="inserted", kw_only=True)
     item: InboxItem
     wake: bool
-    request_fingerprint: str = ""
-    content_sha256: str = ""
+    request_fingerprint: str
+    content_sha256: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,8 +99,8 @@ class Edited:
     kind: Literal["edited"] = field(default="edited", kw_only=True)
     id: MessageId
     content: str
+    content_sha256: str
     artifacts: tuple[ArtifactRef, ...] = ()
-    content_sha256: str = ""
     media: tuple[ArtifactRef, ...] | None = None
     target: InboxTarget | None = None
 

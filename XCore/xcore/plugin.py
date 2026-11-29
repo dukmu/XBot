@@ -18,6 +18,7 @@ import enum
 import inspect
 import logging
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -113,6 +114,10 @@ class EffectOwner:
 
     def assert_active(self) -> None:
         raise NotImplementedError
+
+    async def fail_ready(self, error: Exception) -> bool:
+        """Return whether this owner can isolate a failed ready callback."""
+        return False
 
     def pre_stop(self, callback: Callable[[], Any]) -> Callable[[], bool]:
         self.assert_active()
@@ -247,16 +252,16 @@ class RootFiber(EffectOwner):
 # ---------------------------------------------------------------------------
 
 
-@dataclass
+@dataclass(frozen=True, slots=True)
 class PluginDef:
     """Normalized plugin definition (design §6.1)."""
 
     name: str
     key: Any  # registry identity: function / class / object instance
-    callback: Callable[..., Any]  # function / class / bound apply
+    callback: Callable[..., Any] | None  # None for a lifecycle-only scope
     config_schema: Any  # S schema | plain dict | None
-    inject: dict[str, bool]  # service name -> required
-    provided: list[str] = field(default_factory=list)
+    inject: Mapping[str, bool]  # service name -> required
+    provided: tuple[str, ...] = ()
 
 
 def _resolve_inject(inject: Any) -> dict[str, bool]:
@@ -273,7 +278,7 @@ def _resolve_inject(inject: Any) -> dict[str, bool]:
         for name in inject:
             result[service_name(name)] = True
         return result
-    if isinstance(inject, dict):
+    if isinstance(inject, Mapping):
         if "required" in inject or "optional" in inject:
             for name in inject.get("required") or []:
                 result[service_name(name)] = True
@@ -290,13 +295,13 @@ def _snake_case(name: str) -> str:
     return _SNAKE.sub("_", name).lower()
 
 
-def _as_name_list(value: Any) -> list[str]:
+def _as_name_list(value: Any) -> tuple[str, ...]:
     if value is None:
-        return []
+        return ()
     if isinstance(value, str):
-        return [value]
+        return (value,)
     if isinstance(value, (list, tuple)):
-        return [service_name(name) for name in value]
+        return tuple(service_name(name) for name in value)
     raise TypeError("provide must be a string or a list of strings")
 
 
@@ -308,6 +313,8 @@ def resolve_plugin(plugin: Any) -> PluginDef | None:
     bound methods are recreated on every attribute access and cannot serve as
     stable registry keys.
     """
+    if isinstance(plugin, PluginDef):
+        return plugin
     if inspect.isfunction(plugin):
         name = getattr(plugin, "name", None) or plugin.__name__
         return PluginDef(
@@ -426,6 +433,16 @@ class Registry:
                 f"'apply' method, received {type(plugin).__name__}"
             )
         parent = parent_ctx if parent_ctx is not None else self.ctx
+        return self._mount(definition, config, parent)
+
+    def _open_scope(self, parent: Any, name: str, provides: tuple[str, ...]) -> Any:
+        definition = PluginDef(name, object(), None, None, {})
+        return self._mount(definition, None, parent, scope_provides=provides)._fiber.ctx
+
+    def _mount(
+        self, definition: PluginDef, config: Any, parent: Any, *,
+        scope_provides: tuple[str, ...] | None = None,
+    ) -> "PluginHandle":
         parent.fiber.assert_active()
         self._counter += 1
         runtime = self._runtimes.get(definition.key)
@@ -438,6 +455,7 @@ class Registry:
             raw_config=config,
             runtime=runtime,
             uid=self._counter,
+            scope_provides=scope_provides,
         )
         runtime.fibers.append(fiber)
         for name in fiber.inject:
@@ -609,13 +627,14 @@ class Fiber(EffectOwner):
         raw_config: Any,
         runtime: _Runtime,
         uid: int,
+        scope_provides: tuple[str, ...] | None = None,
     ) -> None:
         super().__init__()
         self.uid: int | None = uid
         self.parent = parent
         self.runtime = runtime
         self.definition = definition
-        self.inject: dict[str, bool] = definition.inject
+        self.inject = definition.inject
         self._raw_config = raw_config
         self.config: Any = None
         self.state = FiberState.PENDING
@@ -626,7 +645,7 @@ class Fiber(EffectOwner):
         self._parent_cleanup: Callable[[], Any] | None = None
         self._settle_lock = asyncio.Lock()
         self._settle_task: asyncio.Task | None = None
-        self.ctx = parent.extend(fiber=self)
+        self.ctx = parent.extend(fiber=self, _scope_provides=scope_provides)
 
     # -- identity -----------------------------------------------------------
 
@@ -766,9 +785,10 @@ class Fiber(EffectOwner):
         except BaseException as exc:  # noqa: BLE001 - plugin failure is isolated
             await self._fail_activation(exc)
 
-    async def _fail_ready(self, error: Exception) -> None:
+    async def fail_ready(self, error: Exception) -> bool:
         async with self._settle_lock:
             await self._fail_activation(error)
+        return True
 
     async def _fail_activation(self, exc: BaseException) -> None:
         self._error = exc
@@ -792,6 +812,8 @@ class Fiber(EffectOwner):
 
     def _execute_callback(self) -> Any:
         callback = self.runtime.definition.callback
+        if callback is None:
+            return None
         if inspect.isclass(callback):
             instance = callback(self.ctx, self.config)
             self._instance = instance

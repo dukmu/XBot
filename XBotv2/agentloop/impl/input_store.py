@@ -18,7 +18,6 @@ from XBotv2.agentloop.api.contracts import (
 )
 from XBotv2.agentloop.api.storage import InputRecord
 from XBotv2.agentloop.impl.artifacts import remember_artifact
-from XBotv2.agentloop.impl.inbox import content_digest, input_fingerprint
 from XBotv2.core.api.domain import InboxTarget
 from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.file_io import run_file_io
@@ -203,7 +202,7 @@ def project_input(transaction, change: InboxMutation) -> bool:
     if isinstance(change, Inserted):
         item = change.item
         runtime_input = item.input if isinstance(item.input, RuntimeInput) else None
-        fingerprint = change.request_fingerprint or input_fingerprint(item.input)
+        fingerprint = change.request_fingerprint
         if _accepted(transaction.one(_INPUT_HEADER, {"id": str(item.id)}), fingerprint):
             return False
         ordinal = transaction.one(NEXT_ORDINAL, {})["ordinal"]
@@ -213,7 +212,7 @@ def project_input(transaction, change: InboxMutation) -> bool:
                 "id": str(item.id),
                 "item": item.model_dump_json(),
                 "fingerprint": fingerprint,
-                "digest": change.content_sha256 or content_digest(item.input.content),
+                "digest": change.content_sha256,
                 "wake": change.wake or isinstance(item.input, HumanInput),
                 "status": "pending",
                 "source": runtime_input.source if runtime_input is not None else None,
@@ -248,7 +247,7 @@ def project_input(transaction, change: InboxMutation) -> bool:
             "artifacts": change.artifacts,
             "media": item.input.media if change.media is None else change.media,
         })
-        updates = {"digest": change.content_sha256 or content_digest(change.content)}
+        updates = {"digest": change.content_sha256}
         if target != item.target:
             updates["ordinal"] = transaction.one(NEXT_ORDINAL, {})["ordinal"]
             updates["target"] = target.value

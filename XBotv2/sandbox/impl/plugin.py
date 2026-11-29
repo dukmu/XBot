@@ -43,76 +43,77 @@ from XBotv2.sandbox.impl.tools import (
     RequestSandboxAccessTool,
     build_apply_sandbox_access,
 )
+from XBotv2.loader.api.facets import facet
 
 
-class SandboxComponent:
-    inject = [
-        "thread_paths",
-        "artifacts",
-        "thread_info",
+@facet(
+    inject=(
+        'thread_paths',
+        'artifacts',
+        'thread_info',
         TOOLS,
-        "data_root",
-        "variables",
-        "workspace_root",
+        'data_root',
+        'variables',
+        'workspace_root',
         SETTINGS,
-        "interactive",
+        'interactive',
         SESSIONS,
         AGENT_CATALOG,
-        "sandbox_scratch",
-    ]
-    """Register the sandbox policy as ``ctx.sandbox`` and its guard."""
+        'sandbox_scratch',
+    ),
+    provide=('sandbox',),
+    config=SandboxConfig,
+    supports_subagents=True,
+    required_in_subagents=True,
+)
+async def mount_thread(ctx: Context, config: SandboxConfig) -> None:
+    info = ctx.thread_info
+    parent_policy = None
+    if info.parent_thread_id:
+        parent = await ctx.require(SESSIONS).locate(info.session_id, info.parent_thread_id)
+        parent_policy = parent.get(SANDBOX, strict=False)
+    policy = SandboxPolicy(
+        config,
+        data_root=ctx.data_root,
+        workspace_root=ctx.workspace_root,
+        session_root=ctx.thread_paths.root,
+        artifacts_root=ctx.thread_paths.artifacts_dir,
+        variables=ctx.variables,
+        artifacts=ctx.artifacts,
+        parent=parent_policy,
+        scratch=ctx.require("sandbox_scratch"),
+    )
+    ctx.set(SANDBOX, policy)
+    ctx.require(TOOLS).guard(policy.make_guard())
 
-    name = "xbot.sandbox"
-    Config = SandboxConfig
+    async def select_filesystem_executor(_event):
+        return policy
 
-    async def apply(self, ctx: Context, config: SandboxConfig) -> None:
-        info = ctx.thread_info
-        parent_policy = None
-        if info.parent_thread_id:
-            parent = await ctx.require(SESSIONS).locate(info.session_id, info.parent_thread_id)
-            parent_policy = parent.get(SANDBOX, strict=False)
-        policy = SandboxPolicy(
-            config,
-            data_root=ctx.data_root,
-            workspace_root=ctx.workspace_root,
-            session_root=ctx.thread_paths.root,
-            artifacts_root=ctx.thread_paths.artifacts_dir,
-            variables=ctx.variables,
-            artifacts=ctx.artifacts,
-            parent=parent_policy,
-            scratch=ctx.require("sandbox_scratch"),
-        )
-        ctx.set(SANDBOX, policy)
-        ctx.require(TOOLS).guard(policy.make_guard())
+    ctx.on(SELECT_FILESYSTEM_EXECUTOR, select_filesystem_executor)
+    ctx.on(SELECT_SHELL_EXECUTOR, select_filesystem_executor)
 
-        async def select_filesystem_executor(_event):
-            return policy
+    def check_egress(access: NetworkAccess) -> None:
+        if policy.network:
+            access.allow()
+        else:
+            access.deny("Sandbox network access is disabled")
 
-        ctx.on(SELECT_FILESYSTEM_EXECUTOR, select_filesystem_executor)
-        ctx.on(SELECT_SHELL_EXECUTOR, select_filesystem_executor)
+    ctx.on(CHECK_NETWORK_ACCESS, check_egress)
+    settings = ctx.require(SETTINGS)
+    ctx.inject([COMMANDS], mount_commands)
+    handlers = SandboxHandlers(policy, settings, config, ctx.require(AGENT_CATALOG))
+    ctx.on(PLUGIN_CONFIG_CHANGED, handlers.update_policy)
+    ctx.on(COLLECT_AGENT_PLUGIN_SETTINGS,
+           lambda support: support.validators.update(sandbox=SandboxConfig.model_validate))
+    ctx.on(THREAD_INITIALIZED,
+           lambda event: handlers.select_agent(event.metadata.runtime_selection.agent_name))
+    ctx.on(AGENT_CONFIGURED,
+           lambda event: handlers.select_agent(event.runtime_selection.agent_name))
+    ctx.on(CONTEXT_COMPONENTS_BUILT, handlers.contribute_context)
+    ctx.on(COLLECT_STATUS_SLOTS, handlers.contribute_status)
 
-        def check_egress(access: NetworkAccess) -> None:
-            if policy.network:
-                access.allow()
-            else:
-                access.deny("Sandbox network access is disabled")
-
-        ctx.on(CHECK_NETWORK_ACCESS, check_egress)
-        settings = ctx.require(SETTINGS)
-        ctx.inject([COMMANDS], mount_commands)
-        handlers = SandboxHandlers(policy, settings, config, ctx.require(AGENT_CATALOG))
-        ctx.on(PLUGIN_CONFIG_CHANGED, handlers.update_policy)
-        ctx.on(COLLECT_AGENT_PLUGIN_SETTINGS,
-               lambda support: support.validators.update(sandbox=SandboxConfig.model_validate))
-        ctx.on(THREAD_INITIALIZED,
-               lambda event: handlers.select_agent(event.metadata.runtime_selection.agent_name))
-        ctx.on(AGENT_CONFIGURED,
-               lambda event: handlers.select_agent(event.runtime_selection.agent_name))
-        ctx.on(CONTEXT_COMPONENTS_BUILT, handlers.contribute_context)
-        ctx.on(COLLECT_STATUS_SLOTS, handlers.contribute_status)
-
-        if ctx.interactive:
-            ctx.inject([APPROVAL], mount_request_tool)
+    if ctx.interactive:
+        ctx.inject([APPROVAL], mount_request_tool)
 
 
 def mount_commands(ctx: Context) -> None:
@@ -177,23 +178,8 @@ class SandboxHandlers:
         slots.add("sandbox", mode)
 
 
-async def mount_thread(ctx, config):
-    await SandboxComponent().apply(ctx, config)
-
-
-mount_thread.supports_subagents = True
-mount_thread.required_in_subagents = True
-mount_thread.inject = SandboxComponent.inject
-mount_thread.provide = ("sandbox",)
-mount_thread.Config = SandboxComponent.Config
-
-
+@facet(provide=('sandbox_scratch',), config=SandboxConfig)
 def mount_process(ctx: Context, config: SandboxConfig) -> None:
     scratch = SandboxScratch()
     ctx.set("sandbox_scratch", scratch)
     ctx.dispose(scratch.close)
-
-
-mount_process.provide = ("sandbox_scratch",)
-mount_process.inject = ()
-mount_process.Config = SandboxConfig

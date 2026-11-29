@@ -14,7 +14,6 @@ from XBotv2.core.api.tools import (
     ToolFailed,
     ToolOutput,
     ToolSucceeded,
-    ToolOutcome,
 )
 from XBotv2.interactions.api.contracts import InteractionsPort
 from XBotv2.interactions.api.models import Answered, UserInputOption

@@ -7,10 +7,10 @@ reference under `XCore/docs/features/`.
 ## Compose one owner facet
 
 XCore's own composition API takes functions and callable objects through
-`ctx.plugin`. XBot's external loader uses module-level `mount_process`,
-`mount_session` and `mount_thread` functions with `inject`, `provide`,
-`Config` and supported scope metadata. Set `supports_subagents` on the
-thread function when it should mount on a child. Use a Pydantic model for
+`ctx.plugin`. XBot's loader uses module-level `mount_process`,
+`mount_session` and `mount_thread` declarations. `@facet` carries
+`inject`, `optional`, `provide`, and `config` alongside the implementation.
+Set `supports_subagents=True` on a thread facet when it should mount on a child. Use a Pydantic model for
 config validation. The loader verifies dependencies and declared public
 exports at activation. [First plugin](first-plugin.md) shows a shipped
 module and entry-point metadata.

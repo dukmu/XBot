@@ -34,6 +34,7 @@ from XBotv2.agentloop.impl.tool_registry import ToolRegistry
 from XBotv2.agentloop.impl.tools import ToolsService
 from XBotv2.core.api.tools import Tool
 from dataclasses import replace
+from XBotv2.loader.api.facets import facet
 
 _ARTIFACT_OBJECTS = ServiceKey[ArtifactObjects]("agentloop.artifact_objects")
 
@@ -128,6 +129,11 @@ async def mount_engine(ctx):
     await engine.start_session()
 
 
+@facet(
+    inject=('runtime_log', 'thread_info', ARCHIVE, SESSIONS),
+    provide=(TOOLS, INBOX, LOOP_STATE, AGENT_LOOP, 'artifacts', CONTEXT_BUILDER, THREAD_STORE),
+    supports_subagents=True,
+)
 async def mount_thread(ctx, config):
     await mount_tools(ctx)
     ctx.inject(
@@ -154,19 +160,12 @@ async def mount_thread(ctx, config):
     )
 
 
-mount_thread.supports_subagents = True
-mount_thread.inject = ("runtime_log", "thread_info", ARCHIVE, SESSIONS)
-mount_thread.provide = (TOOLS, INBOX, LOOP_STATE, AGENT_LOOP, "artifacts", CONTEXT_BUILDER, THREAD_STORE)
-
-
+@facet(provide=(_ARTIFACT_OBJECTS,))
 def mount_session(ctx, config):
     ctx.provide(_ARTIFACT_OBJECTS, ArtifactObjects())
 
 
-mount_session.inject = ()
-mount_session.provide = (_ARTIFACT_OBJECTS,)
-
-
+@facet(inject=(PERSISTENCE, ORDERED_LOG, 'sessions', 'runtime_paths'), provide=(ARCHIVE,))
 def mount_process(ctx, config):
     archive = ArchiveService(
         ctx.require(PERSISTENCE), ctx.sessions, ctx.runtime_paths, ctx.require(ORDERED_LOG),
@@ -175,10 +174,6 @@ def mount_process(ctx, config):
     ctx.on(COPY_SESSION, archive.copy_session)
     ctx.on(SESSION_DISCARDING, archive.discard_display_fields)
     ctx.inject(["server", ARCHIVE], mount_http)
-
-
-mount_process.inject = (PERSISTENCE, ORDERED_LOG, "sessions", "runtime_paths")
-mount_process.provide = (ARCHIVE,)
 
 
 async def mount_http(ctx):

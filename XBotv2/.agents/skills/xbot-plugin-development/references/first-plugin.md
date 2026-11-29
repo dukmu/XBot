@@ -29,11 +29,12 @@ in `src/xbot_release_note/api.py` and activation is in
 
 A wheel's `[project.entry-points."xbot.plugins.v1"]` declaration names a
 **module**, for example `"example.release-note" = "xbot_release_note.plugin"`.
-The module exposes `mount_process`, `mount_session`, or `mount_thread` as
-ordinary functions with `inject` and `provide` attributes. Set `Config`
-to the Pydantic configuration model when the facet has typed settings.
-A missing facet is
-skipped. An existing facet with missing required services fails to activate.
+Declare `mount_process`, `mount_session`, or `mount_thread` with
+`@facet` from `XBotv2.loader.api.facets`. Put required service keys in
+`inject`, optional keys in `optional`, and exported keys in `provide`.
+Set `config` to the Pydantic model for typed settings. A missing facet
+is skipped. Missing required services prevent a declared facet from
+activating.
 The loader rejects an entry point with zero or multiple matching
 distributions, or one that resolves to a symbol instead of a module.
 
@@ -53,8 +54,9 @@ point name, while `id` is the key used in later configuration overlays.
 Set `optional: false` for a dependency whose failure must stop that
 runtime. An optional activation failure drains that facet. Review startup
 logs if it disappears. `--no-plugins` excludes optional entries from the
-Agent composition. The example declares `mount_thread.supports_subagents = False`.
-Enable that flag for a capability with a defined delegated use.
+Agent composition. The example uses the default of mounting on primary
+threads. Set `supports_subagents=True` on a thread facet with a defined
+delegated use.
 
 An embedded host can also pass `plugin_dirs=[path]` to
 `XBotv2.runtime.open_runtime`. Directory discovery expects

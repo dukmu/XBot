@@ -30,7 +30,6 @@ from XBotv2.core.api.domain import (
 from XBotv2.core.api.parts import TextPart
 from XBotv2.core.api.provider import ModelRequest, ProviderMessage
 from XBotv2.core.api.tools import ToolCall
-from XBotv2.core.api.timing import conversation_stats
 from XBotv2.llm.api.contracts import ModelPort, ProviderUse
 from XBotv2.agentloop.api.state import ThreadExecution
 from XBotv2.compact.impl.history import (

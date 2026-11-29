@@ -8,8 +8,15 @@ from xcore.api.context import Context
 from XBotv2.tui.impl.commands import register_client_commands
 from XBotv2.tui.impl.config import TextualTuiConfig
 from XBotv2.tui.impl.terminal import TextualTerminalClient
+from XBotv2.loader.api.facets import facet
 
 
+@facet(
+    inject=('client_api', COMMANDS),
+    optional=(LOCAL_SESSION_NAVIGATION, 'runtime_paths'),
+    provide=(TERMINAL_CLIENT,),
+    config=TextualTuiConfig,
+)
 def mount_process(ctx: Context, config: TextualTuiConfig) -> None:
     paths = ctx.get("runtime_paths", strict=False)
     commands = ctx.require(COMMANDS)
@@ -22,11 +29,3 @@ def mount_process(ctx: Context, config: TextualTuiConfig) -> None:
     )
     register_client_commands(commands, terminal.app)
     ctx.set(TERMINAL_CLIENT, terminal)
-
-
-mount_process.inject = {
-    "required": ["client_api", COMMANDS],
-    "optional": [LOCAL_SESSION_NAVIGATION, "runtime_paths"],
-}
-mount_process.provide = (TERMINAL_CLIENT,)
-mount_process.Config = TextualTuiConfig

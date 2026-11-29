@@ -298,10 +298,9 @@ class EventBus:
                 exc_info=exc,
             )
             boundary = _ready_dispatch.get()
-            fail = getattr(hook.owner.fiber, "_fail_ready", None)
-            if boundary is not None and boundary.active and hook.owner._scope is boundary.scope and fail is not None:
-                await fail(exc)
-                return None
+            if boundary is not None and boundary.active and hook.owner._scope is boundary.scope:
+                if await hook.owner.fiber.fail_ready(exc):
+                    return None
             raise
         finally:
             if started is not None:

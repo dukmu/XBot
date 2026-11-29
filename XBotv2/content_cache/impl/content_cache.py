@@ -9,6 +9,16 @@ from XBotv2.core.api.parts import TextPart
 from XBotv2.core.api.tools import ToolExecution, ToolFailed, ToolSucceeded
 
 
+USER_INPUT_NAME = "original-user-input.txt"
+
+
+async def externalize_user_text(text, artifacts, policy, *, resources=None):
+    return await externalize_text(
+        text, artifacts, policy, kind=ArtifactKind.CONTEXT,
+        name=USER_INPUT_NAME, resources=resources,
+    )
+
+
 async def externalize_text(
     text: str,
     artifacts: ArtifactStorePort,
@@ -60,13 +70,7 @@ async def cache_user_message(
     if len(text_parts) != 1:
         return message, None
     source = text_parts[0]
-    externalized = await externalize_text(
-        source.text,
-        artifacts,
-        policy,
-        kind=ArtifactKind.CONTEXT,
-        name="original-user-input.txt",
-    )
+    externalized = await externalize_user_text(source.text, artifacts, policy)
     if externalized is None:
         return message, None
 

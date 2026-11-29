@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
-from typing import Literal, Protocol
+from typing import Literal, Protocol, runtime_checkable
 from XBotv2.core.api.operations import EmptyRequest, Operation
 from XBotv2.core.api.artifacts import ArtifactRef
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
@@ -43,6 +43,11 @@ class JobResult(Protocol):
 class JobToolResult:
     fields: dict[str, JsonValue]
     artifacts: tuple[ArtifactRef, ...] = ()
+
+
+@runtime_checkable
+class ToolReadableJobResult(JobResult, Protocol):
+    def tool_result(self) -> JobToolResult: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -263,5 +268,5 @@ __all__ = [
     "JobSpec", "JobState", "JobStateName", "JobToolResult", "JobView", "JobsCommandPort", "JobsPort",
     "JOB_COMPLETED", "JOB_UPDATED", "LIST_JOBS", "MAX_SUMMARY_CHARS", "OutputPage", "Queued",
     "Running", "STOP_ALL_JOBS", "STOP_JOB", "StopJob", "StoppedJobs", "Succeeded",
-    "WaitMode", "WaitResult",
+    "ToolReadableJobResult", "WaitMode", "WaitResult",
 ]

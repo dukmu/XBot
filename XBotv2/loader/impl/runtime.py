@@ -12,10 +12,10 @@ from weakref import WeakKeyDictionary
 from importlib.metadata import entry_points
 from pathlib import Path
 from types import ModuleType
-from typing import Any
 from xcore.api.plugins import FiberState
 from xcore.api.plugins import resolve_plugin
 from XBotv2.loader.api.contracts import LoadError, PluginOverlay
+from XBotv2.loader.api.facets import Facet
 
 logger = logging.getLogger("xbotv2.loader")
 _PACKAGE_PLUGINS = "xbot.plugins.v1"
@@ -52,11 +52,18 @@ def _module(name: str) -> ModuleType:
     return module
 
 
-def _facet(module: ModuleType, kind: str) -> Any:
-    facet = getattr(module, f"mount_{kind}", None)
-    if facet is not None and not inspect.isfunction(facet):
-        raise TypeError(f"{module.__name__}.mount_{kind} must be a function")
-    return facet
+def _facet(module: ModuleType, kind: str) -> Facet | None:
+    entry = getattr(module, f"mount_{kind}", None)
+    if entry is None or isinstance(entry, Facet):
+        return entry
+    if not inspect.isfunction(entry) or not hasattr(entry, "inject") or not hasattr(entry, "provide"):
+        raise TypeError(f"{module.__name__}.mount_{kind} must declare inject and provide")
+    definition = resolve_plugin(entry)
+    supports = bool(getattr(entry, "supports_subagents", False))
+    required = bool(getattr(entry, "required_in_subagents", False))
+    if required and not supports:
+        raise TypeError(f"{module.__name__}.mount_{kind} must support required subagent mounting")
+    return Facet(definition, supports, required)
 
 
 class Loader:
@@ -65,6 +72,7 @@ class Loader:
     def __init__(self, *, plugin_dirs=(), allowed=None, overrides: PluginOverlay | None = None):
         self._import_paths = []
         self._modules: dict[str, ModuleType] = {}
+        self._facets: dict[tuple[str, str], Facet | None] = {}
         self._allowed = dict(allowed) if allowed is not None else None
         self._overrides = overrides
         self._child_requirements = WeakKeyDictionary()
@@ -93,6 +101,7 @@ class Loader:
                         sys.path.remove(path)
             self._import_paths.clear()
         self._modules.clear()
+        self._facets.clear()
 
     def _module(self, name: str) -> ModuleType:
         module = self._modules.get(name)
@@ -100,18 +109,18 @@ class Loader:
             module = self._modules[name] = _module(name)
         return module
 
+    def _facet(self, name: str, kind: str) -> Facet | None:
+        key = name, kind
+        if key not in self._facets:
+            self._facets[key] = _facet(self._module(name), kind)
+        return self._facets[key]
+
     def config_schema(self, entry):
         if not self._permits(entry):
             raise LoadError(f"Plugin {entry.id!r} is outside this runtime's composition")
-        module = self._module(entry.name)
         for kind in ("thread", "session", "process"):
-            facet = _facet(module, kind)
-            if facet is None:
-                continue
-            definition = resolve_plugin(facet)
-            if definition is None:
-                raise TypeError(f"plugin {entry.id!r} has no XCore plugin definition")
-            return definition.config_schema
+            if facet := self._facet(entry.name, kind):
+                return facet.definition.config_schema
         raise ImportError(f"plugin {entry.name!r} declares no mount_process/session/thread facet")
 
     def _permits(self, entry):
@@ -125,15 +134,16 @@ class Loader:
             try:
                 # Shadow parent services from already-discovered facets without
                 # importing a module that is disabled at every mounted scope.
-                module = self._modules.get(entry.name) if entry.disabled else self._module(entry.name)
-                facet = _facet(module, kind) if module is not None else None
+                if entry.disabled and entry.name not in self._modules:
+                    continue
+                facet = self._facet(entry.name, kind)
             except Exception as error:
                 if not entry.optional:
                     raise LoadError(f"Cannot discover {entry.id} ({kind}): {error}") from error
                 logger.warning("optional facet discovery failed entry=%s kind=%s: %s", entry.id, kind, error)
                 continue
             if facet is not None:
-                declared.extend(getattr(facet, "provide", ()))
+                declared.extend(facet.definition.provided)
         return parent.scope(name, provides=tuple(declared))
 
     async def mount(self, ctx, tree, *, kind, required=(), parent_thread=None):
@@ -145,14 +155,12 @@ class Loader:
                 if entry.disabled or not self._permits(entry):
                     continue
                 try:
-                    facet = _facet(self._module(entry.name), kind)
+                    facet = self._facet(entry.name, kind)
                     if facet is None:
                         continue
-                    if parent_thread is not None and not getattr(facet, "supports_subagents", False):
+                    if parent_thread is not None and not facet.supports_subagents:
                         continue
-                    if not hasattr(facet, "inject") or not hasattr(facet, "provide"):
-                        raise TypeError("facets must declare inject and provide")
-                    handles.append((entry, facet, ctx.plugin(facet, entry.config)))
+                    handles.append((entry, facet, ctx.plugin(facet.definition, entry.config)))
                 except Exception as error:
                     if not entry.optional:
                         raise LoadError(f"Cannot mount {entry.id} ({kind}): {error}") from error
@@ -166,10 +174,10 @@ class Loader:
             errors = []
             child_requirements = {}
             for entry, facet, handle in handles:
-                absent = [str(key) for key in facet.provide if not ctx.has(key)]
+                absent = [key for key in facet.definition.provided if not ctx.has(key)]
                 activation_errors = handle.activation_errors
                 if handle.state is FiberState.RUNNING and not absent and not activation_errors:
-                    if kind == "thread" and getattr(facet, "required_in_subagents", False):
+                    if kind == "thread" and facet.required_in_subagents:
                         child_requirements[entry.id] = entry.name
                     continue
                 error = activation_errors[0][1] if activation_errors else handle.error

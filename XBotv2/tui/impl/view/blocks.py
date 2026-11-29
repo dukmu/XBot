@@ -13,9 +13,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from rich.text import Text
+from typing import ClassVar
+
 from textual import on
 from textual.app import ComposeResult
-from textual.binding import Binding
+from textual.binding import Binding, BindingType
 from textual.containers import VerticalScroll
 from textual.events import Click, MouseDown, MouseScrollDown, MouseScrollUp
 from textual.geometry import Size
@@ -151,7 +153,7 @@ class ClampedBlock(VerticalScroll):
 
     DEFAULT_CSS = BLOCK_CSS
     can_focus = True
-    BINDINGS = [
+    BINDINGS: ClassVar[list[BindingType]] = [
         Binding("enter", "toggle", "Expand or collapse", show=False),
         Binding("space", "toggle", "Expand or collapse", show=False),
     ]
@@ -469,7 +471,7 @@ __all__ = [
 class LazyBodyBlock(ClampedBlock):
     """Keep one page of an archived field while its block is open."""
 
-    BINDINGS = [
+    BINDINGS: ClassVar[list[BindingType]] = [
         Binding("enter", "toggle", "Expand or collapse", show=False),
         Binding("space", "toggle", "Expand or collapse", show=False),
         Binding("alt+left", "previous_body_page", "Previous body page", show=False),

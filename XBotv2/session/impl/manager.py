@@ -12,7 +12,7 @@ from collections.abc import Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from itertools import groupby, islice
 from pathlib import Path
-from XBotv2.core.api.paths import RuntimePaths, SessionPaths
+from XBotv2.core.api.paths import RuntimePaths
 from XBotv2.core.api.file_io import run_file_io
 from XBotv2.core.api.runtime_logging import (
     DEFAULT_RUNTIME_LOG,
@@ -21,7 +21,6 @@ from XBotv2.core.api.runtime_logging import (
     reset_log_context,
 )
 from XBotv2.core.api.errors import OperationError
-from XBotv2.core.api.messages import AssistantMessage
 from XBotv2.agentloop.api.events import Events, StateChanged
 from pydantic import JsonValue
 from XBotv2.session.impl.storage import SessionRepository

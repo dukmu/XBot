@@ -12,6 +12,40 @@ from XBotv2.agentloop.api.contracts import HumanInput, InboxItem, RuntimeInput
 from XBotv2.core.api.domain import InboxTarget
 
 
+async def test_cancel_hook_failure_still_settles_a_queued_job():
+    class FailingCancel:
+        async def run(self, job):
+            pytest.fail("The queued job must not start")
+
+        async def cancel(self, job):
+            raise RuntimeError("cancel hook failed")
+
+    registry = JobRegistry()
+    job = await registry.create(spec=_Spec(), owner="test")
+    registry.start(job.id, FailingCancel())
+    with pytest.raises(RuntimeError, match="cancel hook failed"):
+        await registry.cancel(job.id)
+    waited = await registry.wait([job.id], timeout=0)
+    assert [(view.id, view.state) for view in waited.ready] == [(job.id, "cancelled_before_start")]
+    assert not waited.pending
+    assert not await registry.shutdown()
+
+
+async def test_recursive_listing_only_visits_the_requested_branch():
+    registry = JobRegistry()
+    first = await registry.create(spec=_Spec(), owner="test")
+    second = await registry.create(spec=_Spec(), owner="test")
+    child = await registry.create(spec=_Spec(kind="child"), owner="test", parent_job_id=first.id)
+    grandchild = await registry.create(spec=_Spec(), owner="test", parent_job_id=child.id)
+    await registry.create(spec=_Spec(), owner="test", parent_job_id=second.id)
+    try:
+        assert [view.id for view in registry.list(parent_job_id=first.id)] == [child.id]
+        filtered = registry.list(parent_job_id=first.id, recursive=True, kind="probe")
+        assert [view.id for view in filtered] == [grandchild.id]
+    finally:
+        await registry.shutdown()
+
+
 @dataclass(frozen=True)
 class _Spec:
     kind: str = "probe"

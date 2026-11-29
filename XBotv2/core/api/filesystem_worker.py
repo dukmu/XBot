@@ -345,9 +345,8 @@ def _write(
     capture_version: bool = False,
 ) -> dict[str, JsonValue]:
     target = Path(path)
-    before = _existing_text(target)
-    _check_hash(target, before, expected_sha256)
-    return _publish_text(target, before, content, capture_version=capture_version)
+    before = _existing_text(target, expected_sha256)
+    return _publish_text(target, before, content, capture_version=capture_version, verified_sha256=expected_sha256)
 
 
 def _edit(
@@ -361,9 +360,8 @@ def _edit(
     if not old_text:
         raise FilesystemError("invalid_edit", "old_text must be non-empty", path=path)
     target = _file(path)
-    before = _existing_text(target)
+    before = _existing_text(target, expected_sha256)
     assert before is not None
-    _check_hash(target, before, expected_sha256)
     count = before.count(old_text)
     if count == 0:
         raise FilesystemError("text_not_found", "old_text was not found", path=path)
@@ -375,7 +373,7 @@ def _edit(
             occurrences=count,
         )
     after = before.replace(old_text, new_text, -1 if replace_all else 1)
-    result = _publish_text(target, before, after, capture_version=capture_version)
+    result = _publish_text(target, before, after, capture_version=capture_version, verified_sha256=expected_sha256)
     result["replacements"] = count if replace_all else 1
     return result
 
@@ -391,10 +389,9 @@ def _patch(
         raise FilesystemError(
             "invalid_patch", "Use the target file path when patching a symbolic link", path=path
         )
-    before = _existing_text(target)
+    before = _existing_text(target, expected_sha256)
     if before is not None and "\0" in before:
         raise FilesystemError("unsupported_format", "Patch requires UTF-8 text", path=path)
-    _check_hash(target, before, expected_sha256)
     after = _apply_file_patch(target, before, patch)
     if after is not None and "\0" in after:
         raise FilesystemError("invalid_patch", "Patch result must be UTF-8 text", path=path)
@@ -403,7 +400,7 @@ def _patch(
             "content_changed", "Patch target changed before publication. Read it again.", path=path
         )
     if after is not None:
-        result = _publish_text(target, before, after, capture_version=capture_version)
+        result = _publish_text(target, before, after, capture_version=capture_version, verified_sha256=expected_sha256)
         result["patched"] = True
         return result
     assert before is not None
@@ -492,40 +489,31 @@ def _directory(value: str) -> Path:
     return path
 
 
-def _existing_text(path: Path) -> str | None:
-    if not path.exists():
-        return None
-    if not path.is_file():
-        raise FilesystemError("not_a_file", f"Not a file: {path}", path=str(path))
+def _existing_text(path: Path, expected_sha256: str | None = None) -> str | None:
+    raw = None
+    if path.exists():
+        if not path.is_file():
+            raise FilesystemError("not_a_file", f"Not a file: {path}", path=str(path))
+        raw = path.read_bytes()
     try:
-        with path.open("r", encoding="utf-8", newline="") as handle:
-            return handle.read()
+        content = raw.decode("utf-8") if raw is not None else None
     except UnicodeDecodeError:
         raise FilesystemError(
-            "not_text",
-            f"File is not valid UTF-8 text: {path}",
-            path=str(path),
+            "not_text", f"File is not valid UTF-8 text: {path}", path=str(path),
         ) from None
-
-
-def _check_hash(path: Path, content: str | None, expected: str | None) -> None:
-    if expected is None:
-        return
-    actual = _sha256_bytes(content.encode("utf-8")) if content is not None else None
-    if actual != expected:
+    if expected_sha256 is not None and (raw is None or _sha256_bytes(raw) != expected_sha256):
         raise FilesystemError(
-            "content_changed",
-            f"File changed since it was read: {path}",
-            path=str(path),
+            "content_changed", f"File changed since it was read: {path}", path=str(path),
         )
+    return content
 
 
-def _atomic_write(path: Path, content: str) -> None:
+def _atomic_write(path: Path, content: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     mode = path.stat().st_mode if path.exists() else None
     fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+        with os.fdopen(fd, "wb") as handle:
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
@@ -546,10 +534,12 @@ def _publish_text(
     after: str,
     *,
     capture_version: bool,
+    verified_sha256: str | None,
 ) -> dict[str, JsonValue]:
     changed = before != after
+    encoded = after.encode("utf-8") if changed or (capture_version and verified_sha256 is None) else None
     if changed:
-        _atomic_write(path, after)
+        _atomic_write(path, encoded)
     stat = path.stat()
     result = {
         "path": str(path),
@@ -561,7 +551,7 @@ def _publish_text(
         "line_count": len(after.splitlines()),
     }
     if capture_version:
-        result["sha256"] = _sha256_bytes(after.encode("utf-8"))
+        result["sha256"] = _sha256_bytes(encoded) if encoded is not None else verified_sha256
     return result
 
 

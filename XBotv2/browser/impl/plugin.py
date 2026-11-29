@@ -17,12 +17,11 @@ from xcore.api.context import Context
 from .browser import BrowserSession
 from XBotv2.browser.api.models import BrowserConfig
 from .network import WebAccess, network_disabled
+from XBotv2.loader.api.facets import facet
 
 
 class BrowserPlugin:
-    inject = (TOOLS, "artifacts")
     name = "browser"
-    Config = BrowserConfig
 
     def __init__(self) -> None:
         self._config = BrowserConfig()
@@ -216,11 +215,6 @@ class BrowserPlugin:
         self._web = None
 
 
+@facet(inject=(TOOLS, 'artifacts'), config=BrowserConfig, supports_subagents=True)
 def mount_thread(ctx, config):
     BrowserPlugin().apply(ctx, config)
-
-
-mount_thread.supports_subagents = True
-mount_thread.inject = BrowserPlugin.inject
-mount_thread.provide = ()
-mount_thread.Config = BrowserPlugin.Config

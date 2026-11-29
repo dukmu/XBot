@@ -99,7 +99,6 @@ class ArtifactStorePort(Protocol):
 
     async def export_file(self, artifact: ArtifactRef, destination: Path) -> None: ...
 
-    async def import_file(self, source: Path, artifact: ArtifactRef) -> None: ...
 
     async def put(
         self,

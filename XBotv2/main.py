@@ -170,7 +170,7 @@ def _build_parser() -> argparse.ArgumentParser:
     session.add_argument("action", choices=["list", "export", "import"])
     session.add_argument("archive", nargs="?", type=Path, help="conversation ZIP package")
 
-    acp = commands.add_parser(
+    commands.add_parser(
         "acp", parents=[common], help="run the Agent Client Protocol adapter"
     )
     return parser
@@ -281,7 +281,7 @@ def _run_server(args) -> None:
             sys.exit(2)
 
     try:
-        import uvicorn
+        import uvicorn  # noqa: F401 - preflight the optional HTTP server
     except ImportError as exc:
         print(f"Error: uvicorn not installed: {exc}", file=sys.stderr)
         sys.exit(2)

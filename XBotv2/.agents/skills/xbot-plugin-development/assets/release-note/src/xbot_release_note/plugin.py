@@ -12,6 +12,7 @@ from XBotv2.agentloop.api.context_events import CONTEXT_COMPONENTS_BUILT
 from XBotv2.commands.api.contracts import COMMANDS, Command, CommandResult, command_usage
 from XBotv2.core.api.file_io import run_file_io
 from XBotv2.core.api.tools import Tool, ToolOutcome, failed_text, succeeded_text
+from XBotv2.loader.api.facets import facet
 from XBotv2.persistence.api.contracts import (
     PERSISTENCE, Domain, Field as Column, Model, OwnerSchema, ScopedStore,
     ThreadScope, ValueType, WriteTx,
@@ -101,17 +102,14 @@ async def _copy_session(event: CopySession, *, domain: Domain) -> None:
         event.completed.add(SCHEMA.owner)
 
 
+@facet(inject=(PERSISTENCE,), provide=(NOTE_DOMAIN,), config=Config)
 def mount_process(ctx: Context, _config: Config) -> None:
     domain = ctx.require(PERSISTENCE).bind(SCHEMA)
     ctx.provide(NOTE_DOMAIN, domain)
     ctx.on(COPY_SESSION, partial(_copy_session, domain=domain))
 
 
-mount_process.Config = Config
-mount_process.inject = (PERSISTENCE,)
-mount_process.provide = (NOTE_DOMAIN,)
-
-
+@facet(inject=(NOTE_DOMAIN, THREAD_INFO, SESSION_LEASE, TOOLS, COMMANDS), config=Config)
 def mount_thread(ctx: Context, config: Config) -> None:
     identity = ctx.require(THREAD_INFO)
     scope = ThreadScope(identity.session_id, identity.thread_id)
@@ -125,9 +123,3 @@ def mount_thread(ctx: Context, config: Config) -> None:
         handler=notes.show, usage="/release-note",
     ))
     ctx.on(CONTEXT_COMPONENTS_BUILT, notes.contribute)
-
-
-mount_thread.Config = Config
-mount_thread.inject = (NOTE_DOMAIN, THREAD_INFO, SESSION_LEASE, TOOLS, COMMANDS)
-mount_thread.provide = ()
-mount_thread.supports_subagents = False

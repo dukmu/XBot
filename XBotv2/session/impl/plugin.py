@@ -33,6 +33,7 @@ from XBotv2.core.api.metadata import (
 )
 from XBotv2.session.impl.config import SessionConfig
 from XBotv2.server.api.contracts import QUERY_STATUS, ServerStatus
+from XBotv2.loader.api.facets import facet
 
 
 def bind_thread_events(ctx: Context) -> None:
@@ -41,6 +42,12 @@ def bind_thread_events(ctx: Context) -> None:
     ctx.dispose(stream.close)
 
 
+@facet(
+    inject=(THREAD_INFO, 'runtime_paths', SESSIONS, REPLAY_POOL),
+    provide=(THREAD_REPOSITORY, 'workspace_root', 'data_root', 'variables', 'thread_paths', THREAD_EVENTS),
+    config=SessionConfig,
+    supports_subagents=True,
+)
 def mount_thread(ctx: Context, config: SessionConfig) -> None:
     if "replay_process_bytes" in config.model_fields_set and config.replay_process_bytes != ctx.require(REPLAY_POOL).stats["budget_bytes"]:
         raise ValueError("session.replay_process_bytes is process-scoped and cannot be overridden per thread")
@@ -78,19 +85,11 @@ def mount_thread(ctx: Context, config: SessionConfig) -> None:
     ctx.inject([LOOP_STATE, REPLAY_POOL], bind_thread_events)
 
 
-mount_thread.supports_subagents = True
-mount_thread.inject = (THREAD_INFO, "runtime_paths", SESSIONS, REPLAY_POOL)
-mount_thread.provide = (
-    THREAD_REPOSITORY,
-    "workspace_root",
-    "data_root",
-    "variables",
-    "thread_paths",
-    THREAD_EVENTS,
+@facet(
+    inject=('runtime_paths', 'runtime_log', LOADER, PERSISTENCE),
+    provide=(SESSIONS, REPLAY_POOL, 'workspace_root'),
+    config=SessionConfig,
 )
-mount_thread.Config = SessionConfig
-
-
 def mount_process(ctx: Context, config: SessionConfig) -> None:
     pool = ReplayPool(config.replay_process_bytes)
     ctx.provide(REPLAY_POOL, pool)
@@ -113,11 +112,6 @@ def mount_process(ctx: Context, config: SessionConfig) -> None:
         ["server", SESSIONS],
         partial(mount_http, config=config),
     )
-
-
-mount_process.inject = ("runtime_paths", "runtime_log", LOADER, PERSISTENCE)
-mount_process.provide = (SESSIONS, REPLAY_POOL, "workspace_root")
-mount_process.Config = SessionConfig
 
 
 async def mount_http(ctx: Context, *, config: SessionConfig) -> None:
@@ -145,6 +139,7 @@ async def mount_http(ctx: Context, *, config: SessionConfig) -> None:
     )
 
 
+@facet(inject=(SESSIONS, 'session_info'), provide=(SESSION_LEASE,))
 def mount_session(ctx, config):
     from XBotv2.session.api.contracts import SESSION_INFO
 
@@ -153,7 +148,3 @@ def mount_session(ctx, config):
     claim = repository.claim(info.session_id)
     ctx.provide(SESSION_LEASE, claim)
     ctx.dispose(lambda: repository.release(info.session_id, claim))
-
-
-mount_session.inject = (SESSIONS, "session_info")
-mount_session.provide = (SESSION_LEASE,)

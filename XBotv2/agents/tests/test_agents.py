@@ -266,7 +266,8 @@ async def test_process_close_releases_source_cache(tmp_path):
     from XBotv2.agents.impl.plugin import _AGENT_SOURCES, mount_process
 
     root = Context()
-    mount_process(root, None)
+    root.plugin(mount_process.definition)
+    await root.start()
     sources = root.require(_AGENT_SOURCES)
     path = tmp_path / "worker.md"
     path.write_text('---\ndescription: Worker\n---\nPrompt', encoding="utf-8")

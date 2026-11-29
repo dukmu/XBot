@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from xcore.api.services import ServiceKey
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, Protocol, TypeAlias
+from typing import TYPE_CHECKING, Literal, Protocol
 from XBotv2.core.api.operations import EmptyRequest, Operation
 from XBotv2.core.api.providers import Provider
 from XBotv2.core.api.variables import RuntimeVariables
@@ -16,7 +16,6 @@ from XBotv2.core.api.domain import (
 from XBotv2.agentloop.api.contracts import AllTools
 
 if TYPE_CHECKING:
-    from XBotv2.agentloop.api.contracts import AgentLoopPort
     from XBotv2.session.api.contracts import ThreadInfo
     from XBotv2.config.api.contracts import RuntimeConfig
     from XBotv2.llm.api.contracts import EffortSelection, ModelSelectionOverride, ProviderSelection

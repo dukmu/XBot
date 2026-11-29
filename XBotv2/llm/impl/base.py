@@ -46,6 +46,9 @@ class BaseProvider(ABC):
             )
         self.capabilities = ProviderCapabilities(requested)
 
+    async def close(self) -> None:
+        """Release adapter resources, if any."""
+
     async def astream(
         self,
         request: ModelRequest,

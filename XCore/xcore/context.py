@@ -65,6 +65,8 @@ class Context:
         parent: "Context | None" = None,
         data_dir: Path | str | None = None,
         state_service: StateService | None = None,
+        _fiber: Fiber | RootFiber | None = None,
+        _scope_provides: tuple[str, ...] | None = None,
     ) -> None:
         self._name = name
         self._config = config
@@ -73,7 +75,8 @@ class Context:
         self._children: list[Context] = []
         self._destroyed = False
         self._closing = False
-        self._scope = self if parent is None else parent._scope
+        self._scope = self if parent is None or _scope_provides is not None else parent._scope
+        self._scope_provides = frozenset(_scope_provides or ())
         self._is_active = False
         self._ready_complete = False
         if parent is None:
@@ -106,7 +109,9 @@ class Context:
             self._state_service = None  # delegated via root
             self._filters = list(parent._filters)
             self._isolate = dict(parent._isolate)
-            self._fiber = parent._fiber
+            if _scope_provides is not None:
+                self._isolate.update((service, object()) for service in _scope_provides)
+            self._fiber = parent._fiber if _fiber is None else _fiber
             parent._children.append(self)
 
     def _install_internal_listener(self) -> None:
@@ -128,11 +133,8 @@ class Context:
                     except asyncio.CancelledError:
                         raise
                     except Exception as error:
-                        fail = getattr(ctx.fiber, "_fail_ready", None)
-                        if fail is None:
+                        if not await ctx.fiber.fail_ready(error):
                             logger.exception("ready listener failed")
-                        else:
-                            await fail(error)
                 task = asyncio.ensure_future(run())
                 ctx.fiber._ready_tasks.add(task)
                 task.add_done_callback(ctx.fiber._ready_tasks.discard)
@@ -489,16 +491,17 @@ class Context:
         )
         return child
 
-    def extend(self, *, fiber: RootFiber | Fiber | None = None) -> "Context":
+    def extend(
+        self, *, fiber: RootFiber | Fiber | None = None,
+        _scope_provides: tuple[str, ...] | None = None,
+    ) -> "Context":
         """Return a child context inheriting this one's scope (prototypal)."""
         self._assert_open()
-        child = Context(
-            name=f"{self._name}/child", config=self._config,
-            parent=self, data_dir=self._data_dir,
+        return Context(
+            name=fiber.name if _scope_provides is not None else f"{self._name}/child",
+            config=self._config, parent=self, data_dir=self._data_dir,
+            _fiber=fiber, _scope_provides=_scope_provides,
         )
-        if fiber is not None:
-            child._fiber = fiber
-        return child
 
     def isolate(self, name: ServiceKey | str, label: object | None = None) -> "Context":
         """Return a child context with an independent scope for ``name``.
@@ -524,18 +527,7 @@ class Context:
             raise ValueError("scope name must be a non-empty string")
         names = tuple(service_name(key) for key in provides)
 
-        def owner(ctx: Context, config: Any) -> None:
-            pass
-
-        owner.name = name
-        handle = self.plugin(owner)
-        child = handle._fiber.ctx
-        child._name = name
-        child._scope = child
-        child._scope_provides = frozenset(names)
-        for service in names:
-            child._isolate[service] = object()
-        return child
+        return self._registry._open_scope(self, name, names)
 
     def pre_stop(self, callback: Callable[[], Any]) -> Disposer:
         """Stop entrances and drain work before any scope services are released."""

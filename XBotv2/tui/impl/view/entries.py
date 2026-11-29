@@ -496,16 +496,6 @@ class _TranscriptMarkdown(Markdown):
         yield from segments
 
 
-def entry_body_renderable(entry: Entry, *, body: str | None = None) -> Text | Markdown:
-    """The body, parsed as Markdown only when there is Markdown in it."""
-    body = terminal_body(entry_body(entry) if body is None else body)
-    if isinstance(entry, AssistantEntry) and looks_like_markdown(body):
-        # Parse the original source. Prefixing a heading with the speaker marker
-        # changes its Markdown semantics; add the marker to rendered rows instead.
-        return _TranscriptMarkdown(body)
-    return _plain_entry_body(entry, body)
-
-
 def _plain_entry_body(entry: Entry, body: str) -> Text:
     if isinstance(entry, UserEntry):
         note = _DELIVERY_NOTES[entry.delivery]
@@ -547,10 +537,12 @@ def format_payload(value: JsonValue) -> str:
 
 
 def _attachment_text(entry: Entry) -> tuple[str, str]:
-    labels = [f"[image: {terminal_label(name)}]" for name in getattr(entry, "media_labels", ())]
+    if not isinstance(entry, (UserEntry, NoticeEntry, ToolEntry)):
+        return "", ""
+    labels = [f"[image: {terminal_label(name)}]" for name in entry.media_labels] if isinstance(entry, UserEntry) else []
     identities = []
     seen = set()
-    for ref in (*getattr(entry, "media", ()), *getattr(entry, "artifacts", ())):
+    for ref in (*entry.media, *entry.artifacts):
         if ref.id in seen:
             continue
         seen.add(ref.id)
@@ -656,7 +648,7 @@ def _body_block(
     entry: Entry, body: str, *, renderable: Text | Markdown | None, max_lines: int,
     body_reader=None, before_body_layout: Callable[[], None] | None = None,
 ) -> Widget:
-    body_ref = getattr(entry, "body_ref", None)
+    body_ref = entry.body_ref if isinstance(entry, (UserEntry, AssistantEntry, NoticeEntry)) else None
     if body_reader is not None and body_ref and body_ref.length > len(body):
         if isinstance(entry, (UserEntry, AssistantEntry)):
             assert renderable is not None
@@ -665,9 +657,10 @@ def _body_block(
                 lambda offset, limit: body_reader(entry.id, "content", offset, limit=limit),
                 before_body_layout,
             )
+        assert isinstance(entry, NoticeEntry)
         return LazyBodyBlock(
             body_ref.preview, length=body_ref.length,
-            reader=lambda offset: body_reader(entry.id, getattr(entry, "body_field", "content"), offset),
+            reader=lambda offset: body_reader(entry.id, entry.body_field, offset),
             label=block_label(entry), classes="body", max_lines=max_lines, limit_expanded=True,
         )
     if isinstance(entry, NoticeEntry) and entry.notice_kind == "context":
@@ -824,7 +817,7 @@ async def _sync_body(
     if isinstance(existing, ClampedBlock) and wants_clamped:
         existing.show(body, renderable=renderable)
         return
-    body_ref = getattr(entry, "body_ref", None)
+    body_ref = entry.body_ref if isinstance(entry, (UserEntry, AssistantEntry, NoticeEntry)) else None
     if isinstance(existing, Static) and not wants_clamped and (
         body_reader is None or not body_ref or body_ref.length <= len(body)
     ):
@@ -1099,7 +1092,6 @@ __all__ = [
     "EntryWidget",
     "entry_body",
     "entry_body_changed",
-    "entry_body_renderable",
     "entry_classes",
     "entry_header",
     "entry_widget",
