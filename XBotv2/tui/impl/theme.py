@@ -20,6 +20,7 @@ TUI_CSS = """
 }
 Screen {
     layout: vertical;
+    layers: default overlay;
     background: ansi_default;
     color: ansi_default;
 }
@@ -34,15 +35,26 @@ Screen {
     width: 1fr;
     display: none;
 }
-#inline-panel.report-open {
-    height: 70vh;
-    max-height: 70vh;
+#overlay-panel {
+    position: absolute;
+    layer: overlay;
+    width: 100%;
+    height: 100%;
+    align: center middle;
+    display: none;
 }
-Screen.editing-configuration #inline-panel {
-    height: 1fr;
-    max-height: 100%;
+#overlay-panel > Panel {
+    width: 92%;
+    max-width: 86;
+    max-height: 82%;
+    background: ansi_default;
+    border: round ansi_bright_black;
+    padding: 0 1;
 }
-Screen.editing-configuration #transcript { height: 2; }
+#overlay-panel > Panel.editor {
+    width: 100%; height: 100%; max-width: 100%; max-height: 100%;
+    border: none; padding: 0;
+}
 #completion {
     height: auto;
     max-height: 10;
@@ -85,13 +97,6 @@ Screen.editing-configuration #transcript { height: 2; }
     padding: 0 1;
     margin: 1 0;
     background: ansi_default;
-}
-Screen.editing-configuration #panels,
-Screen.editing-configuration #queue,
-Screen.editing-configuration #completion,
-Screen.editing-configuration #composer,
-Screen.editing-configuration #bottom-bar {
-    display: none;
 }
 #bottom-bar {
     height: auto;

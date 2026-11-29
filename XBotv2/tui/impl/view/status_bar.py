@@ -10,6 +10,8 @@ from rich.console import Console, Group
 from rich.style import Style
 from rich.table import Table
 from rich.text import Text
+from textual.app import ComposeResult
+from textual.containers import VerticalScroll
 from textual.events import Resize
 from textual.widgets import Static
 from XBotv2.core.api.domain import ProviderMeasured, UsageSnapshot
@@ -18,7 +20,7 @@ from XBotv2.tui.impl.state import SUBAGENT_THREAD_KIND, SessionState
 from XBotv2.tui.impl.status import ServerTurn, Status, StatusFacts, derive, status_label
 from XBotv2.tui.impl.turn_metrics import TurnMetrics, cache_hit_rate, elapsed_label, input_total
 from XBotv2.tui.impl.view.display import terminal_body, terminal_label
-from XBotv2.tui.impl.view.selection import SelectionPanel
+from XBotv2.tui.impl.view.panel import Panel, panel_heading
 
 _BADGE_STYLE: dict[Status, str] = {
     Status.CONNECTING: "dim",
@@ -370,12 +372,27 @@ def status_report(model: StatusLine, state: SessionState, *, problem: str = "") 
     return Group(*sections)
 
 
-class StatusPanel(SelectionPanel):
+class StatusPanel(Panel[None]):
+    DEFAULT_CSS = """
+    StatusPanel { height: 24; }
+    StatusPanel > .panel-heading { margin-bottom: 1; }
+    #status-report-scroll { height: 1fr; }
+    """
+
     def __init__(self, model: StatusLine, state: SessionState) -> None:
-        super().__init__("Status", (), details=Static(), hint="↑↓ scroll · Esc close")
+        super().__init__()
+        self.details = Static()
         self._facts = None
         self._problem = ""
         self.show_report(model, state)
+
+    def compose(self) -> ComposeResult:
+        yield panel_heading("Status", title_id="status-title", close_id="status-close")
+        with VerticalScroll(id="status-report-scroll"):
+            yield self.details
+
+    def on_mount(self) -> None:
+        self.query_one("#status-report-scroll", VerticalScroll).focus(scroll_visible=False)
 
     def show_report(self, model: StatusLine, state: SessionState, *, problem: str | None = None) -> None:
         if problem is not None:
@@ -422,11 +439,6 @@ class StatusBar(Static):
         if self._model == model:
             return
         self._model = model
-        self.tooltip = (
-            "Click pending status or press Alt+P to reopen"
-            if derive(model.facts) in _PENDING_STATUSES
-            else None
-        )
         self._show_at_width(self.size.width)
 
     def set_items(self, items: tuple[StatusLineItem, ...]) -> None:

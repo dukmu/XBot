@@ -378,12 +378,12 @@ def reduce(state: SessionState, event: UiEvent, *, now: float | None = None) -> 
         _refresh_interaction_facts(state)
 
     elif isinstance(event, PermissionReviewStatus):
-        label = event.status.replace("_", " ")
-        text = f"Auto-review · {event.thread_id} · {event.subject} · {label}"
-        if event.reason:
-            text += f"\n{event.reason}"
+        origin = f"{event.thread_id} · " if state.thread_id and event.thread_id != state.thread_id else ""
+        outcome = "Awaiting human review" if event.status == "needs_human" else event.status.capitalize()
         state.timeline.upsert(NoticeEntry(
-            id=f"permission_review:{event.interaction_id}", notice_kind="permission_review", text=text,
+            id=f"permission_review:{event.interaction_id}", notice_kind="permission_review",
+            text=f"Auto-review · {origin}{event.subject} · {outcome}", detail=event.reason,
+            level={"needs_human": "warning", "denied": "error"}.get(event.status, "info"),
         ))
 
     elif isinstance(event, InteractionResolved):

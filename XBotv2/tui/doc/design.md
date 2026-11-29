@@ -38,7 +38,7 @@ Conversation turns use compact markers, tools and reasoning remain foldable, and
 
 Enter starts a turn when idle and steers an active turn at its next model step. Ctrl+Enter and Alt+S also steer; Tab queues a follow-up while a turn is running. If the session is disconnected or still opening, submitting preserves the draft.
 
-Approvals, questions, and selection lists appear inline in the TUI. Ctrl+Q opens queued inputs, where you can edit the text, remove the input, or steer it. Enter saves an edit, and Esc restores the previous draft. Inputs reporting artifacts can be removed or steered.
+Approvals, questions, and selection lists share the same TUI controls. An approval or question stays next to the conversation it belongs to. Command panels open over the transcript and leave its layout and composer draft in place. Ctrl+Q opens queued inputs, where you can edit the text, remove the input, or steer it. Enter saves an edit, and Esc restores the previous draft. Inputs reporting artifacts can be removed or steered.
 
 Up and Down browse the composer's submission history at the edges of the draft. The newest position restores the unsent draft and its cursor. With completion open, the arrows select a suggestion. History includes submitted text and slash commands from the open TUI, plus accepted messages already loaded for the current thread. Reopening a thread can recall its loaded messages. Slash command entries are held in TUI memory. Recall restores the full text and keeps the original submit behavior. Files from the recalled message must be reattached.
 
@@ -96,7 +96,9 @@ terminal selection through OSC 52.
 Use `/statusline` to select and order footer items. Space toggles, Left and Right
 reorder, Enter saves, and Escape cancels. The footer wraps selected items across
 rows. Local preferences live in `config/textual-statusline.json` and override
-the bundled defaults. `/status` reports the current turn and model step, thread
+the bundled defaults. `/status` opens a scrollable overlay and keeps the
+transcript at its existing size. Close it with Escape or the Close button.
+It reports the current turn and model step, thread
 identity, usage, cache hits and timing. It also shows the latest model request's
 estimated input by component, including instructions, conversation, injected
 context, tool results and schemas, and compaction summaries. This breakdown is

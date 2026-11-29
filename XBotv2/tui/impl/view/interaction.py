@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-from typing import Callable
-
 from rich.text import Text
 from textual.app import ComposeResult
 from textual.containers import VerticalScroll
-from textual.widget import Widget
 from textual.widgets import Input, Static
 from XBotv2.tui.impl.view.display import terminal_body, terminal_label
+from XBotv2.tui.impl.view.panel import Panel, panel_heading
 
 
 INTERACTION_INPUT_CSS = """
@@ -23,10 +21,6 @@ InteractionInputPanel > #interaction-input-card {
     max-height: 100%;
     height: auto;
     padding: 0 1;
-}
-InteractionInputPanel #interaction-input-title {
-    height: auto;
-    text-style: bold;
 }
 InteractionInputPanel #interaction-input-question {
     height: auto;
@@ -48,21 +42,19 @@ InteractionInputPanel Input {
 """
 
 
-class InteractionInputPanel(Widget):
+class InteractionInputPanel(Panel[str]):
     """Collect one non-empty answer without turning it into a chat message."""
 
     DEFAULT_CSS = INTERACTION_INPUT_CSS
-    BINDINGS = [("escape", "cancel", "Cancel")]
 
     def __init__(self, question: str, *, source: str = "") -> None:
         super().__init__()
-        self.on_result: Callable[[str | None], None] | None = None
         self.question = question
         self.source = source
 
     def compose(self) -> ComposeResult:
         with VerticalScroll(id="interaction-input-card"):
-            yield Static("Question", id="interaction-input-title")
+            yield panel_heading("Question", title_id="interaction-input-title")
             yield Static(Text(terminal_body(self.question)), id="interaction-input-question")
             if self.source:
                 yield Static(Text(f"Requested by {terminal_label(self.source)}"), id="interaction-input-source")
@@ -76,13 +68,6 @@ class InteractionInputPanel(Widget):
         answer = event.value.strip()
         if answer:
             self._finish(answer)
-
-    def action_cancel(self) -> None:
-        self._finish(None)
-
-    def _finish(self, value: str | None) -> None:
-        if self.on_result is not None:
-            self.on_result(value)
 
 
 __all__ = ["INTERACTION_INPUT_CSS", "InteractionInputPanel"]

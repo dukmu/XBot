@@ -59,7 +59,7 @@ from XBotv2.tui.impl.view.settings import SettingsPanel
 from XBotv2.tui.impl.status import Connection, ServerTurn, derive, status_label
 from XBotv2.tui.api.service import LocalSessionNavigation, TerminalDraft, resolve_local_workspace
 from XBotv2.tui.impl.view.composer import Composer, ComposerModel, composer_can_submit
-from XBotv2.tui.impl.view.blocks import ClampedBlock, count_lines
+from XBotv2.tui.impl.view.blocks import ClampedBlock
 from XBotv2.tui.impl.view.entries import block_choice, format_payload
 from XBotv2.tui.impl.view.jobs import JobPanel
 from XBotv2.tui.impl.view.interaction import InteractionInputPanel
@@ -293,6 +293,7 @@ class TuiApp(App[None]):
     def compose(self) -> ComposeResult:
         yield TranscriptScroll(id="transcript")
         yield Vertical(id="inline-panel")
+        yield Vertical(id="overlay-panel")
         with Horizontal(id="panels"):
             yield Collapsible(
                 JobPanel(id="jobs"), title="Background tasks", id="job-panel",
@@ -608,14 +609,12 @@ class TuiApp(App[None]):
         if self._active_panel is panel:
             self._active_panel = None
             panel.on_result = None
-            await panel.remove()
-            container = self.query_one("#inline-panel", Vertical)
-            container.display = False
-            container.remove_class("report-open")
-            self.screen.remove_class("editing-configuration")
-            self.query_one("#composer", Composer).focus()
+            with self.batch_update():
+                panel.parent.display = False
+                self.screen.set_focus(self.query_one("#composer", Composer).input, scroll_visible=False)
+                await panel.remove()
 
-    async def _show_panel(self, panel, callback) -> None:
+    async def _show_panel(self, panel, callback, *, inline: bool = False) -> None:
         if (self._active_panel is not None
                 and self._active_panel is self._active_interaction_screen
                 and panel is not self._active_interaction_screen):
@@ -625,11 +624,8 @@ class TuiApp(App[None]):
             self._suspend_settings(self._active_panel)
         elif self._active_panel is not None:
             await self._close_panel(self._active_panel)
-        container = self.query_one("#inline-panel", Vertical)
+        container = self.query_one("#inline-panel" if inline else "#overlay-panel", Vertical)
         self._active_panel = panel
-        self.screen.set_class(isinstance(panel, SettingsPanel), "editing-configuration")
-        container.set_class(panel.has_class("report"), "report-open")
-        container.display = True
 
         def finish(value) -> None:
             async def close_and_apply() -> None:
@@ -643,14 +639,15 @@ class TuiApp(App[None]):
             self.run_worker(close_and_apply(), exclusive=False, name="tui-panel-result")
 
         panel.on_result = finish
-        await container.mount(panel)
+        with self.batch_update():
+            container.display = True
+            await container.mount(panel)
 
     def _suspend_settings(self, panel: SettingsPanel) -> None:
         self._suspended_settings = (panel, self.focused)
         self._active_panel = None
         panel.display = False
-        self.query_one("#inline-panel", Vertical).display = False
-        self.screen.remove_class("editing-configuration")
+        panel.parent.display = False
         self.query_one("#composer", Composer).focus()
 
     async def _resume_settings(self) -> SettingsPanel | None:
@@ -661,8 +658,7 @@ class TuiApp(App[None]):
         panel, previous_focus = self._suspended_settings
         self._suspended_settings = None
         self._active_panel = panel
-        self.query_one("#inline-panel", Vertical).display = True
-        self.screen.add_class("editing-configuration")
+        panel.parent.display = True
         panel.display = True
         if previous_focus is not None and previous_focus.is_mounted:
             self.call_after_refresh(previous_focus.focus)
@@ -697,7 +693,7 @@ class TuiApp(App[None]):
             return
         self._presented_interaction_id = request.interaction_id
         self._active_interaction_screen = screen
-        await self._show_panel(screen, lambda value: self._interaction_chosen(request, value))
+        await self._show_panel(screen, lambda value: self._interaction_chosen(request, value), inline=True)
 
     async def action_pending_interaction(self) -> None:
         if self.controller is None or self._active_interaction_screen is not None:
@@ -796,10 +792,12 @@ class TuiApp(App[None]):
             if origin is not None:
                 lines.insert(0, f"Requesting thread: {origin[0]}")
         lines.append(request.reason)
+        if request.review_reason:
+            lines.append(f"Auto-review · {request.review_reason}")
         payload = format_payload(arguments) if arguments else ""
         details = ClampedBlock(
             payload, label="Arguments", always_show_label=True,
-            always_collapsible=count_lines(payload) > 3, preview_lines=2,
+            always_collapsible=True, preview_lines=0,
             max_lines=self.expanded_block_lines, limit_expanded=True,
         ) if payload else None
         return SelectionPanel(
@@ -1118,12 +1116,8 @@ class TuiApp(App[None]):
                 read_only=self.controller.state.read_only,
                 reload_runtime=self._can_reload_runtime(),
             ),
-            callback=lambda _: self._restore_composer_focus(),
+            callback=lambda _: None,
         )
-
-    def _restore_composer_focus(self) -> None:
-        if self.is_mounted:
-            self.call_after_refresh(self.query_one("#composer", Composer).input.focus)
 
     async def action_open_settings(self) -> None:
         await self._cmd_settings("")

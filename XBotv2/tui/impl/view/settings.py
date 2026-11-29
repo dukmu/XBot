@@ -23,6 +23,7 @@ from XBotv2.config.api.outline import OutlineEdit, OutlineNode, document_outline
 from XBotv2.config.api.protocol import ListEditRequest, MappingEditRequest
 from XBotv2.config.api.collection_edit import edit_outline_list, edit_outline_mapping
 from XBotv2.tui.impl.view.display import terminal_body, terminal_label
+from XBotv2.tui.impl.view.panel import Panel, panel_heading
 from XBotv2.tui.impl.view.plugin_config import SchemaField, schema_fields
 
 if TYPE_CHECKING:
@@ -32,9 +33,8 @@ if TYPE_CHECKING:
 SETTINGS_CSS = """
 SettingsPanel { width: 100%; height: 1fr; }
 #settings { width: 100%; height: 100%; padding: 0 1; }
-#settings-title { height: 1; text-style: bold; }
 #settings-body { height: 1fr; }
-#settings-resources { width: 26%; min-width: 16; max-width: 28; height: 1fr; }
+#settings-resources { width: 26%; min-width: 20; max-width: 28; height: 1fr; }
 #settings-filter { height: 1; margin: 1 0; border: none; padding: 0 1; }
 #settings-filter:focus { border: none; }
 #settings-list { height: 1fr; }
@@ -77,12 +77,11 @@ SettingsPanel.narrow #settings-actions {
 """
 
 
-class SettingsPanel(Widget):
+class SettingsPanel(Panel[None]):
     """Browse and edit server-described configuration without resource-specific logic."""
 
     DEFAULT_CSS = SETTINGS_CSS
     BINDINGS = [
-        ("escape", "cancel", "Close"),
         ("ctrl+s", "save", "Save"),
         Binding("ctrl+d", "discard", "Discard", priority=True),
         ("ctrl+o", "outline", "Nodes"),
@@ -108,8 +107,7 @@ class SettingsPanel(Widget):
         read_only: bool = False,
         reload_runtime: bool = False,
     ) -> None:
-        super().__init__()
-        self.on_result: Callable[[None], None] | None = None
+        super().__init__(classes="editor")
         self._resources = list(catalog.resources)
         self.read = read
         self.save = save
@@ -134,7 +132,7 @@ class SettingsPanel(Widget):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="settings"):
-            yield Static("Settings", id="settings-title")
+            yield panel_heading("Settings", title_id="settings-title", close_id="settings-close")
             with Horizontal(id="settings-body"):
                 with Vertical(id="settings-resources"):
                     yield Input(placeholder="Filter", id="settings-filter")
@@ -154,9 +152,6 @@ class SettingsPanel(Widget):
                         yield Button("Inherit", id="settings-inherit", disabled=True, compact=True)
                         yield Button("Discard", id="settings-reload", disabled=True, compact=True)
                         yield Button("Save", id="settings-save", variant="primary", disabled=True, compact=True)
-                        close = Button("Close", id="settings-close", compact=True)
-                        close.can_focus = False
-                        yield close
             yield Static("Ctrl+F find · Ctrl+G review · Ctrl+S save",
                          id="settings-help")
 
@@ -323,8 +318,6 @@ class SettingsPanel(Widget):
         name = event.button.id or ""
         if name == "settings-save":
             await self.action_save()
-        elif name == "settings-close":
-            self._dismiss()
         elif name == "settings-review":
             await self.action_preview()
         elif name == "settings-inherit":
@@ -851,9 +844,12 @@ class SettingsPanel(Widget):
             return
         self._dismiss()
 
+    def request_close(self) -> None:
+        self._dismiss()
+
     def _dismiss(self) -> None:
-        if not self._busy and self.on_result is not None:
-            self.on_result(None)
+        if not self._busy:
+            self._finish(None)
 
     async def action_save(self) -> None:
         if self._finding():

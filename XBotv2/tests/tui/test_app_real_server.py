@@ -51,7 +51,7 @@ from XBotv2.tui.impl.app import TuiApp
 from XBotv2.tui.impl.transport import TransportConfig
 from XBotv2.tui.impl.view.composer import Composer, ComposerInput, composer_can_submit
 from XBotv2.tui.impl.view.jobs import JobPanel
-from XBotv2.tui.impl.view.status_bar import StatusBar
+from XBotv2.tui.impl.view.status_bar import StatusBar, StatusPanel
 from XBotv2.tui.impl.view.transcript import TranscriptScroll
 
 SESSION_ID = "tui-e2e"
@@ -80,6 +80,7 @@ async def base_url(
     scenario = getattr(request, "param", "core")
     no_plugins = scenario in {
         "core", "existing_state", "resume_history", "permission", "permission_deny", "interaction", "thinking_stream",
+        "permission_review_unavailable",
         "thinking_activity", "queue_stream", "long_history_stream",
         "minimax_thinking", "transcript_product", "catalog_effort",
         "unicode_tool",
@@ -236,6 +237,7 @@ async def base_url(
             "name": "permissions",
             "config": {
                 "default_decision": "allow",
+                "review": {"mode": "auto_review" if scenario == "permission_review_unavailable" else "human"},
                 "rules": [
                     {"tool_pattern": "ask_user", "decision": "ask"},
                     {"tool_pattern": "edit", "decision": "ask"},
@@ -331,11 +333,11 @@ async def base_url(
                     yield event
 
         model_factory = FailureOnceMockLLM
-    elif scenario in {"permission", "permission_deny"}:
-        file_name = "approval.txt" if scenario == "permission" else "denied.txt"
+    elif scenario in {"permission", "permission_deny", "permission_review_unavailable"}:
+        file_name = "denied.txt" if scenario == "permission_deny" else "approval.txt"
         file_content = (
             "approved by the user"
-            if scenario == "permission"
+            if scenario != "permission_deny"
             else "must never be written"
         )
         model_responses = [
@@ -352,6 +354,19 @@ async def base_url(
             },
             answer,
         ]
+        if scenario == "permission_review_unavailable":
+            class UnavailableReview(MockLLM):
+                async def _astream_once(self, request):
+                    if "Review one pending XBot action" in request.messages[0].parts[0].text:
+                        yield ModelFailed(error=ProviderError(
+                            code="http_503", message="Upstream unavailable", retryable=False,
+                            category="provider", provider_details={"status_code": 503},
+                        ))
+                        return
+                    async for event in super()._astream_once(request):
+                        yield event
+
+            model_factory = UnavailableReview
     elif scenario == "interaction":
         model_responses = [
             {
@@ -751,13 +766,13 @@ async def socket_cut_proxy(base_url: str) -> AsyncIterator[tuple[str, SocketCutP
         await proxy.stop()
 
 
-def tui(client: XBotClient) -> TuiApp:
+def tui(client: XBotClient, *, mode="new") -> TuiApp:
     return tui_app(
         client,
         config=TransportConfig(
             session_id=SESSION_ID,
             thread_id=THREAD_ID,
-            mode="new",
+            mode=mode,
             reconnect_delays=(0.05, 0.1, 0.25),
         ),
         render_interval=0.01,
@@ -2563,6 +2578,33 @@ async def test_real_permission_request_can_be_approved_from_the_tui(
         assert app.screen.focused is composer.input
 
 
+@pytest.mark.parametrize("base_url", ["permission_review_unavailable"], indirect=True)
+async def test_real_manual_approval_shows_review_failure_after_reconnecting(real_client, tmp_path):
+    from XBotv2.tui.impl.view.selection import SelectionPanel
+
+    app = tui(real_client)
+    target = tmp_path / "workspace" / "approval.txt"
+    async with app.run_test(size=(68, 20)) as pilot:
+        await wait_for(pilot, lambda: connected_and_idle(app), description="Ready")
+        app.query_one("#composer", Composer).load_text("Write the sample once I approve it.")
+        await pilot.press("enter")
+        await wait_for(pilot, lambda: bool(app.query(SelectionPanel)), description="manual approval")
+        chooser = app.query_one(SelectionPanel)
+        assert "Auto-review · Review provider returned HTTP 503." in chooser.description_text
+        assert "503" in app.export_screenshot() and "Deny" in app.export_screenshot()
+        assert not target.exists()
+
+    resumed = tui(real_client, mode="resume")
+    async with resumed.run_test(size=(68, 20)) as pilot:
+        await wait_for(pilot, lambda: bool(resumed.query(SelectionPanel)), description="pending approval after reconnect")
+        chooser = resumed.query_one(SelectionPanel)
+        assert "Auto-review · Review provider returned HTTP 503." in chooser.description_text
+        assert all(row.tooltip is None for row in chooser.query(".selection-row"))
+        await pilot.press("enter")
+        await wait_for(pilot, lambda: REPLY in transcript_text(resumed), description="reply after manual approval")
+        assert target.read_text(encoding="utf-8") == "approved by the user"
+
+
 @pytest.mark.parametrize("base_url", ["permission_deny"], indirect=True)
 async def test_real_permission_request_can_be_denied_from_the_tui(
     real_client: XBotClient,
@@ -3610,8 +3652,6 @@ async def test_a_real_server_command_runs_and_answers(real_client: XBotClient) -
 
 
 async def test_status_panel_reports_the_attached_thread_over_http(real_client: XBotClient) -> None:
-    from XBotv2.tui.impl.view.selection import SelectionPanel
-
     app = tui(real_client)
     async with app.run_test(size=(100, 24)) as pilot:
         await wait_for(pilot, lambda: connected_and_idle(app), description="connected")
@@ -3631,9 +3671,9 @@ async def test_status_panel_reports_the_attached_thread_over_http(real_client: X
                     break
         app.query_one("#composer", Composer).load_text("/status")
         await pilot.press("enter")
-        await wait_for(pilot, lambda: bool(app.query(SelectionPanel)), description="TUI status panel")
+        await wait_for(pilot, lambda: bool(app.query(StatusPanel)), description="TUI status panel")
         with app.console.capture() as capture:
-            app.console.print(app.query_one(SelectionPanel).details.content)
+            app.console.print(app.query_one(StatusPanel).details.content)
         report = capture.get()
         assert SESSION_ID in report
         assert f"{THREAD_ID} · main" in report

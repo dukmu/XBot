@@ -18,6 +18,7 @@ from textual.widgets import Button, Checkbox, OptionList, Static
 from XBotv2.client import XBotClientError
 from XBotv2.interactions.api.models import Answered, UserInputRecorded, UserInputRequest
 from XBotv2.permissions.api.models import NamedPermission, PermissionRequest
+from XBotv2.permissions.api.protocol import PermissionReviewStatus
 from XBotv2.protocol.api.models import ErrorResponse
 from XBotv2.session.api.records import AssistantRecord
 from XBotv2.tui.impl.app import TuiApp
@@ -30,7 +31,7 @@ from XBotv2.tui.impl.view.jobs import JobPanel
 from XBotv2.tui.impl.view.queue import QueuePanel
 from XBotv2.tui.impl.view.selection import SelectionPanel
 from XBotv2.tui.impl.view.settings import SettingsPanel
-from XBotv2.tui.impl.view.status_bar import StatusBar
+from XBotv2.tui.impl.view.status_bar import StatusBar, StatusPanel
 from XBotv2.tui.impl.view.transcript import TranscriptScroll
 from XBotv2.tui.tests.factories import (
     PNG_BYTES,
@@ -440,14 +441,23 @@ async def test_escape_denies_a_permission_instead_of_abandoning_it() -> None:
         source="permissions",
         subject=NamedPermission(tool="shell"),
         reason="Run a command",
+        review_reason="Review provider returned HTTP 503.",
     )
     async with app.run_test(size=(100, 24)) as pilot:
         await settle(pilot)
         assert app.controller is not None
+        app.controller.dispatch(PermissionReviewStatus(
+            interaction_id=request.interaction_id, thread_id=THREAD, subject="shell",
+            status="needs_human", reason=request.review_reason,
+        ))
         app.controller.dispatch(InteractionOpened(request=request))
         await app.controller.flush()
         await pilot.pause()
-        assert bool(app.query(SelectionPanel))
+        panel = app.query_one(SelectionPanel)
+        assert "Run a command" in panel.description_text
+        assert "Auto-review · Review provider returned HTTP 503." in panel.description_text
+        assert all(row.tooltip is None for row in panel.query(".selection-row"))
+        assert "! Auto-review · shell · Awaiting human review" in transcript_text(app)
         assert "Approval required" in status_text(app)
 
         await pilot.press("escape")
@@ -2203,12 +2213,15 @@ async def test_arguments_still_go_to_the_server_command() -> None:
 async def test_status_uses_the_tui_report_with_the_server_catalog_present() -> None:
     backend = ScriptedBackend(commands=(command("status"),))
     app = app_for(backend)
-    async with app.run_test(size=(100, 24)) as pilot:
+    async with app.run_test(size=(68, 19)) as pilot:
         await settle(pilot)
+        transcript = app.query_one(TranscriptScroll)
+        previous_region = transcript.region
         app.query_one("#composer", Composer).load_text("/status")
         await pilot.press("enter")
         await settle(pilot)
-        panel = app.query_one(SelectionPanel)
+        panel = app.query_one(StatusPanel)
+        assert transcript.region == previous_region
         with app.console.capture() as capture:
             app.console.print(panel.details.content)
         report = capture.get()
@@ -2216,6 +2229,16 @@ async def test_status_uses_the_tui_report_with_the_server_catalog_present() -> N
         assert "Cache hit rate" in report
         assert "Input rate" in report and "Output rate" in report
         assert backend.command_calls == []
+        await pilot.press("pagedown")
+        await settle(pilot)
+        assert panel.query_one("#status-report-scroll").scroll_y > 0
+        assert transcript.region == previous_region
+        await pilot.click("#status-close")
+        await settle(pilot)
+        assert not app.query(StatusPanel)
+        assert transcript.region == previous_region
+        await pilot.press("x")
+        assert app.query_one("#composer", Composer).text == "x"
 
 
 async def test_settings_uses_server_resources_through_the_client() -> None:
@@ -2537,7 +2560,8 @@ async def test_media_only_history_and_nontext_tool_artifacts_are_visible() -> No
 
 
 @pytest.mark.parametrize("opening", ["permission", "question", "settings", "picker"])
-async def test_inline_panels_keep_conversation_and_composer_visible(opening: str) -> None:
+async def test_panels_share_controls_and_preserve_the_composer_draft(opening: str) -> None:
+    from XBotv2.tui.impl.view.panel import Panel
     from XBotv2.tui.impl.view.settings import SettingsPanel
 
     backend = ScriptedBackend(
@@ -2550,6 +2574,9 @@ async def test_inline_panels_keep_conversation_and_composer_visible(opening: str
         await settle(pilot)
         composer = app.query_one("#composer", Composer)
         composer.load_text("draft")
+        await settle(pilot)
+        transcript = app.query_one(TranscriptScroll)
+        transcript_region, composer_region = transcript.region, composer.region
         if opening in {"permission", "question"}:
             request = (
                 PermissionRequest(interaction_id="permission-inline", source="permissions",
@@ -2567,16 +2594,16 @@ async def test_inline_panels_keep_conversation_and_composer_visible(opening: str
         panel_type = {"permission": SelectionPanel, "question": InteractionInputPanel,
                       "settings": SettingsPanel, "picker": SelectionPanel}[opening]
         panel = app.query_one(panel_type)
-        transcript = app.query_one("#transcript")
+        assert isinstance(panel, Panel)
         assert "Conversation context" in transcript_text(app)
-        assert transcript.region.height > 0
         assert panel.region.height > 0
-        assert transcript.region.bottom <= panel.region.y
-        if opening == "settings":
-            assert not composer.display
-        else:
+        if opening in {"permission", "question"}:
+            assert transcript.region.bottom <= panel.region.y
             assert panel.region.bottom <= composer.region.y
-            assert composer.region.height > 0 and composer.region.bottom <= 24
+        else:
+            assert panel.parent.id == "overlay-panel"
+            assert transcript.region == transcript_region
+            assert composer.region == composer_region
         await pilot.press("escape")
         await settle(pilot)
         assert not app.query(panel_type)

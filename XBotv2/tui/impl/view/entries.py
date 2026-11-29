@@ -65,6 +65,9 @@ EntryWidget {
 EntryWidget.user, EntryWidget.assistant {
     margin-bottom: 1;
 }
+EntryWidget.notice, EntryWidget.error {
+    margin: 1 0;
+}
 EntryWidget > .meta {
     height: auto;
     text-style: bold;
@@ -335,7 +338,7 @@ def entry_header(entry: Entry, *, assistant_label: str = "Assistant") -> str:
     if isinstance(entry, NoticeEntry):
         if entry.notice_kind in _NOTICE_HEADERS:
             return _interaction_summary(entry)
-        if entry.notice_kind in {"completion_notice", "turn_summary"}:
+        if entry.notice_kind in {"completion_notice", "turn_summary", "permission_review"}:
             return entry.text
         if entry.level in {"warning", "error", "debug"}:
             return f"{entry.level}({entry.source or entry.notice_kind})"
@@ -359,14 +362,18 @@ def entry_body(entry: Entry) -> str:
             parts.append(f"result: {format_payload(entry.result)}")
         return "\n".join(parts)
     if isinstance(entry, NoticeEntry):
-        if entry.notice_kind in _NOTICE_HEADERS or entry.notice_kind in {"completion_notice", "turn_summary"}:
-            return ""
-        if entry.notice_kind == "context":
+        if entry.notice_kind in {"context", "permission_review"}:
             return entry.detail
+        if entry.notice_kind in _NOTICE_HEADERS or _inline_notice(entry):
+            return ""
         return f"{entry.text}\n{entry.detail}".strip() if entry.detail else entry.text
     if isinstance(entry, ErrorEntry):
         return entry.message
     raise TypeError(f"Unsupported entry: {entry!r}")
+
+
+def _inline_notice(entry: NoticeEntry) -> bool:
+    return entry.body_ref is None and not entry.detail and "\n" not in entry.text
 
 
 def _interaction_summary(entry: NoticeEntry) -> str:
@@ -408,7 +415,7 @@ def clamped(entry: Entry) -> bool:
     """
     if isinstance(entry, (AssistantEntry, UserEntry, ErrorEntry)):
         return False
-    if isinstance(entry, NoticeEntry) and entry.notice_kind in _REQUESTED_REPORTS:
+    if isinstance(entry, NoticeEntry) and (entry.notice_kind in _REQUESTED_REPORTS or entry.notice_kind == "permission_review"):
         return False
     return True
 
@@ -722,12 +729,10 @@ async def update_entry_widget(
                 await widget.mount(*blocks, before=_child(widget, ".attachments"))
         return True
     meta = _child(widget, ".meta")
-    if meta is not None and (
-        previous is None
-        or entry_header(previous, assistant_label=assistant_label)
-        != entry_header(entry, assistant_label=assistant_label)
-    ):
-        meta.update(_header(entry, assistant_label))
+    if meta is not None:
+        header = _header(entry, assistant_label)
+        if meta.content != header:
+            meta.update(header)
     if isinstance(entry, AssistantEntry) and (
         not isinstance(previous, AssistantEntry)
         or entry.streaming != previous.streaming
@@ -852,13 +857,22 @@ def looks_like_markdown(text: str) -> bool:
 
 
 def _header(entry: Entry, assistant_label: str) -> Text:
+    label = entry_header(entry, assistant_label=assistant_label)
     if isinstance(entry, NoticeEntry) and entry.notice_kind == "turn_summary":
         return Text(f"─ {terminal_label(entry.text)}", style="dim not bold")
     if isinstance(entry, NoticeEntry) and entry.notice_kind == "completion_notice":
-        return Text(terminal_label(entry.text), style="dim not bold", no_wrap=True, overflow="ellipsis")
-    colors = {"debug": "dim", "warning": "yellow", "error": "red"}
-    style = colors.get(entry.level, "") if isinstance(entry, NoticeEntry) else "red" if isinstance(entry, ErrorEntry) else ""
-    return Text(terminal_label(entry_header(entry, assistant_label=assistant_label)), style=style)
+        return Text(f"• {terminal_label(entry.text)}", style="dim not bold")
+    if isinstance(entry, ErrorEntry):
+        return Text(f"× {terminal_label(label)}", style="red")
+    if isinstance(entry, NoticeEntry):
+        if entry.notice_kind in _NOTICE_HEADERS:
+            return Text(terminal_label(label))
+        markers = {"warning": ("!", "yellow"), "error": ("×", "red"), "debug": ("·", "dim")}
+        marker, style = markers.get(entry.level, ("•", "dim not bold"))
+        if _inline_notice(entry) and entry.text and label != entry.text:
+            label = f"{label} · {entry.text}" if entry.level in markers or entry.source else entry.text
+        return Text(f"{marker} {terminal_label(label)}", style=style)
+    return Text(terminal_label(label))
 
 
 def _tool_call_label(entry: ToolEntry) -> str:

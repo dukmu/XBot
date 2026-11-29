@@ -303,6 +303,25 @@ async def test_rendering_an_unchanged_state_mounts_nothing_new() -> None:
         assert app.view.widget_for("m1") is widget, "an unchanged entry is not rebuilt"
 
 
+async def test_transcript_notices_have_markers_and_spacing_between_turns() -> None:
+    state = build_state(user("first", "check the result"))
+    reduce(state, LocalNotice(notice_kind="thread", text="Back on the main thread"))
+    reduce(state, LocalNotice(notice_kind="config", text="Overlay could not be read", level="warning"))
+    for event in FrameTranslator(session_id=SESSION, thread_id=THREAD).translate(
+        frames(user("next", "continue"))[0],
+    ):
+        reduce(state, event)
+    async with harness(limit=6, size=(70, 24)) as (app, pilot):
+        await app.view.render(state)
+        await pilot.pause()
+        first, info, warning, next_prompt = app.view.container.children
+        assert part_of(info, ".meta") == "• Back on the main thread"
+        assert part_of(warning, ".meta") == "! warning(config) · Overlay could not be read"
+        assert not info.query(".body") and not warning.query(".body")
+        for upper, lower in ((first, info), (info, warning), (warning, next_prompt)):
+            assert lower.region.y > upper.region.bottom
+
+
 async def test_reasoning_updates_do_not_reparse_an_unchanged_answer(monkeypatch):
     from textual.widgets import Static
     from XBotv2.tui.impl.view.blocks import ClampedBlock

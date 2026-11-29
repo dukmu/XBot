@@ -1,24 +1,22 @@
 """Inline selection, ordering, and preview of footer items."""
 
-from collections.abc import Callable
 from typing import get_args
 
 from rich.text import Text
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.events import Resize
-from textual.widget import Widget
-from textual.widgets import Label, OptionList, Static
+from textual.widgets import OptionList, Static
 from textual.widgets.option_list import Option
 
 from XBotv2.tui.impl.config import StatusLineItem
+from XBotv2.tui.impl.view.panel import Panel, panel_heading
 from XBotv2.tui.impl.view.status_bar import StatusLine, render_status_line
 
 
-class StatusLineSetup(Widget):
+class StatusLineSetup(Panel[tuple[StatusLineItem, ...]]):
     DEFAULT_CSS = """
     StatusLineSetup { width: 100%; height: auto; max-height: 100%; padding: 0 1; }
-    StatusLineSetup > Label { text-style: bold; }
     #status-line-options {
         height: 5;
         max-height: 65%;
@@ -40,13 +38,12 @@ class StatusLineSetup(Widget):
     ]
 
     def __init__(self, model: StatusLine, selected: tuple[StatusLineItem, ...]) -> None:
-        super().__init__(classes="report")
+        super().__init__()
         self.model = model
         self.selected = list(dict.fromkeys(selected))
-        self.on_result: Callable[[tuple[StatusLineItem, ...] | None], None] | None = None
 
     def compose(self) -> ComposeResult:
-        yield Label("Status line")
+        yield panel_heading("Status line")
         yield OptionList(*self._options(), id="status-line-options", compact=True)
         yield Static("", id="status-line-preview")
         yield Static(
@@ -135,9 +132,4 @@ class StatusLineSetup(Widget):
             self._refresh_items(item)
 
     def action_save(self) -> None:
-        if self.on_result:
-            self.on_result(tuple(self.selected))
-
-    def action_cancel(self) -> None:
-        if self.on_result:
-            self.on_result(None)
+        self._finish(tuple(self.selected))

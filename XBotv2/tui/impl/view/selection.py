@@ -17,6 +17,7 @@ from textual.events import Click, Key, MouseScrollDown, MouseScrollUp, Resize
 from textual.widget import Widget
 from textual.widgets import Input, Static
 from XBotv2.tui.impl.view.display import clip_cells, terminal_body, terminal_label
+from XBotv2.tui.impl.view.panel import Panel, panel_heading
 
 MAX_ROWS = 12
 
@@ -26,22 +27,20 @@ SelectionPanel {
     height: auto;
     max-height: 100%;
 }
-SelectionPanel.report { height: 1fr; padding: 0 1; }
-SelectionPanel.report #selection { height: 1fr; padding: 0; }
 #selection {
     width: 100%;
     height: auto;
     max-height: 100%;
     padding: 0 1;
 }
-#selection-title {
-    height: 1;
-    text-style: bold;
-}
 #selection-description {
     height: auto;
     color: $text-muted;
     margin-bottom: 1;
+}
+#selection-context {
+    height: auto;
+    max-height: 45%;
 }
 #selection-input, #selection-input:focus {
     height: 1;
@@ -138,13 +137,16 @@ class SelectionModel:
         return SelectionModel(options=replacements, index=0)
 
 
-class SelectionPanel(Widget):
-    """An inline list reporting a choice to its owner."""
+class SelectionPanel(Panel[str]):
+    """A scrollable list reporting a choice to its owner."""
 
     can_focus = True
 
     DEFAULT_CSS = SELECTION_CSS
-    BINDINGS = [("escape", "cancel", "Cancel")]
+    BINDINGS = [
+        ("pageup", "page_body(-1)", "Page up"),
+        ("pagedown", "page_body(1)", "Page down"),
+    ]
 
     def __init__(
         self,
@@ -162,10 +164,8 @@ class SelectionPanel(Widget):
         show_selected_detail: bool = False,
     ) -> None:
         super().__init__()
-        self.on_result: Callable[[str | None], None] | None = None
         self.title_text = title
         choices = tuple(options)
-        self.set_class(details is not None and not choices and search is None, "report")
         initial_index = next(
             (
                 index
@@ -188,19 +188,13 @@ class SelectionPanel(Widget):
         self._query = ""
 
     def compose(self) -> ComposeResult:
-        if self.has_class("report"):
-            yield Static(Text(terminal_label(self.title_text)), id="selection-title")
-            with VerticalScroll(id="selection", can_focus=False):
-                yield self.details
-            if self.hint_text:
-                yield Static(Text(terminal_label(self.hint_text)), id="selection-hint")
-            return
         with VerticalScroll(id="selection", classes="compact" if self.compact else ""):
-            yield Static(Text(terminal_label(self.title_text)), id="selection-title")
-            if self.description_text:
-                yield Static(Text(terminal_body(self.description_text)), id="selection-description")
-            if self.details is not None:
-                yield self.details
+            yield panel_heading(self.title_text, title_id="selection-title", close=self.cancel_value is None)
+            if self.compact and (self.description_text or self.details is not None):
+                with VerticalScroll(id="selection-context", can_focus=False):
+                    yield from self._context_widgets()
+            else:
+                yield from self._context_widgets()
             if self.search is not None:
                 yield Input(
                     placeholder=self.placeholder or "type to filter",
@@ -215,6 +209,12 @@ class SelectionPanel(Widget):
                 yield Static("", id="selection-metadata")
             if self.hint_text:
                 yield Static(Text(terminal_label(self.hint_text)), id="selection-hint")
+
+    def _context_widgets(self) -> ComposeResult:
+        if self.description_text:
+            yield Static(Text(terminal_body(self.description_text)), id="selection-description")
+        if self.details is not None:
+            yield self.details
 
     def on_mount(self) -> None:
         self._rows = [node for node in self.query(".selection-row")]
@@ -231,13 +231,6 @@ class SelectionPanel(Widget):
     # --- input --------------------------------------------------------
 
     def on_key(self, event: Key) -> None:
-        if not self.model.options and self.details is not None and event.key in {"up", "down", "pageup", "pagedown"}:
-            event.stop()
-            scroll = self.query_one("#selection", VerticalScroll)
-            direction = -1 if event.key in {"up", "pageup"} else 1
-            step = scroll.size.height if event.key in {"pageup", "pagedown"} else 1
-            scroll.scroll_relative(y=direction * step, animate=False, immediate=True)
-            return
         if event.key == "up":
             event.stop()
             self.model = self.model.move(-1)
@@ -289,15 +282,17 @@ class SelectionPanel(Widget):
     def action_cancel(self) -> None:
         self._finish(self.cancel_value)
 
+    def action_page_body(self, direction: int) -> None:
+        scroll = self.query_one_optional("#selection-context", VerticalScroll)
+        if scroll is None or scroll.max_scroll_y == 0:
+            scroll = self.query_one("#selection", VerticalScroll)
+        scroll.scroll_relative(y=direction * scroll.size.height, animate=False, immediate=True)
+
     # --- rendering ----------------------------------------------------
 
     def _choose(self) -> None:
         current = self.model.current
         self._finish(current.value if current is not None else None)
-
-    def _finish(self, value: str | None) -> None:
-        if self.on_result is not None:
-            self.on_result(value)
 
     def _render_options(self) -> None:
         if self.model.index < self._window_start:
@@ -318,9 +313,6 @@ class SelectionPanel(Widget):
             selected = self._window_start + position == self.model.index
             row.set_class(selected, "selected")
             row.update(self._option_text(option, selected, row.content_size.width))
-            row.tooltip = Text(" · ".join(
-                terminal_label(part) for part in (option.label, option.detail) if part
-            ))
         if self.search is not None:
             self.query_one("#selection-empty").display = not visible
         if self.show_selected_detail:
