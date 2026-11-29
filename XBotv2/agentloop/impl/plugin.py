@@ -128,7 +128,7 @@ async def mount_engine(ctx):
         runtime_log=ctx.runtime_log,
         inbox=ctx.require(INBOX),
         artifacts=ctx.artifacts,
-        record_step=store.journal.commit,
+        record_step=store.journal.record_step,
     )
     runner = AgentLoop(_context=ctx, _engine=engine, interactive=ctx.interactive)
     ctx.provide(AGENT_LOOP, runner)

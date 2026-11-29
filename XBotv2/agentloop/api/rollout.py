@@ -12,7 +12,7 @@ from XBotv2.agentloop.api.storage import ExecutionRecord
 from XBotv2.core.api.domain import ResolvedModelSelection
 from XBotv2.core.api.history import DurableEvent
 from XBotv2.core.api.messages import ConversationMessage
-from XBotv2.core.api.provider import ProviderMessage, ToolSchema
+from XBotv2.core.api.provider import ProviderMessage, ProviderSystem, ToolSchema
 
 
 class _Event(BaseModel):
@@ -81,6 +81,41 @@ class ModelRequested(_Event):
     estimated_input_tokens: int = Field(ge=0)
 
 
+class RequestHeaderChanged(_Event):
+    kind: Literal["request_header_changed"] = "request_header_changed"
+    selection: ResolvedModelSelection
+    tools: tuple[ToolSchema, ...]
+
+
+class SystemPromptChanged(_Event):
+    kind: Literal["system_prompt_changed"] = "system_prompt_changed"
+    message: ProviderSystem | None
+
+
+class HistorySpan(_Event):
+    """A zero-based, half-open range in the current durable working set."""
+
+    kind: Literal["history_span"] = "history_span"
+    start: int = Field(ge=0)
+    stop: int = Field(gt=0)
+
+
+RequestComponent: TypeAlias = Annotated[HistorySpan | LiteralContext, Field(discriminator="kind")]
+
+
+class RequestStarted(_Event):
+    """Use the preceding request header and leading system message at this log position."""
+
+    kind: Literal["request_started"] = "request_started"
+    turn: int = Field(ge=1)
+    step: int = Field(ge=1)
+    response_id: str
+    turn_id: str
+    history_revision: int | None = Field(ge=0)
+    context: tuple[RequestComponent, ...]
+    estimated_input_tokens: int = Field(ge=0)
+
+
 class ModelRequestFailed(_Event):
     kind: Literal["model_request_failed"] = "model_request_failed"
     response_id: str
@@ -96,6 +131,9 @@ RolloutEvent: TypeAlias = Annotated[
     | ExecutionInterrupted
     | ForkProjected
     | ModelRequested
+    | RequestHeaderChanged
+    | SystemPromptChanged
+    | RequestStarted
     | ModelRequestFailed,
     Field(discriminator="kind"),
 ]

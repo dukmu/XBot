@@ -59,7 +59,7 @@ class ContextBuildHandler:
         sources: dict[str, int] = {}
         prompt_sources: dict[str, None] = {}
         compaction_summaries = 0
-        history_count = 0
+        history_sources = []
         canonical = True
         for component in built_context.components:
             if isinstance(component, (InlinePromptComponent, FilePromptComponent, RequestNote)):
@@ -68,11 +68,12 @@ class ContextBuildHandler:
             else:
                 source = "history"
                 if isinstance(component, HistoryComponent):
+                    index = len(history_sources)
                     canonical = (
-                        canonical and history_count < len(event.history)
-                        and component.message is event.history[history_count]
+                        canonical and index < len(event.history)
+                        and component.message is event.history[index]
                     )
-                    history_count += 1
+                    history_sources.append(component.message)
                     if isinstance(component.message, CompactionSummaryMessage):
                         compaction_summaries += 1
             sources[source] = sources.get(source, 0) + 1
@@ -106,7 +107,9 @@ class ContextBuildHandler:
                 else 0
             ),
         )
+        history_count = len(history_sources)
         return CompiledContext(
             tuple(messages), tuple(prompt_sources), compaction_summaries,
             history_count if canonical and history_count == len(event.history) else 0,
+            tuple(history_sources),
         )

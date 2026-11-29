@@ -80,6 +80,8 @@ class CompiledContext:
     prompt_sources: tuple[str, ...]
     compaction_summaries: int
     canonical_history_count: int = 0
+    # Source messages for the compiled history block, in provider message order.
+    history_sources: tuple[ConversationMessage, ...] = ()
 
 
 class ContextCompiler(Protocol):

@@ -4,7 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from XBotv2.agentloop.api.rollout import RolloutBatch, RolloutEvent
+from XBotv2.agentloop.api.rollout import (
+    ModelRequestFailed, RequestHeaderChanged, RequestStarted, RolloutBatch, RolloutEvent,
+    SystemPromptChanged,
+)
+from XBotv2.agentloop.impl.request_trace import RequestTrace
 from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.file_io import run_file_io
 from XBotv2.persistence.api.contracts import Field, Model, ReadTx, ScopedStore, ValueType, WriteTx
@@ -21,6 +25,10 @@ CHECKPOINT = Model(
     ),
     ("id",),
 )
+# Row 1 is the committed tail. Request state has its own cursor per event.
+_REQUEST_HEADER = (2,)
+_REQUEST_POSITIONS = {RequestHeaderChanged: _REQUEST_HEADER, SystemPromptChanged: (3,)}
+RequestState = RequestHeaderChanged | SystemPromptChanged
 
 
 class ThreadJournal:
@@ -35,6 +43,7 @@ class ThreadJournal:
         self._thread = thread
         self.log = log
         self._project = project
+        self._request_state: dict[type[RequestState], tuple[int, RequestState]] = {}
 
     @staticmethod
     def checkpoint(tx: ReadTx) -> tuple[int, int]:
@@ -49,6 +58,43 @@ class ThreadJournal:
         else:
             tx.update(CHECKPOINT, (1,), row)
 
+    def _project_batch(self, tx: WriteTx, batch: RolloutBatch, offset: int) -> tuple[object, ...]:
+        results = []
+        for event in batch.events:
+            key = _REQUEST_POSITIONS.get(type(event))
+            if key is None:
+                if isinstance(event, RequestStarted) and tx.get(CHECKPOINT, _REQUEST_HEADER) is None:
+                    raise OperationError("rollout_corrupt", "A model request has no recorded header.")
+                results.append(self._project(tx, event))
+                continue
+            row = {"offset": offset, "sequence": batch.sequence}
+            if tx.get(CHECKPOINT, key) is None:
+                tx.insert(CHECKPOINT, {"id": key[0], **row})
+            else:
+                tx.update(CHECKPOINT, key, row)
+            results.append(None)
+        return tuple(results)
+
+    def _latest_request_state(
+        self, tx: ReadTx, event_type: type[RequestState], through: int,
+    ) -> RequestState | None:
+        position = tx.get(CHECKPOINT, _REQUEST_POSITIONS[event_type])
+        if position is None:
+            return None
+        offset = position["offset"]
+        cached = self._request_state.get(event_type)
+        if cached is not None and cached[0] == offset:
+            return cached[1]
+        page = self.log.read_page(offset, through, limit=1, budget=MAX_BATCH_BYTES)
+        if page.batches:
+            batch = RolloutBatch.model_validate_json(page.batches[0].body)
+            if batch.sequence == position["sequence"]:
+                for event in reversed(batch.events):
+                    if isinstance(event, event_type):
+                        self._request_state[event_type] = (offset, event)
+                        return event
+        raise OperationError("rollout_corrupt", f"Invalid {event_type.__name__} at byte {offset}.")
+
     def _recover_page(self, tx: WriteTx, offset: int, sequence: int, end: int) -> bool:
         if offset > end:
             raise OperationError("rollout_missing", "The committed thread log prefix is missing.")
@@ -60,8 +106,7 @@ class ThreadJournal:
             sequence += 1
             if batch.sequence != sequence:
                 raise OperationError("rollout_corrupt", f"Invalid sequence at byte {item.before}.")
-            for event in batch.events:
-                self._project(tx, event)
+            self._project_batch(tx, batch, item.before)
         self.log.flush(discard_after=page.through if page.torn_tail else None)
         if page.through != offset:
             self._advance(tx, offset, page.through, sequence)
@@ -89,8 +134,33 @@ class ThreadJournal:
     async def commit(self, event: RolloutEvent, *, validate=None):
         return (await self.commit_batch((event,), validate=validate))[0]
 
+    async def record_step(self, trace: RequestTrace | ModelRequestFailed) -> None:
+        if isinstance(trace, ModelRequestFailed):
+            await self.commit(trace)
+            return
+
+        def events(tx: WriteTx, offset: int) -> tuple[RolloutEvent, ...]:
+            header = self._latest_request_state(tx, RequestHeaderChanged, offset)
+            system = self._latest_request_state(tx, SystemPromptChanged, offset)
+            changes: list[RolloutEvent] = []
+            if trace.header != header:
+                changes.append(trace.header)
+            if trace.system != system and (system is not None or trace.system.message is not None):
+                changes.append(trace.system)
+            return (*changes, trace.request)
+
+        await self._commit_batch(events)
+
     async def commit_batch(
         self, events: tuple[RolloutEvent, ...], *, validate=None, timestamp=None
+    ):
+        return await self._commit_batch(
+            lambda _tx, _offset: events, validate=validate, timestamp=timestamp,
+        )
+
+    async def _commit_batch(
+        self, prepare: Callable[[WriteTx, int], tuple[RolloutEvent, ...]], *,
+        validate=None, timestamp=None,
     ):
         await self._thread.ensure()
 
@@ -103,13 +173,14 @@ class ThreadJournal:
                     return None
                 if validate is not None:
                     validate(tx)
-                results = tuple(self._project(tx, event) for event in events)
+                batch = RolloutBatch(
+                    sequence=sequence + 1,
+                    events=prepare(tx, offset),
+                    **({"timestamp": timestamp} if timestamp is not None else {}),
+                )
+                results = self._project_batch(tx, batch, offset)
                 if results == (False,):
                     return results
-                if timestamp is None:
-                    batch = RolloutBatch(sequence=sequence + 1, events=events)
-                else:
-                    batch = RolloutBatch(sequence=sequence + 1, events=events, timestamp=timestamp)
                 after = self.log.append_batch(offset, batch.model_dump_json().encode())
                 self._advance(tx, offset, after, batch.sequence)
                 return results

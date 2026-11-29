@@ -25,8 +25,8 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from typing import Any
 from XBotv2.agentloop.impl.inbox import AgentInbox
-from XBotv2.agentloop.api.rollout import ModelRequested, ModelRequestFailed
-from XBotv2.agentloop.impl.request_trace import describe_request, request_context
+from XBotv2.agentloop.api.rollout import ModelRequestFailed
+from XBotv2.agentloop.impl.request_trace import RequestTrace, describe_request, trace_request
 from XBotv2.agentloop.api.outputs import (
     AssistantCompleted,
     AssistantReasoningDelta,
@@ -241,7 +241,7 @@ class Engine:
         runtime_log: RuntimeLog = DEFAULT_RUNTIME_LOG,
         inbox: AgentInbox,
         artifacts=None,
-        record_step: Callable[[ModelRequested | ModelRequestFailed], Awaitable[object]] | None = None,
+        record_step: Callable[[RequestTrace | ModelRequestFailed], Awaitable[object]] | None = None,
     ) -> None:
         self.model_client = model_client
         self.tools = tools
@@ -614,8 +614,6 @@ class Engine:
                         break
                     context_messages = context_build.messages
                     provenance = context_build.provenance
-                    if context_messages is not provenance.messages:
-                        provenance = None
                     if finishing_for is not None:
                         notice_at = (
                             1
@@ -644,7 +642,9 @@ class Engine:
                     break
             if turn_complete:
                 break
-            request_provenance = provenance
+            request_provenance = (
+                provenance if provenance is not None and context_messages is provenance.messages else None
+            )
             if request_provenance is not None and (
                 len(model_request.messages) != len(request_provenance.messages)
                 or any(
@@ -664,16 +664,12 @@ class Engine:
             )
             response_id = MessageId(f"assistant-{self.turn_count}-{step}-{uuid.uuid4().hex}")
             if self._record_step is not None:
-                await self._record_step(ModelRequested(
+                await self._record_step(trace_request(
+                    model_request, provenance, self.messages.snapshot(), self.messages.committed_version,
                     turn=self.turn_count,
                     step=step,
                     response_id=response_id,
                     turn_id=self._request_id.get(),
-                    selection=model_request.selection,
-                    context=request_context(
-                        model_request, request_provenance, self.messages.committed_version,
-                    ),
-                    tools=model_request.tools,
                     estimated_input_tokens=estimated_input_tokens,
                 ))
             yield ModelStepStarted(context=self.latest_context)

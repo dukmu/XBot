@@ -2,11 +2,22 @@
 
 from collections import Counter
 from collections.abc import Sequence
+from dataclasses import dataclass
 
 from XBotv2.agentloop.api.context import CompiledContext, RequestContext
-from XBotv2.agentloop.api.rollout import HistoryContext, LiteralContext
+from XBotv2.agentloop.api.rollout import (
+    HistorySpan, LiteralContext, RequestComponent, RequestHeaderChanged, RequestStarted,
+    SystemPromptChanged,
+)
 from XBotv2.core.api.messages import CompactionSummaryMessage, ConversationMessage, RuntimeNoticeMessage
-from XBotv2.core.api.provider import ModelRequest
+from XBotv2.core.api.provider import ModelRequest, ProviderMessage, ProviderSystem
+
+
+@dataclass(frozen=True, slots=True)
+class RequestTrace:
+    header: RequestHeaderChanged
+    system: SystemPromptChanged
+    request: RequestStarted
 
 
 def describe_request(
@@ -49,17 +60,89 @@ def describe_request(
     )
 
 
-def request_context(
-    request: ModelRequest, provenance: CompiledContext | None, revision: int | None
-) -> tuple[HistoryContext | LiteralContext, ...]:
-    messages = request.messages
-    count = provenance.canonical_history_count if provenance is not None else 0
-    if revision is None or not count:
-        return tuple(LiteralContext(message=item) for item in messages)
-
-    first = int(messages[0].role == "system")
-    return (
-        *(LiteralContext(message=item) for item in messages[:first]),
-        HistoryContext(revision=revision, count=count),
-        *(LiteralContext(message=item) for item in messages[first + count :]),
+def trace_request(
+    request: ModelRequest,
+    provenance: CompiledContext | None,
+    history: tuple[ConversationMessage, ...],
+    revision: int | None,
+    *,
+    turn: int,
+    step: int,
+    response_id: str,
+    turn_id: str,
+    estimated_input_tokens: int,
+) -> RequestTrace:
+    system = request.messages[0] if request.messages else None
+    if not isinstance(system, ProviderSystem):
+        system = None
+    body = request.messages[1:] if system is not None else request.messages
+    sources = provenance if revision is not None else None
+    return RequestTrace(
+        RequestHeaderChanged(selection=request.selection, tools=request.tools),
+        SystemPromptChanged(message=system),
+        RequestStarted(
+            turn=turn,
+            step=step,
+            response_id=response_id,
+            turn_id=turn_id,
+            history_revision=revision,
+            context=tuple(_context_components(body, sources, history)),
+            estimated_input_tokens=estimated_input_tokens,
+        ),
     )
+
+
+def _context_components(
+    body: tuple[ProviderMessage, ...],
+    provenance: CompiledContext | None,
+    history: tuple[ConversationMessage, ...],
+) -> Sequence[RequestComponent]:
+    if provenance is None or not provenance.history_sources:
+        return [LiteralContext(message=message) for message in body]
+
+    sources = provenance.history_sources
+    first = int(provenance.messages[0].role == "system")
+    compiled = provenance.messages[first : first + len(sources)]
+    if sources == history and body[: len(compiled)] == compiled:
+        return [
+            HistorySpan(start=0, stop=len(compiled)),
+            *(LiteralContext(message=message) for message in body[len(compiled) :]),
+        ]
+
+    # Hooks may insert, filter, reorder or copy context. A surviving message
+    # still refers to the durable body even when the full prefix has changed.
+    durable = {message.id: (index, message) for index, message in enumerate(history)}
+    positions = {}
+    originals = {}
+    for source, message in zip(sources, compiled, strict=True):
+        entry = durable.get(source.id)
+        if entry is not None and source == entry[1]:
+            positions[id(message)] = entry[0]
+            originals[entry[0]] = message
+    copied: dict[str, int] | None = None
+    components: list[RequestComponent] = []
+    start = stop = 0
+    next_position = 0
+    for message in body:
+        position = positions.get(id(message))
+        if position is None and message == originals.get(next_position):
+            position = next_position
+        if position is None and positions and not isinstance(message, ProviderSystem):
+            if copied is None:
+                copied = {original.model_dump_json(): index for index, original in originals.items()}
+            position = copied.get(message.model_dump_json())
+        if position is not None:
+            next_position = position + 1
+        if start < stop and position == stop:
+            stop += 1
+            continue
+        if start < stop:
+            components.append(HistorySpan(start=start, stop=stop))
+        if position is None:
+            components.append(LiteralContext(message=message))
+            start = stop = 0
+        else:
+            start, stop = position, position + 1
+    if start < stop:
+        components.append(HistorySpan(start=start, stop=stop))
+    return components

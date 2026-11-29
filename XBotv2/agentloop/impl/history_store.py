@@ -11,7 +11,8 @@ from pydantic import TypeAdapter
 from XBotv2.agentloop.impl.artifacts import ARTIFACT_REFS, remember_artifact
 from XBotv2.agentloop.impl.input_store import INPUT
 from XBotv2.agentloop.api.rollout import (
-    HistoryContext, HistoryEdited, MessagesCommitted, ModelRequested, TransactionRecorded,
+    HistoryContext, HistoryEdited, HistorySpan, MessagesCommitted, ModelRequested, RequestStarted,
+    TransactionRecorded,
 )
 from XBotv2.agentloop.impl.journal import ThreadJournal
 from XBotv2.core.api.domain import (
@@ -587,11 +588,16 @@ def project_history(tx: WriteTx, session_id: str, event):
             )
         case TransactionRecorded():
             _record_transaction(tx, session_id, event.event, event.timestamp)
-        case ModelRequested():
+        case ModelRequested() | RequestStarted():
             head = _head(tx)
             for component in event.context:
                 if isinstance(component, HistoryContext):
                     if component.revision != head[_VERSION] or component.count != head[_SURFACE_COUNT]:
+                        raise HistoryRevisionConflict("Recorded model context does not match the working set.")
+                elif isinstance(component, HistorySpan):
+                    if event.history_revision != head[_VERSION] or not (
+                        component.start < component.stop <= head[_SURFACE_COUNT]
+                    ):
                         raise HistoryRevisionConflict("Recorded model context does not match the working set.")
                 else:
                     for part in component.message.parts:

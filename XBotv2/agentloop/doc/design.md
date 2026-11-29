@@ -78,6 +78,14 @@ indexes support bounded page reads across live and archived threads.
 Compaction replaces the working set and retains the transcript. Reopen
 loads the saved working set using its persisted positions.
 
+AgentLoop appends a request header when the effective model selection or
+ordered tool schemas change. It records changes to the leading system
+message independently. Each request uses those latest events and reads
+unchanged messages from ranges in the working-set revision at that point
+in the log. Request-local additions and replacements are recorded at their
+actual positions. Reopen reads the latest header and system events by byte
+position from the same index used for replay.
+
 Record and display previews serve different clients. The display API
 fetches individual bodies or artifact ranges on demand. The archive
 checks a thread's artifact references before returning a body. Tool
