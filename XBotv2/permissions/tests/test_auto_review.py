@@ -9,9 +9,9 @@ from XBotv2.agentloop.api.contracts import AGENT_LOOP, TOOLS
 from XBotv2.agentloop.api.events import RUNTIME_EVENT
 from XBotv2.agents.api.contracts import AGENT_RUNTIME
 from XBotv2.commands.api.contracts import COMMANDS
-from XBotv2.core.api.domain import ProviderError
+from XBotv2.core.api.domain import LengthLimitedStop, ProviderError
 from XBotv2.core.api.paths import RuntimePaths
-from XBotv2.core.api.stream import ModelFailed
+from XBotv2.core.api.stream import ModelCompleted, ModelFailed
 from XBotv2.core.api.tools import Tool, ToolCall, ToolDenied, ToolFailed, ToolSucceeded
 from XBotv2.interactions.api.contracts import CLIENT_EVENTS, InteractionNotPending
 from XBotv2.interactions.api.responses import respond
@@ -75,6 +75,7 @@ async def test_main_turn_executes_only_the_approved_escalated_call(tmp_path, mon
         await _run_turn(scope, "Run pwd outside the sandbox in this workspace once.")
         assert len(model.request_history) == 3
         assert model.request_history[1].tools == ()
+        assert model.request_history[1].selection == model.request_history[0].selection
         assert str(scope.thread_info.workspace_root) in model.request_history[1].messages[1].parts[0].text
         assert [item.status for item in reviews] == ["reviewing", "approved"]
         assert scope.require(CLIENT_EVENTS).pending_interactions() == []
@@ -160,19 +161,29 @@ async def test_timeout_opens_one_human_pending_and_late_answers_fail(tmp_path, m
         await scope.root.close()
 
 
-async def test_provider_unavailable_leaves_one_pending_request_with_a_safe_reason(tmp_path):
-    class UnavailableReview(MockLLM):
+@pytest.mark.parametrize(("failure", "reason"), [
+    ("http_error", "Review provider returned HTTP 503."),
+    ("output_limit", "The review model reached its output limit before completing a decision."),
+])
+async def test_failed_review_leaves_one_pending_request_with_a_safe_reason(tmp_path, failure, reason):
+    class FailingReview(MockLLM):
         async def _astream_once(self, request):
             if "Review one pending XBot action" in request.messages[0].parts[0].text:
-                yield ModelFailed(error=ProviderError(
-                    code="http_503", message="Raw upstream diagnostic may contain credentials",
-                    retryable=False, category="provider", provider_details={"status_code": 503},
-                ))
+                if failure == "http_error":
+                    yield ModelFailed(error=ProviderError(
+                        code="http_503", message="Raw upstream diagnostic may contain credentials",
+                        retryable=False, category="provider", provider_details={"status_code": 503},
+                    ))
+                else:
+                    response = self.to_response({"content": APPROVE})
+                    yield ModelCompleted(response=response.model_copy(update={
+                        "stop": LengthLimitedStop(limit_kind="output_tokens"),
+                    }))
                 return
             async for event in super()._astream_once(request):
                 yield event
 
-    scope = await _open(tmp_path, UnavailableReview([
+    scope = await _open(tmp_path, FailingReview([
         {"tool_calls": [{"name": "lookup", "args": {"entry": "report"}}]},
         {"content": "Done."},
     ]))
@@ -192,7 +203,7 @@ async def test_provider_unavailable_leaves_one_pending_request_with_a_safe_reaso
                 while not router.pending_interactions():
                     await asyncio.sleep(0.005)
             [pending] = router.pending_interactions()
-            assert pending.review_reason == "Review provider returned HTTP 503."
+            assert pending.review_reason == reason
             assert not calls
             await respond(scope.require(SESSIONS), "approval", "main", pending.interaction_id, Allowed())
         assert calls == ["report"]

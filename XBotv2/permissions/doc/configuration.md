@@ -194,7 +194,8 @@ review. The setting is saved with the session. `review.model_route` in the
 `permissions` plugin config optionally pins a `provider` and `model` from the
 LLM catalog. With `model_route: null`, each review uses the main thread's model
 and effort at the start of the review, even after the main thread switches models.
-`review.timeout_seconds` defaults to 30.
+The selected model's output budget includes reasoning. `review.timeout_seconds`
+defaults to 30.
 
 Only pending approvals qualify. Exact tool calls and scoped resource requests
 can be approved once, denied, or handed to the human. For `request_permission`,
@@ -202,7 +203,7 @@ automatic review requires literal constraints for the whole tool schema.
 Broad patterns still open a human prompt. All one-use resource grants apply to
 a matching filesystem tool in the requesting thread. The judge receives recent
 main-thread user instructions and the bounded
-action. Large or potentially sensitive inputs, invalid responses, provider
+action. Large or potentially sensitive inputs, incomplete or invalid responses, provider
 failures, and timeouts go to the existing human approval flow. The TUI shows
 the requesting thread, review status, and reason. When a review goes to the
 human, the pending request keeps the review reason alongside the original

@@ -161,10 +161,6 @@ class PermissionReviewer:
             self._main.require(LLM), self._main.require(MODEL),
             state.metadata.value.runtime_selection.model, self.config.model_route,
         ) as (client, selection):
-            generation = selection.generation.model_copy(update={
-                "max_output_tokens": min(1024, selection.generation.max_output_tokens),
-            })
-            selection = selection.model_copy(update={"generation": generation})
             model_request = ModelRequest(messages=messages, tools=(), selection=selection)
             response = await invoke_llm(client, model_request)
         await origin.emit(AUXILIARY_USAGE_OBSERVED, AuxiliaryUsageObserved(
@@ -179,7 +175,18 @@ class PermissionReviewer:
         if response.stop.kind != "completed" or any(
             not isinstance(part, (TextPart, ReasoningPart)) for part in response.parts
         ):
-            return ReviewVerdict(decision="needs_human", reason="The review model did not complete its response.")
+            reason = (
+                "The review model reached its output limit before completing a decision."
+                if response.stop.kind == "length_limited"
+                else "The review model did not complete its response."
+            )
+            DEFAULT_RUNTIME_LOG.bind("permissions").warning(
+                "permission.review.incomplete", request_id=request.interaction_id,
+                provider=selection.route.provider, model=selection.route.model,
+                stop=response.stop.kind, output_tokens=response.usage.counters.output,
+                max_output_tokens=selection.generation.max_output_tokens,
+            )
+            return ReviewVerdict(decision="needs_human", reason=reason)
         verdict = ReviewVerdict.model_validate_json("".join(
             part.text for part in response.parts if isinstance(part, TextPart)
         ))
