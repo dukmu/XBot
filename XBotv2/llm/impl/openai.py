@@ -6,6 +6,8 @@ import json
 import logging
 from dataclasses import dataclass, field
 from typing import AsyncIterator
+from httpx import TransportError
+from openai import APITimeoutError
 from openai.types.chat.chat_completion_chunk import ChoiceDelta
 from openai.types.completion_usage import CompletionUsage
 from pydantic import JsonValue
@@ -191,6 +193,14 @@ class OpenAICompatibleProvider(BaseProvider):
                 if finish_reason:
                     stop_reason = finish_reason
 
+        except APITimeoutError as error:
+            from XBotv2.llm.impl.provider_errors import OpenAITransportError
+
+            # SDK 3 wraps SSE read timeouts in the same error used before headers.
+            cause = error.__cause__
+            if isinstance(cause, (TransportError, OpenAITransportError)):
+                raise cause from None
+            raise
         finally:
             await response.close()
 
