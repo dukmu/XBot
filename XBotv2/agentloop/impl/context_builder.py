@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Sequence
+from dataclasses import dataclass
+from typing import Callable, Sequence
 from xcore.api.context import Context
 
 from XBotv2.agentloop.api.context_events import BUILD_CONTEXT, CONTEXT_COMPONENTS_BUILT, ContextBuildRequest
@@ -42,6 +43,7 @@ from XBotv2.core.api.artifacts import ArtifactRef, ArtifactStorePort
 from XBotv2.core.api.tools import ToolFailed, ToolSucceeded, tool_outcome_parts
 from XBotv2.core.api.prompts import prompt_container, prompt_element
 from XBotv2.core.api.variables import RuntimeVariables
+from XBotv2.session.api.contracts import HISTORY_CHANGED, HistoryChanged
 
 
 CORE_INSTRUCTIONS = """You are an Agent running in XBotv2. Carry out the user's request within the configured role, permissions, and available tools.
@@ -63,6 +65,12 @@ _NAMED_PROMPT_SOURCES = frozenset({
 })
 
 
+@dataclass(slots=True)
+class _HistoryProjection:
+    component: HistoryComponent
+    rendered: ProviderMessage | None = None
+
+
 class ContextBuilder:
     PROMPT_STAGES: tuple[PromptStage, ...] = (
         "system_prefix", "system_instructions", "system_rules", "context_suffix",
@@ -70,6 +78,22 @@ class ContextBuilder:
 
     def __init__(self, artifacts: ArtifactStorePort | None = None) -> None:
         self._artifacts = artifacts
+        self._history: dict[int, _HistoryProjection] = {}
+
+    def prune_history_compilation(self, event: HistoryChanged) -> None:
+        active = {id(message) for message in event.messages}
+        self._history = {key: value for key, value in self._history.items() if key in active}
+
+    def _render_history(self, message: ConversationMessage) -> ProviderMessage:
+        projection = self._history.get(id(message))
+        if projection is None:
+            return _compile_message(message, artifacts=self._artifacts)
+        if projection.rendered is None:
+            projection.rendered = _compile_message(message, artifacts=self._artifacts)
+        return projection.rendered
+
+    def compile_components(self, context: BuiltContext) -> list[ProviderMessage]:
+        return self.messages_from_components(context, render_history=self._render_history)
 
     @property
     def artifacts(self) -> ArtifactStorePort | None:
@@ -85,14 +109,14 @@ class ContextBuilder:
         runtime_paths: RuntimeVariables,
         turn: int,
     ) -> list[ProviderMessage]:
-        return self.messages_from_components(self.build_components(
+        return self.compile_components(self.build_components(
             history=history,
             runtime_selection=runtime_selection,
             user_identity=user_identity,
             memory=memory,
             runtime_paths=runtime_paths,
             turn=turn,
-        ), artifacts=self._artifacts)
+        ))
 
     def build_components(
         self,
@@ -133,7 +157,15 @@ class ContextBuilder:
                     source=source,
                     text=content.strip(),
                 ))
-        components.extend(HistoryComponent(message=message) for message in history)
+        current = {}
+        for message in history:
+            identity = id(message)
+            projection = self._history.get(identity)
+            if projection is None:
+                projection = _HistoryProjection(HistoryComponent(message=message))
+            current[identity] = projection
+            components.append(projection.component)
+        self._history = current
         return BuiltContext(components)
 
     @staticmethod
@@ -153,6 +185,7 @@ class ContextBuilder:
         built_context: BuiltContext,
         *,
         artifacts: ArtifactStorePort | None = None,
+        render_history: Callable[[ConversationMessage], ProviderMessage] | None = None,
     ) -> list[ProviderMessage]:
         result: list[ProviderMessage] = []
         prompts: list[PromptComponent] = []
@@ -162,7 +195,10 @@ class ContextBuilder:
                 if component.text.strip():
                     prompts.append(component)
             elif isinstance(component, HistoryComponent):
-                result.append(_compile_message(component.message, artifacts=artifacts))
+                result.append(
+                    _compile_message(component.message, artifacts=artifacts)
+                    if render_history is None else render_history(component.message)
+                )
             elif isinstance(component, RequestNote):
                 notes.append(component)
             else:
@@ -188,6 +224,7 @@ class ContextBuilder:
 def mount_context(ctx: Context) -> None:
     builder = ContextBuilder(ctx.artifacts)
     ctx.provide(CONTEXT_BUILDER, builder)
+    ctx.on(HISTORY_CHANGED, builder.prune_history_compilation)
     log = ctx.runtime_log.bind("context")
 
     async def compile_context(event: ContextBuildRequest) -> CompiledContext:
@@ -201,7 +238,7 @@ def mount_context(ctx: Context) -> None:
         )
         await ctx.emit(CONTEXT_COMPONENTS_BUILT, context)
         await builder.pin_components(context, event.resources, artifacts=builder.artifacts)
-        messages = builder.messages_from_components(context, artifacts=builder.artifacts)
+        messages = builder.compile_components(context)
         sources: dict[str, int] = {}
         prompt_sources: dict[str, None] = {}
         plugin_sources: list[str] = []
@@ -234,10 +271,11 @@ def mount_context(ctx: Context) -> None:
             if messages and messages[0].role == "system" else 0,
         )
         history_count = len(history)
+        canonical = canonical and history_count == len(event.history)
         return CompiledContext(
             tuple(messages), tuple(prompt_sources), summaries,
-            history_count if canonical and history_count == len(event.history) else 0,
-            tuple(history),
+            history_count if canonical else 0,
+            event.history if canonical else tuple(history),
         )
 
     ctx.on(BUILD_CONTEXT, compile_context)

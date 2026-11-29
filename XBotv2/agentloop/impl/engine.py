@@ -106,6 +106,7 @@ from XBotv2.core.api.provider import (
     ModelRequest,
     ProviderMessage,
     ProviderSystem,
+    ToolSchema,
 )
 from XBotv2.core.api.providers import ProviderFailure
 from XBotv2.core.api.stream import (
@@ -218,6 +219,7 @@ class Engine:
         self.inbox = inbox
         self._record_step = record_step
         self.latest_context: RequestContext | None = None
+        self._request_token_costs: dict[int, tuple[object, int]] = {}
         self._request_id: ContextVar[str] = ContextVar(
             f"xbotv2_request_id_{id(self)}",
             default="",
@@ -428,6 +430,10 @@ class Engine:
                 raise
             finally:
                 self._request_id.reset(request_token)
+                self._request_token_costs = {
+                    identity: entry for identity, entry in self._request_token_costs.items()
+                    if isinstance(entry[0], ToolSchema)
+                }
                 self._log.info(
                     "turn.finish",
                     turn=self.turn_count,
@@ -909,7 +915,8 @@ class Engine:
         history_revision = self.state.history.surface_revision
         message_costs: list[int] = []
         estimated_input_tokens = estimate_request_tokens(
-            model_request.messages, model_request.tools, message_costs=message_costs,
+            model_request.messages, model_request.tools,
+            message_costs=message_costs, cost_cache=self._request_token_costs,
         )
         await self._events.emit(
             Events.MODEL_REQUEST_READY,

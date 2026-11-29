@@ -18,6 +18,7 @@ from XBotv2.agentloop.api.contracts import (
 from XBotv2.agentloop.api.storage import InputRecord
 from XBotv2.agentloop.impl.artifacts import remember_artifact
 from XBotv2.agentloop.impl.inbox import content_digest, input_fingerprint
+from XBotv2.core.api.domain import InboxTarget
 from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.file_io import run_file_io
 from XBotv2.persistence.api.contracts import (
@@ -35,6 +36,8 @@ from XBotv2.persistence.api.contracts import (
 _ITEM = Field("item", ValueType.TEXT)
 _ORDER = Field("ordinal", ValueType.INT)
 _ACCEPTED_ORDER = Field("accepted_ordinal", ValueType.INT)
+_FINGERPRINT = Field("fingerprint", ValueType.TEXT)
+_DIGEST = Field("digest", ValueType.TEXT)
 _FACTS = (
     Field("id", ValueType.TEXT),
     Field("status", ValueType.TEXT),
@@ -48,8 +51,8 @@ INPUT = Model(
     (
         *_FACTS,
         _ITEM,
-        Field("fingerprint", ValueType.TEXT),
-        Field("digest", ValueType.TEXT),
+        _FINGERPRINT,
+        _DIGEST,
         Field("wake", ValueType.BOOL),
         _ORDER,
         _ACCEPTED_ORDER,
@@ -68,8 +71,8 @@ INPUT = Model(
 PENDING = Query(
     "pending_inputs",
     "thread",
-    "SELECT item, ordinal FROM inputs WHERE status = 'pending'",
-    (_ITEM, _ORDER),
+    "SELECT item, target, ordinal FROM inputs WHERE status = 'pending'",
+    (_ITEM, _FACTS[4], _ORDER),
     order=("ordinal",),
 )
 PENDING_WAKE = Query(
@@ -89,6 +92,11 @@ NEXT_ORDINAL = Query(
     "SELECT coalesce(max(ordinal), 0) + 1 AS ordinal FROM inputs",
     (_ORDER,),
 )
+_INPUT_HEADER = Query(
+    "input_header", "thread",
+    "SELECT status, target, fingerprint, digest FROM inputs WHERE id = :id",
+    (_FACTS[1], _FACTS[4], _FINGERPRINT, _DIGEST),
+)
 _FILTERS = ((), ("source",), ("event",), ("source", "event"))
 _LATEST = {
     fields: Query(
@@ -101,7 +109,13 @@ _LATEST = {
     )
     for fields in _FILTERS
 }
-INPUT_QUERIES = (PENDING, PENDING_WAKE, PENDING_IDS, NEXT_ORDINAL, *_LATEST.values())
+INPUT_QUERIES = (PENDING, PENDING_WAKE, PENDING_IDS, NEXT_ORDINAL, _INPUT_HEADER, *_LATEST.values())
+
+
+def _read_item(row) -> InboxItem:
+    item = InboxItem.model_validate_json(row["item"])
+    target = InboxTarget(row["target"])
+    return item if item.target is target else item.model_copy(update={"target": target})
 
 
 def _record(row) -> InputRecord:
@@ -133,7 +147,7 @@ class InputRepository:
             cursor = None
             while True:
                 page = transaction.page(PENDING, {}, PageRequest(128, 16 * 1024 * 1024, cursor))
-                items.extend(InboxItem.model_validate_json(row["item"]) for row in page.rows)
+                items.extend(_read_item(row) for row in page.rows)
                 cursor = page.next
                 if cursor is None:
                     return items
@@ -142,7 +156,7 @@ class InputRepository:
 
     async def accepted(self, input_id: str, fingerprint: str) -> bool:
         return await run_file_io(
-            self._data.read, lambda tx: _accepted(tx.get(INPUT, (input_id,)), fingerprint)
+            self._data.read, lambda tx: _accepted(tx.one(_INPUT_HEADER, {"id": input_id}), fingerprint)
         )
 
     async def pending_wake_ids(self) -> tuple[str, ...]:
@@ -159,7 +173,7 @@ class InputRepository:
         return await run_file_io(self._data.read, read)
 
     async def current_content_sha256(self, input_id: str) -> str:
-        row = await run_file_io(self._data.read, lambda tx: tx.get(INPUT, (input_id,)))
+        row = await run_file_io(self._data.read, lambda tx: tx.one(_INPUT_HEADER, {"id": input_id}))
         if row is None:
             raise KeyError(input_id)
         return row["digest"]
@@ -168,8 +182,7 @@ class InputRepository:
         row = await run_file_io(self._data.read, lambda tx: tx.get(INPUT, (input_id,)))
         if row is None:
             return None
-        item = InboxItem.model_validate_json(row["item"])
-        return item, _record(row)
+        return _read_item(row), _record(row)
 
     async def latest(self, *, source=None, event=None) -> InputRecord | None:
         params = {
@@ -189,7 +202,7 @@ def project_input(transaction, change: InboxMutation) -> bool:
     if isinstance(change, Inserted):
         item = change.item
         fingerprint = change.request_fingerprint or input_fingerprint(item.input)
-        if _accepted(transaction.get(INPUT, (str(item.id),)), fingerprint):
+        if _accepted(transaction.one(_INPUT_HEADER, {"id": str(item.id)}), fingerprint):
             return False
         ordinal = transaction.one(NEXT_ORDINAL, {})["ordinal"]
         transaction.insert(
@@ -210,32 +223,37 @@ def project_input(transaction, change: InboxMutation) -> bool:
         )
         for artifact in (*item.input.artifacts, *item.input.media):
             remember_artifact(transaction, artifact)
-    elif isinstance(change, (Edited, Retargeted)):
+    elif isinstance(change, Retargeted):
+        key = (str(change.id),)
+        row = transaction.one(_INPUT_HEADER, {"id": key[0]})
+        if row is None or row["status"] != "pending":
+            raise KeyError(change.id)
+        if change.target.value == row["target"]:
+            return False
+        transaction.update(INPUT, key, {
+            "target": change.target.value,
+            "ordinal": transaction.one(NEXT_ORDINAL, {})["ordinal"],
+        })
+    elif isinstance(change, Edited):
         key = (str(change.id),)
         row = transaction.get(INPUT, key)
         if row is None or row["status"] != "pending":
             raise KeyError(change.id)
-        item = InboxItem.model_validate_json(row["item"])
+        item = _read_item(row)
         target = item.target if change.target is None else change.target
-        updates = {}
-        if isinstance(change, Edited):
-            updates["digest"] = change.content_sha256 or content_digest(change.content)
-            payload = item.input.model_copy(
-                update={
-                    "content": change.content,
-                    "artifacts": change.artifacts,
-                    "media": item.input.media if change.media is None else change.media,
-                },
-            )
-            item = item.model_copy(update={"input": payload})
+        payload = item.input.model_copy(update={
+            "content": change.content,
+            "artifacts": change.artifacts,
+            "media": item.input.media if change.media is None else change.media,
+        })
+        updates = {"digest": change.content_sha256 or content_digest(change.content)}
         if target != item.target:
             updates["ordinal"] = transaction.one(NEXT_ORDINAL, {})["ordinal"]
             updates["target"] = target.value
-            item = item.model_copy(update={"target": target})
+        item = item.model_copy(update={"input": payload, "target": target})
         transaction.update(INPUT, key, {"item": item.model_dump_json(), **updates})
-        if isinstance(change, Edited):
-            for artifact in (*item.input.artifacts, *item.input.media):
-                remember_artifact(transaction, artifact)
+        for artifact in (*payload.artifacts, *payload.media):
+            remember_artifact(transaction, artifact)
     else:
         if isinstance(change, Removed):
             identities, status = (change.id,), "removed"

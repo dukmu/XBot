@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 from XBotv2.persistence.api.contracts import PERSISTENCE
-from XBotv2.session.api.storage import COPY_SESSION, SESSION_LEASE, THREAD_REPOSITORY
+from XBotv2.session.api.storage import COPY_SESSION, SESSION_DISCARDING, SESSION_LEASE, THREAD_REPOSITORY
 from XBotv2.agentloop.api.storage import ARCHIVE
 from XBotv2.agentloop.api.context import CONTEXT_BUILDER
 from XBotv2.agentloop.impl.archive import ArchiveService
@@ -173,6 +173,7 @@ def mount_process(ctx, config):
     archive = ArchiveService(ctx.require(PERSISTENCE), ctx.sessions, ctx.runtime_paths)
     ctx.provide(ARCHIVE, archive)
     ctx.on(COPY_SESSION, archive.copy_session)
+    ctx.on(SESSION_DISCARDING, archive.discard_display_fields)
     ctx.inject(["server", ARCHIVE], mount_archive_http)
     ctx.inject(["server", "sessions", PERSISTENCE, ARCHIVE], mount_client_http)
 

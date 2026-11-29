@@ -110,8 +110,15 @@ async def export_package(
 async def _import_objects(
     package: ZipFile, refs: tuple[ArtifactRef, ...], artifacts: ArtifactStore
 ):
+    imported_sizes: dict[str, int] = {}
+    aliases = []
     for ref in refs:
         suffix = _object_suffix(ref)
+        if ref.sha256 in imported_sizes:
+            if ref.size != imported_sizes[ref.sha256]:
+                raise ValueError(f"Artifact size does not match {ref.id}")
+            aliases.append(ref)
+            continue
         location = _object_key(ref)
         if package.getinfo(location).file_size != ref.size:
             raise ValueError(f"Artifact size does not match {ref.id}")
@@ -126,6 +133,8 @@ async def _import_objects(
         ) as imported:
             if (imported.id, imported.size, imported.sha256) != (ref.id, ref.size, ref.sha256):
                 raise ValueError(f"Artifact content does not match {ref.id}")
+        imported_sizes[ref.sha256] = ref.size
+    await artifacts.restore_references(aliases)
 
 
 def _snapshot(tx):

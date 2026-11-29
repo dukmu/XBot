@@ -1,10 +1,15 @@
 """Read the AgentLoop archive without activating a thread."""
 
 import codecs
+from bisect import bisect_left, bisect_right
 from collections.abc import Iterable
 from contextlib import aclosing
+from dataclasses import dataclass
+from itertools import accumulate
 from json import JSONEncoder
 import os
+from pathlib import Path
+from sys import getsizeof
 
 from XBotv2.core.api.tools import failed_text, succeeded_text
 from XBotv2.agentloop.api.contracts import HumanInput
@@ -18,7 +23,7 @@ from XBotv2.agentloop.impl.history_store import (
 )
 from XBotv2.agentloop.impl.inbox import content_digest
 from XBotv2.agentloop.impl.storage import FORK_RECORDS, SCHEMA, ConversationStore
-from XBotv2.core.api.artifacts import ArtifactKind, ArtifactPayload
+from XBotv2.core.api.artifacts import ArtifactKind, ArtifactPayload, ArtifactRef
 from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.file_io import run_file_io, sync_directory
 from XBotv2.core.api.history import HistoryCursorInvalid
@@ -27,10 +32,57 @@ from XBotv2.core.api.messages import (
 )
 from XBotv2.core.api.parts import MediaPart, ReasoningPart, TextPart
 from XBotv2.core.api.tools import ToolFailed, ToolSucceeded
+from XBotv2.core.cache import SizedLRU
 from XBotv2.persistence.api.contracts import ThreadScope
 from XBotv2.persistence.api.copy import copy_records
 from XBotv2.session.api.records import DisplayBody, DisplayBodyPage, DisplayRecord
 from XBotv2.session.api.storage import CopySession
+
+_BODY_CACHE_BYTES = 64 * 1024 * 1024
+_ThreadGeneration = tuple[int, int, int]
+
+
+def _thread_generation(path: Path) -> _ThreadGeneration | None:
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        return None
+    # Appending to the rollout does not change the directory. Recreating
+    # a thread with the same public IDs must not reuse an old body.
+    return stat.st_dev, stat.st_ino, stat.st_ctime_ns
+
+
+@dataclass(frozen=True, slots=True)
+class _DisplayField:
+    chunks: tuple[str, ...]
+    ends: tuple[int, ...]
+
+    @classmethod
+    def from_chunks(cls, chunks: Iterable[str]) -> "_DisplayField":
+        parts = tuple(chunk for chunk in chunks if chunk)
+        return cls(parts, tuple(accumulate(map(len, parts))))
+
+    @property
+    def weight(self) -> int:
+        return 256 + getsizeof(self.chunks) + getsizeof(self.ends) + sum(
+            getsizeof(chunk) for chunk in self.chunks
+        ) + len(self.ends) * 32
+
+    def page(self, offset: int, limit: int) -> DisplayBodyPage:
+        total = self.ends[-1] if self.ends else 0
+        if offset > total:
+            raise OperationError("invalid_offset", "Body offset exceeds field length")
+        end = min(offset + limit, total)
+        parts = []
+        if end > offset:
+            first, stop = bisect_right(self.ends, offset), bisect_left(self.ends, end) + 1
+            for index in range(first, stop):
+                start = self.ends[index - 1] if index else 0
+                parts.append(self.chunks[index][max(0, offset - start) : end - start])
+        return DisplayBodyPage(
+            content="".join(parts), offset=offset, total=total,
+            next_offset=end if end < total else None,
+        )
 
 
 class ArchiveService:
@@ -38,6 +90,13 @@ class ArchiveService:
         self.paths = paths
         self.sessions = sessions
         self.domain = backend.bind(SCHEMA)
+        self._display_fields: SizedLRU[
+            tuple[str, str, str, str, _ThreadGeneration | None, int | None],
+            _DisplayField | ArtifactRef,
+        ] = SizedLRU(max_items=32, max_weight=_BODY_CACHE_BYTES)
+
+    def discard_display_fields(self, session_id: str) -> None:
+        self._display_fields.discard_where(lambda key: key[0] == session_id)
 
     def _store(self, session_id, thread_id, *, lease=None):
         return ConversationStore(
@@ -215,7 +274,28 @@ class ArchiveService:
             raise OperationError("invalid_cursor", str(error)) from error
 
     async def display_body(self, session_id, thread_id, message_id, *, field, offset=0, limit=4096):
-        history = (await self._read_store(session_id, thread_id)).history
+        thread_root = self.paths.session(session_id).thread(thread_id).root
+        generation = await run_file_io(_thread_generation, thread_root)
+        history = None
+        version = None
+        if field == "args":
+            # Arguments belong to the preceding call in the current transcript.
+            history = (await self._read_store(session_id, thread_id)).history
+            version = await history.transcript_version()
+        key = session_id, thread_id, message_id, field, generation, version
+        source = self._display_fields.get(key)
+        if source is None:
+            if history is None:
+                history = (await self._read_store(session_id, thread_id)).history
+            source = await self._display_field(history, message_id, field)
+            if generation is not None:
+                weight = source.weight if isinstance(source, _DisplayField) else 512
+                self._display_fields.put(key, source, weight)
+        if isinstance(source, _DisplayField):
+            return source.page(offset, limit)
+        return await self._artifact_body(session_id, thread_id, source, offset, limit)
+
+    async def _display_field(self, history, message_id, field):
         message = await history.message(message_id)
         if field.startswith("artifact:"):
             identity = field[len("artifact:") :]
@@ -237,36 +317,33 @@ class ArchiveService:
                 raise OperationError(
                     "field_not_found", "Text artifact is not referenced by this tool result"
                 )
-            if offset > ref.size:
-                raise OperationError("invalid_offset", "Body offset exceeds field length")
-            prefix = min(offset, 3)
-            artifact = await self.artifact(
-                session_id, thread_id, identity, offset=offset - prefix, limit=prefix + limit
-            )
-            data = b"".join([chunk async for chunk in artifact.content])
-            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-            decoder.decode(data[:prefix], final=False)
-            content = decoder.decode(data[prefix:], final=offset + len(data) - prefix >= ref.size)
-            end = min(offset + limit, ref.size)
-            return DisplayBodyPage(
-                content=content,
-                offset=offset,
-                total=ref.size,
-                next_offset=end if end < ref.size else None,
-            )
+            return ref
         args = (
             await history.tool_arguments(message)
             if field == "args" and isinstance(message, ToolMessage) else None
         )
-        content, total = _body_window(_body_chunks(message, field, args), offset, limit)
-        if offset > total:
+        chunks = _body_chunks(message, field, args)
+        if field == "args":
+            chunks = ("".join(chunks),)
+        return _DisplayField.from_chunks(chunks)
+
+    async def _artifact_body(self, session_id, thread_id, ref, offset, limit):
+        if offset > ref.size:
             raise OperationError("invalid_offset", "Body offset exceeds field length")
-        end = offset + len(content)
+        prefix = min(offset, 3)
+        artifact = await self.artifact(
+            session_id, thread_id, ref.id, offset=offset - prefix, limit=prefix + limit
+        )
+        data = b"".join([chunk async for chunk in artifact.content])
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        decoder.decode(data[:prefix], final=False)
+        content = decoder.decode(data[prefix:], final=offset + len(data) - prefix >= ref.size)
+        end = min(offset + limit, ref.size)
         return DisplayBodyPage(
             content=content,
             offset=offset,
-            total=total,
-            next_offset=end if end < total else None,
+            total=ref.size,
+            next_offset=end if end < ref.size else None,
         )
 
     async def trajectory_page(self, session_id, thread_id, *, cursor=None, limit=160, before=None):

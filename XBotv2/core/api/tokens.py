@@ -81,17 +81,40 @@ def estimate_message_tokens(message: ConversationMessage | object) -> int:
     raise TypeError(f"Unsupported message for token estimation: {message!r}")
 
 
-def estimate_tool_schema_tokens(tools: Sequence[Tool | ToolSchema]) -> int:
-    return sum(estimate_text_tokens(_stable_json(
+def _estimate_tool_tokens(tool: Tool | ToolSchema) -> int:
+    return estimate_text_tokens(_stable_json(
         tool.provider_schema() if isinstance(tool, Tool) else tool.model_dump(mode="json")
-    )) for tool in tools)
+    ))
+
+
+def estimate_tool_schema_tokens(tools: Sequence[Tool | ToolSchema]) -> int:
+    return sum(_estimate_tool_tokens(tool) for tool in tools)
 
 
 def estimate_request_tokens(
     messages: Sequence[ConversationMessage | object],
     tools: Sequence[Tool | ToolSchema] = (),
-    *, message_costs: list[int] | None = None,
+    *,
+    message_costs: list[int] | None = None,
+    cost_cache: dict[int, tuple[object, int]] | None = None,
 ) -> int:
+    if cost_cache is not None:
+        current = {}
+
+        def cost(value, estimate):
+            identity = id(value)
+            entry = current.get(identity) or cost_cache.get(identity)
+            if entry is None:
+                entry = (value, estimate(value))
+            current[identity] = entry
+            return entry[1]
+
+        costs = message_costs if message_costs is not None else []
+        costs.extend(cost(message, estimate_message_tokens) for message in messages)
+        total = sum(costs) + sum(cost(tool, _estimate_tool_tokens) for tool in tools)
+        cost_cache.clear()
+        cost_cache.update(current)
+        return total
     if message_costs is None:
         return estimate_messages_tokens(messages) + estimate_tool_schema_tokens(tools)
     message_costs.extend(estimate_message_tokens(message) for message in messages)

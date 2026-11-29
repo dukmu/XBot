@@ -4,6 +4,7 @@ import json
 from XBotv2.agentloop.api.contracts import AGENT_LOOP, TOOLS, AllTools
 from XBotv2.agentloop.api.state import LOOP_STATE
 from XBotv2.agentloop.api.storage import ARCHIVE
+from XBotv2.agentloop.impl.history_store import HistoryRepository
 from XBotv2.agentloop.impl.tool_registry import ToolRegistry
 from XBotv2.agentloop.impl.tool_service import ToolsService
 from XBotv2.core.api.paths import RuntimePaths
@@ -14,7 +15,7 @@ from XBotv2.llm.impl.mock import MockLLM
 from XBotv2.tests.runtime import thread_scope
 
 
-async def test_tool_invocation_identity_is_canonical_and_guarded(tmp_path):
+async def test_tool_invocation_identity_is_canonical_and_guarded(tmp_path, monkeypatch):
     seen = []
     guarded = []
 
@@ -62,6 +63,14 @@ async def test_tool_invocation_identity_is_canonical_and_guarded(tmp_path):
         archive = scope.root.require(ARCHIVE)
         page = await archive.display_page("s", "main")
         tool_records = [record for record in page.items if record.kind == "tool"]
+        reads = []
+        read = HistoryRepository.message
+
+        async def count_read(self, identity):
+            reads.append(identity)
+            return await read(self, identity)
+
+        monkeypatch.setattr(HistoryRepository, "message", count_read)
         for record, value in zip(tool_records, ("first", "second"), strict=True):
             args = json.dumps({"value": value}, ensure_ascii=False, indent=2)
             assert record.fields["args"].preview == args
@@ -70,6 +79,16 @@ async def test_tool_invocation_identity_is_canonical_and_guarded(tmp_path):
                 "s", "main", record.id, field="args", offset=6, limit=4,
             )
             assert (body.content, body.total, body.next_offset) == (args[6:10], len(args), 10)
+            tail = await archive.display_body(
+                "s", "main", record.id, field="args", offset=body.next_offset, limit=32,
+            )
+            assert tail.content == args[10:]
+        assert reads == [record.id for record in tool_records]
+        history = scope.require(LOOP_STATE).history
+        second_call_position = history.ids().index(assistant_ids[1])
+        await history.replace_range(second_call_position, second_call_position + 1, (), operation="undo")
+        updated = await archive.display_body("s", "main", tool_records[1].id, field="args")
+        assert json.loads(updated.content) == {"value": "first"}
         manual_tools = ToolsService(ToolRegistry(), ownership="caller")
         manual_tools.register(tool)
         manual_tools.guard(guard)

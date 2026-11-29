@@ -636,6 +636,9 @@ class HistoryRepository:
     async def sequence(self) -> int:
         return await run_file_io(self._data.read, lambda tx: _head(tx)[_SEQUENCE])
 
+    async def transcript_version(self) -> int:
+        return await run_file_io(self._data.read, lambda tx: _head(tx)[_TRANSCRIPT_VERSION])
+
     async def records(self, *, after=0, through=None, positions=None):
         newest = await self.sequence()
         if positions is not None:

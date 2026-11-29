@@ -85,6 +85,7 @@ async def test_request_rollout_records_changes_and_replays_actual_requests(tmp_p
     try:
         for index in range(4):
             await send(scope, f"stable message {index}")
+        assert model.request_history[0].messages[1] is model.request_history[3].messages[1]
         prefix = log.read_bytes()
         assert prefix.count(b'"kind":"request_header_changed"') == 1
         assert prefix.count(b'"kind":"system_prompt_changed"') == 1

@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import errno
-from collections.abc import AsyncIterable
+from collections.abc import AsyncIterable, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from functools import partial
-from hashlib import sha256
+from hashlib import file_digest, sha256
 from pathlib import Path
 from tempfile import mkstemp
 import os
@@ -127,6 +127,13 @@ def _make_spool(directory: Path) -> Path:
     return Path(path)
 
 
+def _seal_spool(path: Path) -> tuple[str, int]:
+    with _open_regular(path) as stream:
+        digest = file_digest(stream, "sha256")
+        os.fsync(stream.fileno())
+        return digest.hexdigest(), os.fstat(stream.fileno()).st_size
+
+
 async def copy_objects(source: ScopedStore, origin: ThreadPaths, destination: ThreadPaths) -> None:
     query = select_records(ARTIFACT_REFS)
     cursor = None
@@ -202,6 +209,7 @@ class ArtifactStore:
         self._data = data
         self._thread = thread
         self._objects = objects if objects is not None else ArtifactObjects()
+        self._spool_dir = paths.session.root / ".spool"
 
     async def reference(self, identity: str) -> ArtifactRef:
         self._paths.artifact_file(identity)
@@ -255,7 +263,7 @@ class ArtifactStore:
 
         def create():
             nonlocal path
-            path = _make_spool(self._paths.session.root / ".spool")
+            path = _make_spool(self._spool_dir)
 
         try:
             await run_file_io(create)
@@ -282,28 +290,35 @@ class ArtifactStore:
         self,
         kind: ArtifactKind,
         chunks: AsyncIterable[bytes],
+        **metadata,
+    ):
+        async with self.spool_file() as temporary:
+            digest, size = await self._spool(temporary, chunks)
+            async with self._prepare_object(temporary, kind, digest, size, **metadata) as ref:
+                yield ref
+
+    @asynccontextmanager
+    async def _prepare_object(
+        self, source: Path, kind: ArtifactKind, digest: str, size: int,
         *,
         media_type: str = "application/octet-stream",
         name: str = "",
         suffix: str = "",
     ):
-        if name and (Path(name).name != name or name in {".", ".."}):
+        ref = ArtifactRef(
+            id=f"{kind.value}/{digest}{suffix}", kind=kind, size=size, sha256=digest,
+            media_type=media_type, name=name,
+        )
+        async with self._commit_object(source, self._object_target(ref), ref) as canonical:
+            yield canonical
+
+    def _object_target(self, ref: ArtifactRef) -> Path:
+        if ref.name and (Path(ref.name).name != ref.name or ref.name in {".", ".."}):
             raise ValueError("Artifact name must be a file name.")
-        async with self.spool_file() as temporary:
-            digest, size = await self._spool(temporary, chunks)
-            ref = ArtifactRef(
-                id=f"{kind.value}/{digest}{suffix}",
-                kind=kind,
-                size=size,
-                sha256=digest,
-                media_type=media_type,
-                name=name,
-            )
-            target = self._paths.artifact_file(ref.id)
-            if target.name != digest:
-                raise ValueError("Invalid artifact suffix.")
-            async with self._commit_object(temporary, target, ref) as canonical:
-                yield canonical
+        target = self._paths.artifact_file(ref.id)
+        if target.name != ref.sha256:
+            raise ValueError("Invalid artifact suffix.")
+        return target
 
     @asynccontextmanager
     async def _commit_object(self, path: Path, target: Path, ref: ArtifactRef):
@@ -346,9 +361,27 @@ class ArtifactStore:
 
     async def adopt_file(self, kind: ArtifactKind, source: Path, **metadata) -> ArtifactRef:
         path = Path(source)
-        ref = await self.put_stream(kind, _file_chunks(path), **metadata)
-        await run_file_io(path.unlink)
+        if path.parent == self._spool_dir:
+            digest, size = await run_file_io(_seal_spool, path)
+            async with self._prepare_object(path, kind, digest, size, **metadata) as ref:
+                pass
+        else:
+            ref = await self.put_stream(kind, _file_chunks(path), **metadata)
+        await run_file_io(path.unlink, True)
         return ref
+
+    async def restore_references(self, refs: Sequence[ArtifactRef]) -> None:
+        """Record validated aliases for objects already imported to this thread."""
+        if refs:
+            for ref in refs:
+                self._object_target(ref)
+
+            def write(tx):
+                for ref in refs:
+                    remember_artifact(tx, ref)
+
+            await self._thread.ensure()
+            await run_file_io(self._data.write, write)
 
     async def read_chunks(
         self, artifact: ArtifactRef | str, *, offset=0, limit=None, chunk_size=CHUNK_BYTES

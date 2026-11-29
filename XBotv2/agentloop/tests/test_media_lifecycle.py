@@ -3,6 +3,7 @@
 from contextlib import aclosing
 import errno
 import os
+from zipfile import ZipFile
 
 import pytest
 
@@ -44,8 +45,15 @@ async def test_tool_media_authorization_fork_resume_and_exchange(tmp_path, monke
 
     scope = await opened("new")
     try:
-        ref = await scope.artifacts.put(
-            ArtifactKind.MEDIA, b"media bytes", media_type="image/png", name="named.png"
+        async with scope.artifacts.spool_file() as spool:
+            spool.write_bytes(b"media bytes")
+            source = spool.stat()
+            ref = await scope.artifacts.adopt_file(
+                ArtifactKind.MEDIA, spool, media_type="image/png", name="named.png"
+            )
+            assert os.path.samestat(source, paths.session("media").thread("main").artifact_file(ref.id).stat())
+        alias = await scope.artifacts.put(
+            ArtifactKind.ATTACHMENT, b"media bytes", name="same-content.bin",
         )
         message = ToolMessage(
             id="media-tool",
@@ -66,9 +74,21 @@ async def test_tool_media_authorization_fork_resume_and_exchange(tmp_path, monke
         standalone = tmp_path / "attachment.png"
         await scope.artifacts.export_file(ref, standalone)
         assert standalone.read_bytes() == b"media bytes"
-        imported = await archive.import_rollout(package)
+        opened_members = []
+        original_open = ZipFile.open
+
+        def count_members(self, name, *args, **kwargs):
+            if isinstance(name, str) and name.startswith("objects/"):
+                opened_members.append(name)
+            return original_open(self, name, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(ZipFile, "open", count_members)
+            imported = await archive.import_rollout(package)
+        assert opened_members == [f"objects/{ref.sha256}"]
         for session in (fork, imported):
             await assert_artifact(archive, session, ref)
+            await assert_artifact(archive, session, alias)
             assert await archive.message(session, "main", "media-tool") == message
             assert await archive.surface_stats(session, "main") == (count, stats)
             assert await archive.session_has_messages(session)
