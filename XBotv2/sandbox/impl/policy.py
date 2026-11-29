@@ -18,7 +18,8 @@ from pydantic import JsonValue
 from XBotv2.core.api.variables import RuntimeVariables
 from XBotv2.core.api.tools import GuardDecision, ToolCall
 from XBotv2.agentloop.api.contracts import ToolRegistration
-from XBotv2.core.api.filesystem import PATH_ACCESS, WORKER_PATH
+from XBotv2.core.api.filesystem import PATH_ACCESS
+from XBotv2.core.api.filesystem_worker import WORKER_PATH
 from XBotv2.coretools.api.filesystem import resolve_operation
 from XBotv2.sandbox.impl.bwrap import (
     BubblewrapBackend,

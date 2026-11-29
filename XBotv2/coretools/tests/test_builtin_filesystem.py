@@ -10,7 +10,7 @@ import pytest
 from XBotv2.coretools.impl import filesystem as filesystem_module
 from XBotv2.coretools.impl.filesystem import edit, path as manage_path, read, search
 from XBotv2.sandbox.impl.policy import SandboxPolicy
-from XBotv2.core.filesystem import operations as filesystem_operations
+from XBotv2.core.api import filesystem_worker as filesystem_operations
 from XBotv2.core.api.parts import MediaPart, TextPart
 from XBotv2.core.api.tools import ToolFailed, ToolOutcome, ToolSucceeded
 

@@ -21,6 +21,7 @@ if TYPE_CHECKING:
 
 
 DEFAULT_EXCLUDES = (".git", ".venv", "node_modules", "__pycache__")
+WORKER_PATH = Path(__file__).resolve()
 
 
 class FilesystemError(Exception):

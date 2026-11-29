@@ -36,7 +36,8 @@ from XBotv2.core.api.tools import (
     ToolOutput,
     ToolSucceeded,
 )
-from XBotv2.core.api.filesystem import PATH_ACCESS, execute
+from XBotv2.core.api.filesystem import PATH_ACCESS
+from XBotv2.core.api.filesystem_worker import execute
 from XBotv2.coretools.api.execution import FilesystemExecutor as SandboxPort
 
 _FILE_VERSIONS: WeakKeyDictionary[SandboxPort, dict[str, str]] = WeakKeyDictionary()

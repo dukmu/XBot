@@ -1,9 +1,6 @@
-"""Shared physical filesystem operations and sandbox worker entry point."""
+"""Filesystem operation path arguments and their access requirements."""
 
-from pathlib import Path
 from typing import Literal
-
-from XBotv2.core.filesystem import operations
 
 PathAccess = Literal["read", "write"]
 PATH_ACCESS: dict[str, tuple[tuple[str, PathAccess], ...]] = {
@@ -21,8 +18,3 @@ PATH_ACCESS: dict[str, tuple[tuple[str, PathAccess], ...]] = {
     "delete": (("path", "write"),),
     "mkdir": (("path", "write"),),
 }
-
-execute = operations.execute
-WORKER_PATH = Path(operations.__file__).resolve()
-
-__all__ = ["PATH_ACCESS", "WORKER_PATH", "execute"]

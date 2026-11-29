@@ -5,7 +5,7 @@ from __future__ import annotations
 import io
 import json
 import pytest
-from XBotv2.core.filesystem import operations as filesystem_operations
+from XBotv2.core.api import filesystem_worker as filesystem_operations
 
 
 @pytest.mark.parametrize(
