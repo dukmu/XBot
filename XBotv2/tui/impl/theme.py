@@ -24,10 +24,27 @@ Screen {
     background: ansi_default;
     color: ansi_default;
 }
+#transcript-frame {
+    height: 1fr;
+    layers: default transcript-controls;
+    align: right bottom;
+}
 #transcript {
     height: 1fr;
     width: 1fr;
     padding: 0 1;
+}
+#jump-to-bottom {
+    layer: transcript-controls;
+    display: none;
+    height: 1;
+    width: auto;
+    min-width: 0;
+    margin-right: 2;
+    padding: 0 1;
+    border: none;
+    background: ansi_default;
+    color: ansi_bright_black;
 }
 #inline-panel {
     height: auto;

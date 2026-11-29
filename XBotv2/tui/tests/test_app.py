@@ -289,6 +289,50 @@ async def test_scrolled_transcript_keeps_its_visible_entry_when_width_changes() 
         assert app.screen.focused is composer.input
 
 
+@pytest.mark.parametrize("navigation", ["escape", "ctrl+end", "click"])
+async def test_jump_to_bottom_keeps_the_draft_and_leaves_the_turn_running(navigation: str) -> None:
+    from XBotv2.agentloop.api.outputs import AssistantTextDelta
+
+    backend = ScriptedBackend(
+        session=snapshot(history=[human_record(f"m{i}", f"Message {i}") for i in range(30)]),
+        threads=(thread(turn_status="running"),),
+    )
+    app = app_for(backend, transcript_limit=40)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await settle(pilot)
+        assert app.controller is not None
+        transcript = app.query_one(TranscriptScroll)
+        jump = app.query_one("#jump-to-bottom", Button)
+        composer = app.query_one(Composer)
+        composer.load_text("unsent draft")
+        await settle(pilot)
+        assert transcript.max_scroll_y > 0, (transcript.region, transcript.virtual_size, len(transcript.children))
+        assert transcript.is_vertical_scroll_end and not jump.display
+        viewport = transcript.region
+
+        await pilot.press("pageup")
+        await settle(pilot)
+        assert not transcript.is_vertical_scroll_end and jump.display, (
+            transcript.scroll_y, transcript.max_scroll_y, jump.display,
+        )
+        assert jump.region.bottom == viewport.bottom and transcript.region == viewport
+        assert jump.region.x > viewport.x + viewport.width // 2
+
+        if navigation == "click":
+            assert await pilot.click(jump)
+        else:
+            await pilot.press(navigation)
+        await settle(pilot)
+
+        assert transcript.is_vertical_scroll_end and not jump.display
+        assert not backend.interrupts and not backend.review_takeovers
+        assert composer.text == "unsent draft" and app.focused is composer.input
+
+        app.controller.dispatch(AssistantTextDelta(text="Latest output\n" * 20))
+        await settle(pilot)
+        assert transcript.is_vertical_scroll_end and not jump.display
+
+
 async def test_the_app_reads_the_thread_so_a_running_turn_shows_as_running() -> None:
     """Attaching mid-turn shows activity inside the transcript."""
     backend = ScriptedBackend(threads=(thread(turn_status="running"),))

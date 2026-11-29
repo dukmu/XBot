@@ -1940,7 +1940,7 @@ async def test_real_cli_pages_long_history_without_tail_stream_or_resize_jumps(
                 break
         older = await _wait_for_tmux_screen(
             session_name,
-            lambda screen: "history turn 1" in screen,
+            lambda screen: "history turn 1" in screen and "Jump to bottom" in screen,
             description="PageUp to the earlier history window",
         )
         (captures / "older-page.txt").write_text(older, encoding="utf-8")
@@ -2008,7 +2008,7 @@ async def test_real_cli_pages_long_history_without_tail_stream_or_resize_jumps(
             completed_anchored, encoding="utf-8"
         )
 
-        _tmux("send-keys", "-t", session_name, "C-End")
+        _tmux("send-keys", "-t", session_name, "Escape")
         live_tail = await _wait_for_tmux_screen(
             session_name,
             lambda screen: (
@@ -2016,6 +2016,7 @@ async def test_real_cli_pages_long_history_without_tail_stream_or_resize_jumps(
                 and REPLY in screen
                 and "▸ Think · 1 line" in screen
                 and "I am checking the request before answering." in screen
+                and "Jump to bottom" not in screen
             ),
             description="return to the settled collapsed live tail",
         )
@@ -3900,9 +3901,12 @@ async def test_a_real_window_pages_back_and_names_the_same_nodes(
         assert app.view is not None
         assert app.view.transcript.widget_for(first_id) is not None
         assert controller.state.timeline.ids() == (last_id,)
-        await controller.go_to_tail()
+        jump = app.query_one("#jump-to-bottom")
+        assert jump.display
+        await pilot.press("escape")
         await wait_for(pilot, lambda: REPLY in transcript_text(app),
                        description="return to the live record")
+        assert not jump.display
         assert app.view.transcript.widget_for(last_id) is not None
 
 

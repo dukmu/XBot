@@ -950,4 +950,4 @@ async def test_history_page_shows_navigation_notice():
         await app.view.render(window)
         await pilot.pause()
         assert "History" in str(app.view.older_notice.content)
-        assert "Ctrl+End" in str(app.view.older_notice.content)
+        assert "Scroll up for earlier messages" in str(app.view.older_notice.content)

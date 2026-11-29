@@ -60,8 +60,12 @@ The highlighted row shows its full identity and workspace below the list.
 read-only subagent threads.
 
 Scrolling to either end loads adjacent history while retaining the visible
-boundary. Ctrl+End returns to live output. The mounted window and archive
-residency are bounded. Adjacent pages reuse the text size of retained entries.
+boundary. Press Esc or click Jump to bottom to return to the latest output.
+The button floats in the lower-right corner while reading above the bottom.
+Ctrl+End also jumps directly to the bottom. At the bottom, Esc still handles
+review takeover and interruption. Open panels handle their own Esc first.
+The mounted window and archive residency are bounded. Adjacent pages reuse
+the text size of retained entries.
 The estimated 8 MiB text budget keeps the reading boundary and an adjacent
 entry even when they are unusually large. The remaining entries are available
 through the archive.
@@ -83,7 +87,7 @@ can be opened separately. Archive fields page by character offset and artifact
 pages read UTF-8 by byte offset. Click a block's heading to expand or collapse
 it. The heading stays above the scrollable body. Reading inside an open block
 holds the viewport through new output and notices. A focused open block handles
-Page Up and Page Down within its body. Ctrl+End returns to live output.
+Page Up and Page Down within its body. Esc or Ctrl+End resumes live output.
 Ctrl+O toggles disclosures. The bundled
 `textual-tui.config.expanded_block_lines` limit is 12 rows including the heading.
 

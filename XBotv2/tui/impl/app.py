@@ -25,7 +25,7 @@ from textual.binding import Binding, BindingType
 from textual.widget import Widget
 from textual.containers import Horizontal, Vertical
 from textual import on
-from textual.widgets import Collapsible, Input, Static, TextArea
+from textual.widgets import Button, Collapsible, Input, Static, TextArea
 from XBotv2.client import XBotClientError
 
 from XBotv2.jobs.api.contracts import JobView
@@ -93,6 +93,7 @@ class TextualViewAdapter:
         self,
         *,
         transcript: TranscriptView,
+        jump_to_bottom: Button,
         status: StatusBar,
         jobs: JobPanel,
         queue: QueuePanel,
@@ -102,6 +103,7 @@ class TextualViewAdapter:
         present_interaction: Callable[[InteractionRequest | None], Awaitable[None]],
     ) -> None:
         self.transcript = transcript
+        self.jump_to_bottom = jump_to_bottom
         self.status = status
         self.jobs = jobs
         self.queue = queue
@@ -115,7 +117,19 @@ class TextualViewAdapter:
     async def render_transcript(
         self, state: SessionState | HistoryWindow, *, thinking: bool
     ) -> bool:
-        return await self.transcript.render(state, thinking=thinking)
+        changed = await self.transcript.render(state, thinking=thinking)
+        self.update_transcript_navigation(state)
+        return changed
+
+    def can_jump_to_bottom(self, state: SessionState | HistoryWindow) -> bool:
+        return (
+            isinstance(state, HistoryWindow)
+            or self.transcript.anchor is not None
+            or not self.reader_at_end
+        )
+
+    def update_transcript_navigation(self, state: SessionState | HistoryWindow) -> None:
+        self.jump_to_bottom.display = self.can_jump_to_bottom(state)
 
     @property
     def reader_at_end(self) -> bool:
@@ -184,7 +198,7 @@ class TuiApp(App[None]):
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("ctrl+c", "copy_or_quit", "Copy / quit", priority=True),
         Binding("ctrl+d", "quit", "Quit"),
-        Binding("escape", "interrupt", "Interrupt the turn"),
+        Binding("escape", "escape", "Back to bottom or interrupt", show=False),
         Binding("pageup", "older", "Older", show=False, priority=True),
         Binding("pagedown", "newer", "Newer", show=False, priority=True),
         Binding("ctrl+end", "live", "Return to live", show=False, priority=True),
@@ -288,7 +302,11 @@ class TuiApp(App[None]):
         return tuple(self._tasks)
 
     def compose(self) -> ComposeResult:
-        yield TranscriptScroll(id="transcript")
+        with Vertical(id="transcript-frame"):
+            yield TranscriptScroll(id="transcript")
+            jump = Button("↓ Jump to bottom", id="jump-to-bottom", compact=True)
+            jump.can_focus = False
+            yield jump
         yield Vertical(id="inline-panel")
         yield Vertical(id="overlay-panel")
         with Horizontal(id="panels"):
@@ -307,14 +325,16 @@ class TuiApp(App[None]):
             yield Static(expand_hint(), id="expand-hint")
 
     async def on_mount(self) -> None:
+        transcript = self.query_one("#transcript", TranscriptScroll)
         self.view = TextualViewAdapter(
             transcript=TranscriptView(
-                self.query_one("#transcript", TranscriptScroll),
+                transcript,
                 limit=self.transcript_limit,
                 expanded_block_lines=self.expanded_block_lines,
                 assistant_label=self.assistant_label,
                 body_reader=lambda session, thread, message, field, offset, limit=4096: self._backend.read_display_body(session, thread, message, field=field, offset=offset, limit=limit),
             ),
+            jump_to_bottom=self.query_one("#jump-to-bottom", Button),
             status=self.query_one("#status", StatusBar),
             jobs=self.query_one("#jobs", JobPanel),
             queue=self.query_one("#queue", QueuePanel),
@@ -330,6 +350,8 @@ class TuiApp(App[None]):
             workspace=self._workspace,
             new_input_id=self._new_input_id,
         )
+        self.watch(transcript, "scroll_y", self._update_transcript_navigation, init=False)
+        self.watch(transcript, "virtual_size", self._update_transcript_navigation, init=False)
         completion = self.query_one("#completion", CompletionPopup)
         self.completion.attach(completion)
         completion.on_choose = self._choose_completion
@@ -1300,13 +1322,16 @@ class TuiApp(App[None]):
         if not isinstance(self._active_panel, SettingsPanel):
             await self.action_quit()
 
-    async def action_interrupt(self) -> None:
+    async def action_escape(self) -> None:
         if self._queue_edit is not None and self.view is not None:
             self.view.composer.load_text(self._queue_edit[3])
             self._queue_edit = None
             self.view.composer.set_queue_editing(False)
             return
         if self.controller is None:
+            return
+        if self.view is not None and self.view.can_jump_to_bottom(self.controller.transcript):
+            await self.action_live()
             return
         if await self.controller.take_over_permission_review():
             return
@@ -1527,6 +1552,7 @@ class TuiApp(App[None]):
                     await self.controller.page_newer()
             finally:
                 self._history_loading = False
+                self._update_transcript_navigation()
 
         self.run_worker(load(), name="history-scroll")
 
@@ -1545,6 +1571,20 @@ class TuiApp(App[None]):
     async def action_live(self) -> None:
         if self.controller is not None:
             await self.controller.go_to_tail()
+            self._update_transcript_navigation()
+
+    @on(ClampedBlock.Reading)
+    def _block_reading(self) -> None:
+        self._update_transcript_navigation()
+
+    def _update_transcript_navigation(self) -> None:
+        if self.view is not None and self.controller is not None:
+            self.view.update_transcript_navigation(self.controller.transcript)
+
+    @on(Button.Pressed, "#jump-to-bottom")
+    async def _jump_to_bottom(self, event: Button.Pressed) -> None:
+        event.stop()
+        await self.action_live()
 
     async def action_expand_blocks(self) -> None:
         """Fold content open (or closed again) without leaving the composer.

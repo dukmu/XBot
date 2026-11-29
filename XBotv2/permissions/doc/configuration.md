@@ -206,11 +206,12 @@ one-use resource grant applies to a matching filesystem tool in the requesting
 thread. The judge receives recent main-thread user instructions and the
 bounded action. The TUI displays the requesting thread, outcome, and reason.
 
-Press `Esc` while the TUI shows an active review to stop the judge and move
-that request to the standard manual approval prompt. A human can allow once,
-allow for the session within the request's scope, or deny. The request ID,
-arguments, and origin stay the same across client reconnects. The running turn
-waits for that decision, and future requests still use the session's configured
+At the bottom of the TUI transcript, press `Esc` during an active review to
+stop the judge and move that request to the standard manual approval prompt.
+While reading older output, the first `Esc` returns to the bottom. Manual
+approval offers allow once, allow for the session within scope, or deny. The
+request ID, arguments, and origin stay the same across client reconnects. The
+running turn waits for that decision. Future requests use the session's configured
 review mode. The judge prompt stays outside the conversation. On denial, the
 ordinary tool outcome carries the reason back to the requesting Agent.
 

@@ -457,7 +457,7 @@ class TranscriptView:
         """Show, above the window, what the client knows about older messages."""
         label = older_history_label(state.older)
         if isinstance(state, HistoryWindow):
-            label = "History · scroll to read · Ctrl+End live" + (f" · {label}" if label else "")
+            label = "History" + (f" · {label}" if label else "")
         if label is None:
             if self._notice_mounted:
                 await self.older_notice.remove()
