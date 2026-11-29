@@ -88,6 +88,25 @@ async def test_after_tool_hook_receives_structured_dispatch_result():
         await root.close()
 
 
+async def test_tool_disabled_during_before_hook_is_no_longer_dispatched():
+    async def probe():
+        pytest.fail("Disabled tool was dispatched")
+
+    registry = ToolRegistry()
+    registry.register(Tool.from_function(probe))
+    root = Context()
+    await root.start()
+    try:
+        async def disable(_):
+            registry.restrict(())
+
+        root.on(Events.BEFORE_TOOL_CALL, disable)
+        execution = await _execute(registry, ToolCall(id="1", name="probe"), events=root)
+        assert execution.message.outcome.error.code == "not_registered"
+    finally:
+        await root.close()
+
+
 @pytest.mark.asyncio
 async def test_tool_message_identity_does_not_depend_on_wall_clock(monkeypatch):
     import XBotv2.agentloop.impl.tool_runtime as runtime

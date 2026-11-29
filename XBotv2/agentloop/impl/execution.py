@@ -513,14 +513,15 @@ class AgentLoop:
                     isinstance(message, HumanInputMessage) for message in history
                 )
                 await history.clear()
+                snapshot = history.snapshot()
             else:
                 try:
-                    await history.undo(count)
+                    snapshot = await history.undo(count)
                 except ValueError as exc:
                     raise OperationError("invalid_undo_count", str(exc)) from exc
                 removed = count
             await self._context.emit(
-                HISTORY_CHANGED, HistoryChanged(history.snapshot(), operation, removed)
+                HISTORY_CHANGED, HistoryChanged(snapshot, operation, removed)
             )
         history = self._context.require(LOOP_STATE).history
         page = (

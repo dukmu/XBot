@@ -12,7 +12,7 @@ from typing import Any
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import ValidationError
 from pydantic import JsonValue
-from XBotv2.agentloop.api.contracts import ToolGuard, ToolRegistration
+from XBotv2.agentloop.api.contracts import ToolGuard
 from XBotv2.agentloop.api.events import (
     AfterToolExecution,
     BeforeToolCall,
@@ -51,10 +51,11 @@ _DEFAULT_TOOL_LOG = DEFAULT_RUNTIME_LOG.bind("tools")
 
 
 class ToolDispatchTimeoutError(TimeoutError):
-    def __init__(self, *, tool_name: str, timeout_seconds: float) -> None:
-        self.tool_name = tool_name
-        self.timeout_seconds = timeout_seconds
-        super().__init__(f"Tool {tool_name} timed out after {timeout_seconds}s")
+    """The dispatch deadline elapsed, as distinct from a timeout inside a tool."""
+
+
+def _failure(code: str, message: str) -> ToolFailed:
+    return ToolFailed(error=ToolError(code=code, message=message), output=ToolOutput())
 
 
 async def execute_tools(
@@ -72,31 +73,17 @@ async def execute_tools(
     executions: list[ToolExecution] = []
     for index, call in enumerate(tool_calls):
         started = time.perf_counter()
-        entry = registry.get(call.name)
         if max_calls is not None and index >= max_calls:
-            outcome: ToolOutcome = ToolFailed(
-                error=ToolError(
-                    code="tool_budget_exhausted", message="Tool call limit reached before dispatch."
-                ),
-                output=ToolOutput(),
-            )
-        elif entry is None:
-            outcome = ToolFailed(
-                error=ToolError(code="not_registered", message=f"Tool not registered: {call.name}"),
-                output=ToolOutput(),
-            )
+            outcome = _failure("tool_budget_exhausted", "Tool call limit reached before dispatch.")
         else:
-            invocation = (ToolInvocation(assistant_message_id, call.id)
-                          if assistant_message_id is not None else None)
             call, outcome = await _execute_one(
                 call,
-                entry,
                 registry,
                 events,
                 guards,
                 runtime_log,
                 approval_layer_active,
-                invocation,
+                assistant_message_id,
             )
         message = ToolMessage(
             id=MessageId(f"tool-{call.id}-{uuid4().hex}"),
@@ -104,10 +91,8 @@ async def execute_tools(
             outcome=outcome,
             timing=ToolTiming(duration_ms=round((time.perf_counter() - started) * 1000, 3)),
         )
-        observed.append(call)
         execution = ToolExecution(
             message=message,
-            events=(),
             directive=ContinueTurn(),
         )
         if events is not None:
@@ -121,7 +106,8 @@ async def execute_tools(
                 raise TypeError(
                     "AFTER_TOOL_CALL must return KeepExecution, ReplaceExecution, or None"
                 )
-        executions.append(execution)
+            observed.append(call)
+            executions.append(execution)
         yield execution
     if events is not None:
         await events.emit(
@@ -132,40 +118,35 @@ async def execute_tools(
 
 async def _execute_one(
     call: ToolCall,
-    entry: ToolRegistration,
     registry: ToolRegistry,
     events: EventDispatch | None,
     guards: tuple[ToolGuard, ...],
     runtime_log: RuntimeLog,
     approval_layer_active: bool,
-    invocation: ToolInvocation | None,
+    assistant_message_id: MessageId | None,
 ) -> tuple[ToolCall, ToolOutcome]:
+    entry = registry.get(call.name)
+    if entry is None:
+        return call, _failure("not_registered", f"Tool not registered: {call.name}")
+    invocation = (
+        ToolInvocation(assistant_message_id, call.id) if assistant_message_id is not None else None
+    )
     if events is not None:
         result = await events.serial(Events.BEFORE_TOOL_CALL, BeforeToolCall(call))
-        if result is not None:
-            if isinstance(result, ReplaceToolCall):
-                call = result.call
-            elif not isinstance(result, KeepToolCall):
-                raise TypeError(
-                    "BEFORE_TOOL_CALL must return KeepToolCall, "
-                    "ReplaceToolCall, or None"
-                )
-            replacement_entry = registry.get(call.name)
-            if replacement_entry is None:
-                return call, ToolFailed(
-                    error=ToolError(
-                        code="not_registered",
-                        message=f"Tool not registered: {call.name}",
-                    ),
-                    output=ToolOutput(),
-                )
-            entry = replacement_entry
+        if isinstance(result, ReplaceToolCall):
+            call = result.call
+        elif result is not None and not isinstance(result, KeepToolCall):
+            raise TypeError("BEFORE_TOOL_CALL must return KeepToolCall, ReplaceToolCall, or None")
+        # Eligibility can change while a hook is suspended.
+        entry = registry.get(call.name)
+        if entry is None:
+            return call, _failure("not_registered", f"Tool not registered: {call.name}")
     tool = entry.tool
     args = dict(call.args)
     try:
         Draft202012Validator(tool_parameters_schema(tool)).validate(args)
     except ValidationError as exc:
-        return call, ToolFailed(error=ToolError(code="invalid_arguments", message=exc.message), output=ToolOutput())
+        return call, _failure("invalid_arguments", exc.message)
     escape = tool.sandbox_escape(args) if tool.sandbox_escape is not None else None
     if escape is not None and not approval_layer_active:
         return call, ToolDenied(reason="Sandbox escape requires an active approval layer")
@@ -185,10 +166,10 @@ async def _execute_one(
         else:
             outcome = ToolSucceeded(output=_coerce_output(value))
     except ToolDispatchTimeoutError as exc:
-        outcome = ToolFailed(error=ToolError(code="tool_timeout", message=str(exc)), output=ToolOutput())
+        outcome = _failure("tool_timeout", str(exc))
     except Exception as exc:
         runtime_log.exception("tool.execute.failed", error_type=type(exc).__name__, tool=call.name)
-        outcome = ToolFailed(error=ToolError(code="tool_error", message=str(exc)), output=ToolOutput())
+        outcome = _failure("tool_error", str(exc))
     return call, outcome
 
 
@@ -256,5 +237,5 @@ async def _invoke_tool(tool: Tool, args: dict[str, JsonValue], call: ToolCall,
     if not done:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
-        raise ToolDispatchTimeoutError(tool_name=tool.name, timeout_seconds=timeout_seconds)
+        raise ToolDispatchTimeoutError(f"Tool {tool.name} timed out after {timeout_seconds}s")
     return task.result()

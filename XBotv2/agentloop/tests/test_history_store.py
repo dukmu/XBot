@@ -138,6 +138,44 @@ async def test_recovers_synced_batch_after_projection_rollback_and_repairs_a_tor
         sessions.release(scope.session_id, lease)
 
 
+async def test_span_edits_verify_and_replace_a_range_across_pages(tmp_path):
+    scope = ThreadScope("session", "main")
+    log = tmp_path / "rollout.jsonl"
+    messages = tuple(
+        HumanInputMessage(id=f"input-{index}", parts=(TextPart(text=str(index)),))
+        for index in range(300)
+    )
+    ids = tuple(message.id for message in messages)
+    summary = CompactionSummaryMessage(id="summary", summary="Earlier inputs")
+    with Store.open(tmp_path) as store:
+        sessions = SessionRepository(store)
+        lease = sessions.claim(scope.session_id)
+        thread = sessions.thread(scope.session_id, scope.thread_id)
+        await thread.remember(ThreadFacts(workspace_root=str(tmp_path)))
+        history = ConversationStore(store.bind(SCHEMA), scope, thread, log, lease).history
+        await history.append(messages)
+
+        with pytest.raises(HistoryRevisionConflict):
+            await history.replace_surface(
+                (*ids[:270], *ids[271:]), (summary,), operation="compact",
+                preserve_transcript=True,
+            )
+        assert await history.load_surface() == messages
+
+        await history.replace_surface(
+            ids[:-1], (summary,), operation="compact", preserve_transcript=True,
+        )
+        assert await history.load_surface() == (summary, messages[-1])
+        assert await history.size(transcript=True) == len(messages)
+
+        await history.replace_surface(
+            (summary.id,), (), operation="undo", preserve_transcript=False,
+        )
+        assert (await history.page_transcript(limit=10)).items == messages[-1:]
+        assert await history.load_surface() == messages[-1:]
+        sessions.release(scope.session_id, lease)
+
+
 async def test_display_page_counts_projected_message_bodies_in_both_directions(tmp_path, monkeypatch):
     from XBotv2.agentloop.impl import history_store
 

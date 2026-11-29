@@ -137,8 +137,7 @@ class ConversationHistory(Sequence[ConversationMessage]):
                     "Transcript-preserving replacement must produce one surface record"
                 )
             additions = self._index_additions(replacement)
-            source = self._surface[start:end]
-            source_ids = tuple(message.id for message in source)
+            source_ids = tuple(self._surface[index].id for index in range(start, end))
             if self._sink is not None:
                 try:
                     self._storage_version = await self._sink.replace_surface(
@@ -222,20 +221,14 @@ class ConversationHistory(Sequence[ConversationMessage]):
     async def undo(self, turns: int) -> tuple[ConversationMessage, ...]:
         if turns < 1:
             raise ValueError("Undo turns must be positive")
-        user_indexes = [
-            index
-            for index, message in enumerate(self._surface)
-            if isinstance(message, HumanInputMessage)
-        ]
-        if turns > len(user_indexes):
-            raise ValueError(f"Cannot undo {turns} turns; history has {len(user_indexes)}.")
-        await self.replace_range(
-            user_indexes[-turns],
-            len(self._surface),
-            (),
-            operation="undo",
-        )
-        return self.snapshot()
+        found = 0
+        for index in range(len(self._surface) - 1, -1, -1):
+            if isinstance(self._surface[index], HumanInputMessage):
+                found += 1
+                if found == turns:
+                    await self.replace_range(index, len(self._surface), (), operation="undo")
+                    return self.snapshot()
+        raise ValueError(f"Cannot undo {turns} turns; history has {found}.")
 
     async def clear(self) -> None:
         if self._surface:

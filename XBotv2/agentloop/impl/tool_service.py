@@ -15,7 +15,9 @@ no knowledge of individual plugins.
 from __future__ import annotations
 import asyncio
 
+from collections import Counter
 from collections.abc import AsyncIterator
+from contextlib import aclosing
 from functools import partial
 from typing import Literal
 from XBotv2.agentloop.api.contracts import (
@@ -70,7 +72,7 @@ class ToolsService(ToolsPort):
         self._guards: dict[object, ToolGuard] = {}
         self._approval_guards: dict[object, ToolGuard] = {}
         self._closing = False
-        self._calls = set()
+        self._calls = Counter()
 
     def guard(
         self,
@@ -242,12 +244,7 @@ class ToolsService(ToolsPort):
         Tool owners bind their runtime dependencies before registration; the
         agent loop only submits calls and receives their ordered results.
         """
-        results: list[ToolExecution] = []
-        async for message in self.execute_each(
-            tool_calls,
-        ):
-            results.append(message)
-        return results
+        return [execution async for execution in self.execute_each(tool_calls)]
 
     async def execute_each(
         self,
@@ -259,25 +256,24 @@ class ToolsService(ToolsPort):
         if self._closing or (self._owner is not None and not self._owner.is_active):
             raise RuntimeError("tool registry is closing")
         task = asyncio.current_task()
-        self._calls.add(task)
+        self._calls[task] += 1
         try:
-            async for result in execute_tools(
-                tool_calls,
-                self._registry,
-                events=self.events,
-                guards=self.guards(),
-                runtime_log=self._log,
-                approval_layer_active=self.approval_layer_active(),
-                assistant_message_id=assistant_message_id,
-                max_calls=max_calls,
-            ):
-                yield result
+            async with aclosing(execute_tools(
+                tool_calls, self._registry, events=self.events, guards=self.guards(),
+                runtime_log=self._log, approval_layer_active=self.approval_layer_active(),
+                assistant_message_id=assistant_message_id, max_calls=max_calls,
+            )) as executions:
+                async for execution in executions:
+                    yield execution
         finally:
-            self._calls.discard(task)
+            self._calls[task] -= 1
+            if self._calls[task] == 0:
+                del self._calls[task]
 
     async def close(self):
         self._closing = True
-        calls = [task for task in self._calls if task is not asyncio.current_task()]
+        current = asyncio.current_task()
+        calls = [task for task in self._calls if task is not current]
         for task in calls:
             task.cancel()
         if calls:

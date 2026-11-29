@@ -692,11 +692,14 @@ class Engine:
                 yield UsageObserved(usage=response.usage)
 
             if tool_calls:
-                async for tool_event in self._run_tool_batch(tool_calls, response_msg.id, remaining_calls):
-                    if isinstance(tool_event, CompleteTurnDirective):
-                        turn_complete = True
-                    else:
-                        yield tool_event
+                async with aclosing(self._run_tool_batch(
+                    tool_calls, response_msg.id, remaining_calls,
+                )) as batch:
+                    async for tool_event in batch:
+                        if isinstance(tool_event, CompleteTurnDirective):
+                            turn_complete = True
+                        else:
+                            yield tool_event
                 if turn_complete:
                     break
                 if remaining_calls is not None:
@@ -752,21 +755,22 @@ class Engine:
         tool_messages: list[ToolMessage] = []
         completion = None
 
-        async for execution in self.tools.execute_each(
+        async with aclosing(self.tools.execute_each(
             tool_calls,
             assistant_message_id=assistant_message_id,
             max_calls=max_calls,
-        ):
-            message = execution.message
-            if isinstance(execution.directive, CompleteTurnDirective):
-                completion = execution.directive
-            tool_messages.append(message)
-            await self.messages.append(message)
-            await self._publish_state_change()
-            await self._events.emit(Events.TOOL_MESSAGE_OBSERVED, ToolMessageObserved(message))
-            for client_event in execution.events:
-                yield client_event
-            yield ToolCompleted(execution=execution)
+        )) as executions:
+            async for execution in executions:
+                message = execution.message
+                if isinstance(execution.directive, CompleteTurnDirective):
+                    completion = execution.directive
+                tool_messages.append(message)
+                await self.messages.append(message)
+                await self._publish_state_change()
+                await self._events.emit(Events.TOOL_MESSAGE_OBSERVED, ToolMessageObserved(message))
+                for client_event in execution.events:
+                    yield client_event
+                yield ToolCompleted(execution=execution)
 
         self._log.info(
             "tool.batch.finished",

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Iterator, Sequence
 from datetime import datetime, timezone
+from functools import lru_cache
 
 from pydantic import TypeAdapter
 
@@ -168,10 +169,11 @@ def _order_queries(model: Model) -> tuple[Query, ...]:
             order=("position",),
         ),
         Query(
-            f"{name}_span_size",
+            f"{name}_span",
             "thread",
-            f"SELECT count(*) AS count FROM {name} WHERE position BETWEEN :first AND :last",
-            (Field("count", ValueType.INT),),
+            f"SELECT id, position FROM {name} WHERE position BETWEEN :first AND :last",
+            (_ID, _POSITION),
+            order=("position",),
         ),
     )
 
@@ -213,10 +215,9 @@ _DISPLAY_MESSAGES = tuple(
 _SURFACE_SPAN_STATS = Query(
     "workset_span_stats",
     "thread",
-    "SELECT count(*) AS count, "
-    + ", ".join(f"coalesce(sum(m.{field.name}), 0) AS {field.name}" for field in _STATS)
+    "SELECT " + ", ".join(f"coalesce(sum(m.{field.name}), 0) AS {field.name}" for field in _STATS)
     + " FROM surface s JOIN messages m ON m.id = s.id WHERE s.position BETWEEN :first AND :last",
-    (Field("count", ValueType.INT), *_STATS),
+    _STATS,
 )
 _SESSION_CONTENT = Query(
     "session_has_messages",
@@ -237,11 +238,6 @@ _SESSIONS_WITH_CONTENT = Query(
     (_SESSION_ID,),
     order=("session_id",),
     all_scopes=True,
-)
-_TRANSCRIPT_RANGE = Query(
-    "transcript_span", "thread",
-    "SELECT id, position FROM transcript WHERE position BETWEEN :first AND :last",
-    (_ID, _POSITION), order=("position",),
 )
 _OPEN = Query(
     "open_by_kind",
@@ -284,7 +280,6 @@ HISTORY_QUERIES = (
     _SURFACE_SPAN_STATS,
     _SESSION_CONTENT,
     _SESSIONS_WITH_CONTENT,
-    _TRANSCRIPT_RANGE,
     _OPEN,
     _TRAJECTORY_PAGE,
     _TRAJECTORY_RANGE,
@@ -412,15 +407,18 @@ def _read_message(tx: ReadTx, identity: str) -> ConversationMessage:
     return _MESSAGE.validate_json(row["body"])
 
 
-def _tool_arguments(tx: ReadTx, message: ToolMessage) -> dict | None:
+def _assistant_arguments(tx: ReadTx, identity: str) -> dict:
+    assistant = _read_message(tx, identity)
+    if isinstance(assistant, AssistantMessage):
+        return {
+            part.id: part.args for part in reversed(assistant.parts) if isinstance(part, ToolCall)
+        }
+    return {}
+
+
+def _tool_arguments(tx: ReadTx, message: ToolMessage, read_arguments) -> dict | None:
     row = tx.one(_TOOL_OWNER, {"result_id": message.id, "call_id": message.call.id})
-    if row is not None:
-        assistant = _read_message(tx, row["id"])
-        if isinstance(assistant, AssistantMessage):
-            for part in assistant.parts:
-                if isinstance(part, ToolCall) and part.id == message.call.id:
-                    return part.args
-    return None
+    return read_arguments(row["id"]).get(message.call.id) if row is not None else None
 
 
 def _transcript_bound(tx: ReadTx, identity: str, edge: str) -> str:
@@ -428,45 +426,31 @@ def _transcript_bound(tx: ReadTx, identity: str, edge: str) -> str:
     return lineage[edge] if lineage is not None else identity
 
 
-def _edit_transcript(tx: WriteTx, first_id: str, last_id: str, replacement: Sequence[str]) -> int:
-    first = tx.get(_TRANSCRIPT, (first_id,))["position"]
-    last = tx.get(_TRANSCRIPT, (last_id,))["position"]
+def _rewrite_positions(
+    tx: WriteTx, model: Model, first_id: str, last_id: str, replacement: Sequence[str],
+    *, source_ids: Sequence[str] | None = None,
+) -> tuple[int, dict | None]:
+    first_row = tx.get(model, (first_id,))
+    last_row = first_row if first_id == last_id else tx.get(model, (last_id,))
+    if first_row is None or last_row is None:
+        raise HistoryRevisionConflict("History replacement source is missing")
+    first, last = first_row["position"], last_row["position"]
+    params = {"first": first, "last": last}
+    stats = tx.one(_SURFACE_SPAN_STATS, params) if model == _SURFACE else None
+    _, _, older, newer, span = _ORDER[model]
     positions = []
     count = 0
-    for row in _rows(tx, _TRANSCRIPT_RANGE, {"first": first, "last": last}):
+    for row in _rows(tx, span, params):
+        identity = row["id"]
+        if source_ids is not None and (count >= len(source_ids) or identity != source_ids[count]):
+            raise HistoryRevisionConflict("History replacement source is not contiguous")
         count += 1
         if len(positions) < len(replacement):
             positions.append(row["position"])
-        tx.delete(_TRANSCRIPT, (row["id"],))
-    _fill_span(tx, _TRANSCRIPT, first, last, count, positions, replacement)
-    return count
-
-
-def _replace_span(
-    tx: WriteTx, model: Model, source_ids: Sequence[str], replacement: Sequence[str]
-) -> dict:
-    positions = []
-    for identity in source_ids:
-        row = tx.get(model, (identity,))
-        if row is None:
-            raise HistoryRevisionConflict("History replacement source is missing")
-        positions.append(row["position"])
-    first, last = positions[0], positions[-1]
-    _, _, _, newer, count = _ORDER[model]
-    stats = tx.one(
-        _SURFACE_SPAN_STATS if model == _SURFACE else count, {"first": first, "last": last}
-    )
-    if any(left >= right for left, right in zip(positions, positions[1:])) or stats["count"] != len(positions):
-        raise HistoryRevisionConflict("History replacement source is not contiguous")
-    for identity in source_ids:
         tx.delete(model, (identity,))
-    _fill_span(tx, model, first, last, len(positions), positions, replacement)
-    return stats
-
-
-def _fill_span(tx, model, first, last, old_count, positions, replacement):
-    _, _, older, newer, _ = _ORDER[model]
-    if len(replacement) > old_count:
+    if not count or (source_ids is not None and count != len(source_ids)):
+        raise HistoryRevisionConflict("History replacement source is not contiguous")
+    if len(replacement) > count:
         following = tx.page(newer, {"bound": last}, PageRequest(1, 1024)).rows
         bound = following[0]["position"] if following else _MAX_POSITION
         if first + len(replacement) > bound:
@@ -480,6 +464,7 @@ def _fill_span(tx, model, first, last, old_count, positions, replacement):
         positions = range(first, first + len(replacement))
     for identity, position in zip(replacement, positions):
         _append_position(tx, model, identity, position)
+    return count, stats
 
 
 def _append_messages(tx, session_id, messages, starts_turn):
@@ -521,7 +506,9 @@ def _edit_history(tx, session_id, source_ids, messages, operation, preserve_tran
     added = SessionStats()
     for message in messages:
         added = added.add(_insert_message(tx, message))
-    removed = _replace_span(tx, _SURFACE, source_ids, replacement)
+    _, removed = _rewrite_positions(
+        tx, _SURFACE, source_ids[0], source_ids[-1], replacement, source_ids=source_ids,
+    )
     generation = head[_TRANSCRIPT_VERSION]
     transcript_count = head[_TRANSCRIPT_COUNT]
     first = _transcript_bound(tx, source_ids[0], "first_message")
@@ -529,7 +516,7 @@ def _edit_history(tx, session_id, source_ids, messages, operation, preserve_tran
     if preserve_transcript:
         tx.insert(_LINEAGE, {"id": replacement[0], "first_message": first, "last_message": last})
     else:
-        count = _edit_transcript(tx, first, last, replacement)
+        count, _ = _rewrite_positions(tx, _TRANSCRIPT, first, last, replacement)
         transcript_count += len(replacement) - count
         generation += 1
     sequence = head[_SEQUENCE] + 1
@@ -638,7 +625,10 @@ class HistoryRepository:
         return await run_file_io(self._data.read, lambda tx: _read_message(tx, message_id))
 
     async def tool_arguments(self, message: ToolMessage) -> dict | None:
-        return await run_file_io(self._data.read, lambda tx: _tool_arguments(tx, message))
+        return await run_file_io(
+            self._data.read,
+            lambda tx: _tool_arguments(tx, message, lambda identity: _assistant_arguments(tx, identity)),
+        )
 
     async def count_turns(self) -> int:
         return await run_file_io(self._data.read, lambda tx: _head(tx)[_TURNS])
@@ -794,11 +784,15 @@ class HistoryRepository:
             if not rows:
                 return HistoryPage((), None)
 
+            @lru_cache(maxsize=1)
+            def read_arguments(identity):
+                return _assistant_arguments(tx, identity)
+
             def render(row):
                 if project is None:
                     return _MESSAGE.validate_json(row["body"])
                 message = _read_message(tx, row["id"])
-                args = _tool_arguments(tx, message) if isinstance(message, ToolMessage) else None
+                args = _tool_arguments(tx, message, read_arguments) if isinstance(message, ToolMessage) else None
                 return project(message, args)
 
             items = tuple(render(row) for row in rows)

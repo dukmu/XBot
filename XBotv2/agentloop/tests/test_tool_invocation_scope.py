@@ -1,7 +1,9 @@
 import asyncio
+import json
 
 from XBotv2.agentloop.api.contracts import AGENT_LOOP, TOOLS, AllTools
 from XBotv2.agentloop.api.state import LOOP_STATE
+from XBotv2.agentloop.api.storage import ARCHIVE
 from XBotv2.agentloop.impl.tool_registry import ToolRegistry
 from XBotv2.agentloop.impl.tool_service import ToolsService
 from XBotv2.core.api.paths import RuntimePaths
@@ -57,6 +59,17 @@ async def test_tool_invocation_identity_is_canonical_and_guarded(tmp_path):
         assert [(value, invocation.assistant_message_id, invocation.call_id)
                 for value, invocation in seen] == [("first", assistant_ids[0], "reused"), ("second", assistant_ids[1], "reused")]
         assert guarded == ["first", "second"]
+        archive = scope.root.require(ARCHIVE)
+        page = await archive.display_page("s", "main")
+        tool_records = [record for record in page.items if record.kind == "tool"]
+        for record, value in zip(tool_records, ("first", "second"), strict=True):
+            args = json.dumps({"value": value}, ensure_ascii=False, indent=2)
+            assert record.fields["args"].preview == args
+            assert record.fields["result"].preview == value
+            body = await archive.display_body(
+                "s", "main", record.id, field="args", offset=6, limit=4,
+            )
+            assert (body.content, body.total, body.next_offset) == (args[6:10], len(args), 10)
         manual_tools = ToolsService(ToolRegistry(), ownership="caller")
         manual_tools.register(tool)
         manual_tools.guard(guard)

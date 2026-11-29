@@ -1,13 +1,15 @@
 """Read the AgentLoop archive without activating a thread."""
 
+import codecs
+from collections.abc import Iterable
 from contextlib import aclosing
+from json import JSONEncoder
 import os
 
 from XBotv2.core.api.tools import failed_text, succeeded_text
 from XBotv2.agentloop.api.contracts import HumanInput
 from XBotv2.agentloop.api.rollout import ForkProjected
 from XBotv2.agentloop.impl.artifacts import ArtifactStore, copy_objects
-from XBotv2.agentloop.impl.display import display_record
 from XBotv2.agentloop.impl.exchange import export_package, import_package
 from XBotv2.agentloop.impl.history_store import (
     reassign_copied_head,
@@ -20,9 +22,14 @@ from XBotv2.core.api.artifacts import ArtifactKind, ArtifactPayload
 from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.file_io import run_file_io, sync_directory
 from XBotv2.core.api.history import HistoryCursorInvalid
-from XBotv2.core.api.messages import ToolMessage
+from XBotv2.core.api.messages import (
+    AssistantMessage, CompactionSummaryMessage, HumanInputMessage, RuntimeNoticeMessage, ToolMessage,
+)
+from XBotv2.core.api.parts import MediaPart, ReasoningPart, TextPart
+from XBotv2.core.api.tools import ToolFailed, ToolSucceeded
 from XBotv2.persistence.api.contracts import ThreadScope
 from XBotv2.persistence.api.copy import copy_records
+from XBotv2.session.api.records import DisplayBody, DisplayBodyPage, DisplayRecord
 from XBotv2.session.api.storage import CopySession
 
 
@@ -198,7 +205,7 @@ class ArchiveService:
         history = (await self._read_store(session_id, thread_id)).history
         try:
             return await history.display_page(
-                display_record,
+                _display_record,
                 limit=limit or 160,
                 cursor=cursor,
                 before_id=before_id,
@@ -210,20 +217,6 @@ class ArchiveService:
     async def display_body(self, session_id, thread_id, message_id, *, field, offset=0, limit=4096):
         history = (await self._read_store(session_id, thread_id)).history
         message = await history.message(message_id)
-        args = (
-            await history.tool_arguments(message)
-            if isinstance(message, ToolMessage) and field == "args"
-            else None
-        )
-        return await self._display_body(session_id, thread_id, message, args, field, offset, limit)
-
-    async def _display_body(self, session_id, thread_id, message, args, field, offset, limit):
-        import codecs
-        from XBotv2.agentloop.impl.display import body_fields
-        from XBotv2.core.api.messages import ToolMessage
-        from XBotv2.core.api.tools import ToolSucceeded, ToolFailed
-        from XBotv2.session.api.records import DisplayBodyPage
-
         if field.startswith("artifact:"):
             identity = field[len("artifact:") :]
             refs = (
@@ -261,18 +254,19 @@ class ArchiveService:
                 total=ref.size,
                 next_offset=end if end < ref.size else None,
             )
-        fields = body_fields(message, args)
-        if field not in fields:
-            raise OperationError("field_not_found", f"Unknown field {field!r}")
-        text = fields[field]
-        if offset > len(text):
+        args = (
+            await history.tool_arguments(message)
+            if field == "args" and isinstance(message, ToolMessage) else None
+        )
+        content, total = _body_window(_body_chunks(message, field, args), offset, limit)
+        if offset > total:
             raise OperationError("invalid_offset", "Body offset exceeds field length")
-        end = min(offset + limit, len(text))
+        end = offset + len(content)
         return DisplayBodyPage(
-            content=text[offset:end],
+            content=content,
             offset=offset,
-            total=len(text),
-            next_offset=end if end < len(text) else None,
+            total=total,
+            next_offset=end if end < total else None,
         )
 
     async def trajectory_page(self, session_id, thread_id, *, cursor=None, limit=160, before=None):
@@ -341,6 +335,69 @@ class ArchiveService:
 
     async def import_rollout(self, source, *, workspace_root=None, provider=None):
         return await import_package(self, source, workspace_root, provider)
+
+
+def _body_chunks(message, field, args) -> Iterable[str]:
+    if field == "content" and isinstance(message, (HumanInputMessage, RuntimeNoticeMessage, AssistantMessage)):
+        return (part.text for part in message.parts if isinstance(part, TextPart))
+    if field == "reasoning" and isinstance(message, AssistantMessage):
+        return (part.text for part in message.parts if isinstance(part, ReasoningPart))
+    if field == "summary" and isinstance(message, CompactionSummaryMessage):
+        return (message.summary,)
+    if isinstance(message, ToolMessage):
+        if field == "args":
+            return JSONEncoder(ensure_ascii=False, indent=2).iterencode(args)
+        if field == "result":
+            outcome = message.outcome
+            if isinstance(outcome, (ToolSucceeded, ToolFailed)):
+                parts = [part.text for part in outcome.output.parts if isinstance(part, TextPart) and part.text]
+                if not parts and isinstance(outcome, ToolFailed):
+                    return (outcome.error.message,)
+                return parts
+            return (outcome.reason,)
+    raise OperationError("field_not_found", f"Unknown field {field!r}")
+
+
+def _body_window(chunks: Iterable[str], offset: int, limit: int) -> tuple[str, int]:
+    content = []
+    total = 0
+    for chunk in chunks:
+        end = total + len(chunk)
+        if end > offset and total < offset + limit:
+            content.append(chunk[max(0, offset - total) : offset + limit - total])
+        total = end
+    return "".join(content), total
+
+
+def _display_record(message, args=None):
+    tool = message if isinstance(message, ToolMessage) else None
+    body = message
+    if tool is not None:
+        fields = ("args", "result")
+        if isinstance(tool.outcome, (ToolSucceeded, ToolFailed)):
+            body = tool.outcome.output
+    elif isinstance(message, AssistantMessage):
+        fields = ("content", "reasoning")
+    elif isinstance(message, CompactionSummaryMessage):
+        fields = ("summary",)
+    else:
+        fields = ("content",)
+    previews = {}
+    for field in fields:
+        preview, length = _body_window(_body_chunks(message, field, args), 0, 512)
+        previews[field] = DisplayBody(preview=preview, length=length)
+    return DisplayRecord(
+        kind=message.kind, id=str(message.id), fields=previews,
+        source=getattr(message, "source", ""), event=getattr(message, "event", ""),
+        media=tuple(
+            part.artifact for part in getattr(body, "parts", ()) if isinstance(part, MediaPart)
+        ),
+        artifacts=getattr(body, "artifacts", ()),
+        tool_name=tool.call.name if tool else "",
+        call_id=str(tool.call.id) if tool else "",
+        outcome=tool.outcome.kind if tool else "",
+        duration_ms=tool.timing.duration_ms if tool else 0,
+    )
 
 
 def _copy_rollout(log, destination, through):
