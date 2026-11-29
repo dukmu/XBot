@@ -760,7 +760,7 @@ class TuiApp(App[None]):
             max_lines=self.expanded_block_lines, limit_expanded=True,
         ) if payload else None
         return SelectionPanel(
-            "Permission required",
+            "Run outside sandbox" if request.approval_kind == "sandbox_escape" else "Permission required",
             (
                 Option("once", "Allow once"),
                 Option("session", request.session_scope_label or "Allow for this session"),

@@ -66,7 +66,9 @@ Permission and user-input requests are separate models, not stringly typed
 client notices. `PermissionRequest` has `interaction_id`, `source`, `reason`,
 `resume_supported`, and a discriminated `subject`: `ToolPermission` carries a
 concrete `ToolCall`, while `NamedPermission` carries a Tool name and parameter
-values. A permission response is `{request_id, decision, scope}`, with decision
+values. `approval_kind=sandbox_escape` identifies a shell host-execution
+request. `approval_kind=permission` covers the other permission payloads.
+A permission response is `{request_id, decision, scope}`, with decision
 `allow|deny` and scope `once|session`.
 
 `UserInputRequest` has `interaction_id`, `source`, `tool_call_id`, `question`,
@@ -84,10 +86,9 @@ permission-response endpoint. Per-thread snapshots and SSE continue to carry
 the current thread's own requests. Reconnecting the TUI can recover a live
 child approval while viewing the main thread.
 
-Permission grants authorize Tool calls under permission policy; they do not
-change sandbox capabilities. User-input answers provide data to the waiting
-Tool; they do not authorize it. Do not collapse these flows into one generic
-approval model.
+Ordinary tool grants authorize tool calls. A sandbox resource grant is applied
+by the sandbox owner. User-input answers supply data to the waiting tool and
+carry no permission grant.
 
 ## History, resume, status, and usage
 

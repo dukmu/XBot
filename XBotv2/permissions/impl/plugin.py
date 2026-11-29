@@ -16,6 +16,7 @@ from XBotv2.config.api.contracts import SETTINGS, SettingsPort
 from XBotv2.agentloop.api.contracts import TOOLS, ToolsPort
 from collections.abc import Awaitable, Callable, Sequence
 import asyncio
+import re
 from pydantic import JsonValue
 from xcore.api.context import Context
 from xcore.api.services import ServiceKey
@@ -28,6 +29,7 @@ from XBotv2.agentloop.api.events import ThreadInitialized
 from XBotv2.config.api.events import PLUGIN_CONFIG_CHANGED, PluginConfigChanged
 from XBotv2.core.api.tools import ToolCall
 from XBotv2.core.api.variables import RuntimeVariables
+from XBotv2.coretools.api.execution import SELECT_SHELL_EXECUTOR, SelectShellExecutor
 from XBotv2.interactions.api.contracts import (
     CLIENT_EVENTS,
     INTERACTIONS,
@@ -38,6 +40,7 @@ from XBotv2.permissions.api.models import (
     PermissionDecision,
     PermissionConfig,
     PermissionPolicy,
+    PermissionPathResolver,
     PermissionRule,
     PermissionsPort,
     PermissionRequest,
@@ -55,10 +58,12 @@ from XBotv2.permissions.impl.commands import build_permissions_commands
 from XBotv2.permissions.impl.rules import (
     permission_rule_for_tool_call,
     requested_permission_rule,
+    resolved_paths,
 )
 from XBotv2.permissions.impl.system import PermissionSystem
 from XBotv2.permissions.impl.storage import SCHEMA, PermissionGrants
 from XBotv2.permissions.impl.approval import ApprovalService
+from XBotv2.permissions.impl.review import PermissionReviewer
 from XBotv2.permissions.api.protocol import PermissionResponseRecorded
 from XBotv2.permissions.impl.http import build_router
 from XBotv2.server.api.contracts import contribute_router
@@ -66,6 +71,7 @@ from XBotv2.agentloop.api.events import Events
 
 
 _GRANTS_DATA = ServiceKey[Domain]("permissions.grants")
+_REVIEWER = ServiceKey[PermissionReviewer]("permissions.reviewer")
 
 
 def _permission_response_recorded(
@@ -124,8 +130,11 @@ class PermissionsService(PermissionsPort):
         self,
         tool_name: str,
         args: dict[str, JsonValue] | None = None,
+        *,
+        inherited: bool = False,
+        path_resolver: PermissionPathResolver | None = None,
     ) -> PermissionDecision:
-        return self._system.check(tool_name, args)
+        return self._system.check(tool_name, args, inherited=inherited, path_resolver=path_resolver)
 
     def explicit_allow(
         self,
@@ -133,15 +142,25 @@ class PermissionsService(PermissionsPort):
         args: dict[str, JsonValue] | None = None,
         *,
         constrain_param: str | None = None,
+        inherited: bool = False,
+        path_resolver: PermissionPathResolver | None = None,
     ) -> bool:
         return self._system.explicit_allow(
             tool_name,
             args,
             constrain_param=constrain_param,
+            inherited=inherited,
+            path_resolver=path_resolver,
         )
 
-    def grant_once(self, tool_name: str, param_patterns: dict[str, str]) -> None:
-        self._system.grant_once(tool_name, param_patterns)
+    def grant_once(
+        self, tool_name: str, param_patterns: dict[str, str], *, path_scope: str | None = None,
+    ) -> None:
+        self._system.grant_once(tool_name, param_patterns, path_scope=path_scope)
+
+    def resolved_paths(self, tool: str, args: dict[str, JsonValue]) -> dict[str, str]:
+        system = self._system
+        return resolved_paths(tool, args, system.variables.get("workspace"), system.artifacts)
 
     def consume_once(self, tool_name: str, args: dict[str, JsonValue]) -> None:
         self._system.consume_once(tool_name, args)
@@ -238,9 +257,15 @@ class PermissionsComponent:
                 info.session_id, info.parent_thread_id
             )
             parent = parent_scope.require(PERMISSIONS)
+            reviewer = parent_scope.require(_REVIEWER)
+        else:
+            reviewer = PermissionReviewer(ctx, config.review)
+        ctx.set(_REVIEWER, reviewer)
         client = ctx.get(CLIENT_EVENTS, strict=False)
         interactions = ctx.get(INTERACTIONS, strict=False)
-        approval = ApprovalService(client if interactions is not None else None)
+        approval = ApprovalService(
+            client if interactions is not None else None, reviewer=reviewer, origin=ctx,
+        )
         ctx.set(APPROVAL, approval)
         if client is not None and interactions is not None:
             waiter = interactions.create_waiter(
@@ -279,14 +304,22 @@ class PermissionsComponent:
             for command in build_permissions_commands(settings, permissions):
                 commands.register(command)
         handlers = PermissionHandlers(
-            permissions, ctx.emit, ctx.require(AGENT_CATALOG), settings, config
+            permissions, ctx.emit, ctx.require(AGENT_CATALOG), settings, config,
+            reviewer=reviewer if not info.is_subagent else None,
         )
+
+        async def sandbox_enabled() -> bool:
+            executor = await ctx.serial(SELECT_SHELL_EXECUTOR, SelectShellExecutor())
+            return executor is not None and executor.enabled
 
         guard = PermissionGuard(
             permissions,
             approval,
             ctx.emit,
             handlers.apply_decision,
+            workspace=info.workspace_root,
+            artifacts=ctx.artifacts,
+            sandbox_enabled=sandbox_enabled,
         )
         ctx.require(TOOLS).guard(guard.check, approval=True)
         ctx.on(THREAD_INITIALIZED, handlers.configure_initial, prepend=True)
@@ -302,6 +335,9 @@ class PermissionsComponent:
                 approval,
                 handlers.apply_decision,
                 tools=ctx.require(TOOLS),
+                permissions=permissions,
+                workspace=info.workspace_root,
+                artifacts=ctx.artifacts,
             )
             ctx.require(TOOLS).register(tool.as_tool())
 
@@ -314,12 +350,15 @@ class PermissionHandlers:
         agents: AgentCatalogPort,
         settings: SettingsPort,
         config: PermissionConfig,
+        *,
+        reviewer: PermissionReviewer | None = None,
     ) -> None:
         self._permissions = permissions
         self._emit = emit
         self._agents = agents
         self._settings = settings
         self._config = config
+        self._reviewer = reviewer
         self._agent_name = ""
 
     async def apply_decision(
@@ -328,6 +367,22 @@ class PermissionHandlers:
         decision: Approval,
     ) -> Approval:
         data = event.subject
+        path_scope = None
+        if isinstance(data, NamedPermission) and isinstance(decision, Allowed) and decision.reviewer == "auto_review":
+            action = event.review_action
+            args = action.details.get("arguments") if action is not None else None
+            if not isinstance(args, dict) or self._permissions.check(data.tool, args) == "deny":
+                decision = Denied(reason="Policy denies the requested tool call.")
+            else:
+                path = action.details.get("resolved_path")
+                try:
+                    paths = tuple(self._permissions.resolved_paths(data.tool, args).values())
+                except (OSError, RuntimeError, ValueError):
+                    paths = None
+                if paths != ((path,) if path else ()):
+                    decision = Denied(reason="The tool's resource changed after review.")
+                if isinstance(path, str):
+                    path_scope = re.escape(path)
         if not isinstance(data, NamedPermission):
             call = data.tool_call
             if (
@@ -349,9 +404,15 @@ class PermissionHandlers:
         )
         if isinstance(decision, Allowed):
             if decision.scope == "session":
+                if event.approval_kind == "sandbox_escape":
+                    action = event.review_action
+                    cwd = action.details.get("cwd") if action is not None else None
+                    if not isinstance(cwd, str) or rule.param_patterns.get("cwd") != re.escape(cwd):
+                        return Denied(reason="The command's working directory changed during approval.")
+                    rule = rule.model_copy(update={"approval_kind": "sandbox_escape"})
                 await self._permissions.grant_session(rule)
             elif isinstance(data, NamedPermission):
-                self._permissions.grant_once(data.tool, data.params)
+                self._permissions.grant_once(data.tool, data.params, path_scope=path_scope)
         await self._emit(
             PERMISSION_DECIDED,
             PermissionDecisionRecorded(
@@ -386,6 +447,8 @@ class PermissionHandlers:
         if event.plugin_id == "permissions":
             effective = self._settings.plugin_config("permissions").effective
             self._config = PermissionConfig.model_validate(effective)
+            if self._reviewer is not None:
+                self._reviewer.configure(self._config.review)
             self._permissions.replace_policies((self._config,))
             self._configure_agent(self._agents.get(self._agent_name))
 
@@ -397,7 +460,7 @@ async def mount_thread(ctx, config):
 mount_thread.supports_subagents = True
 mount_thread.required_in_subagents = True
 mount_thread.inject = getattr(PermissionsComponent, "inject", ())
-mount_thread.provide = ("approval", "permissions")
+mount_thread.provide = (APPROVAL, PERMISSIONS, _REVIEWER)
 mount_thread.Config = getattr(PermissionsComponent, "Config", None)
 
 

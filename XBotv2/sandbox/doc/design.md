@@ -8,7 +8,7 @@ Tree `sandbox` mounts process scratch storage and a thread policy. The facet req
 
 ### Public surfaces and ownership
 
-`SANDBOX` in `api/models.py` supplies filesystem and shell capabilities; `request_sandbox_access` requests a human decision within the live parent ceiling. Command registration is attached when `COMMANDS` is available.
+`SANDBOX` in `api/models.py` supplies filesystem and shell capabilities. `request_sandbox_access` uses the common approval service within the live parent ceiling. Command registration is attached when `COMMANDS` is available.
 
 ### Events and failure behavior
 
@@ -36,16 +36,17 @@ processes and mounts exist for the duration of execution. Physical filesystem op
 `SandboxConfig` controls enabled, network, workspace and external read/write
 access, and resource rules. `/sandbox` inspects and updates session policy.
 Interactive threads register `request_sandbox_access` through the standard
-tool registry and submit named requests through `ApprovalPort.request`. One-use
-grants apply to the next sandboxed execution. Session grants from the main
-thread update session settings. A grant from a child thread lasts until that
-thread closes or is unloaded, and stays within the parent's effective access.
-Sandbox enforcement itself does not ask for approval. Tool permission grants
-leave sandbox policy unchanged.
+tool registry and submit named requests through `ApprovalPort.request`. A
+one-use resource grant adds mounts for a matching filesystem operation only.
+Human session grants from the main thread update session settings. A child
+session grant stays live until that thread closes or is unloaded and remains
+within the parent's effective access. Explicit denies mask paths even when an
+existing grant includes them.
 
 Path access, Bubblewrap mounts and network access compose with the live
-parent policy. A child role can tighten those settings. Existing processes
-keep the sandbox mounted at launch.
+parent policy. Disabled layers contribute no restrictions. Existing processes
+keep the sandbox mounted at launch. A shell escape goes through its own tool
+permission request and uses the host executor when approved.
 
 Tool handlers resolve `SANDBOX` and call `run_shell`, `filesystem` or path
 queries after the normal tool guards have run. Policy changes affect later

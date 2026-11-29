@@ -12,8 +12,8 @@ xbot tui --data-dir ./xbot-data --session "$SESSION_ID"
 `serve` runs the HTTP/SSE service, `web` opens the Web workbench when its
 bundle is installed, and `acp` serves an ACP editor integration. TUI can attach
 to a running service with `--server`. `once` is noninteractive. Tools that ask
-the human are unavailable in that mode, and operations requiring approval
-fail closed. Use an interactive client for an approval workflow.
+the human are unavailable in that mode. A configured automatic reviewer can
+resolve eligible tool approvals. Requests that still need a person fail closed.
 
 The data root defaults to `~/.xbot`; `--data-dir` or `XBOT_DATA_DIR` selects
 another one. Agents reads the workspace's `AGENTS.md` at context build.
@@ -71,14 +71,19 @@ on demand. A child starts with its parent's current provider unless its role
 specifies a route. A resumed child uses its saved selection.
 
 The Tool registry intersects the child's tools with its ancestors' effective
-tools. Permission decisions and Sandbox capabilities also follow the parent
-chain. A child can request Tool permission or a Sandbox resource through the
-standard approval flow. The TUI displays the requesting thread even when a
-different thread is selected. Read the requested operation and scope before
-deciding. An explicit denial still applies. For Sandbox, an approval can
-only grant a path allowed by the parent, and `Allow once` applies to the next
-sandboxed execution. A child's longer Sandbox grant lasts until that runtime
-closes or unloads. [Subagents](../../../../subagents/doc/design.md) · [Permissions](../../../../permissions/doc/design.md) · [Sandbox](../../../../sandbox/doc/design.md)
+tools. An ancestor `ask` can be resolved by approving the child's particular
+operation. An ancestor `deny` still blocks it. The TUI shows the requesting
+thread and keeps the grant scoped to that thread. [Subagents](../../../../subagents/doc/design.md)
+
+| Need | Tool or argument |
+| --- | --- |
+| Normal tool approval | Call the tool directly. Its `ask` opens approval. |
+| Permission in advance for a matching tool call | `request_permission` |
+| Read or write a blocked path inside the sandbox | `request_sandbox_access`. A one-use grant matches one file operation and stays within the parent sandbox. |
+| Run one shell command on the host with an active sandbox | `shell` or `start_shell` with `sandbox_permissions=require_escalated` and a reason. |
+
+An automatic approval is one-use. A human session grant for host execution
+matches the approved tool, command, and working directory. [Approval rules](../../../../permissions/doc/configuration.md#typed-approval-interaction)
 
 ## Choose the Agent capability
 

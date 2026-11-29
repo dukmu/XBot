@@ -60,7 +60,7 @@ from XBotv2.core.api.domain import (
 )
 from XBotv2.jobs.api.contracts import JobView
 from XBotv2.permissions.api.models import NamedPermission, PermissionRequest, ToolPermission
-from XBotv2.permissions.api.protocol import PermissionResponseRecorded
+from XBotv2.permissions.api.protocol import PermissionResponseRecorded, PermissionReviewStatus
 from XBotv2.agentloop.api.models import PendingInputData
 from XBotv2.session.api.records import (
     AssistantRecord,
@@ -374,6 +374,15 @@ def reduce(state: SessionState, event: UiEvent, *, now: float | None = None) -> 
             text=_interaction_text(event.request),
         ))
         _refresh_interaction_facts(state)
+
+    elif isinstance(event, PermissionReviewStatus):
+        label = event.status.replace("_", " ")
+        text = f"Auto-review · {event.thread_id} · {event.subject} · {label}"
+        if event.reason:
+            text += f"\n{event.reason}"
+        state.timeline.upsert(NoticeEntry(
+            id=f"permission_review:{event.interaction_id}", notice_kind="permission_review", text=text,
+        ))
 
     elif isinstance(event, InteractionResolved):
         opened = state.pending_interactions.pop(event.payload.interaction_id, None)

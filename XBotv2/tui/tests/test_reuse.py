@@ -64,6 +64,7 @@ from XBotv2.tui.impl.events import (
     UserInputAccepted,
 )
 from XBotv2.tui.impl.state import MAIN_THREAD_KIND, SUBAGENT_THREAD_KIND
+from XBotv2.permissions.api.protocol import PermissionReviewStatus
 from XBotv2.tui.impl.status import ServerTurn
 from XBotv2.tui.impl.timeline import ToolStatus
 from XBotv2.usage.api.events import UsageUpdated
@@ -96,6 +97,7 @@ SERVER_SHAPED = {
     QueueReplacedEvent,
     InteractionOpened,
     InteractionResolved,
+    PermissionReviewStatus,
     InputConsumedEvent,
     HumanInputRecord,
     RuntimeNoticeRecord,

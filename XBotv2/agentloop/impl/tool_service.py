@@ -110,7 +110,10 @@ class ToolsService(ToolsPort):
         self._guards[:] = [entry for entry in self._guards if entry[0] is not token]
 
     def guards(self) -> tuple[ToolGuard, ...]:
-        return tuple(guard for _, guard, _ in self._guards)
+        # Finish enforcement before a guard can open a permission prompt.
+        return tuple(guard for _, guard, approval in self._guards if not approval) + tuple(
+            guard for _, guard, approval in self._guards if approval
+        )
 
     def approval_layer_active(self) -> bool:
         return any(approval for _, _, approval in self._guards)

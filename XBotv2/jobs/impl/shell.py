@@ -164,17 +164,13 @@ async def start_shell(
     For verification, preserve the check's exit code through any output
     pipeline or final summary command.
 
-    Writes outside the sandbox fail read-only. When completing the user's
-    request genuinely requires writing outside it, request
-    ``sandbox_permissions=require_escalated`` with a justification.
-
     Args:
         command: Complete shell command to execute.
         cwd: Working directory. Defaults to the session workspace root.
         name: Optional short label for listing and debugging.
-        sandbox_permissions: ``use_default`` runs inside the configured
-            sandbox; ``require_escalated`` requests execution outside it.
-        justification: Required explanation when requesting escalation.
+        sandbox_permissions: Use the default executor. Select ``require_escalated`` only when
+            this command needs host execution and a sandbox is active.
+        justification: For escalation, explain why this command needs host execution.
         timeout_seconds: Runtime limit in seconds; 0 is unlimited.
     """
     if not command.strip():

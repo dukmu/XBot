@@ -290,6 +290,10 @@
   name: permissions
   config:
     default_decision: ask
+    review:
+      mode: human
+      model_route: null
+      timeout_seconds: 30
     agent_policies:
       Explorer:
         default_decision: allow
@@ -300,7 +304,7 @@
       - {tool_pattern: compact, decision: allow}
       - {tool_pattern: '(?:job|list_shells|wait_shell|read_shell|cancel_shell|job_history)', decision: allow}
       - {tool_pattern: '(?:subagent|interact|spawn_subagent|list_subagents|wait_subagent|read_subagent|cancel_subagent|close_subagent)', decision: allow}
-      - {tool_pattern: '(?:notify_user|send_message|followup_task|ask_user|request_permission)', decision: allow}
+      - {tool_pattern: '(?:notify_user|send_message|followup_task|ask_user|request_permission|request_sandbox_access)', decision: allow}
       - {tool_pattern: '(?:search|discover_tools|list_models)', decision: allow}
       - {tool_pattern: '(?:web_search|web_fetch|browser_open|browser_snapshot|browser_screenshot|browser_close)', decision: allow}
       - tool_pattern: todo

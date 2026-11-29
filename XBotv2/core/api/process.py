@@ -32,9 +32,9 @@ def sandbox_escape(args) -> SandboxEscape | None:
     if args.get("sandbox_permissions") != "require_escalated":
         return None
     justification = str(args.get("justification") or "").strip()
-    reason = "Sandbox escape requires human approval."
+    reason = "Sandbox escape requires approval."
     if justification:
-        reason = f"Sandbox escape requires human approval: {justification}"
+        reason = f"Sandbox escape requires approval: {justification}"
     return SandboxEscape(argument="sandbox_permissions", reason=reason)
 
 

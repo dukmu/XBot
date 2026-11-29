@@ -116,30 +116,37 @@ error; they are never treated as a non-match that grants access.
 
 Within one policy, a matching explicit deny wins. Otherwise a matching allow
 wins over a matching ask; if neither matches, `default_decision` applies.
-The selected Agent's policy and the parent thread's permissions are separate
-restrictive boundaries: deny wins, then ask, and all must allow a call.
-Matching once/session grants can satisfy a call unless an explicit deny rule
-matches; a parent layer can still reject it. A one-shot grant is consumed only
-after the execution guard reaches a final allow. A session grant is persisted
-in the current Agent thread's `permissions` storage domain and is
-restored when that thread resumes.
+Any deny in the thread's policy or an ancestor's policy blocks the call.
+When a policy in that chain says `ask`, one approval can satisfy it for the
+requesting thread. Grants stay with that thread and are never inherited.
+A one-use grant is consumed when its matching call is admitted. A session
+grant is persisted in the thread's `permissions` domain and restored on resume.
 
 `PermissionsPort.check()` is a read-only policy query. The registered
 permission guard owns authorization and consumes a one-shot grant only after
 its final decision is `allow`; Tool handlers must not repeat permission checks.
-Later sandbox or other guards can still reject an allowed call. Approvals do
-not widen sandbox policy. A Tool that can execute outside the sandbox declares
-its per-call `sandbox_escape` predicate on `Tool`; permission and sandbox
-plugins consume that declaration without copying Tool names or argument
-values. A general allow does not implicitly authorize a declared escape; an
-explicit allow must constrain the Tool-declared escape argument. The shell's
-`sandbox_permissions=require_escalated` argument is shell execution behavior,
-not a permission-rule field and is not duplicated in YAML policy.
+Sandbox and other enforcement guards run before the approval guard. An active
+sandbox continues to enforce its paths on ordinary calls. A tool declares host
+execution through its `sandbox_escape` predicate. A general tool allow still
+requires review for this action unless the configured allow constrains the
+escape parameter or the thread has a matching host-execution grant.
 
 ## Typed approval interaction
 
-`PermissionRequest` is a typed live interaction with `interaction_id`,
-`source`, `reason`, `resume_supported`, and a discriminated subject:
+`PermissionRequest.approval_kind` distinguishes two requests.
+
+| Kind | When to use |
+| --- | --- |
+| `permission` | Call a tool to trigger its normal `ask`. Use `request_permission` to ask in advance for a matching tool call. Use `request_sandbox_access` to ask for read or write on a specific path while keeping an active sandbox. |
+| `sandbox_escape` | Use `shell` or `start_shell` with `sandbox_permissions=require_escalated` and a justification when that command needs host execution. A child can submit the same request when its ancestor policies permit review. |
+
+The human can choose `once` or `session` for either kind. A saved escape grant
+applies to the same tool, command, resolved working directory, and escape mode
+in the requesting thread. Older ordinary grants do not count as host approval.
+With no active sandbox, use ordinary tool calls and the same permission rules.
+
+The interaction includes `interaction_id`, `source`, `reason`,
+`resume_supported`, and a discriminated subject.
 
 - `ToolPermission(kind="tool", tool_call=...)` describes a concrete Tool call
   paused at an `ask` decision.
@@ -167,7 +174,7 @@ contract.
 The `/permission` command accepts:
 
 ```text
-/permission [status|list|rules|grants|set <tool> <decision>|reset <tool>|revoke <index>|clear-grants]
+/permission [status|list|rules|grants|set <tool> <decision>|reset <tool>|revoke <index>|clear-grants|review <human|auto_review>]
 ```
 
 `status`, `rules`, and `list` report effective layers and the session override;
@@ -178,6 +185,27 @@ Tool and the permission-response route.
 
 The policy API's `effective_permissions` is the merged configuration policy;
 it does not include the selected Agent, parent thread, or transient grants.
+
+## Automatic review
+
+`/permission review auto_review` enables model review for the current session,
+including child threads. Use `/permission review human` to return to human
+review. The setting is saved with the session. `review.model_route` in the
+`permissions` plugin config optionally pins a `provider` and `model` from the
+LLM catalog. With `model_route: null`, each review uses the main thread's model
+and effort at the start of the review, even after the main thread switches models.
+`review.timeout_seconds` defaults to 30.
+
+Only pending approvals qualify. Exact tool calls and scoped resource requests
+can be approved once, denied, or handed to the human. For `request_permission`,
+automatic review requires literal constraints for the whole tool schema.
+Broad patterns still open a human prompt. All one-use resource grants apply to
+a matching filesystem tool in the requesting thread. The judge receives recent
+main-thread user instructions and the bounded
+action. Large or potentially sensitive inputs, invalid responses, and timeouts
+go to the existing human approval flow. The TUI shows the requesting thread,
+review status, and reason. No judge prompt or review reasoning enters model
+conversation history.
 
 ## Plugin guidance
 

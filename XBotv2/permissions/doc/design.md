@@ -12,15 +12,15 @@ Tree `permissions` binds its process grant domain and a required child policy fa
 
 ### Events and failure behavior
 
-`THREAD_INITIALIZED`, `AGENT_CONFIGURED` and `PLUGIN_CONFIG_CHANGED` apply the thread policy. Request and result events go through the common client interaction transport. A session close cancels waiters.
+`THREAD_INITIALIZED`, `AGENT_CONFIGURED` and `PLUGIN_CONFIG_CHANGED` apply the thread policy. The main thread's reviewer reads its `LOOP_STATE`, `MODEL`, and `LLM` services. Child threads share that reviewer through their existing parent link. The reviewer emits typed `permission_review` status frames. A child frame also reaches the main thread's client stream with its original thread ID. A fallback opens a human pending interaction in the requesting thread. Closing a thread cancels its live tool calls and approvals.
 
 ### Model context and cache
 
-Approvals and policy status are client facts. A Tool execution or denial can add an ordinary Tool outcome to model history. The policy does not rewrite the system message or historical Tool arguments.
+Approvals and policy status are client facts. Review uses a separate, tool-free auxiliary request. Its usage is emitted as `AUXILIARY_USAGE_OBSERVED`. Only the ordinary tool outcome enters model history, so the stable prompt prefix and normal tool schemas need no review-specific injection.
 
 ### State and lifecycle
 
-The plugin owns persisted grants scoped by thread. One-use decisions and pending waiters are live-only. A child policy intersects with the parent. Permission approval does not change sandbox mounts.
+The plugin owns persisted human grants scoped by thread. The session overlay stores review settings. One-use decisions and pending waiters are live-only. The shared reviewer admits one active model call per session and hands further requests to the existing human flow while busy. Changes to review settings invalidate in-flight verdicts. Parent policy can forbid or require approval for a child operation. Approved grants stay with the requesting thread. The sandbox owns and applies resource grants.
 
 ### Verification
 

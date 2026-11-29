@@ -745,7 +745,7 @@ class XBotACPAgent:
                         ),
                         PermissionOption(
                             option_id="allow_session",
-                            name="Allow for session",
+                            name=event.session_scope_label or "Allow for session",
                             kind="allow_always",
                         ),
                         PermissionOption(

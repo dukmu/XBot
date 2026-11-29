@@ -42,8 +42,9 @@ def shell_tool(*, default_cwd, artifacts, select_executor, max_timeout_seconds) 
         Args:
             command: Complete shell command to execute.
             cwd: Working directory. Relative paths are resolved from the workspace.
-            sandbox_permissions: Request execution outside the configured sandbox when needed.
-            justification: Required explanation for a request to leave the sandbox.
+            sandbox_permissions: Use the default executor. Select ``require_escalated`` only when
+                this command needs host execution and a sandbox is active.
+            justification: For escalation, explain why this command needs host execution.
             timeout_seconds: A positive timeout no higher than the configured maximum.
         """
         if not command.strip():

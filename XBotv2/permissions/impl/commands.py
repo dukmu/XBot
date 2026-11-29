@@ -27,12 +27,21 @@ def build_permissions_commands(
     async def permission_command(raw_args: str) -> CommandResult:
         parts = split_command_args(raw_args)
         action = parts[0].lower() if parts else "status"
+        if action == "review" and len(parts) == 2 and parts[1] in {"human", "auto_review"}:
+            snapshot = settings.plugin_config("permissions")
+            overrides = dict(snapshot.overrides)
+            overrides["review"] = {**overrides.get("review", {}), "mode": parts[1]}
+            await settings.replace_plugin_config("permissions", snapshot.revision, overrides)
+            return CommandResult(f"Session approval reviewer set to {parts[1]}.")
         if action == "status" and len(parts) <= 1:
             snapshot = settings.plugin_config("permissions")
             policies = (PermissionConfig.model_validate(snapshot.effective),)
             effective = tuple(rule for policy in policies for rule in policy.rules)
             session = snapshot.overrides
             grants = permissions.session_grants()
+            review = policies[0].review
+            route = review.model_route
+            reviewer_model = f"{route.provider}/{route.model}" if route else "main thread model"
             lines = [
                 "Permission policy",
                 "  Effective layers: " + str(len(policies)),
@@ -44,7 +53,7 @@ def build_permissions_commands(
                 f"  Session overrides: {len(session.get('rules', []))} rule(s)",
                 f"  Approved grants: {len(grants)} (persisted for this Agent thread)",
                 "  Precedence: deny > grant > allow > ask > default ask",
-                "Use /permission list, rules, grants, set, reset, revoke, or clear-grants.",
+                f"  Approval reviewer: {review.mode} ({reviewer_model})",
             ]
             return CommandResult("\n".join(lines))
         if action in {"list", "rules"} and len(parts) == 1:
@@ -103,7 +112,7 @@ def build_permissions_commands(
             return CommandResult(f"Cleared {count} approved session grant(s).")
         return command_usage(
             "/permission [status|list|rules|grants|set <tool> <decision>|"
-            "reset <tool>|revoke <index>|clear-grants]"
+            "reset <tool>|revoke <index>|clear-grants|review <human|auto_review>]"
         )
 
     return (
@@ -114,13 +123,14 @@ def build_permissions_commands(
             handler=guard_command(permission_command),
             usage=(
                 "/permission [status|list|rules|grants|set <tool> <decision>|"
-                "reset <tool>|revoke <index>|clear-grants]"
+                "reset <tool>|revoke <index>|clear-grants|review <human|auto_review>]"
             ),
             examples=(
                 "/permission status",
                 "/permission rules",
                 "/permission grants",
                 "/permission revoke 1",
+                "/permission review auto_review",
             ),
         ),
     )

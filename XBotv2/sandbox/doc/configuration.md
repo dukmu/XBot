@@ -14,7 +14,11 @@ interactive approval tool mount through declared optional integrations.
 `CONTEXT_COMPONENTS_BUILT` contributes the `system_prefix` component.
 
 The sandbox denies access outside its configured ceiling. It never asks for
-permission. Tool permission approval does not mutate it. Trusted plugins may consume its capabilities. Interactive threads can request a resource rule through `request_sandbox_access`, subject to human approval. A child thread can receive access up to its parent's effective policy.
+permission. Interactive threads use `request_sandbox_access` for a blocked path
+that can be opened inside the sandbox. A `once` grant applies to one matching
+filesystem tool operation in the requesting thread. Humans can choose `session`
+for continuing path access, including later sandboxed shell commands. A child
+resource grant stays within its active parent's filesystem permissions.
 
 ## Configuration
 
@@ -34,7 +38,9 @@ the plugin's `apply()` method:
 Access values: `allow`, `deny`, `readonly`, `readwrite`. There is no
 sandbox `ask` state. Resources have `path: str` and `access`; paths can
 use `$${workspace}`, `$${data_dir}`, and other existing RuntimeVariables.
-The most-specific resource path wins, with the first rule winning ties.
+An explicit `deny` masks the path and its descendants. It takes precedence over
+other rules and existing grants. Among remaining resource rules the most
+specific path wins, with the first rule winning ties.
 
 Human commands:
 - `/sandbox status`
@@ -46,8 +52,9 @@ Human commands:
 - `/sandbox reset [key]`
 
 These call the settings service, persist the explicit session policy, and emit
-`PLUGIN_CONFIG_CHANGED` after the write. Resource indexes refer only to the current session overlay;
-inherited resources are displayed separately and cannot be removed by index.
+`PLUGIN_CONFIG_CHANGED` after the write. Adding a resource copies the effective
+resource list into the session override so active rules continue to apply.
+Resource indexes refer only to the current session overlay.
 They affect later Tool invocations; an already running process keeps its
 original mounts.
 
@@ -67,11 +74,12 @@ A Tool registers through the standard tool service so guards run before executio
 then uses the sandbox capability for I/O. Calling the handler directly or raw
 `os`/`subprocess` does not gain isolation merely because a Tool was registered.
 
-Only `shell` exposes `sandbox_permissions="require_escalated"`, with a
-nonempty `justification`. The permission guard approves escape. Ordinary
-`allow: shell` does not authorize it; an explicit approved parameter rule
-must constrain escape mode. Read/edit/path Tools have no escape parameter.
-A missing/failed bubblewrap backend fails closed.
+`shell` and `start_shell` accept `sandbox_permissions="require_escalated"`
+and a justification for host execution. The permission guard owns that approval
+for both main and child threads. Read, edit, and path tools use the configured
+executor. A missing or failed bubblewrap backend fails closed when isolation
+is active. A disabled sandbox contributes no restrictions. An active ancestor
+still constrains ordinary child calls.
 
 ## Paths and OS behavior
 

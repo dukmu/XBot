@@ -48,21 +48,37 @@ def test_parent_and_child_policies_form_a_restrictive_intersection():
     assert child.check("shell") == "allow"
 
 
-def test_scoped_approval_satisfies_inherited_ask_and_consumes_both_once_grants():
+def test_child_approval_can_satisfy_inherited_ask_without_sharing_grants():
     parent = PermissionSystem(_policy(default="ask"))
     child = PermissionSystem(_policy(default="allow"), parent=parent)
+    sibling = PermissionSystem(_policy(default="allow"), parent=parent)
+    grandchild = PermissionSystem(_policy(default="allow"), parent=child)
     assert child.check("read") == "ask"
     child.grant_once("read", {})
     assert child.check("read") == "allow"
     assert parent.check("read") == "ask"
+    assert sibling.check("read") == grandchild.check("read") == "ask"
 
     parent.grant_once("read", {})
     child.consume_once("read", {})
-    assert child.check("read") == parent.check("read") == "ask"
+    assert parent.check("read") == "allow"
+    assert child.check("read") == "ask"
 
     child.grant_once("read", {})
     parent.replace_policies((_policy(_rule("read", "deny")),))
     assert child.check("read") == "deny"
+
+
+def test_parent_path_rule_uses_childs_resolved_target(tmp_path):
+    parent = PermissionSystem(_policy(PermissionRule(
+        tool_pattern="read", path_scope=re.escape(str(tmp_path / "child" / "private.txt")),
+        decision="deny",
+    )), variables=RuntimeVariables({"workspace": tmp_path / "parent"}))
+    child = PermissionSystem(_policy(default="allow"), parent=parent,
+                             variables=RuntimeVariables({"workspace": tmp_path / "child"}))
+    assert parent.check("read", {"path": "private.txt"}) == "ask"
+    child.grant_once("read", {})
+    assert child.check("read", {"path": "private.txt"}) == "deny"
 
 
 def test_parameter_rules_require_every_declared_parameter():

@@ -310,7 +310,7 @@ async def test_session_permission_and_sandbox_settings_are_owned_and_apply_on_re
             "permissions",
             PatchPluginConfig(scope="session", revision=original.revision, config=permissions),
         )
-        sandbox = {"network": False, "external_write": "deny"}
+        sandbox = {"enabled": True, "network": False, "external_write": "deny"}
         saved = await sdk.update_plugin_config(
             session_id,
             "main",
@@ -4293,7 +4293,7 @@ async def test_http_plugin_config_persists_sandbox_to_yaml(
         entry = next(row for row in document["plugins"] if row["id"] == "sandbox")
         assert entry["config"] == config
 
-    await replace_sandbox({"resources": resources, "network": False, "external_read": "deny"})
+    await replace_sandbox({"enabled": True, "resources": resources, "network": False, "external_read": "deny"})
     ctx = await http_app.state.manager.locate(session_id, "t")
     assert ctx.require(SANDBOX).network is False
     assert ctx.require(SANDBOX).external_read == "deny"

@@ -14,7 +14,6 @@ from XBotv2.sandbox.impl.bwrap import _build_args
 from XBotv2.core.api.variables import RuntimeVariables
 from XBotv2.core.api.paths import RuntimePaths
 from XBotv2.runtime import open_runtime
-from dataclasses import asdict
 
 class TestSandboxPolicyBasics:
     def test_default_enabled(self, temp_workspace):
@@ -35,7 +34,6 @@ class TestSandboxPolicyBasics:
 
         assert "Workspace access: read=allow, write=allow" in description
         assert "External access: read=readonly, write=deny" in description
-        assert "visible without being writable" in description
 
 
 async def test_delegated_shell_inherits_parent_masks_and_write_ceiling(tmp_path):
@@ -70,6 +68,25 @@ async def test_delegated_shell_inherits_parent_masks_and_write_ceiling(tmp_path)
     assert not (workspace / "other.txt").exists()
 
 
+async def test_explicit_deny_revokes_grant_and_masks_narrower_allows(tmp_path):
+    private = tmp_path / "private"
+    private.mkdir()
+    target = private / "file.txt"
+    target.write_text("fixture", encoding="utf-8")
+    policy = SandboxPolicy(workspace_root=tmp_path, data_root=tmp_path / "data")
+    assert policy.grant_resource(str(target), "readwrite", once=False)
+    policy.replace_config(SandboxConfig(resources=[
+        SandboxResourceConfig(path=str(private), access="deny"),
+        SandboxResourceConfig(path=str(target), access="readwrite"),
+    ]))
+    assert not policy.can_grant_resource(target, "readonly")
+    assert policy.check_filesystem_access("read", {"path": str(target)})
+    if not policy.backend_available:
+        pytest.skip("bubblewrap is required to verify mount masking")
+    command = "if test -s private/file.txt; then echo exposed; else echo blocked; fi"
+    assert await policy.run_shell(command, shell="/bin/sh", cwd=str(tmp_path)) == "blocked\n"
+
+
 class TestResourcePathResolution:
     def test_resolve_resource_path(self, temp_workspace):
         policy = SandboxPolicy(
@@ -99,10 +116,8 @@ class TestResourcePathResolution:
         )
 
         assert len(policy._rules) == 1
-        assert asdict(policy._rules[0]) == {
-            "path": str(plugin_states.resolve()),
-            "access": "readonly",
-        }
+        assert policy._rules[0].path == str(plugin_states.resolve())
+        assert policy._rules[0].access == "readonly"
 
     def test_session_read_path_is_limited_to_current_session(self, tmp_path):
         workspace = tmp_path / "workspace"

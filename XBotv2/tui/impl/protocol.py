@@ -46,7 +46,7 @@ from XBotv2.interactions.api.protocol import PendingSessionInteractions
 from XBotv2.jobs.api.protocol import JobCompletedEvent, JobUpdatedEvent
 from XBotv2.todolist.api.events import TaskChanged
 from XBotv2.permissions.api.models import PermissionRequest
-from XBotv2.permissions.api.protocol import PermissionResponseRecorded
+from XBotv2.permissions.api.protocol import PermissionResponseRecorded, PermissionReviewStatus
 from XBotv2.protocol.api.models import ServerEvent
 from XBotv2.session.api.events import (
     AgentConfiguredEvent,
@@ -153,6 +153,7 @@ _FRAMES: dict[str, tuple[type[BaseModel], Builder]] = {
     "job_completed": (JobCompletedEvent, _direct),
     "task_changed": (TaskChanged, _direct),
     "permission_request": (PermissionRequest, _opens()),
+    "permission_review": (PermissionReviewStatus, _direct),
     "user_input_required": (UserInputRequest, _opens()),
 }
 

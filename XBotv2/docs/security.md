@@ -8,8 +8,8 @@ references.
 
 ## Two independent controls
 
-The sandbox is a hard capability ceiling: mounts, network, workspace access,
-runtime data visibility, and host execution are decided by sandbox policy.
+An active sandbox enforces mounts, network, workspace access, and runtime data
+visibility. The tool permission guard authorizes a requested host execution.
 The permission system is a Tool-call policy: it matches Tool names, parameter
 values, and supported resolved filesystem paths using bounded full-match
 regular expressions.
@@ -18,17 +18,17 @@ Tool permission and Sandbox access are separate decisions. An effective
 Sandbox rejection blocks the operation. Child Tool policies, filesystem
 mounts and network access compose with the live parent chain.
 
-## Permission requests and approvals
+## Approvals
 
-`request_permission` asks for a future rule and never executes its target Tool.
-It carries a Tool name, parameter patterns, and a reason. A running Tool's
-`ask` decision carries the actual Tool call; these are deliberately different
-payloads and share only the approval transport.
+There are two approval kinds. A permission request covers an ordinary `ask`,
+an advance tool permission via `request_permission`, or a path grant via
+`request_sandbox_access`. A sandbox escape covers a shell command that needs
+host execution. An ancestor `ask` can be satisfied by approving the requesting
+child's operation. Any applicable ancestor `deny` blocks it.
 
 - `once`: one matching permission authorization attempt.
-- `session`: persisted by Permissions for the current Agent thread;
-  it survives restart/resume of that thread and is inherited by child Agents
-  through the parent permission chain.
+- `session`: an option for human reviewers. Tool grants, including scoped shell
+  escapes, persist for the requesting thread. Other threads use their own grants.
 - `deny`: blocks a matching operation through the effective parent chain.
 
 `check()` is a read-only policy query. The registered permission guard owns the
@@ -46,22 +46,15 @@ a pending interaction closes.
 
 ## Sandbox and cwd
 
-The shell workspace is the default cwd. Omitted cwd and the explicit workspace
-cwd are normalized consistently. Host execution requires
-`sandbox_permissions=require_escalated` and a nonempty justification. The
-human `/sandbox` command updates policy. The `request_sandbox_access` Tool
-submits a request for one resource through the approval service. A child
-grant remains within the parent's policy. An approved one-use Sandbox grant
-applies to the next sandboxed execution. A longer child grant lasts until
-the thread closes or unloads, while a main-thread session grant updates the
-session configuration.
+With a sandbox active, `shell` and `start_shell` request host execution with
+`sandbox_permissions=require_escalated` and a justification. A human session
+grant matches the same tool, command, resolved cwd, and escape mode. A blanket
+tool allow still prompts for host execution. When every sandbox layer is off,
+ordinary calls use the host executor under tool permission rules.
 
-The escalation parameter belongs to the shell Tool, not to permission policy.
-The shell declares a typed per-call sandbox-escape predicate on its Tool
-registration. The generic execution, permission, and sandbox layers consume
-that declaration without hard-coding the shell name or its argument values. A
-blanket Tool allow therefore still asks for approval unless an explicit allow
-rule constrains the declared escape argument.
+`request_sandbox_access` keeps isolation active. It grants a path within the
+parent's sandbox and respects explicit denies. A one-use path grant is consumed
+only by a matching file tool operation. `/sandbox` edits human-owned policy.
 
 ## Paths
 

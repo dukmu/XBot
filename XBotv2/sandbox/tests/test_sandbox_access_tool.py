@@ -158,18 +158,19 @@ class TestApprovalPath:
         [{"path": "/old", "access": "readonly"}, {"path": "/other", "access": "readonly"}],
         [{"path": "/data", "access": "readonly"}],
     ])
-    async def test_grant_prepends_to_session_overrides(self, existing):
+    async def test_grant_preserves_inherited_denies_in_session_resources(self, existing):
         from XBotv2.config.api.contracts import SessionPluginConfig
         from XBotv2.sandbox.impl.policy import SandboxPolicy
         from XBotv2.sandbox.impl.tools import build_apply_sandbox_access
 
         writes = []
+        inherited = {"path": "/inherited", "access": "deny"}
 
         class Settings:
             def plugin_config(self, plugin_id):
                 assert plugin_id == "sandbox"
                 return SessionPluginConfig(
-                    effective={"resources": [{"path": "/inherited", "access": "readonly"}, *existing]},
+                    effective={"resources": [inherited, *existing]},
                     overrides={"resources": existing},
                     revision="sandbox-revision",
                 )
@@ -185,7 +186,7 @@ class TestApprovalPath:
 
         assert isinstance(outcome, ToolSucceeded)
         assert writes == [("sandbox", "sandbox-revision", {
-            "resources": [{"path": "/data", "access": "readwrite"}, *existing],
+            "resources": [{"path": "/data", "access": "readwrite"}, inherited, *existing],
         })]
 
     @pytest.mark.asyncio
@@ -201,12 +202,17 @@ class TestApprovalPath:
             _FakeApproval(Allowed(scope="once")),
             apply_decision=build_apply_sandbox_access(object(), policy),
         )
-        assert isinstance(await tool.invoke(".", "readwrite", "one write"), ToolSucceeded)
+        (tmp_path / "granted").mkdir()
+        assert isinstance(await tool.invoke("granted", "readwrite", "one write"), ToolSucceeded)
         command = "if (touch test.txt) 2>/dev/null; then echo written; else echo blocked; fi"
-        assert await policy.run_shell(command, shell="/bin/sh", cwd=str(tmp_path)) == "written\n"
-        (tmp_path / "test.txt").unlink()
         assert await policy.run_shell(command, shell="/bin/sh", cwd=str(tmp_path)) == "blocked\n"
         assert not (tmp_path / "test.txt").exists()
+        assert policy.check_filesystem_access("mkdir", {"path": "other-dir"})
+        args = {"path": "granted/test-dir"}
+        assert not policy.check_filesystem_access("mkdir", args)
+        await policy.filesystem("mkdir", args)
+        assert (tmp_path / "granted/test-dir").is_dir()
+        assert policy.check_filesystem_access("mkdir", args)
 
     @pytest.mark.asyncio
     async def test_request_id_is_unique_and_prefixed(self):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from typing import TYPE_CHECKING
 
 from XBotv2.config.api.contracts import SettingsPort
 from XBotv2.sandbox.impl.settings import add_resource
@@ -14,6 +15,9 @@ from XBotv2.commands.api.contracts import (
     split_command_args,
 )
 
+if TYPE_CHECKING:
+    from XBotv2.sandbox.impl.policy import SandboxPolicy
+
 _SCALAR_KEYS = (
     "enabled",
     "network",
@@ -24,7 +28,7 @@ _SCALAR_KEYS = (
 )
 
 
-def build_sandbox_commands(settings: SettingsPort) -> tuple[Command, ...]:
+def build_sandbox_commands(settings: SettingsPort, policy: SandboxPolicy) -> tuple[Command, ...]:
     async def sandbox_command(raw_args: str) -> CommandResult:
         parts = split_command_args(raw_args)
         action = parts[0].lower() if parts else "status"
@@ -34,17 +38,9 @@ def build_sandbox_commands(settings: SettingsPort) -> tuple[Command, ...]:
             session = snapshot.overrides
             resources = effective.get("resources", [])
             lines = [
-                "Sandbox policy",
-                f"  Enforcement: {'enabled' if effective.get('enabled') else 'disabled'} (hard guard)",
-                f"  Network: {'allowed' if effective.get('network') else 'isolated'}",
-                "  Workspace: "
-                f"read={effective.get('workspace_read')} write={effective.get('workspace_write')}",
-                "  External: "
-                f"read={effective.get('external_read')} write={effective.get('external_write')}",
+                policy.describe(),
                 f"  Resources: {len(resources)} effective, "
                 f"{len(session.get('resources', []))} session-local",
-                "Permission approval gates escalated (sandbox-escaping) shell calls; "
-                "without an active approval layer such calls fail closed.",
                 "Use /sandbox resources, set, reset, add, or remove.",
             ]
             return CommandResult("\n".join(lines))

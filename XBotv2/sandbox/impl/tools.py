@@ -12,6 +12,7 @@ from __future__ import annotations
 import secrets
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
+from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 from XBotv2.core.api.parts import TextPart
 from XBotv2.core.api.tools import Tool, ToolError, ToolFailed, ToolOutput, ToolSucceeded
@@ -23,6 +24,7 @@ from XBotv2.permissions.api.models import (
     Denied,
     NamedPermission,
     PermissionRequest,
+    ReviewAction,
 )
 from XBotv2.sandbox.api.models import PathAccess, SandboxResourceConfig
 from XBotv2.sandbox.impl.settings import add_resource
@@ -62,10 +64,12 @@ class RequestSandboxAccessTool:
         *,
         apply_decision: ApplyDecision,
         session_scope_label: str = "",
+        policy: SandboxPolicy | None = None,
     ) -> None:
         self._approval = approval
         self._apply_decision = apply_decision
         self._session_scope_label = session_scope_label
+        self._policy = policy
 
     async def invoke(
         self,
@@ -73,16 +77,15 @@ class RequestSandboxAccessTool:
         access: AccessLiteral = "readonly",
         reason: str = "",
     ) -> ToolSucceeded | ToolFailed:
-        """Ask the human for sandbox access to one resource.
+        """Request read or write access to one path while keeping the sandbox active.
 
         path: Absolute or workspace-relative path to grant access to.
         access: Required access level for the resource (``allow`` /
-            ``readwrite`` / ``readonly`` / ``deny``).
+            ``readwrite`` / ``readonly`` / ``deny``). Choose ``readonly`` when enough.
         reason: Explain why the upcoming tool call needs this access.
 
-        The human reviews the request. In a delegated thread, approvals
-        stay within the parent's sandbox. A one-use grant covers the next
-        sandboxed operation. A thread grant lasts until that thread closes.
+        A one-use grant applies to a matching file tool call. A human can grant
+        session access. Explicit denies and the parent sandbox remain in force.
         """
         try:
             normalized_path, access_value = _normalize_request(path, access)
@@ -100,6 +103,23 @@ class RequestSandboxAccessTool:
                 output=ToolOutput(),
             )
 
+        review_action = None
+        if self._policy is not None:
+            if not self._policy.enabled:
+                return ToolFailed(
+                    error=ToolError(code="sandbox_inactive", message="Sandbox is off. Use the normal file tool."),
+                    output=ToolOutput(),
+                )
+            path = self._policy.resolve_read_path(normalized_path)
+            target = path.resolve()
+            if not self._policy.can_grant_resource(path, access_value):
+                return ToolFailed(
+                    error=ToolError(code="sandbox_access_denied", message="The sandbox policy forbids this grant."),
+                    output=ToolOutput(),
+                )
+            if access_value != "deny" and target.parent != target:
+                review_action = ReviewAction("sandbox_resource", {"path": str(target), "access": access_value})
+
         request = PermissionRequest(
             interaction_id=f"sandbox-access:{secrets.token_hex(8)}",
             source=Source,
@@ -113,6 +133,7 @@ class RequestSandboxAccessTool:
             reason=reason,
             resume_supported=False,
             session_scope_label=self._session_scope_label,
+            review_action=review_action,
         )
         decision = await request_decision(self._approval, request, self._apply_decision)
         if not isinstance(decision, Allowed):
@@ -167,12 +188,24 @@ def build_apply_sandbox_access(
         if not isinstance(request.subject, NamedPermission):
             raise TypeError("Sandbox resource approvals require a named permission.")
         resource = SandboxResourceConfig.model_validate(request.subject.params)
+        path = policy.resolve_read_path(resource.path)
+        if not policy.can_grant_resource(path, resource.access):
+            return Denied(reason="The sandbox policy forbids this grant.")
+        automatic = decision.reviewer == "auto_review"
+        if automatic:
+            action = request.review_action
+            target = action.details.get("path") if action is not None else None
+            if not isinstance(target, str) or path.resolve() != Path(target):
+                return Denied(reason="The sandbox resource changed after review.")
+            path = Path(target)
         once = decision.scope == "once"
+        if once and resource.access == "deny":
+            return Denied(reason="A deny resource rule requires session scope.")
         if once or thread_scoped:
-            if not policy.grant_resource(resource.path, resource.access, once=once):
+            if not policy.grant_resource(str(path), resource.access, once=once):
                 return Denied(reason="The requested resource exceeds the parent thread's sandbox.")
         else:
-            await add_resource(settings, resource.path, resource.access)
+            await add_resource(settings, str(path.resolve()), resource.access)
         return decision
 
     return apply_decision

@@ -116,19 +116,21 @@ class SandboxComponent:
 
 
 def mount_commands(ctx: Context) -> None:
-    for command in build_sandbox_commands(ctx.require(SETTINGS)):
+    for command in build_sandbox_commands(ctx.require(SETTINGS), ctx.require(SANDBOX)):
         ctx.require(COMMANDS).register(command)
 
 
 def mount_request_tool(ctx: Context) -> None:
     thread_scoped = ctx.thread_info.is_subagent
+    policy = ctx.require(SANDBOX)
     apply_decision = build_apply_sandbox_access(
-        ctx.require(SETTINGS), ctx.require(SANDBOX), thread_scoped=thread_scoped,
+        ctx.require(SETTINGS), policy, thread_scoped=thread_scoped,
     )
     tool = RequestSandboxAccessTool(
         ctx.require(APPROVAL),
         apply_decision=apply_decision,
         session_scope_label="Allow for this thread" if thread_scoped else "",
+        policy=policy,
     )
     ctx.require(TOOLS).register(tool.as_tool())
 
