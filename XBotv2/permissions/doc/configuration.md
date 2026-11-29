@@ -202,10 +202,12 @@ automatic review requires literal constraints for the whole tool schema.
 Broad patterns still open a human prompt. All one-use resource grants apply to
 a matching filesystem tool in the requesting thread. The judge receives recent
 main-thread user instructions and the bounded
-action. Large or potentially sensitive inputs, invalid responses, and timeouts
-go to the existing human approval flow. The TUI shows the requesting thread,
-review status, and reason. No judge prompt or review reasoning enters model
-conversation history.
+action. Large or potentially sensitive inputs, invalid responses, provider
+failures, and timeouts go to the existing human approval flow. The TUI shows
+the requesting thread, review status, and reason. When a review goes to the
+human, the pending request keeps the review reason alongside the original
+request explanation across client reconnects. Review prompts and rationale
+stay outside the model conversation history.
 
 ## Plugin guidance
 

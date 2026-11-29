@@ -9,7 +9,9 @@ from XBotv2.agentloop.api.contracts import AGENT_LOOP, TOOLS
 from XBotv2.agentloop.api.events import RUNTIME_EVENT
 from XBotv2.agents.api.contracts import AGENT_RUNTIME
 from XBotv2.commands.api.contracts import COMMANDS
+from XBotv2.core.api.domain import ProviderError
 from XBotv2.core.api.paths import RuntimePaths
+from XBotv2.core.api.stream import ModelFailed
 from XBotv2.core.api.tools import Tool, ToolCall, ToolDenied, ToolFailed, ToolSucceeded
 from XBotv2.interactions.api.contracts import CLIENT_EVENTS, InteractionNotPending
 from XBotv2.interactions.api.responses import respond
@@ -145,6 +147,7 @@ async def test_timeout_opens_one_human_pending_and_late_answers_fail(tmp_path, m
                 while not router.pending_interactions():
                     await asyncio.sleep(0.005)
             [pending] = router.pending_interactions()
+            assert pending.review_reason == "Automatic review timed out."
             sessions = scope.require(SESSIONS)
             await respond(sessions, "approval", "main", pending.interaction_id, Allowed())
             with pytest.raises(InteractionNotPending):
@@ -157,11 +160,53 @@ async def test_timeout_opens_one_human_pending_and_late_answers_fail(tmp_path, m
         await scope.root.close()
 
 
+async def test_provider_unavailable_leaves_one_pending_request_with_a_safe_reason(tmp_path):
+    class UnavailableReview(MockLLM):
+        async def _astream_once(self, request):
+            if "Review one pending XBot action" in request.messages[0].parts[0].text:
+                yield ModelFailed(error=ProviderError(
+                    code="http_503", message="Raw upstream diagnostic may contain credentials",
+                    retryable=False, category="provider", provider_details={"status_code": 503},
+                ))
+                return
+            async for event in super()._astream_once(request):
+                yield event
+
+    scope = await _open(tmp_path, UnavailableReview([
+        {"tool_calls": [{"name": "lookup", "args": {"entry": "report"}}]},
+        {"content": "Done."},
+    ]))
+    try:
+        reviews = _observe(scope)
+        calls = []
+
+        async def lookup(entry: str) -> str:
+            calls.append(entry)
+            return entry
+
+        scope.require(TOOLS).register(Tool.from_function(lookup), owner=scope)
+        router = scope.require(CLIENT_EVENTS)
+        async with asyncio.TaskGroup() as group:
+            group.create_task(_run_turn(scope, "Read the public entry report once."))
+            async with asyncio.timeout(4):
+                while not router.pending_interactions():
+                    await asyncio.sleep(0.005)
+            [pending] = router.pending_interactions()
+            assert pending.review_reason == "Review provider returned HTTP 503."
+            assert not calls
+            await respond(scope.require(SESSIONS), "approval", "main", pending.interaction_id, Allowed())
+        assert calls == ["report"]
+        assert [event.status for event in reviews] == ["reviewing", "needs_human"]
+        assert reviews[-1].reason == pending.review_reason
+    finally:
+        await scope.root.close()
+
+
 async def test_named_permission_uses_current_main_route_or_explicit_judge(tmp_path):
     models = {
         "normal": "Ready.",
         "switched": APPROVE,
-        "judge": '{"decision":"deny","reason":"The fixed reviewer refused this request."}',
+        "judge": '{"decision":"deny","reason":"The fixed reviewer refused access to credentials."}',
     }
     main = await thread_scope(
         session_id="approval", paths=RuntimePaths.from_data_dir(tmp_path / "data"),

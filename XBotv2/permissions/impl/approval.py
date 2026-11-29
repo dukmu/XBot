@@ -34,12 +34,14 @@ class ApprovalService(ApprovalPort):
                 await reviewer.publish(origin, request, "approved", verdict.reason)
                 if revision == reviewer.revision and origin.is_active:
                     return Allowed(scope="once", reviewer="auto_review", review_revision=revision)
-                await reviewer.publish(origin, request, "needs_human", "Approval settings changed.")
+                reason = "Approval settings changed."
             elif verdict.decision == "deny":
                 await reviewer.publish(origin, request, "denied", verdict.reason)
                 return Denied(reason="Automatic review denied this request. Use a safer approach or ask the user.")
             else:
-                await reviewer.publish(origin, request, "needs_human", verdict.reason)
+                reason = verdict.reason
+            await reviewer.publish(origin, request, "needs_human", reason)
+            request = request.model_copy(update={"review_reason": reason})
         result = await self._client_events.request(request) if self._client_events else None
         if result is None:
             status = "unavailable"

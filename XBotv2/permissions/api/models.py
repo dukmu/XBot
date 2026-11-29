@@ -74,6 +74,7 @@ class PermissionRequest(BaseModel):
     source: str = Field(min_length=1)
     subject: PermissionSubject
     reason: str
+    review_reason: str = Field(default="", max_length=400)
     approval_kind: ApprovalKind = "permission"
     resume_supported: bool = False
     session_scope_label: str = ""
