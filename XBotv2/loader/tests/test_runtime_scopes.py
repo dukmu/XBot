@@ -581,6 +581,76 @@ async def test_failed_pre_stop_retains_scope_and_lock_until_retry(tmp_path):
         await competitor.close()
 
 
+async def test_closing_session_drains_leaves_and_retries_owned_ancestors(tmp_path):
+    root = await open_runtime(paths=RuntimePaths.from_data_dir(tmp_path / "data"))
+    sessions = root.require(SESSIONS)
+    order = []
+    fail = True
+
+    def stop(identity):
+        async def drain():
+            if identity == "grandchild" and fail:
+                raise RuntimeError("controlled leaf failure")
+            order.append(identity)
+        return drain
+
+    try:
+        main = await sessions.open(request("tree", tmp_path, plugins=False))
+        main.pre_stop(stop("main"))
+        for identity, parent in (("child", "main"), ("grandchild", "child"), ("sibling", "main")):
+            child = await sessions.open_thread(OpenThread(
+                "tree", identity, parent, None, None, "new", True,
+                model_override=MockLLM(),
+            ))
+            child.pre_stop(stop(identity))
+        with pytest.raises(ExceptionGroup, match="remain owned"):
+            await sessions.close_session("tree")
+        assert order == ["sibling"]
+        assert {identity for _, identity in await sessions.active_threads()} == {
+            "main", "child", "grandchild",
+        }
+
+        fail = False
+        await sessions.close_session("tree")
+        assert order == ["sibling", "grandchild", "child", "main"]
+        assert not await sessions.active_threads()
+    finally:
+        fail = False
+        await root.close()
+
+
+async def test_close_waits_for_resume_admission_before_draining(tmp_path, monkeypatch):
+    from XBotv2.session.api.storage import THREAD_REPOSITORY
+
+    root = await open_runtime(paths=RuntimePaths.from_data_dir(tmp_path / "data"))
+    sessions = root.require(SESSIONS)
+    entered, release = asyncio.Event(), asyncio.Event()
+    try:
+        scope = await sessions.open(request("resume-race", tmp_path, plugins=False))
+        await scope.require(THREAD_REPOSITORY).ensure()
+        await sessions.close_session("resume-race")
+        has_thread = sessions._repository.has_thread
+
+        async def pause_lookup(session_id, thread_id):
+            entered.set()
+            await release.wait()
+            return await has_thread(session_id, thread_id)
+
+        monkeypatch.setattr(sessions._repository, "has_thread", pause_lookup)
+        opening = asyncio.create_task(sessions.open(request("resume-race", tmp_path, mode="resume", plugins=False)))
+        await asyncio.wait_for(entered.wait(), 5)
+        closing = asyncio.create_task(sessions.close_session("resume-race"))
+        await asyncio.sleep(0)
+        release.set()
+        async with asyncio.timeout(5):
+            await closing
+            await asyncio.gather(opening, return_exceptions=True)
+        assert not await sessions.scopes("resume-race")
+    finally:
+        release.set()
+        await root.close()
+
+
 async def test_nested_component_cannot_publish_outside_facet_plan(tmp_path, monkeypatch):
     (tmp_path / "nested_scope_extension.py").write_text('''def child(ctx, config):
     ctx.set("escaped", object())

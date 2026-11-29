@@ -60,7 +60,8 @@ requests and compaction.
 Place stable instructions in a stable prompt component. Put dynamic
 state in source-attributed `RequestNote` values after durable history.
 The request uses logical artifact references from the active thread, with
-request-scoped pins for provider-facing data. A changed candidate releases
+request-scoped pins for provider-facing data. The compiler validates the
+unique references in a single storage read per candidate. A changed candidate releases
 its own resources and gets its own token estimate. An unchanged request
 retry can reuse its scope and estimate. Context display reports the
 sources that contributed to the actual request.
@@ -72,6 +73,9 @@ transactions. Accepted input, execution state, message bodies, and
 working-set changes have durable identity and ordering. An input retry
 checks its request ID and fingerprint. A passive input waits for a
 requested turn. A wakeful submission can start a later turn.
+The pending-input view hides claimed records. Recovery publishes the view
+again if an uncommitted input becomes editable. Durable consumption retains
+its event and publishes a queue snapshot only when the pending view changes.
 
 The archive holds the durable transcript and trajectory. Its ordered
 indexes support bounded page reads across live and archived threads.

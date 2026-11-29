@@ -46,6 +46,9 @@ class Events:
     ON_TURN_INPUT: EventKey[OnTurnInput] = EventKey("input/received")
     PREPARE_INPUT: EventKey[PrepareInput] = EventKey("input/prepare")
     INPUT_ACCEPTED: EventKey[InputAccepted] = EventKey("input/accepted")
+    INBOX_CHANGED: EventKey[ObserveInbox] = EventKey("agent/inbox/changed")
+    # Restart or claim rollback has refreshed the pending projection.
+    INBOX_RESTORED: EventKey[None] = EventKey("agent/inbox/restored")
     # Context building
     BEFORE_CONTEXT_BUILD: EventKey[BeforeContextBuild] = EventKey("context/before-build")
     AFTER_CONTEXT_BUILD: EventKey[AfterContextBuild] = EventKey("context/after-build")
@@ -56,7 +59,6 @@ class Events:
     MODEL_RESPONSE_OBSERVED: EventKey[ModelResponseObserved] = EventKey("model/response-observed")
     MODEL_REQUEST_ERROR: EventKey[OnModelFailure] = EventKey("model/request-error")
     # Tools
-    INBOX_CHANGED: EventKey[ObserveInbox] = EventKey("agent/inbox/changed")
     TOOL_CALLS_OBSERVED: EventKey[ToolCallsObserved] = EventKey("tool/calls-observed")
     BEFORE_TOOL_CALL: EventKey[BeforeToolCall] = EventKey("before/tool-call")
     AFTER_TOOL_CALL: EventKey[AfterToolExecution] = EventKey("after/tool-call")
@@ -101,6 +103,7 @@ class StateChanged:
 @dataclass(frozen=True, slots=True)
 class ObserveInbox:
     change: InboxChange
+    pending_changed: bool = True
 
 
 @dataclass(frozen=True, slots=True)

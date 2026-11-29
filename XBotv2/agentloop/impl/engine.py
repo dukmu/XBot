@@ -461,10 +461,8 @@ class Engine:
         remaining_calls = self.max_tool_calls
         retrying_iteration = False
         retry_request: ModelRequest | None = None
-        model_request: ModelRequest | None = None
-        provenance: CompiledContext | None = None
-        context_revision: str | None = None
-        context_messages: tuple[ProviderMessage, ...] = ()
+        prepared: _ModelRequestReady | None = None
+        context: _ContextReady | None = None
 
         while not turn_complete:
             same_step, retrying_iteration = retrying_iteration, False
@@ -478,35 +476,26 @@ class Engine:
             finalizing = finishing_for is not None
 
             if retry_request is not None:
-                if finalizing and retry_request.tools:
-                    retry_request = retry_request.model_copy(update={"tools": ()})
-                if retry_request is not model_request:
-                    model_preparation = await self._observe_model_request(retry_request)
-                    if model_preparation is None:
-                        retry_request = None
+                request, retry_request = retry_request, None
+                if finalizing and request.tools:
+                    request = request.model_copy(update={"tools": ()})
+                if prepared is None or request is not prepared.request:
+                    candidate = await self._observe_model_request(request)
+                    if candidate is None:
                         retrying_iteration = True
                         continue
-                    model_request = model_preparation.request
-                    estimated_input_tokens = model_preparation.estimated_input_tokens
-                    message_costs = model_preparation.message_costs
-                retry_request = None
+                    prepared = candidate
             else:
                 while True:
                     await resources.aclose()
-                    context_build = await self._build_turn_context(resources)
-                    if not isinstance(context_build, _ContextReady):
-                        yield context_build
-                        turn_complete = True
+                    built = await self._build_turn_context(resources)
+                    if not isinstance(built, _ContextReady):
+                        candidate = built
                         break
-                    context_messages = context_build.messages
-                    provenance = context_build.provenance
-                    context_revision = context_build.history_revision
+                    context = built
+                    context_messages = context.messages
                     if finishing_for is not None:
-                        notice_at = (
-                            1
-                            if context_messages and context_messages[0].role == "system"
-                            else 0
-                        )
+                        notice_at = int(bool(context_messages) and context_messages[0].role == "system")
                         notice = ProviderSystem(
                             parts=(TextPart(text=self._limit_notice(finishing_for)),)
                         )
@@ -514,39 +503,32 @@ class Engine:
                             *context_messages[:notice_at], notice,
                             *context_messages[notice_at:],
                         )
-                    model_preparation = await self._prepare_model_request(
+                    candidate = await self._prepare_model_request(
                         context_messages, finalizing=finalizing
                     )
-                    if model_preparation is None:
-                        continue
-                    if not isinstance(model_preparation, _ModelRequestReady):
-                        yield model_preparation
-                        turn_complete = True
+                    if candidate is not None:
                         break
-                    model_request = model_preparation.request
-                    estimated_input_tokens = model_preparation.estimated_input_tokens
-                    message_costs = model_preparation.message_costs
+                if not isinstance(candidate, _ModelRequestReady):
+                    yield candidate
                     break
-            if turn_complete:
-                break
-            request_provenance = (
-                provenance if provenance is not None and context_messages is provenance.messages else None
-            )
-            if request_provenance is not None and (
-                len(model_request.messages) != len(request_provenance.messages)
-                or any(
-                    actual is not expected
-                    for actual, expected in zip(
-                        model_request.messages,
-                        request_provenance.messages,
-                    )
+                prepared = candidate
+            model_request = prepared.request
+            estimated_input_tokens = prepared.estimated_input_tokens
+            provenance = context.provenance
+            request_provenance = None
+            if (
+                not finalizing and context.messages is provenance.messages
+                and len(model_request.messages) == len(provenance.messages)
+                and all(
+                    actual is expected
+                    for actual, expected in zip(model_request.messages, provenance.messages)
                 )
             ):
-                request_provenance = None
+                request_provenance = provenance
             if not same_step:
                 step += 1
             self.latest_context = describe_request(
-                model_request, request_provenance, message_costs,
+                model_request, request_provenance, prepared.message_costs,
                 estimated_input_tokens, turn=self.turn_count, step=step,
             )
             response_id = MessageId(f"assistant-{self.turn_count}-{step}-{uuid.uuid4().hex}")
@@ -555,7 +537,7 @@ class Engine:
                     model_request, provenance, self.messages, self.messages.committed_version,
                     canonical=bool(
                         request_provenance and request_provenance.canonical_history_count
-                        and context_revision == self.messages.surface_revision
+                        and context.history_revision == self.messages.surface_revision
                     ),
                     turn=self.turn_count,
                     step=step,
@@ -565,19 +547,16 @@ class Engine:
                 ))
             yield ModelStepStarted(context=self.latest_context)
             try:
-                response = None
-                response_timing = ModelTiming(total_ms=0.0)
-                async for model_event in self._stream_model_response(
-                    model_request,
-                    response_id,
-                ):
-                    if isinstance(model_event, _ModelResponseEvent):
-                        response = model_event.response
-                        response_timing = model_event.timing
-                    else:
-                        yield model_event
-                if response is None:
+                completed = None
+                async with aclosing(self._stream_model_response(model_request, response_id)) as stream:
+                    async for model_event in stream:
+                        if isinstance(model_event, _ModelResponseEvent):
+                            completed = model_event
+                        else:
+                            yield model_event
+                if completed is None:
                     raise RuntimeError("LLM stream completed without a response")
+                response = completed.response
             except Exception as exc:
                 if self._record_step is not None:
                     await self._record_step(ModelRequestFailed(
@@ -610,7 +589,6 @@ class Engine:
                     if not is_loop_event(recovery.result):
                         raise TypeError("CompleteTurn result must be a LoopEvent")
                     yield recovery.result
-                    turn_complete = True
                     break
                 if recovery is not None and not isinstance(recovery, PropagateFailure):
                     raise TypeError(
@@ -630,7 +608,6 @@ class Engine:
                 if not is_loop_event(response_result.result):
                     raise TypeError("CompleteTurn result must be a LoopEvent")
                 yield response_result.result
-                turn_complete = True
                 break
             elif response_result is not None and not isinstance(
                 response_result, KeepResponse
@@ -639,35 +616,30 @@ class Engine:
                     "AfterModelResponse must return KeepResponse, "
                     "ReplaceResponse, CompleteTurn, or None"
                 )
-            text_parts = tuple(
-                part for part in response.parts if isinstance(part, TextPart)
-            )
-            reasoning_parts = tuple(
-                part for part in response.parts if isinstance(part, ReasoningPart)
-            )
             tool_calls = [part for part in response.parts if isinstance(part, ToolCall)]
-            content = "".join(part.text for part in text_parts)
             if finalizing and tool_calls:
                 names = ", ".join(call.name for call in tool_calls)
                 raise RuntimeError(
                     f"LLM requested tools after the execution budget was exhausted: {names}"
                 )
-            if not content.strip() and not tool_calls:
-                reasoning = "".join(part.text for part in reasoning_parts)
+            if not tool_calls and not any(
+                isinstance(part, TextPart) and part.text.strip() for part in response.parts
+            ):
+                reasoning_chars = sum(len(part.text) for part in response.parts if isinstance(part, ReasoningPart))
                 after_tool = bool(
                     self.messages and isinstance(self.messages[-1], ToolMessage)
                 )
                 stop_reason = response.stop.kind
-                context = " after ToolResult" if after_tool else ""
+                suffix = " after ToolResult" if after_tool else ""
                 self._log.debug(
                     "llm.response.invalid",
                     after_tool=after_tool,
                     stop_reason=stop_reason,
-                    reasoning_chars=len(reasoning),
+                    reasoning_chars=reasoning_chars,
                 )
                 raise RuntimeError(
-                    f"LLM returned no assistant content or ToolUse{context} "
-                    f"(stop_reason={stop_reason}, reasoning_chars={len(reasoning)})"
+                    f"LLM returned no assistant content or ToolUse{suffix} "
+                    f"(stop_reason={stop_reason}, reasoning_chars={reasoning_chars})"
                 )
             observation = RequestObservation(
                 selection=model_request.selection,
@@ -678,7 +650,7 @@ class Engine:
             exchange = ModelExchange(
                 observation=observation,
                 usage=response.usage,
-                timing=response_timing,
+                timing=completed.timing,
                 stop=response.stop,
                 provider_extensions=response.provider_extensions,
             )

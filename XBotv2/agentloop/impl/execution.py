@@ -30,12 +30,12 @@ from XBotv2.agentloop.api.outputs import (
 from XBotv2.agentloop.api.events import RUNTIME_EVENT
 from xcore.api.context import Context
 from XBotv2.agentloop.impl.engine import Engine, _UNCHANGED, _Unchanged
+from XBotv2.agentloop.impl.storage import THREAD_STORE
 from XBotv2.agentloop.api.context import RequestContext
 from XBotv2.llm.api.contracts import ModelPort
 from XBotv2.core.api.operations import dispatch_operation
 from XBotv2.agentloop.api.state import LOOP_STATE
 from XBotv2.session.api.contracts import THREAD_EVENTS
-from XBotv2.session.api.storage import SESSION_LEASE
 from XBotv2.agentloop.api.events import RuntimeEvent
 from XBotv2.core.api.artifacts import ArtifactRef, ArtifactKind
 from XBotv2.core.api.errors import OperationError
@@ -164,6 +164,7 @@ class AgentLoop:
         self.touch()
         events = self._context
         events.on(Events.INBOX_CHANGED, self._on_inbox_changed)
+        events.on(Events.INBOX_RESTORED, self._publish_queue)
         events.on(RUNTIME_EVENT, self._on_runtime_event)
         events.on(HISTORY_CHANGED, self._on_history_changed)
         events.on(THREAD_METADATA_CHANGED, self._on_metadata_changed)
@@ -293,6 +294,9 @@ class AgentLoop:
     ) -> None:
         self._event_stream.publish(event, scope=scope)
 
+    def _publish_queue(self, _: None = None) -> None:
+        self.publish_event(QueueReplacedEvent(items=self.pending_inputs()))
+
     async def _on_inbox_changed(self, event: ObserveInbox) -> None:
         self.touch()
         change = event.change
@@ -304,10 +308,8 @@ class AgentLoop:
             self._wake_inputs.difference_update(change.ids)
         elif isinstance(change, Removed):
             self._wake_inputs.discard(change.id)
-        splice_event = QueueReplacedEvent(items=self.pending_inputs())
-        # Preserve the canonical Agent event for protocol consumers while the
-        # queue projection gives UI clients the current editable snapshot.
-        self.publish_event(splice_event)
+        if event.pending_changed:
+            self._publish_queue()
         if isinstance(change, Inserted):
             self.publish_event(
                 InputAcceptedEvent(
@@ -714,12 +716,9 @@ class TurnEventRouter:
         self.final_message_id = None
 
     async def record_running(self, identities) -> None:
-        runtime = self._runtime
         input_ids = tuple(identities)
         record = ExecutionRecord(turn_id=self._turn_id, input_ids=input_ids, status="running")
-        await runtime._context.require(ARCHIVE)._record_execution(
-            runtime.session_id, runtime.thread_id, record, lease=runtime._context.require(SESSION_LEASE)
-        )
+        await self._runtime._context.require(THREAD_STORE).executions.write(record)
         self.input_ids = input_ids
         self.execution_started = True
 
@@ -741,8 +740,7 @@ async def _execute_turn(
     turn_open = False
     terminal = None
     status = "failed"
-    archive = runtime._context.require(ARCHIVE)
-    lease = runtime._context.require(SESSION_LEASE)
+    executions = runtime._context.require(THREAD_STORE).executions
 
     async def on_claimed(claimed):
         await router.record_running(item.id for item in claimed)
@@ -801,9 +799,7 @@ async def _execute_turn(
                 record = ExecutionRecord(turn_id=router._turn_id, input_ids=router.input_ids,
                     status=status, final_message_id=router.final_message_id if status == "completed" else None)
                 try:
-                    await archive._record_execution(
-                        runtime.session_id, runtime.thread_id, record, lease=lease
-                    )
+                    await executions.write(record)
                     await runtime._context.emit(Events.EXECUTION_STORED, record)
                 except Exception as exc:
                     status = "failed"

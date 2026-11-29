@@ -34,7 +34,7 @@ def build_router(*, sessions, archive):
         operation_id="export_conversation",
     )
     async def export_conversation(session_id: str, thread_id: str) -> Response:
-        await sessions.thread_summary(session_id, thread_id)
+        await sessions.require_thread(session_id, thread_id)
 
         # Build before sending headers so failures use the normal HTTP errors.
         spool = TemporaryDirectory(prefix="xbot-export-")
@@ -85,7 +85,7 @@ def build_router(*, sessions, archive):
         before_id: str | None = None,
         after_id: str | None = None,
     ) -> HistoryPage[ConversationRecord]:
-        await sessions.thread_summary(session_id, thread_id)
+        await sessions.require_thread(session_id, thread_id)
         page = await archive.message_page(
             session_id,
             thread_id,
@@ -106,7 +106,7 @@ def build_router(*, sessions, archive):
         limit: int = Query(default=50, ge=1, le=500),
         before_id: str | None = None, after_id: str | None = None,
     ) -> HistoryPage[DisplayRecord]:
-        await sessions.thread_summary(session_id, thread_id)
+        await sessions.require_thread(session_id, thread_id)
         return await archive.display_page(session_id, thread_id, cursor=cursor, limit=limit, before_id=before_id, after_id=after_id)
 
     @router.get("/sessions/{session_id}/threads/{thread_id}/display-messages/{message_id}/body")
@@ -114,7 +114,7 @@ def build_router(*, sessions, archive):
         session_id: str, thread_id: str, message_id: str, field: str,
         offset: int = Query(default=0, ge=0), limit: int = Query(default=4096, ge=1, le=16384),
     ) -> DisplayBodyPage:
-        await sessions.thread_summary(session_id, thread_id)
+        await sessions.require_thread(session_id, thread_id)
         return await archive.display_body(session_id, thread_id, message_id, field=field, offset=offset, limit=limit)
 
     @router.get(
@@ -128,7 +128,7 @@ def build_router(*, sessions, archive):
         before: int | None = Query(default=None, ge=1),
         limit: int = Query(default=160, ge=1, le=500),
     ) -> TrajectoryRead:
-        await sessions.thread_summary(session_id, thread_id)
+        await sessions.require_thread(session_id, thread_id)
         page = await archive.trajectory_page(
             session_id,
             thread_id,
@@ -147,7 +147,7 @@ def build_router(*, sessions, archive):
         thread_id: str,
         artifact_id: str,
     ) -> Response:
-        await sessions.thread_summary(session_id, thread_id)
+        await sessions.require_thread(session_id, thread_id)
         artifact = await archive.artifact(session_id, thread_id, artifact_id)
         headers = {"Content-Length": str(artifact.size)}
         if artifact.name:

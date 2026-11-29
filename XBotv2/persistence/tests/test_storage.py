@@ -13,7 +13,7 @@ from XBotv2.persistence.api.contracts import (
     SessionScope, ThreadScope, ValueType,
 )
 from XBotv2.persistence.impl.store import Store
-from XBotv2.persistence.api.log import open_jsonl
+from XBotv2.persistence.impl.jsonl import Jsonl
 
 
 ID = Field('id', ValueType.INT)
@@ -25,7 +25,7 @@ OWNER = OwnerSchema('owner', 1, (MODEL,), (QUERY,), (DELETE,))
 
 
 def test_jsonl_retry_and_fixed_prefix_reads(tmp_path):
-    log = open_jsonl(tmp_path / "thread" / "rollout.jsonl")
+    log = Jsonl(tmp_path / "thread" / "rollout.jsonl")
     first, second = b'{"sequence":1}', b'{"sequence":2}'
     prefix = log.append_batch(0, first)
     end = log.append_batch(prefix, second)

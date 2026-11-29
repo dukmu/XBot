@@ -1146,12 +1146,12 @@ async def test_http_command_plane_exposes_platform_builtins(
 @pytest.mark.asyncio
 async def test_http_builtin_commands_execute_through_command_plane(
     client: httpx.AsyncClient,
-    http_app,
 ) -> None:
-    """Provider, model, effort, and task commands use POST /commands."""
-    await client.post(
+    """Exercise built-in commands through the session command endpoint."""
+    opened = await client.post(
         "/sessions", json={"session_id": "builtin", "thread_id": "t"}
     )
+    assert opened.status_code == 200, opened.text
 
     async def run(raw: str) -> dict:
         response = await client.post(
@@ -1197,8 +1197,14 @@ async def test_http_builtin_commands_execute_through_command_plane(
 
     sandbox = await run("/sandbox status")
     assert sandbox["status"] == "ok"
-    assert "Sandbox policy" in sandbox["message"]
-    assert "hard guard" in sandbox["message"]
+    assert sandbox["message"].startswith("Sandbox disabled.")
+
+    assert (await run("/sandbox set enabled true"))["status"] == "ok"
+    sandbox = await run("/sandbox status")
+    assert sandbox["status"] == "ok"
+    assert sandbox["message"].startswith("Sandbox enabled (bwrap:")
+    assert "Workspace access:" in sandbox["message"]
+    assert "External access:" in sandbox["message"]
 
     added = await run("/sandbox add readonly /tmp/reference")
     assert added["status"] == "ok"
@@ -1209,7 +1215,8 @@ async def test_http_builtin_commands_execute_through_command_plane(
     resources = await run("/sandbox resources")
     assert "/tmp/reference" not in resources["message"]
 
-
+    assert (await run("/sandbox reset enabled"))["status"] == "ok"
+    assert (await run("/sandbox status"))["message"].startswith("Sandbox disabled.")
 
 
 @pytest.mark.asyncio
@@ -7011,13 +7018,19 @@ async def test_every_read_of_a_message_names_the_same_node(
 
 @pytest.mark.asyncio
 async def test_empty_thread_trajectory_validates_http_cursors_without_persisting(
-    client: httpx.AsyncClient, http_app,
+    client: httpx.AsyncClient, http_app, monkeypatch,
 ) -> None:
     opened = await client.post(
         "/sessions", json={"session_id": "empty-trajectory", "thread_id": "main"}
     )
     assert opened.status_code == 200
+    async def unexpected_summary(*args):
+        pytest.fail("Archive reads should not build a thread summary")
+
+    monkeypatch.setattr(http_app.state.manager, "thread_summary", unexpected_summary)
     path = "/sessions/empty-trajectory/threads/main/trajectory"
+    missing = await client.get("/sessions/empty-trajectory/threads/missing/trajectory")
+    assert missing.status_code == 404
     result = await client.get(path, params={"limit": 10})
     assert result.status_code == 200
     assert result.json() == {

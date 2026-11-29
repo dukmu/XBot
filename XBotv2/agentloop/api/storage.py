@@ -1,5 +1,6 @@
 """Canonical conversation archive, independently of an active loop."""
 
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Protocol
 from pydantic import BaseModel, ConfigDict, JsonValue
@@ -14,12 +15,16 @@ from XBotv2.core.api.timing import SessionStats
 from XBotv2.core.api.artifacts import ArtifactPayload, ArtifactRef
 
 
+ExecutionStatus = Literal["running", "completed", "failed", "cancelled", "interrupted"]
+InputStatus = Literal["pending", "removed", "discarded", "consumed"]
+
+
 class ExecutionRecord(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     turn_id: str
     input_ids: tuple[str, ...]
-    status: Literal["running", "completed", "failed", "cancelled", "interrupted"]
+    status: ExecutionStatus
     final_message_id: str | None = None
 
 
@@ -27,10 +32,19 @@ class InputRecord(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     input_id: str
-    status: Literal["pending", "removed", "discarded", "consumed"]
+    status: InputStatus
     source: str | None
     event: str | None
     target: InboxTarget
+
+
+@dataclass(frozen=True, slots=True)
+class InputProgress:
+    status: InputStatus
+    target: InboxTarget
+    execution_status: ExecutionStatus | None
+    turn_message_id: str | None
+    final_message_id: str | None
 
 
 class ConversationArchive(Protocol):
@@ -45,6 +59,12 @@ class ConversationArchive(Protocol):
     async def input_for_id(
         self, session_id: str, thread_id: str, input_id: str
     ) -> tuple[InboxItem, InputRecord] | None: ...
+    async def input_progress(
+        self, session_id: str, thread_id: str, input_id: str,
+    ) -> InputProgress | None: ...
+    async def execution_output(
+        self, session_id: str, thread_id: str, message_id: str | None,
+    ) -> tuple[ConversationMessage | None, int, int]: ...
     async def latest_input(
         self,
         session_id: str,

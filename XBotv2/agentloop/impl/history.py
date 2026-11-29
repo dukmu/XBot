@@ -23,13 +23,14 @@ class ConversationHistory(Sequence[ConversationMessage]):
         messages: Iterable[ConversationMessage] = (),
         *,
         sink: HistorySink | None = None,
+        committed_version: int | None = None,
     ) -> None:
         self._surface = list(messages)
         self._surface_by_id = {message.id: message for message in self._surface}
         if len(self._surface_by_id) != len(self._surface):
             raise ValueError("Conversation message identities must be unique")
         self._sink = sink
-        self._storage_version = None
+        self._storage_version = committed_version
         self._mutation_lock = asyncio.Lock()
         self._surface_revision = uuid4().hex
         self._transcript_revision = uuid4().hex

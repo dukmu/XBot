@@ -22,7 +22,7 @@ from XBotv2.agentloop.api.protocol import (
     ToolInfo,
     ToolListResponse,
 )
-from XBotv2.agentloop.api.storage import ARCHIVE, ConversationArchive, ExecutionRecord
+from XBotv2.agentloop.api.storage import ARCHIVE, ConversationArchive, InputProgress
 from XBotv2.core.api.domain import InboxTarget
 from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.messages import AssistantMessage
@@ -83,14 +83,13 @@ class InputState(WireModel):
     running_message_id: str | None = None
 
 
-class InputProblem(WireModel):
-    status: int
-    code: str
-    message: str
-    retryable: bool = False
-
-    def response(self) -> JSONResponse:
-        return JSONResponse(self.model_dump(), status_code=self.status)
+def _problem(
+    status: int, code: str, message: str, *, retryable: bool = False,
+) -> JSONResponse:
+    return JSONResponse(
+        {"status": status, "code": code, "message": message, "retryable": retryable},
+        status_code=status,
+    )
 
 
 class WaitInputRequest(WireModel):
@@ -131,6 +130,26 @@ class InputFailure(WireModel):
     message: str
 
 
+_COMPLETED_STATUSES = {
+    "completed": "succeeded", "cancelled": "cancelled",
+    "failed": "error", "interrupted": "error",
+}
+_EXECUTION_ERRORS = {
+    "failed": ("engine_error", "Input failed"),
+    "interrupted": ("execution_interrupted", "The service stopped during this turn"),
+}
+
+
+def _terminal_status(progress: InputProgress):
+    if progress.status == "pending":
+        return None
+    if progress.execution_status in _COMPLETED_STATUSES:
+        return _COMPLETED_STATUSES[progress.execution_status]
+    if progress.status in {"removed", "discarded"}:
+        return "cancelled"
+    return None
+
+
 class InputCompletion(WireModel):
     message_id: str
     status: Literal["succeeded", "cancelled", "error"]
@@ -155,19 +174,19 @@ class InputOperations:
         try:
             return await self.sessions.locate(scope.session_id, scope.thread_id)
         except ThreadNotActive:
-            return InputProblem(
+            return _problem(
                 status=409, code="scope_inactive", message="Open the scope in resume mode"
-            ).response()
+            )
         except (ValueError, SessionNotFound):
             try:
                 exists = self.sessions.session_exists(scope.session_id)
             except ValueError:
                 exists = False
-            return InputProblem(
+            return _problem(
                 status=404,
                 code="thread_not_found" if exists else "session_not_found",
                 message=scope.thread_id if exists else scope.session_id,
-            ).response()
+            )
 
     async def submit(self, request: SubmitInputRequest) -> SubmissionReceipt | JSONResponse:
         ctx = await self._locate(request.scope)
@@ -175,9 +194,9 @@ class InputOperations:
             return ctx
         payload = request.input
         if not (payload.content or payload.media or payload.artifacts):
-            return InputProblem(
+            return _problem(
                 status=400, code="invalid_input", message="Message requires content or media"
-            ).response()
+            )
         identity = request.message_id.strip(" \t\r\n")
         try:
             await self._validate_artifacts(ctx, payload)
@@ -189,29 +208,27 @@ class InputOperations:
                 artifacts=list(payload.artifacts),
             )
         except (KeyError, FileNotFoundError, ValueError) as exc:
-            return InputProblem(status=400, code="invalid_input", message=str(exc)).response()
+            return _problem(status=400, code="invalid_input", message=str(exc))
         except OperationError as exc:
             status = (
                 409 if exc.code in {"input_id_conflict", "session_closing", "thread_busy"} else 400
             )
-            return InputProblem(
+            return _problem(
                 status=status, code=exc.code, message=exc.message, retryable=exc.retryable
-            ).response()
+            )
         target = result.target
         if result.duplicate and target == "completed":
             sid, tid = request.scope.session_id, request.scope.thread_id
-            saved = await self.archive.input_for_id(sid, tid, result.message_id)
-            if saved is not None:
-                item, state = saved
-                execution = await self.archive.execution_for_input(sid, tid, result.message_id)
-                if state.status in {"removed", "discarded"} or (
-                    execution and execution.status == "cancelled"
+            progress = await self.archive.input_progress(sid, tid, result.message_id)
+            if progress is not None:
+                if progress.status in {"removed", "discarded"} or (
+                    progress.execution_status == "cancelled"
                 ):
-                    return InputProblem(
+                    return _problem(
                         status=409, code="input_cancelled", message=result.message_id
-                    ).response()
-                if execution and execution.status == "running":
-                    target = item.target
+                    )
+                if progress.execution_status == "running":
+                    target = progress.target
         return SubmissionReceipt(
             scope=request.scope,
             message_id=result.message_id,
@@ -246,9 +263,9 @@ class InputOperations:
         runtime = ctx.require(AGENT_LOOP)
         identity = request.message_id
         if not identity:
-            return InputProblem(
+            return _problem(
                 status=400, code="invalid_request", message="Input identity is required"
-            ).response()
+            )
         if runtime.inbox.get_pending(identity) is not None:
             try:
                 await runtime.update_pending_input(identity, "remove")
@@ -261,16 +278,14 @@ class InputOperations:
             expected_execution_id=runtime.execution_id
         ):
             return InputCancellation(message_id=identity, cancelled=True, status="interrupting")
-        completion = await self._completion(
-            request.scope, identity,
+        progress = await self.archive.input_progress(
+            request.scope.session_id, request.scope.thread_id, identity,
         )
-        if isinstance(completion, InputCompletion):
+        if progress is not None and (status := _terminal_status(progress)) is not None:
             return InputCancellation(
-                message_id=identity,
-                cancelled=completion.status == "cancelled",
-                status=completion.status,
+                message_id=identity, cancelled=status == "cancelled", status=status,
             )
-        return InputProblem(status=404, code="input_not_found", message=identity).response()
+        return _problem(status=404, code="input_not_found", message=identity)
 
     async def interrupt(self, scope: OperationThreadScope) -> InputCancellation | JSONResponse:
         ctx = await self._locate(scope)
@@ -302,23 +317,23 @@ class InputOperations:
                 await runtime.replace_pending_input(request.message_id, payload, request.delivery)
         except OperationError as error:
             if error.code == "queue_item_not_found":
-                return InputProblem(
+                return _problem(
                     status=409, code="input_not_pending", message=request.message_id
-                ).response()
+                )
             raise
         except (KeyError, FileNotFoundError, ValueError) as error:
-            return InputProblem(status=400, code="invalid_input", message=str(error)).response()
+            return _problem(status=400, code="invalid_input", message=str(error))
         return self._input_state(runtime, request.scope)
 
     async def wait(self, request: WaitInputRequest) -> InputCompletion | JSONResponse:
         if not math.isfinite(request.timeout_seconds) or request.timeout_seconds < 0:
-            return InputProblem(
+            return _problem(
                 status=400, code="invalid_timeout", message="Wait timeout must be finite and non-negative"
-            ).response()
+            )
         if not request.message_id:
-            return InputProblem(
+            return _problem(
                 status=400, code="invalid_request", message="Input identity is required"
-            ).response()
+            )
         ctx = await self._locate(request.scope)
         if isinstance(ctx, JSONResponse):
             return ctx
@@ -341,64 +356,46 @@ class InputOperations:
                                 completion = await self._completion(request.scope, request.message_id)
                                 if completion is not None:
                                     return completion
-                        return InputProblem(
+                        return _problem(
                             status=503,
                             code="input_unavailable",
                             message="Thread was closed",
                             retryable=True,
-                        ).response()
+                        )
                     except SessionEventCursorExpired:
                         continue
                     finally:
                         await stream.aclose()
         except TimeoutError:
-            return InputProblem(
+            return _problem(
                 status=408,
                 code="wait_timeout",
                 message="Input is still pending or running",
                 retryable=True,
-            ).response()
+            )
 
     async def _completion(
         self, scope: OperationThreadScope, identity: str
     ) -> InputCompletion | JSONResponse | None:
         sid, tid = scope.session_id, scope.thread_id
-        saved = await self.archive.input_for_id(sid, tid, identity)
+        progress = await self.archive.input_progress(sid, tid, identity)
+        status = _terminal_status(progress) if progress is not None else None
+        if progress is not None and status is None:
+            return None
+        saved = await self.archive.input_for_id(sid, tid, identity) if progress is not None else None
         if saved is None:
-            return InputProblem(
+            return _problem(
                 status=404, code="input_result_not_found", message=identity
-            ).response()
-        item, state = saved
-        if state.status == "pending":
-            return None
-        execution = await self.archive.execution_for_input(sid, tid, identity)
-        if execution is None or execution.status == "running":
-            if state.status in {"removed", "discarded"}:
-                return InputCompletion(
-                    message_id=identity,
-                    status="cancelled",
-                    turn_message_id=identity,
-                    input=item.input,
-                )
-            return None
-        outcome = {
-            "completed": "succeeded", "cancelled": "cancelled",
-            "failed": "error", "interrupted": "error",
-        }
-        failures = {
-            "failed": InputFailure(code="engine_error", message="Input failed"),
-            "interrupted": InputFailure(
-                code="execution_interrupted", message="The service stopped during this turn"
-            ),
-        }
-        result = await self._output(scope, execution) if execution.status == "completed" else None
+            )
+        item, _ = saved
+        error = _EXECUTION_ERRORS.get(progress.execution_status)
         return InputCompletion(
             message_id=identity,
-            status=outcome[execution.status],
-            turn_message_id=execution.input_ids[0],
+            status=status,
+            turn_message_id=progress.turn_message_id or identity,
             input=item.input,
-            result=result,
-            error=failures.get(execution.status),
+            result=await self._output(scope, progress.final_message_id) if status == "succeeded" else None,
+            error=InputFailure(code=error[0], message=error[1]) if error is not None else None,
         )
 
     async def list_recovery(self, scope: OperationThreadScope) -> RecoveryDraftList | JSONResponse:
@@ -418,21 +415,20 @@ class InputOperations:
         content = await self.archive.recovery_text(sid, tid, identity)
         return RecoveryDraft(message_id=identity, content=content)
 
-
-    async def _output(self, scope: OperationThreadScope, execution: ExecutionRecord) -> InputOutput:
+    async def _output(self, scope: OperationThreadScope, message_id: str | None) -> InputOutput:
         sid, tid = scope.session_id, scope.thread_id
-        text = None
-        if execution.final_message_id:
-            assistant = await self.archive.message(sid, tid, execution.final_message_id)
-            if isinstance(assistant, AssistantMessage):
-                text = "".join(part.text for part in assistant.parts if isinstance(part, TextPart))
+        assistant, turn, history = await self.archive.execution_output(sid, tid, message_id)
+        text = (
+            "".join(part.text for part in assistant.parts if isinstance(part, TextPart))
+            if isinstance(assistant, AssistantMessage) else None
+        )
         return InputOutput(
             text=text or "",
             final_text=text,
             session_id=sid,
             thread_id=tid,
-            turn=await self.archive.turn_count(sid, tid),
-            history=await self.archive.message_count(sid, tid),
+            turn=turn,
+            history=history,
         )
 
 

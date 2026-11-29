@@ -76,12 +76,16 @@ class MemoryInboxSink:
 class MemoryEvents:
     def __init__(self):
         self.changes = []
+        self.restores = 0
 
     async def serial(self, event, payload):
         assert event == Events.PREPARE_INPUT
         return None
 
     async def emit(self, event, payload):
+        if event == Events.INBOX_RESTORED:
+            self.restores += 1
+            return
         assert event == Events.INBOX_CHANGED
         assert isinstance(payload, ObserveInbox)
         self.changes.append(payload.change)
@@ -194,7 +198,7 @@ async def test_failed_claim_observer_does_not_strand_input(boundary):
         fail = True
 
         async def emit(self, event, payload):
-            if self.fail and isinstance(payload.change, Claimed):
+            if self.fail and event == Events.INBOX_CHANGED and isinstance(payload.change, Claimed):
                 raise RuntimeError("claim observer failed")
             await super().emit(event, payload)
 
@@ -220,7 +224,7 @@ async def test_consumption_is_committed_before_observers_run():
 
     class FailingObserver(MemoryEvents):
         async def emit(self, event, payload):
-            if isinstance(payload.change, Consumed):
+            if event == Events.INBOX_CHANGED and isinstance(payload.change, Consumed):
                 assert sink.items == []
                 raise RuntimeError("observer failed after commit")
             await super().emit(event, payload)
@@ -298,6 +302,7 @@ async def test_synchronizing_durable_recovery_wakes_observers_without_duplicate_
     assert observer.is_set()
     assert inbox.pending == [item]
     assert events.changes == []
+    assert events.restores == 1
 
     observer.clear()
     with pytest.raises(OperationError, match="Commit confirmation"):
@@ -306,4 +311,5 @@ async def test_synchronizing_durable_recovery_wakes_observers_without_duplicate_
     assert observer.is_set()
     assert inbox.pending[0].target is InboxTarget.NEXT_TURN
     assert events.changes == []
+    assert events.restores == 2
     inbox.unsubscribe(observer)

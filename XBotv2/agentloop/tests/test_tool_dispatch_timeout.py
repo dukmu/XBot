@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from XBotv2.agentloop.impl.tool_runtime import invoke_tool_function, execute_tools
+from XBotv2.agentloop.impl.tools import invoke_tool_function, execute_tools
 import asyncio
 import time
 import pytest

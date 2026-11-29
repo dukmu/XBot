@@ -2,7 +2,7 @@ from xcore.api.context import Context
 
 from XBotv2.agentloop.api.contracts import TOOLS
 from XBotv2.agentloop.impl.tool_registry import ToolRegistry
-from XBotv2.agentloop.impl.tool_service import ToolsService
+from XBotv2.agentloop.impl.tools import ToolsService
 from XBotv2.core.api.tools import Tool, ToolCall
 from XBotv2.coretools.impl.plugin import mount_thread
 

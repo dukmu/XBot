@@ -589,10 +589,19 @@ def _workspace_root(args) -> Path:
 
 
 def _bind_native_workspace(args, data_root: Path) -> None:
+    from XBotv2.core.api.errors import OperationError
     from XBotv2.core.api.paths import RuntimePaths
-    from XBotv2.session.api.storage import saved_workspace
+    from XBotv2.persistence.impl.store import Store
+    from XBotv2.session.impl.storage import read_saved_workspace
 
-    recorded = saved_workspace(RuntimePaths(data_root).session(args.session))
+    session = RuntimePaths(data_root).session(args.session)
+    try:
+        with Store.open(data_root, "read_only") as store:
+            recorded = read_saved_workspace(store, session.session_id)
+    except OperationError as error:
+        if error.code == "storage_missing":
+            return
+        raise
     if recorded is None:
         return
     workspace = recorded.expanduser().resolve()

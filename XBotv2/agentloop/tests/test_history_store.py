@@ -12,6 +12,7 @@ from XBotv2.core.api.history import HistoryCursorInvalid, HistoryRevisionConflic
 from XBotv2.core.api.messages import CompactionSummaryMessage, HumanInputMessage
 from XBotv2.core.api.parts import TextPart
 from XBotv2.persistence.api.contracts import ThreadScope
+from XBotv2.persistence.impl.jsonl import Jsonl
 from XBotv2.persistence.impl.store import Store
 from XBotv2.session.api.storage import ThreadFacts
 from XBotv2.session.impl.storage import SessionRepository
@@ -29,7 +30,7 @@ async def test_compact_reopen_and_read_transcript_by_key(tmp_path):
         lease = sessions.claim(scope.session_id)
         thread = sessions.thread(scope.session_id, scope.thread_id)
         await thread.remember(ThreadFacts(workspace_root=str(tmp_path)))
-        repositories = ConversationStore(store.bind(SCHEMA), scope, thread, log_path, lease)
+        repositories = ConversationStore(store.bind(SCHEMA), scope, thread, Jsonl(log_path), lease)
         await repositories.journal.recover()
         history, inbox = repositories.history, repositories.inbox
         assert await inbox.append(Inserted(item, wake=False))
@@ -67,7 +68,7 @@ async def test_compact_reopen_and_read_transcript_by_key(tmp_path):
         sessions = SessionRepository(store)
         lease = sessions.claim(scope.session_id)
         thread = sessions.thread(scope.session_id, scope.thread_id)
-        repositories = ConversationStore(store.bind(SCHEMA), scope, thread, log_path, lease)
+        repositories = ConversationStore(store.bind(SCHEMA), scope, thread, Jsonl(log_path), lease)
         await repositories.journal.recover()
         history, inbox = repositories.history, repositories.inbox
         assert await history.load_surface() == (summary, last)
@@ -110,7 +111,7 @@ async def test_recovers_synced_batch_after_projection_rollback_and_repairs_a_tor
         lease = sessions.claim(scope.session_id)
         thread = sessions.thread(scope.session_id, scope.thread_id)
         await thread.remember(ThreadFacts(workspace_root=str(tmp_path)))
-        repositories = ConversationStore(store.bind(SCHEMA), scope, thread, log_path, lease)
+        repositories = ConversationStore(store.bind(SCHEMA), scope, thread, Jsonl(log_path), lease)
 
         def fail_projection(*args):
             raise OSError("projection interrupted")
@@ -152,7 +153,7 @@ async def test_span_edits_verify_and_replace_a_range_across_pages(tmp_path):
         lease = sessions.claim(scope.session_id)
         thread = sessions.thread(scope.session_id, scope.thread_id)
         await thread.remember(ThreadFacts(workspace_root=str(tmp_path)))
-        history = ConversationStore(store.bind(SCHEMA), scope, thread, log, lease).history
+        history = ConversationStore(store.bind(SCHEMA), scope, thread, Jsonl(log), lease).history
         await history.append(messages)
 
         with pytest.raises(HistoryRevisionConflict):
@@ -190,7 +191,7 @@ async def test_display_page_counts_projected_message_bodies_in_both_directions(t
         lease = sessions.claim(scope.session_id)
         thread = sessions.thread(scope.session_id, scope.thread_id)
         await thread.remember(ThreadFacts(workspace_root=str(tmp_path)))
-        history = ConversationStore(store.bind(SCHEMA), scope, thread, log_path, lease).history
+        history = ConversationStore(store.bind(SCHEMA), scope, thread, Jsonl(log_path), lease).history
         await history.append(messages, starts_turn=True)
         monkeypatch.setattr(history_store, "_PAGE_BYTES", 1500)
 
@@ -203,6 +204,12 @@ async def test_display_page_counts_projected_message_bodies_in_both_directions(t
         assert middle.items == ("second",)
         forward = await history.display_page(identity, limit=10, cursor=middle.newer_cursor)
         assert forward.items == ("third",)
+
+        recent = (await history.page_trajectory(limit=10)).page
+        assert [entry.position for entry in recent.items] == [3]
+        middle_trajectory = (await history.page_trajectory(limit=10, cursor=recent.older_cursor)).page
+        assert [entry.position for entry in middle_trajectory.items] == [2]
+        assert [entry.position async for entry in history.records(through=3)] == [1, 2, 3]
 
         monkeypatch.setattr(history_store, "_PAGE_BYTES", 500)
         oversized = await history.display_page(identity, limit=10)
@@ -223,7 +230,7 @@ async def test_replay_recovers_history_replacement_and_commit_together(tmp_path,
         lease = sessions.claim(scope.session_id)
         thread = sessions.thread(scope.session_id, scope.thread_id)
         await thread.remember(ThreadFacts(workspace_root=str(tmp_path)))
-        repositories = ConversationStore(store.bind(SCHEMA), scope, thread, log_path, lease)
+        repositories = ConversationStore(store.bind(SCHEMA), scope, thread, Jsonl(log_path), lease)
         history, journal = repositories.history, repositories.journal
         await history.append((original,), starts_turn=True)
         await history.record(TransactionStarted(transaction=transaction), durable=True)

@@ -6,7 +6,7 @@ from XBotv2.agentloop.api.state import LOOP_STATE
 from XBotv2.agentloop.api.storage import ARCHIVE
 from XBotv2.agentloop.impl.history_store import HistoryRepository
 from XBotv2.agentloop.impl.tool_registry import ToolRegistry
-from XBotv2.agentloop.impl.tool_service import ToolsService
+from XBotv2.agentloop.impl.tools import ToolsService
 from XBotv2.core.api.paths import RuntimePaths
 from XBotv2.core.api.tools import GuardDecision, Tool, ToolCall, ToolInvocation
 from XBotv2.interactions.api.contracts import CLIENT_EVENTS

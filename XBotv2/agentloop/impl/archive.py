@@ -23,7 +23,7 @@ from XBotv2.agentloop.impl.history_store import (
 )
 from XBotv2.agentloop.impl.inbox import content_digest
 from XBotv2.agentloop.impl.storage import FORK_RECORDS, SCHEMA, ConversationStore
-from XBotv2.core.api.artifacts import ArtifactKind, ArtifactPayload, ArtifactRef
+from XBotv2.core.api.artifacts import ArtifactKind, ArtifactRef
 from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.file_io import run_file_io, sync_directory
 from XBotv2.core.api.history import HistoryCursorInvalid
@@ -32,7 +32,7 @@ from XBotv2.core.api.messages import (
 )
 from XBotv2.core.api.parts import MediaPart, ReasoningPart, TextPart
 from XBotv2.core.api.tools import ToolFailed, ToolSucceeded
-from XBotv2.core.cache import SizedLRU
+from XBotv2.core.api.cache import SizedLRU
 from XBotv2.persistence.api.contracts import ThreadScope
 from XBotv2.persistence.api.copy import copy_records
 from XBotv2.session.api.records import DisplayBody, DisplayBodyPage, DisplayRecord
@@ -86,10 +86,11 @@ class _DisplayField:
 
 
 class ArchiveService:
-    def __init__(self, backend, sessions, paths):
+    def __init__(self, backend, sessions, paths, log_at):
         self.paths = paths
         self.sessions = sessions
         self.domain = backend.bind(SCHEMA)
+        self._log_at = log_at
         self._display_fields: SizedLRU[
             tuple[str, str, str, str, _ThreadGeneration | None, int | None],
             _DisplayField | ArtifactRef,
@@ -99,11 +100,12 @@ class ArchiveService:
         self._display_fields.discard_where(lambda key: key[0] == session_id)
 
     def _store(self, session_id, thread_id, *, lease=None):
+        paths = self.paths.session(session_id).thread(thread_id)
         return ConversationStore(
             self.domain,
             ThreadScope(session_id, thread_id),
             self.sessions.thread_repository(session_id, thread_id),
-            self.paths.session(session_id).thread(thread_id).rollout_file,
+            self._log_at(paths.rollout_file),
             lease,
         )
 
@@ -167,9 +169,6 @@ class ArchiveService:
                 await target.journal.commit(ForkProjected())
         event.completed.add(SCHEMA.owner)
 
-    async def _record_execution(self, session_id, thread_id, record, *, lease):
-        await self._store(session_id, thread_id, lease=lease).executions.write(record)
-
     async def session_has_messages(self, session_id: str, *, recover: bool = False) -> bool:
         committed = await session_has_messages(self.domain, session_id)
         if committed or not recover:
@@ -204,15 +203,13 @@ class ArchiveService:
 
     async def recovery_text(self, session_id, thread_id, input_id) -> str | None:
         store = self._store(session_id, thread_id)
+        progress = await store.input_progress(input_id)
+        if progress is None or progress.status != "consumed" or progress.execution_status != "interrupted":
+            return None
         saved = await store.inbox.input_for_id(input_id)
-        if saved is None:
+        if saved is None or not isinstance(saved[0].input, HumanInput):
             return None
-        item, state = saved
-        if state.status != "consumed" or not isinstance(item.input, HumanInput):
-            return None
-        execution = await store.executions.by_input(input_id)
-        if execution is None or execution.status != "interrupted":
-            return None
+        item, _ = saved
         digest = await store.inbox.current_content_sha256(input_id)
         if content_digest(item.input.content) == digest:
             return item.input.content or None
@@ -226,6 +223,12 @@ class ArchiveService:
 
     async def input_for_id(self, session_id, thread_id, input_id):
         return await self._store(session_id, thread_id).inbox.input_for_id(input_id)
+
+    async def input_progress(self, session_id, thread_id, input_id):
+        return await self._store(session_id, thread_id).input_progress(input_id)
+
+    async def execution_output(self, session_id, thread_id, message_id):
+        return await self._store(session_id, thread_id).history.execution_output(message_id)
 
     async def latest_input(self, session_id, thread_id, *, source=None, event=None):
         return await self._store(session_id, thread_id).inbox.latest(source=source, event=event)
@@ -390,22 +393,14 @@ class ArchiveService:
         )
 
     async def artifact(self, session_id, thread_id, artifact_id, *, offset=0, limit=None):
-        artifacts = self._artifacts(session_id, thread_id)
         try:
-            ref = await artifacts.reference(artifact_id)
-            if not await artifacts.exists(ref):
-                raise FileNotFoundError(ref.id)
+            return await self._artifacts(session_id, thread_id).payload(
+                artifact_id, offset=offset, limit=limit,
+            )
         except (FileNotFoundError, ValueError) as error:
             raise OperationError(
                 "artifact_not_found", "Artifact is not available in this thread"
             ) from error
-        available = max(0, ref.size - offset)
-        return ArtifactPayload(
-            artifacts.read_chunks(ref, offset=offset, limit=limit),
-            ref.media_type,
-            ref.name,
-            available if limit is None else min(available, limit),
-        )
 
     async def export_rollout(self, session_id, thread_id, destination):
         return await export_package(self, session_id, thread_id, destination)

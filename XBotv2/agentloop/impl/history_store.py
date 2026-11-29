@@ -27,6 +27,7 @@ from XBotv2.core.api.history import (
     HistoryRevisionConflict,
     MessageAppended,
     SurfaceReplaced,
+    TrajectoryEntry,
     TrajectoryRead,
     decode_history_cursor,
     encode_history_cursor,
@@ -365,19 +366,53 @@ def _record(tx: WriteTx, position: int, kind: str, payload: dict) -> None:
     )
 
 
-def _read_record(tx: ReadTx, row: dict):
+def _read_record(
+    tx: ReadTx, row: dict, budget: int | None = None,
+) -> tuple[TrajectoryEntry, int] | None:
     position, kind = row["position"], row["kind"]
     payload = json.loads(row["body"])
+    identities = (
+        (payload["id"],) if kind == "message_appended" else payload.pop("replacements", ())
+    )
+    bodies = []
+    size = len(row["body"])
+    for identity in identities:
+        body = _message_body(tx, identity)
+        size += len(body)
+        if budget is not None and size > budget:
+            return None
+        bodies.append(body)
+    if budget is not None and size > budget:
+        return None
     if kind == "message_appended":
-        return MessageAppended(position=position, message=_read_message(tx, payload["id"]))
-    if kind == "surface_replaced":
-        replacements = tuple(
-            _read_message(tx, identity) for identity in payload.pop("replacements")
+        record = MessageAppended(position=position, message=_MESSAGE.validate_json(bodies[0]))
+    elif kind == "surface_replaced":
+        record = SurfaceReplaced(
+            position=position,
+            replacements=tuple(_MESSAGE.validate_json(body) for body in bodies),
+            **payload,
         )
-        return SurfaceReplaced(position=position, replacements=replacements, **payload)
-    if kind == "durable_event_recorded":
-        return DurableEventRecorded(position=position, **payload)
-    raise ValueError(f"Unknown trajectory record kind: {kind}")
+    elif kind == "durable_event_recorded":
+        record = DurableEventRecorded(position=position, **payload)
+    else:
+        raise ValueError(f"Unknown trajectory record kind: {kind}")
+    return record, size
+
+
+def _read_trajectory_page(tx: ReadTx, query: Query, params: dict, limit: int):
+    page = tx.page(query, params, PageRequest(limit, _PAGE_BYTES))
+    entries = []
+    remaining = _PAGE_BYTES
+    for row in page.rows:
+        result = _read_record(tx, row, remaining if entries else None)
+        if result is None:
+            return entries, True
+        entry, size = result
+        entries.append(entry)
+        remaining -= size
+        if remaining <= 0:
+            break
+    return entries, len(entries) < len(page.rows) or page.next is not None
 
 
 def _insert_message(tx: WriteTx, message: ConversationMessage) -> SessionStats:
@@ -400,11 +435,15 @@ def _insert_message(tx: WriteTx, message: ConversationMessage) -> SessionStats:
     return stats
 
 
-def _read_message(tx: ReadTx, identity: str) -> ConversationMessage:
+def _message_body(tx: ReadTx, identity: str) -> bytes:
     row = tx.get(_MESSAGES, (identity,))
     if row is None:
         raise KeyError(identity)
-    return _MESSAGE.validate_json(row["body"])
+    return row["body"]
+
+
+def _read_message(tx: ReadTx, identity: str) -> ConversationMessage:
+    return _MESSAGE.validate_json(_message_body(tx, identity))
 
 
 def _assistant_arguments(tx: ReadTx, identity: str) -> dict:
@@ -607,14 +646,23 @@ class HistoryRepository:
             json.dumps((self._scope.session_id, self._scope.thread_id, name, generation))
         )
 
+    @staticmethod
+    def _surface(tx: ReadTx) -> tuple[ConversationMessage, ...]:
+        return tuple(_MESSAGE.validate_json(row["body"]) for row in _rows(tx, _WORKSET, {}))
+
+    async def load_working_set(self) -> tuple[int, int, tuple[ConversationMessage, ...]]:
+        def read(tx):
+            head = _head(tx)
+            return head[_VERSION], head[_TURNS], self._surface(tx)
+
+        return await run_file_io(self._data.read, read)
+
     async def surface_state(self, after_version: int | None = None):
         def read(tx):
             version = _head(tx)[_VERSION]
             if version == after_version:
                 return None
-            return version, tuple(
-                _MESSAGE.validate_json(row["body"]) for row in _rows(tx, _WORKSET, {})
-            )
+            return version, self._surface(tx)
 
         return await run_file_io(self._data.read, read)
 
@@ -623,6 +671,14 @@ class HistoryRepository:
 
     async def message(self, message_id: str) -> ConversationMessage:
         return await run_file_io(self._data.read, lambda tx: _read_message(tx, message_id))
+
+    async def execution_output(self, message_id: str | None):
+        def read(tx):
+            head = _head(tx)
+            message = _read_message(tx, message_id) if message_id else None
+            return message, head[_TURNS], head[_TRANSCRIPT_COUNT]
+
+        return await run_file_io(self._data.read, read)
 
     async def tool_arguments(self, message: ToolMessage) -> dict | None:
         return await run_file_io(
@@ -647,7 +703,8 @@ class HistoryRepository:
                 row = tx.get(_TRAJECTORY_ROWS, (position,))
                 if row is None:
                     raise ValueError(f"Unknown trajectory position: {position}")
-                return _read_record(tx, row)
+                entry, _ = _read_record(tx, row)
+                return entry
 
             for position in positions:
                 if not 1 <= position <= newest:
@@ -658,19 +715,16 @@ class HistoryRepository:
             through = newest
         if not 0 <= after <= through <= newest:
             raise ValueError("Invalid trajectory range")
-        params = {"after": after, "through": through}
-        cursor = None
         while True:
-
-            def read(tx):
-                page = tx.page(_TRAJECTORY_RANGE, params, PageRequest(16, _PAGE_BYTES, cursor))
-                return tuple(_read_record(tx, row) for row in page.rows), page.next
-
-            entries, cursor = await run_file_io(self._data.read, read)
+            entries, more = await run_file_io(
+                self._data.read,
+                lambda tx: _read_trajectory_page(tx, _TRAJECTORY_RANGE, {"after": after, "through": through}, 16),
+            )
             for entry in entries:
                 yield entry
-            if cursor is None:
+            if not more:
                 return
+            after = entries[-1].position
 
     async def size(self, *, transcript: bool = False) -> int:
         field = _TRANSCRIPT_COUNT if transcript else _SURFACE_COUNT
@@ -822,13 +876,11 @@ class HistoryRepository:
                 bound = newest + 1
             if not 1 <= bound <= newest + 1:
                 raise HistoryCursorInvalid("Invalid trajectory anchor")
-            page = tx.page(_TRAJECTORY_PAGE, {"bound": bound}, PageRequest(limit, _PAGE_BYTES))
+            entries, more = _read_trajectory_page(tx, _TRAJECTORY_PAGE, {"bound": bound}, limit)
             return TrajectoryRead(
                 HistoryPage(
-                    tuple(_read_record(tx, row) for row in reversed(page.rows)),
-                    encode_history_cursor(revision, page.rows[-1]["position"])
-                    if page.next
-                    else None,
+                    tuple(reversed(entries)),
+                    encode_history_cursor(revision, entries[-1].position) if more else None,
                 ),
                 newest,
             )

@@ -8,7 +8,7 @@ from threading import Lock
 from XBotv2.core.api.parts import TextPart
 from XBotv2.core.api.provider import ProviderMessage, ProviderTool, ResolvedMediaPart
 from XBotv2.core.api.prompts import prompt_container, prompt_element
-from XBotv2.core.cache import SizedLRU
+from XBotv2.core.api.cache import SizedLRU
 from XBotv2.core.api.domain import (
     MeasurementUnavailable,
     ObservedContext,
@@ -47,16 +47,16 @@ def attachment_prompt(message: ProviderMessage) -> str:
     children = []
     images = [part for part in message.parts if isinstance(part, ResolvedMediaPart)]
     for image in images:
-        item = image.artifact.model_dump(mode="json")
+        item = image.artifact
         path = image.absolute_path
         children.append(prompt_element(
             "attachment",
             "Use filesystem or shell tools to inspect this file when needed.",
             attributes={
-                "name": item.get("name") or Path(path).name,
-                "media_type": item.get("media_type") or "application/octet-stream",
+                "name": item.name or Path(path).name,
+                "media_type": item.media_type or "application/octet-stream",
                 "path": path,
-                "size": item.get("size"),
+                "size": item.size,
             },
         ))
     return prompt_container("attachments", children) if children else ""

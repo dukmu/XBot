@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
-from XBotv2.agentloop.api.storage import ExecutionRecord
+from xcore.api.services import ServiceKey
+from XBotv2.agentloop.api.storage import ExecutionRecord, InputProgress
 from XBotv2.agentloop.api.rollout import ExecutionInterrupted, ExecutionUpdated, ForkProjected, InboxUpdated, ModelRequestFailed
 from XBotv2.agentloop.impl.journal import CHECKPOINT, ThreadJournal
 from XBotv2.agentloop.impl.history_store import HISTORY_MODELS, HISTORY_QUERIES, HistoryRepository, project_history
 from XBotv2.agentloop.impl.input_store import INPUT, INPUT_QUERIES, PENDING_IDS, InputRepository, project_input
 from XBotv2.core.api.errors import OperationError
+from XBotv2.core.api.domain import InboxTarget
 from XBotv2.core.api.file_io import run_file_io
 from XBotv2.persistence.api.contracts import (
     Domain,
@@ -28,7 +29,7 @@ from XBotv2.persistence.api.contracts import (
     WriteLease,
 )
 from XBotv2.persistence.api.copy import select_records
-from XBotv2.persistence.api.log import open_jsonl
+from XBotv2.persistence.api.log import OrderedLog
 from XBotv2.session.api.storage import ThreadRepository
 
 _TURN_ID = Field("turn_id", ValueType.TEXT)
@@ -75,6 +76,23 @@ _EXECUTION_FOR_INPUT = Query(
     "WHERE i.input_id = :input_id ORDER BY i.ordinal DESC LIMIT 1",
     _EXECUTION_FIELDS,
 )
+_INPUT_PROGRESS = Query(
+    "input_progress",
+    "thread",
+    "SELECT h.status, h.target, e.status AS execution_status, "
+    "CASE WHEN e.status <> 'running' THEN json_extract(e.input_ids, '$[0]') END AS turn_message_id, "
+    "e.final_message_id "
+    "FROM inputs h LEFT JOIN execution_inputs i ON i.input_id = h.id "
+    "LEFT JOIN executions e ON e.turn_id = i.turn_id "
+    "WHERE h.id = :input_id ORDER BY i.ordinal DESC LIMIT 1",
+    (
+        Field("status", ValueType.TEXT),
+        Field("target", ValueType.TEXT),
+        Field("execution_status", ValueType.TEXT, nullable=True),
+        Field("turn_message_id", ValueType.TEXT, nullable=True),
+        _EXECUTION_FIELDS[-1],
+    ),
+)
 _RUNNING = Query(
     "running_execution",
     "thread",
@@ -109,6 +127,7 @@ SCHEMA = OwnerSchema(
         _NEXT_EXECUTION,
         _LATEST_EXECUTION,
         _EXECUTION_FOR_INPUT,
+        _INPUT_PROGRESS,
         _RUNNING,
         _RECOVERABLE,
         *(query for _, query in FORK_RECORDS),
@@ -224,7 +243,7 @@ class ConversationStore:
         domain: Domain,
         scope: ThreadScope,
         thread: ThreadRepository,
-        log_path: Path,
+        log: OrderedLog,
         lease: WriteLease | None = None,
     ) -> None:
         self.data = domain.at(scope, lease)
@@ -245,7 +264,17 @@ class ConversationStore:
                 case _:
                     return project_history(tx, scope.session_id, event)
 
-        self.journal = ThreadJournal(self.data, thread, open_jsonl(log_path), project)
+        self.journal = ThreadJournal(self.data, thread, log, project)
         self.history = HistoryRepository(self.data, scope, self.journal)
         self.inbox = InputRepository(self.data, self.journal)
         self.executions = ExecutionRepository(self.data, self.journal)
+
+    async def input_progress(self, identity: str) -> InputProgress | None:
+        row = await run_file_io(self.data.read, lambda tx: tx.one(_INPUT_PROGRESS, {"input_id": identity}))
+        return InputProgress(
+            row["status"], InboxTarget(row["target"]), row["execution_status"],
+            row["turn_message_id"], row["final_message_id"],
+        ) if row is not None else None
+
+
+THREAD_STORE = ServiceKey[ConversationStore]("agentloop.thread_store")

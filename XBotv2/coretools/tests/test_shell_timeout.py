@@ -6,7 +6,7 @@ import sys
 import pytest
 from pydantic import ValidationError
 from XBotv2.agentloop.impl.tool_registry import ToolRegistry
-from XBotv2.agentloop.impl.tool_runtime import execute_tools
+from XBotv2.agentloop.impl.tools import execute_tools
 from XBotv2.agentloop.impl.artifacts import ArtifactStore
 from XBotv2.core.api.tools import ToolCall, ToolFailed, ToolSucceeded
 from XBotv2.coretools.api.models import CoreToolsConfig

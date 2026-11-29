@@ -5,7 +5,7 @@ from __future__ import annotations
 from enum import Enum
 from dataclasses import dataclass
 from typing import Protocol
-from collections.abc import AsyncIterable, AsyncIterator
+from collections.abc import AsyncIterable, AsyncIterator, Iterable
 from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from pathlib import Path
 
@@ -45,6 +45,8 @@ class ArtifactStorePort(Protocol):
     def pin(self, artifact: ArtifactRef | str) -> AbstractAsyncContextManager[str]: ...
 
     async def expose(self, artifact: ArtifactRef | str, resources: AsyncExitStack) -> str: ...
+
+    def pin_many(self, identities: Iterable[str]) -> AbstractAsyncContextManager[None]: ...
 
     def resolve_model_path(self, value: str) -> str: ...
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import weakref
+from collections.abc import Collection
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -18,7 +19,7 @@ from XBotv2.persistence.api.contracts import (
     Query,
     SessionScope,
     ValueType,
-    open_store,
+    Store,
 )
 from XBotv2.persistence.api.copy import copy_records, select_records
 from XBotv2.core.api.file_io import run_file_io
@@ -151,24 +152,12 @@ SCHEMA = OwnerSchema(
 )
 
 
-def read_saved_workspace(session):
-    try:
-        store = open_store(session.runtime.data_dir, "read_only")
-    except OperationError as error:
-        if error.code == "storage_missing":
-            return None
-        raise
-    try:
-        try:
-            domain = store.bind(SCHEMA)
-        except OperationError as error:
-            if error.code == "storage_missing":
-                return None
-            raise
-        row = domain.at(Global()).read(lambda tx: tx.one(_CATALOG_ROW, {"id": session.session_id}))
-        return Path(row["workspace"]) if row and row["published"] and row["workspace"] else None
-    finally:
-        store.close()
+def read_saved_workspace(store: Store, session_id: str) -> Path | None:
+    """Read a published session's workspace before local CLI boot."""
+    row = store.bind(SCHEMA).at(Global()).read(
+        lambda tx: tx.one(_CATALOG_ROW, {"id": session_id})
+    )
+    return Path(row["workspace"]) if row and row["published"] and row["workspace"] else None
 
 
 class SessionRepository:
@@ -295,6 +284,19 @@ class SessionRepository:
                 if error.code != "scope_conflict":
                     raise
                 return False
+
+        return await run_file_io(read)
+
+    async def count_unstored_threads(self, session_id: str, thread_ids: Collection[str]) -> int:
+        def read():
+            try:
+                return self.domain(session_id).read(
+                    lambda tx: sum(tx.get(THREAD, (identity,)) is None for identity in thread_ids)
+                )
+            except OperationError as error:
+                if error.code != "scope_conflict":
+                    raise
+                return len(thread_ids)
 
         return await run_file_io(read)
 

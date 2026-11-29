@@ -79,7 +79,7 @@ def mount_thread(ctx: Context, config: SessionConfig) -> None:
 
 
 mount_thread.supports_subagents = True
-mount_thread.inject = (THREAD_INFO, "runtime_paths", PERSISTENCE, SESSIONS, REPLAY_POOL)
+mount_thread.inject = (THREAD_INFO, "runtime_paths", SESSIONS, REPLAY_POOL)
 mount_thread.provide = (
     THREAD_REPOSITORY,
     "workspace_root",
@@ -98,9 +98,15 @@ def mount_process(ctx: Context, config: SessionConfig) -> None:
     manager = SessionManager(ctx.runtime_paths, ctx, runtime_log=ctx.runtime_log)
     ctx.provide(SESSIONS, manager)
     ctx.set("workspace_root", config.workspace_root)
-    ctx.on(
-        QUERY_STATUS, SessionManagerStatus(manager, str(config.workspace_root)).status
-    )
+
+    def status(_: EmptyRequest) -> ServerStatus:
+        return ServerStatus(
+            sessions=manager.size,
+            threads=manager.thread_count,
+            workspace_root=str(config.workspace_root),
+        )
+
+    ctx.on(QUERY_STATUS, status)
     manager.start_reaper()
     ctx.pre_stop(manager.close_all)
     ctx.inject(
@@ -137,19 +143,6 @@ async def mount_http(ctx: Context, *, config: SessionConfig) -> None:
             (ThreadNotActive, _thread_not_active),
         ),
     )
-
-
-class SessionManagerStatus:
-    def __init__(self, manager: SessionManager, workspace_root: str) -> None:
-        self._manager = manager
-        self._workspace_root = workspace_root
-
-    def status(self, _request: EmptyRequest) -> ServerStatus:
-        return ServerStatus(
-            sessions=self._manager.size,
-            threads=self._manager.thread_count,
-            workspace_root=self._workspace_root,
-        )
 
 
 def mount_session(ctx, config):

@@ -175,10 +175,11 @@ class ContextBuilder:
             for item in built_context.components if isinstance(item, HistoryComponent)
             for ref in message_artifacts(item.message)
         }
-        if identities and artifacts is None:
+        if not identities:
+            return
+        if artifacts is None:
             raise RuntimeError("Context compilation requires an ArtifactStore for references")
-        for identity in sorted(identities):
-            await artifacts.expose(identity, resources)
+        await resources.enter_async_context(artifacts.pin_many(sorted(identities)))
 
     @staticmethod
     def messages_from_components(

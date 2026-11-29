@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, Protocol
+
+from xcore.api.services import ServiceKey
 
 MAX_BATCH_BYTES = 32 * 1024 * 1024
 
@@ -38,7 +41,4 @@ class OrderedLog(Protocol):
     def copy_prefix(self, output: BinaryIO, through_offset: int) -> None: ...
 
 
-def open_jsonl(path: Path) -> OrderedLog:
-    from XBotv2.persistence.impl.jsonl import Jsonl
-
-    return Jsonl(path)
+ORDERED_LOG = ServiceKey[Callable[[Path], OrderedLog]]("ordered_log")

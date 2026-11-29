@@ -1,13 +1,11 @@
 """Session identity and explicit selection persistence contract."""
 
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Protocol
 
 from pydantic import BaseModel, ConfigDict
 from xcore.api.events import EventKey
 from xcore.api.services import ServiceKey
-from XBotv2.core.api.paths import SessionPaths
 from XBotv2.persistence.api.contracts import WriteLease
 
 
@@ -41,13 +39,6 @@ class StagedThread:
     session_id: str
     thread_id: str
     lease: WriteLease
-
-
-def saved_workspace(session: SessionPaths) -> Path | None:
-    """Read the native session's directory before the application starts."""
-    from XBotv2.session.impl.storage import read_saved_workspace
-
-    return read_saved_workspace(session)
 
 
 @dataclass(slots=True)

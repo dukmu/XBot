@@ -4,11 +4,18 @@
 
 ### Loading and configuration
 
-Tree `persistence` has a process facet in the Agent, server and ACP profiles. It requires `runtime_paths`, opens the configured data root, and provides `PERSISTENCE`.
+Tree `persistence` has a process facet in the Agent, server and ACP profiles.
+It requires `runtime_paths`, opens the configured data root once for that
+process scope, and registers `PERSISTENCE` and `ORDERED_LOG`.
 
 ### Public surfaces and ownership
 
-`api/contracts.py` exposes `Store.bind(OwnerSchema)`, `Domain.at(scope, lease)`, and scoped `read` and `write` callbacks. `api/log.py` exposes append-only JSONL primitives used by the conversation owner.
+`api/contracts.py` exposes `Store.bind(OwnerSchema)`, `Domain.at(scope, lease)`,
+and scoped `read` and `write` callbacks. AgentLoop obtains an `OrderedLog`
+for each rollout path through `ORDERED_LOG`. AgentLoop owns the event records
+and index schema. Persistence implements file I/O, append and bounded reads.
+Before runtime startup, the native CLI opens a temporary read-only store to
+look up a saved session's workspace.
 
 ### Events and failure behavior
 

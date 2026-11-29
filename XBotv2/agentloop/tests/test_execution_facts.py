@@ -2,14 +2,16 @@ import asyncio
 
 import pytest
 
-from XBotv2.agentloop.api.contracts import AGENT_LOOP
+from XBotv2.agentloop.api.contracts import AGENT_LOOP, HumanInput, InboxItem
 from XBotv2.agentloop.api.events import Events
 from XBotv2.agentloop.api.outputs import ExecutionEnded, LoopTurnStarted
 from XBotv2.agentloop.api.storage import ARCHIVE, ExecutionRecord
+from XBotv2.core.api.domain import InboxTarget
 from XBotv2.core.api.paths import RuntimePaths
 from XBotv2.core.api.stream import ModelCompleted
 from XBotv2.llm.impl.mock import MockLLM
 from XBotv2.session.api.contracts import THREAD_EVENTS
+from XBotv2.session.api.events import InputConsumedEvent, QueueReplacedEvent
 from XBotv2.tests.runtime import thread_scope
 from XBotv2.runtime import open_runtime
 
@@ -18,6 +20,35 @@ async def wait_idle(loop):
     async with asyncio.timeout(10):
         while loop.busy:
             await asyncio.sleep(.005)
+
+
+async def test_inbox_stream_republishes_released_input_without_replaying_consumption(tmp_path):
+    scope = await thread_scope(
+        paths=RuntimePaths.from_data_dir(tmp_path / "data"), llm_override=MockLLM(),
+    )
+    inbox = scope.require(AGENT_LOOP).inbox
+    stream = scope.require(THREAD_EVENTS).subscribe()
+    try:
+        await inbox.submit(InboxItem(
+            id="retry", target=InboxTarget.NEXT_TURN, input=HumanInput(content="retry me"),
+        ), wake=False)
+        await inbox.claim_turn()
+        await inbox.reconcile(lambda _: None)
+        await inbox.claim_turn()
+        await inbox.commit(["retry"])
+        async with asyncio.timeout(5):
+            payloads = []
+            async for frame in stream:
+                payloads.append(frame.event)
+                if isinstance(frame.event, InputConsumedEvent):
+                    break
+        assert [
+            tuple(item.message_id for item in event.items)
+            for event in payloads if isinstance(event, QueueReplacedEvent)
+        ] == [("retry",), (), ("retry",), ()]
+    finally:
+        await stream.aclose()
+        await scope.root.close()
 
 
 async def test_execution_events_and_cold_archive(tmp_path):
@@ -71,7 +102,7 @@ async def test_execution_events_and_cold_archive(tmp_path):
         claim = sessions.claim("s")
         try:
             archive = root.require(ARCHIVE)
-            await archive._record_execution("s", "main", running, lease=claim)
+            await archive._store("s", "main", lease=claim).executions.write(running)
         finally:
             sessions.release("s", claim)
     finally:

@@ -30,6 +30,8 @@ Use `session/tests/test_thread_paging.py` and `loader/tests/test_runtime_scopes.
 resource summaries, event records and stable record construction functions.
 `SessionsPort.open` and `open_thread` return actual XCore `Context` objects.
 Cross-owner callers locate the thread and require that owner's public service.
+`require_thread` checks live or published identity for archive reads without
+collecting usage, pending interactions or status slots.
 SessionManager does not forward Agent turns, tools, permissions, interactions,
 provider selection or artifact reads.
 
@@ -59,6 +61,10 @@ and its resources available for cleanup retry. Successful close drains work
 before revoking effects and releasing persistence. Empty startup creates no
 session; unwritten sessions are removed after successful shutdown. Failed
 opening does not delete existing data or accepted input.
+Whole-session close drains leaves before their parents. A failed child keeps
+its ancestors owned for retry while the manager drains independent branches.
+The catalog projection updates on the first durable conversation state, on
+history rewrites, and on changes to session identity or live thread membership.
 
 Agentloop owns the live history working set and history mutations. Persistence
 owns physical records and locks. Stateless `project_message`,

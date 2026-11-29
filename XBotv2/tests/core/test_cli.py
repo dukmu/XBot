@@ -71,15 +71,17 @@ def test_once_resumes_a_mock_session_without_remote_credentials(monkeypatch, tmp
     monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
     monkeypatch.delenv("XBOT_PROVIDER", raising=False)
     data_dir = tmp_path / "data"
-    args = ["once", "--data-dir", str(data_dir),
-            "--workspace", str(tmp_path), "--no-plugins"]
+    args = ["once", "--data-dir", str(data_dir), "--no-plugins"]
 
-    assert cli.main([*args, "--provider", "mock", "first prompt"]) == 0
+    assert cli.main([*args, "--workspace", str(tmp_path), "--provider", "mock", "first prompt"]) == 0
     assert "Mock: first prompt" in capsys.readouterr().out
     assert cli.main(["session", "list", "--data-dir", str(data_dir)]) == 0
     line, = capsys.readouterr().out.splitlines()
     session_id, _title = line.split("\t", 1)
 
+    other_workspace = tmp_path / "other-workspace"
+    other_workspace.mkdir()
+    monkeypatch.chdir(other_workspace)
     assert cli.main([*args, "--session", session_id, "next prompt"]) == 0
     assert "Mock: next prompt" in capsys.readouterr().out
 

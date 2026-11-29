@@ -12,7 +12,7 @@ batch) must:
 
 from __future__ import annotations
 
-from XBotv2.agentloop.impl.tool_runtime import invoke_tool_function
+from XBotv2.agentloop.impl.tools import invoke_tool_function
 import asyncio
 import json
 from pathlib import Path

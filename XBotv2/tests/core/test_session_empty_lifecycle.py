@@ -8,7 +8,8 @@ from XBotv2.runtime import open_runtime
 from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.paths import RuntimePaths
 from XBotv2.llm.impl.mock import MockLLM
-from XBotv2.persistence.api.contracts import SessionScope, open_store
+from XBotv2.persistence.api.contracts import SessionScope
+from XBotv2.persistence.impl.store import Store
 from XBotv2.session.api.contracts import SessionNotFound
 from XBotv2.agentloop.api.storage import ARCHIVE
 
@@ -269,12 +270,12 @@ async def test_delete_drain_failure_keeps_claim_until_process_close(tmp_path):
         with pytest.raises(ExceptionGroup):
             await host.sessions.delete_session("owned")
         assert (await host.sessions.session_summary("owned")).title == "persisted"
-        with open_store(paths.data_dir) as competitor:
+        with Store.open(paths.data_dir) as competitor:
             with pytest.raises(OperationError) as conflict:
                 competitor.acquire(SessionScope("owned"))
             assert conflict.value.code == "busy"
     finally:
         fail = False
         await host.close()
-    with open_store(paths.data_dir) as competitor:
+    with Store.open(paths.data_dir) as competitor:
         competitor.acquire(SessionScope("owned")).release()

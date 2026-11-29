@@ -12,7 +12,7 @@ from XBotv2.agentloop.api.contracts import TOOLS
 from typing import Any
 import xcore
 from XBotv2.agentloop.impl.tool_registry import ToolRegistry
-from XBotv2.agentloop.impl.tool_service import ToolsService
+from XBotv2.agentloop.impl.tools import ToolsService
 from XBotv2.permissions.api.models import Denied
 from XBotv2.permissions.api.models import Approval, PermissionRequest
 

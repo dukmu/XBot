@@ -6,7 +6,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Literal, Protocol, Self, TypeAlias, TypeVar
+from typing import Literal, Protocol, TypeAlias, TypeVar
 
 from xcore.api.services import ServiceKey
 
@@ -149,7 +149,6 @@ class Removal(StrEnum):
 
 T = TypeVar("T")
 Params: TypeAlias = Mapping[str, Value]
-OpenMode: TypeAlias = Literal["read_only", "read_write"]
 
 
 class ReadTx(Protocol):
@@ -191,8 +190,6 @@ class Domain(Protocol):
 class Store(Protocol):
     """Process-owned access to a data root. Plugins consume a bound Domain."""
 
-    @classmethod
-    def open(cls, data_root: Path, mode: OpenMode) -> Self: ...
     def bind(self, schema: OwnerSchema) -> Domain: ...
     def acquire(self, session: SessionScope) -> WriteLease: ...
     def owners(self, scope: SessionScope | ThreadScope) -> frozenset[str]: ...
@@ -203,9 +200,3 @@ class Store(Protocol):
 
 
 PERSISTENCE = ServiceKey[Store]("persistence")
-
-
-def open_store(data_root: Path, mode: OpenMode = "read_write") -> Store:
-    from XBotv2.persistence.impl.store import Store as SQLiteStore
-
-    return SQLiteStore.open(data_root, mode)

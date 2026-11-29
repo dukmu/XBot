@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from XBotv2.agentloop.api.contracts import AllTools
 from XBotv2.agentloop.impl.engine import Engine
 from XBotv2.agentloop.impl.tool_registry import ToolRegistry
-from XBotv2.agentloop.impl.tool_service import ToolsService
+from XBotv2.agentloop.impl.tools import ToolsService
 from XBotv2.core.api.domain import (
     GenerationSettings, ModelRoute, ResolvedModelSelection, StandardGenerationMode,
 )

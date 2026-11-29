@@ -7,7 +7,7 @@ import heapq
 import base64
 import json
 import shutil
-from collections import OrderedDict
+from collections import Counter, OrderedDict, deque
 from collections.abc import Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from itertools import groupby, islice
@@ -90,6 +90,8 @@ from XBotv2.session.api.contracts import (
 )
 from XBotv2.core.api.metadata import THREAD_METADATA_CHANGED, ThreadMetadataChanged
 
+_RECENT_SESSION_LIMIT = 256
+
 
 class SessionManager(SessionsPort):
     """Own active thread runtimes grouped by persistent session id."""
@@ -115,6 +117,7 @@ class SessionManager(SessionsPort):
         self._session_opening: dict[str, asyncio.Task[Context]] = {}
         self._closing = False
         self._thread_numbers: dict[str, int] = {}
+        self._closed_thread_numbers: OrderedDict[str, int] = OrderedDict()
         self._closing_threads: dict[tuple[str, str], asyncio.Task[None]] = {}
         self._closing_sessions: set[str] = set()
         self._session_operations: dict[str, asyncio.Task] = {}
@@ -221,7 +224,12 @@ class SessionManager(SessionsPort):
     async def new_thread_id(self, session_id: str, agent_ref: str) -> str:
         self._require_session(session_id)
         while True:
-            number = self._thread_numbers.get(session_id, 0) + 1
+            if session_id in self._closing_sessions:
+                raise OperationError("session_closing", f"Session {session_id} is closing")
+            previous = self._thread_numbers.get(session_id)
+            if previous is None:
+                previous = self._closed_thread_numbers.pop(session_id, 0)
+            number = previous + 1
             self._thread_numbers[session_id] = number
             thread_id = f"{agent_ref}-{number}"
             self.paths.session(session_id).thread(thread_id)
@@ -261,12 +269,19 @@ class SessionManager(SessionsPort):
                 "child_limit_reached", "Session live child thread limit reached"
             )
 
-    async def locate(self, session_id: str, thread_id: str) -> Context:
+    async def _known_thread(self, session_id: str, thread_id: str) -> Context | None:
         scope = self._sessions.get((session_id, thread_id))
-        if scope is None:
-            if await self._repository.has_thread(session_id, thread_id):
-                raise ThreadNotActive(f"{session_id}/{thread_id}")
+        if scope is None and not await self._repository.has_thread(session_id, thread_id):
             raise SessionNotFound(f"{session_id}/{thread_id}")
+        return scope
+
+    async def require_thread(self, session_id: str, thread_id: str) -> None:
+        await self._known_thread(session_id, thread_id)
+
+    async def locate(self, session_id: str, thread_id: str) -> Context:
+        scope = await self._known_thread(session_id, thread_id)
+        if scope is None:
+            raise ThreadNotActive(f"{session_id}/{thread_id}")
         return scope
 
     async def scopes(self, session_id: str) -> tuple[Context, ...]:
@@ -357,18 +372,23 @@ class SessionManager(SessionsPort):
         runtime.on(THREAD_METADATA_CHANGED, _on_changed)
 
     def _subscribe_state_changes(self, runtime: Context) -> None:
-        """Refresh the session catalog when durable conversation state lands.
+        """Follow the first durable input and subsequent history rewrites."""
 
-        A transport submission is acknowledged before the engine commits the
-        message, so catalog changes must be published from the state-change
-        boundary where the summary already reflects it.
-        """
+        session_id = runtime.require(THREAD_INFO).session_id
 
         async def _on_changed(_: StateChanged) -> None:
-            await self._publish_session_change(runtime.require(THREAD_INFO).session_id)
+            if not runtime.is_active:
+                return
+            summary = self._published_summaries.get(session_id)
+            if summary is None or summary.blank:
+                await self._publish_session_change(session_id)
+
+        async def _on_rewritten(_event) -> None:
+            if runtime.is_active:
+                await self._publish_session_change(session_id)
 
         runtime.on(Events.STATE_CHANGED, _on_changed)
-        runtime.on(HISTORY_CHANGED, _on_changed)
+        runtime.on(HISTORY_CHANGED, _on_rewritten)
 
     async def _publish_session_change(self, session_id: str) -> None:
         if self._closing or not self._root.is_active:
@@ -391,14 +411,6 @@ class SessionManager(SessionsPort):
             SessionResourceChanged(summary, added=added),
         )
 
-    async def _close_runtime(self, scope: Context, reason: str) -> None:
-        info = scope.require(THREAD_INFO)
-        await scope.close()
-        key = (info.session_id, info.thread_id)
-        if self._sessions.get(key) is scope:
-            self._sessions.pop(key)
-        await self._close_unused_owner(info.session_id)
-
     async def _cancel_session_opening(self, session_id):
         task = self._session_opening.get(session_id)
         if task is not None:
@@ -415,13 +427,20 @@ class SessionManager(SessionsPort):
         already_closing = session_id in self._closing_sessions
         self._closing_sessions.add(session_id)
         await self._cancel_session_opening(session_id)
+        await self._close_owner(session_id)
+        if not already_closing:
+            self._closing_sessions.discard(session_id)
+
+    async def _close_owner(self, session_id: str) -> None:
         owner = self._owners.get(session_id)
         if owner is not None:
             await owner.close()
             self._owners.pop(session_id, None)
             self._child_limits.pop(session_id, None)
-        if not already_closing:
-            self._closing_sessions.discard(session_id)
+        if (number := self._thread_numbers.pop(session_id, None)) is not None:
+            self._closed_thread_numbers[session_id] = number
+            if len(self._closed_thread_numbers) > _RECENT_SESSION_LIMIT:
+                self._closed_thread_numbers.popitem(last=False)
 
     @property
     def size(self) -> int:
@@ -710,78 +729,89 @@ class SessionManager(SessionsPort):
         *,
         expected: Context | None = None,
         reason: str = "session_closed",
+        _cascade: bool = True,
     ) -> None:
-        operation = self._session_operations.get(session_id)
-        if operation is not None and operation is not asyncio.current_task():
-            raise OperationError(
-                "session_busy", "A session operation is in progress", retryable=True
-            )
         key = (session_id, thread_id)
-        task = self._closing_threads.get(key)
-        if task is None:
-
-            async def close():
-                try:
-                    opening = self._opening.get(key)
-                    if opening is not None:
-                        opening.cancel()
-                        await asyncio.gather(opening, return_exceptions=True)
-                        if self._opening.get(key) is opening:
-                            self._opening.pop(key, None)
-                            self._opening_children.pop(key, None)
-                    scope = self._sessions.get(key)
-                    if scope is None:
-                        await self._close_unused_owner(session_id)
-                        return
-                    if expected is not None and scope is not expected:
-                        return
-                    children = {
-                        tid for (sid, tid), child in self._sessions.items()
-                        if sid == session_id
-                        and child.require(THREAD_INFO).parent_thread_id == thread_id
-                    } | {
-                        tid for (sid, tid), parent in self._opening_children.items()
-                        if sid == session_id and parent == thread_id
-                    }
-                    if reason == "idle_timeout":
-                        if children or not self._idle_since(scope, time.monotonic()):
-                            return
-                        if await scope.bail(DEFER_IDLE_UNLOAD, scope.require(LOOP_STATE).session.key):
-                            return
-                        if not self._idle_since(scope, time.monotonic()):
-                            return
-                    for child_id in children:
-                        await self.close_thread(session_id, child_id, reason=reason)
-                    await self._close_runtime(scope, reason)
-                    self._log.info(
-                        "session.thread.closed",
-                        session_id=session_id,
-                        thread_id=thread_id,
-                        reason=reason,
-                    )
-                    await self._emit_session_changed(session_id, reason)
-                finally:
-                    if self._closing_threads.get(key) is asyncio.current_task():
-                        self._closing_threads.pop(key, None)
-
-            task = asyncio.create_task(
-                close(), name=f"close-thread:{session_id}/{thread_id}"
-            )
-            self._closing_threads[key] = task
+        async with self._lock:
+            operation = self._session_operations.get(session_id)
+            if operation is not None and operation is not asyncio.current_task():
+                raise OperationError(
+                    "session_busy", "A session operation is in progress", retryable=True
+                )
+            task = self._closing_threads.get(key)
+            if task is None:
+                task = asyncio.create_task(
+                    self._drain_thread(key, reason, expected=expected, cascade=_cascade),
+                    name=f"close-thread:{session_id}/{thread_id}",
+                )
+                self._closing_threads[key] = task
         await asyncio.shield(task)
+
+    async def _drain_thread(
+        self, key: tuple[str, str], reason: str, *, expected: Context | None, cascade: bool,
+    ) -> None:
+        session_id, thread_id = key
+        try:
+            if expected is not None and self._sessions.get(key) is not expected:
+                return
+            opening = self._opening.get(key)
+            if opening is not None:
+                opening.cancel()
+                await asyncio.gather(opening, return_exceptions=True)
+                if self._opening.get(key) is opening:
+                    self._opening.pop(key, None)
+                    self._opening_children.pop(key, None)
+            scope = self._sessions.get(key)
+            if scope is None:
+                if cascade:
+                    await self._close_unused_owner(session_id)
+                return
+            if expected is not None and scope is not expected:
+                return
+            if cascade:
+                children = {
+                    tid for (sid, tid), child in self._sessions.items()
+                    if sid == session_id
+                    and child.require(THREAD_INFO).parent_thread_id == thread_id
+                } | {
+                    tid for (sid, tid), parent in self._opening_children.items()
+                    if sid == session_id and parent == thread_id
+                }
+                if reason == "idle_timeout":
+                    if children or not self._idle_since(scope, time.monotonic()):
+                        return
+                    if await scope.bail(DEFER_IDLE_UNLOAD, scope.require(LOOP_STATE).session.key):
+                        return
+                    if not self._idle_since(scope, time.monotonic()):
+                        return
+                for child_id in children:
+                    await self.close_thread(session_id, child_id, reason=reason)
+            await scope.close()
+            if self._sessions.get(key) is scope:
+                self._sessions.pop(key)
+            self._log.info(
+                "session.thread.closed", session_id=session_id, thread_id=thread_id, reason=reason,
+            )
+            if cascade:
+                await self._close_unused_owner(session_id)
+                await self._emit_session_changed(session_id, reason)
+        finally:
+            if self._closing_threads.get(key) is asyncio.current_task():
+                self._closing_threads.pop(key, None)
 
     async def close_session(
         self, session_id: str, *, reason: str = "session_closed"
     ) -> None:
-        operation = self._session_operations.get(session_id)
-        if operation is not None and operation is not asyncio.current_task():
-            raise OperationError(
-                "session_busy", "A session operation is in progress", retryable=True
-            )
-        self._closing_sessions.add(session_id)
-        opening = {
-            key: task for key, task in self._opening.items() if key[0] == session_id
-        }
+        async with self._lock:
+            operation = self._session_operations.get(session_id)
+            if operation is not None and operation is not asyncio.current_task():
+                raise OperationError(
+                    "session_busy", "A session operation is in progress", retryable=True
+                )
+            self._closing_sessions.add(session_id)
+            opening = {
+                key: task for key, task in self._opening.items() if key[0] == session_id
+            }
         for task in opening.values():
             task.cancel()
         if opening:
@@ -792,50 +822,44 @@ class SessionManager(SessionsPort):
                     self._opening_children.pop(key, None)
         await self._cancel_session_opening(session_id)
         errors = []
-        keys = [key for key in self._sessions if key[0] == session_id]
         parents = {
-            tid: self._sessions[(sid, tid)].require(THREAD_INFO).parent_thread_id
-            for sid, tid in keys
+            tid: scope.require(THREAD_INFO).parent_thread_id
+            for (sid, tid), scope in self._sessions.items()
+            if sid == session_id
         }
-
-        def depth(key):
-            parent = parents[key[1]]
-            seen = {key[1]}
-            while parent in parents and parent not in seen:
-                seen.add(parent)
-                parent = parents[parent]
-            return len(seen)
-
-        keys.sort(key=depth, reverse=True)
-        for sid, tid in keys:
-            if any(
-                parent == tid and (sid, child) in self._sessions
-                for child, parent in parents.items()
-            ):
-                continue
+        children = Counter(parent for parent in parents.values() if parent in parents)
+        leaves = deque(tid for tid in parents if not children[tid])
+        closed = 0
+        while leaves:
+            tid = leaves.popleft()
             try:
-                await self.close_thread(sid, tid, reason=reason)
+                await self.close_thread(session_id, tid, reason=reason, _cascade=False)
+            except Exception as error:
+                errors.append(error)
+                continue
+            closed += 1
+            parent = parents[tid]
+            if parent in children:
+                children[parent] -= 1
+                if children[parent] == 0:
+                    leaves.append(parent)
+        if not errors and closed != len(parents):
+            errors.append(RuntimeError("Cycle in live thread ownership"))
+        if not errors:
+            try:
+                await self._close_owner(session_id)
             except Exception as error:
                 errors.append(error)
         if not errors:
-            owner = self._owners.get(session_id)
-            if owner is not None:
-                try:
-                    await owner.close()
-                except Exception as error:
-                    errors.append(error)
-                else:
-                    self._owners.pop(session_id, None)
-                    self._child_limits.pop(session_id, None)
+            self._closing_sessions.discard(session_id)
+        await self._emit_session_changed(session_id, reason)
         if errors:
             raise ExceptionGroup(
                 f"Failed to close session {session_id!r}; resources remain owned",
                 errors,
             )
-        self._closing_sessions.discard(session_id)
-        await self._emit_session_changed(session_id, reason)
         self._log.info(
-            "session.closed", session_id=session_id, threads=len(keys), reason=reason
+            "session.closed", session_id=session_id, threads=closed, reason=reason
         )
 
     async def _emit_session_changed(self, session_id: str, reason: str) -> None:
@@ -939,7 +963,7 @@ class SessionManager(SessionsPort):
     def _remember_summary(self, session_id: str, summary: SessionSummary) -> None:
         self._published_summaries[session_id] = summary
         self._published_summaries.move_to_end(session_id)
-        if len(self._published_summaries) > 256:
+        if len(self._published_summaries) > _RECENT_SESSION_LIMIT:
             self._published_summaries.popitem(last=False)
 
     async def list_sessions(
@@ -1168,6 +1192,7 @@ class SessionManager(SessionsPort):
         finally:
             self._repository.release(session_id, ownership)
         self._published_summaries.pop(session_id, None)
+        self._closed_thread_numbers.pop(session_id, None)
         self._log.info("session.deleted", session_id=session_id)
         await self._events.emit(
             SESSION_RESOURCE_REMOVED,
@@ -1397,9 +1422,11 @@ async def _build_session_summary(
     if (row is None or not row["published"]) and not active_by_thread:
         raise SessionNotFound(session_id)
     thread_count = row["thread_count"] if row is not None else 0
-    for tid in active_by_thread:
-        if not await manager._repository.has_thread(session_id, tid):
-            thread_count += 1
+    if active_by_thread:
+        thread_count += (
+            await manager._repository.count_unstored_threads(session_id, active_by_thread)
+            if row is not None and row["published"] else len(active_by_thread)
+        )
     if blank is None:
         blank = not await manager._root.require(ARCHIVE).session_has_messages(
             session_id, recover=not active_by_thread,

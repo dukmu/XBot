@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 from XBotv2.persistence.api.contracts import PERSISTENCE
+from XBotv2.persistence.api.log import ORDERED_LOG
 from XBotv2.session.api.storage import COPY_SESSION, SESSION_DISCARDING, SESSION_LEASE, THREAD_REPOSITORY
 from XBotv2.agentloop.api.storage import ARCHIVE
 from XBotv2.agentloop.api.context import CONTEXT_BUILDER
@@ -27,9 +28,10 @@ from XBotv2.agentloop.impl.state import LoopRuntimeState
 from XBotv2.agentloop.impl.history import ConversationHistory
 from XBotv2.agentloop.impl.context_builder import mount_context
 from XBotv2.agentloop.impl.inbox import AgentInbox
+from XBotv2.agentloop.impl.storage import THREAD_STORE
 from XBotv2.session.api.contracts import SessionKey
 from XBotv2.agentloop.impl.tool_registry import ToolRegistry
-from XBotv2.agentloop.impl.tool_service import ToolsService
+from XBotv2.agentloop.impl.tools import ToolsService
 from XBotv2.core.api.tools import Tool
 from dataclasses import replace
 
@@ -40,17 +42,14 @@ async def mount_state(ctx: Context) -> None:
     """Create and hydrate the authoritative thread working set and inbox."""
     launch = ctx.thread_info
     repository = ctx.require(THREAD_REPOSITORY)
-    store = ctx.require(ARCHIVE)._store(
-        launch.session_id, launch.thread_id, lease=ctx.require(SESSION_LEASE)
-    )
+    store = ctx.require(THREAD_STORE)
     await store.journal.recover()
-    history = ConversationHistory(sink=store.history)
-    await history.synchronize()
+    version, turns, messages = await store.history.load_working_set()
     LoopRuntimeState(
         ctx,
         key=SessionKey(launch.session_id, launch.thread_id),
-        history=history,
-        turn_count=await store.history.count_turns(),
+        history=ConversationHistory(messages, sink=store.history, committed_version=version),
+        turn_count=turns,
         resumed=await repository.persisted(),
         variables=ctx.variables,
     )
@@ -71,6 +70,7 @@ def mount_artifacts(ctx: Context) -> None:
     store = ctx.require(ARCHIVE)._store(
         launch.session_id, launch.thread_id, lease=ctx.require(SESSION_LEASE)
     )
+    ctx.provide(THREAD_STORE, store)
     ctx.set(
         "artifacts",
         ArtifactStore(
@@ -108,9 +108,7 @@ async def mount_engine(ctx):
     state = ctx.require(LOOP_STATE)
     settings = ctx.require(SETTINGS)
     selection = state.metadata.value.runtime_selection
-    store = ctx.require(ARCHIVE)._store(
-        ctx.thread_info.session_id, ctx.thread_info.thread_id, lease=ctx.require(SESSION_LEASE),
-    )
+    store = ctx.require(THREAD_STORE)
     engine = Engine(
         model_client=ctx.require(MODEL),
         tools=ctx.require(TOOLS),
@@ -137,7 +135,7 @@ async def mount_thread(ctx, config):
     )
     ctx.inject(["artifacts"], mount_context)
     ctx.inject(
-        ["thread_info", "variables", THREAD_REPOSITORY, SESSION_LEASE, "artifacts"], mount_state
+        ["thread_info", "variables", THREAD_REPOSITORY, THREAD_STORE, "artifacts"], mount_state
     )
     ctx.inject(
         [
@@ -148,7 +146,7 @@ async def mount_thread(ctx, config):
             TOOLS,
             SETTINGS,
             MODEL,
-            SESSION_LEASE,
+            THREAD_STORE,
             THREAD_EVENTS,
             "interactive",
         ],
@@ -158,7 +156,7 @@ async def mount_thread(ctx, config):
 
 mount_thread.supports_subagents = True
 mount_thread.inject = ("runtime_log", "thread_info", ARCHIVE, SESSIONS)
-mount_thread.provide = (TOOLS, INBOX, LOOP_STATE, AGENT_LOOP, "artifacts", CONTEXT_BUILDER)
+mount_thread.provide = (TOOLS, INBOX, LOOP_STATE, AGENT_LOOP, "artifacts", CONTEXT_BUILDER, THREAD_STORE)
 
 
 def mount_session(ctx, config):
@@ -170,36 +168,32 @@ mount_session.provide = (_ARTIFACT_OBJECTS,)
 
 
 def mount_process(ctx, config):
-    archive = ArchiveService(ctx.require(PERSISTENCE), ctx.sessions, ctx.runtime_paths)
+    archive = ArchiveService(
+        ctx.require(PERSISTENCE), ctx.sessions, ctx.runtime_paths, ctx.require(ORDERED_LOG),
+    )
     ctx.provide(ARCHIVE, archive)
     ctx.on(COPY_SESSION, archive.copy_session)
     ctx.on(SESSION_DISCARDING, archive.discard_display_fields)
-    ctx.inject(["server", ARCHIVE], mount_archive_http)
-    ctx.inject(["server", "sessions", PERSISTENCE, ARCHIVE], mount_client_http)
+    ctx.inject(["server", ARCHIVE], mount_http)
 
 
-mount_process.inject = (PERSISTENCE, "sessions", "runtime_paths")
+mount_process.inject = (PERSISTENCE, ORDERED_LOG, "sessions", "runtime_paths")
 mount_process.provide = (ARCHIVE,)
 
 
-async def mount_client_http(ctx):
-    from XBotv2.agentloop.impl.client_http import build_router as build_client_router, mount_input_operations
-    from XBotv2.server.api.contracts import contribute_router
-
-    await mount_input_operations(ctx)
-    await contribute_router(
-        ctx,
-        owner="xbot.agentloop.client-http",
-        router=build_client_router(sessions=ctx.sessions),
-    )
-
-
-async def mount_archive_http(ctx):
+async def mount_http(ctx):
     from XBotv2.agentloop.impl.archive_http import build_router as archive_router
+    from XBotv2.agentloop.impl.client_http import build_router as build_client_router, mount_input_operations
     from XBotv2.server.api.contracts import contribute_router
 
     await contribute_router(
         ctx,
         owner="xbot.agentloop.archive-http",
         router=archive_router(sessions=ctx.sessions, archive=ctx.require(ARCHIVE)),
+    )
+    await mount_input_operations(ctx)
+    await contribute_router(
+        ctx,
+        owner="xbot.agentloop.client-http",
+        router=build_client_router(sessions=ctx.sessions),
     )

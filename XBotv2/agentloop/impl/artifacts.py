@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import errno
-from collections.abc import AsyncIterable, Sequence
+from collections.abc import AsyncIterable, Iterable, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from functools import partial
@@ -13,7 +13,7 @@ from pathlib import Path
 from tempfile import mkstemp
 import os
 
-from XBotv2.core.api.artifacts import ArtifactKind, ArtifactRef
+from XBotv2.core.api.artifacts import ArtifactKind, ArtifactPayload, ArtifactRef
 from XBotv2.core.api.paths import ThreadPaths
 from XBotv2.core.api.file_io import copy_file_contents, publish_new_file, run_file_io, sync_directory, try_hardlink
 from XBotv2.persistence.api.contracts import (
@@ -49,6 +49,15 @@ def remember_artifact(tx: WriteTx, ref: ArtifactRef) -> None:
 
 def _artifact_id(value: str | ArtifactRef) -> str:
     return value.id if isinstance(value, ArtifactRef) else value
+
+
+def _check_read_range(offset: int, limit: int | None) -> None:
+    if offset < 0 or (limit is not None and limit < 0):
+        raise ValueError("Artifact offset and limit must be non-negative.")
+
+
+def _available(path: Path) -> bool:
+    return path.is_file() and not path.is_symlink()
 
 
 def _open_regular(path: Path):
@@ -258,6 +267,17 @@ class ArtifactStore:
         return await resources.enter_async_context(self.pin(artifact))
 
     @asynccontextmanager
+    async def pin_many(self, identities: Iterable[str]):
+        def validate(tx):
+            for identity in identities:
+                self._paths.artifact_file(identity)
+                if artifact_ref(tx, identity) is None:
+                    raise FileNotFoundError(identity)
+
+        await run_file_io(self._data.read, validate)
+        yield
+
+    @asynccontextmanager
     async def spool_file(self):
         path = None
 
@@ -386,8 +406,7 @@ class ArtifactStore:
     async def read_chunks(
         self, artifact: ArtifactRef | str, *, offset=0, limit=None, chunk_size=CHUNK_BYTES
     ):
-        if offset < 0 or (limit is not None and limit < 0):
-            raise ValueError("Artifact offset and limit must be non-negative.")
+        _check_read_range(offset, limit)
         if not 0 < chunk_size <= CHUNK_BYTES:
             raise ValueError(f"Artifact chunk size must be between 1 and {CHUNK_BYTES}.")
         ref = await self.reference(_artifact_id(artifact))
@@ -403,8 +422,19 @@ class ArtifactStore:
             ref = await self.reference(_artifact_id(artifact))
         except FileNotFoundError:
             return False
+        return await run_file_io(_available, self._paths.artifact_file(ref.id))
+
+    async def payload(self, identity: str, *, offset=0, limit=None) -> ArtifactPayload:
+        _check_read_range(offset, limit)
+        ref = await self.reference(identity)
         target = self._paths.artifact_file(ref.id)
-        return await run_file_io(lambda: target.is_file() and not target.is_symlink())
+        if not await run_file_io(_available, target):
+            raise FileNotFoundError(identity)
+        available = max(0, ref.size - offset)
+        return ArtifactPayload(
+            _file_chunks(target, offset=offset, limit=limit),
+            ref.media_type, ref.name, available if limit is None else min(available, limit),
+        )
 
     async def import_file(self, source: Path, artifact: ArtifactRef) -> None:
         target = self._paths.artifact_file(artifact.id)

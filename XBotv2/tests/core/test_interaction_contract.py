@@ -1,13 +1,13 @@
 """Interaction options become owned values before leaving the tool boundary."""
 
-from XBotv2.agentloop.impl.tool_runtime import invoke_tool_function
+from XBotv2.agentloop.impl.tools import invoke_tool_function
 
 
 import pytest
 from XBotv2.core.api.tools import ToolCall, ToolCancelled, ToolDenied, ToolSucceeded, Tool
 from XBotv2.agentloop.api.events import Events, ReplaceToolCall
 from XBotv2.agentloop.impl.tool_registry import ToolRegistry
-from XBotv2.agentloop.impl.tool_runtime import execute_tools
+from XBotv2.agentloop.impl.tools import execute_tools
 from XBotv2.interactions.api.models import Answered, UserInputOption
 from XBotv2.interactions.api.contracts import InteractionNotPending
 from XBotv2.interactions.api.models import UserInputRequest

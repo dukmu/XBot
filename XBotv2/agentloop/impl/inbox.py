@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, suppress
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from itertools import chain
 from XBotv2.agentloop.api.contracts import (
@@ -65,7 +65,7 @@ class AgentInbox:
         for item in chain(self._claimed.values(), pending_items):
             self._queue(item.target)[item.id] = item
         self._needs_refresh = False
-        self._notify_observers()
+        await self._notify_restored()
         return restored
 
     async def _persist(self, change: InboxMutation) -> bool:
@@ -175,6 +175,8 @@ class AgentInbox:
         except BaseException:
             for item in items:
                 del self._claimed[item.id]
+            with suppress(Exception):
+                await self._notify_restored()
             raise
         return items
 
@@ -197,8 +199,9 @@ class AgentInbox:
             )
             if consumed:
                 await self._consume(consumed, release_remaining=True)
-            else:
+            elif self._claimed:
                 self._claimed.clear()
+                await self._notify_restored()
 
     async def _consume(self, ids: tuple[str, ...], *, release_remaining: bool = False) -> None:
         change = Consumed(ids=ids)
@@ -206,9 +209,10 @@ class AgentInbox:
         for identity in ids:
             item = self._claimed.pop(identity)
             del self._queue(item.target)[identity]
-        if release_remaining:
+        pending_changed = release_remaining and bool(self._claimed)
+        if pending_changed:
             self._claimed.clear()
-        await self._record(change)
+        await self._record(change, pending_changed=pending_changed)
 
     async def edit(self, input_id: str, content: str) -> InboxItem:
         if not content.strip():
@@ -349,13 +353,17 @@ class AgentInbox:
             raise KeyError(input_id)
         return item
 
-    async def _record(self, change: InboxChange) -> None:
-        self._notify_observers()
-        await self._events.emit(Events.INBOX_CHANGED, ObserveInbox(change))
-
     def _notify_observers(self) -> None:
         for observer in self._observers:
             observer.set()
+
+    async def _notify_restored(self) -> None:
+        self._notify_observers()
+        await self._events.emit(Events.INBOX_RESTORED, None)
+
+    async def _record(self, change: InboxChange, *, pending_changed: bool = True) -> None:
+        self._notify_observers()
+        await self._events.emit(Events.INBOX_CHANGED, ObserveInbox(change, pending_changed))
 
     def subscribe(self) -> asyncio.Event:
         observer = asyncio.Event()
