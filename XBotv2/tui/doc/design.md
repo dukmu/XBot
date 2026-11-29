@@ -80,7 +80,11 @@ is available as soon as the tool starts. Output appears when the result arrives.
 Foreground shell output labels the combined stdout and stderr and reads directly
 from its text artifact when the tool spills output to disk. Other text artifacts
 can be opened separately. Archive fields page by character offset and artifact
-pages read UTF-8 by byte offset. Ctrl+O toggles disclosures. The bundled
+pages read UTF-8 by byte offset. Click a block's heading to expand or collapse
+it. The heading stays above the scrollable body. Reading inside an open block
+holds the viewport through new output and notices. A focused open block handles
+Page Up and Page Down within its body. Ctrl+End returns to live output.
+Ctrl+O toggles disclosures. The bundled
 `textual-tui.config.expanded_block_lines` limit is 12 rows including the heading.
 
 Enter steers a running turn and starts a new turn when idle. Tab queues a

@@ -56,7 +56,7 @@ class TextualTuiConfig(BaseModel):
     expanded_block_lines: int = Field(
         default=DEFAULT_EXPANDED_BLOCK_LINES,
         ge=1,
-        description="Maximum rows in an expanded tool block, including its heading.",
+        description="Maximum rows in an expanded transcript block, including its heading.",
     )
     workspace: str | None = None
     session_id: str = ""

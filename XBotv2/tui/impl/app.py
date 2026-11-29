@@ -1557,12 +1557,16 @@ class TuiApp(App[None]):
         self.run_worker(load(), name="history-scroll")
 
     async def action_older(self) -> None:
-        if self.view is not None:
-            self.view.transcript.container.scroll_history(older=True)
+        self._page_transcript(older=True)
 
     async def action_newer(self) -> None:
+        self._page_transcript(older=False)
+
+    def _page_transcript(self, *, older: bool) -> None:
+        if isinstance(self.focused, ClampedBlock) and self.focused.page_body(older=older):
+            return
         if self.view is not None:
-            self.view.transcript.container.scroll_history(older=False)
+            self.view.transcript.container.scroll_history(older=older)
 
     async def action_live(self) -> None:
         if self.controller is not None:

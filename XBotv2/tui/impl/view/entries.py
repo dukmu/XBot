@@ -394,7 +394,7 @@ def block_label(entry: Entry) -> str:
     if isinstance(entry, ToolEntry):
         return "Output"
     if isinstance(entry, NoticeEntry):
-        return entry.notice_kind
+        return entry.text if entry.notice_kind == "context" else entry.notice_kind
     return "output"
 
 
@@ -592,21 +592,21 @@ def entry_widget(
             children.append(attachments)
         return EntryWidget(*children, name=entry.id, classes=entry_classes(entry))
     if isinstance(entry, NoticeEntry) and entry.notice_kind == "context":
-        if entry.body_ref and entry.body_ref.length > len(entry.body_ref.preview) and body_reader:
-            children.append(LazyBodyBlock(entry.body_ref.preview, length=entry.body_ref.length, reader=lambda offset: body_reader(entry.id, entry.body_field, offset), label=entry.text, classes="body"))
-        else:
-            children.append(_body_block(entry, entry.detail, renderable=body_renderable))
+        children.append(_body_block(
+            entry, entry.detail, renderable=body_renderable,
+            max_lines=expanded_block_lines, body_reader=body_reader,
+        ))
         if attachments := _attachments(entry):
             children.append(attachments)
         return EntryWidget(*children, name=entry.id, classes=entry_classes(entry))
     if not isinstance(entry, (UserEntry, AssistantEntry)):
         children.append(Static(_header(entry, assistant_label), classes="meta"))
     if isinstance(entry, AssistantEntry) and entry.reasoning:
-        children.append(_reasoning_block(entry, live_reasoning, body_reader))
+        children.append(_reasoning_block(entry, live_reasoning, expanded_block_lines, body_reader))
     body = entry_body(entry)
     if body:
         children.append(_body_block(
-            entry, body, renderable=body_renderable,
+            entry, body, renderable=body_renderable, max_lines=expanded_block_lines,
             body_reader=body_reader, before_body_layout=before_body_layout,
         ))
     if attachments := _attachments(entry):
@@ -644,7 +644,7 @@ async def prepare_entry_body(
 
 
 def _body_block(
-    entry: Entry, body: str, *, renderable: Text | Markdown | None,
+    entry: Entry, body: str, *, renderable: Text | Markdown | None, max_lines: int,
     body_reader=None, before_body_layout: Callable[[], None] | None = None,
 ) -> Widget:
     body_ref = getattr(entry, "body_ref", None)
@@ -659,12 +659,12 @@ def _body_block(
         return LazyBodyBlock(
             body_ref.preview, length=body_ref.length,
             reader=lambda offset: body_reader(entry.id, getattr(entry, "body_field", "content"), offset),
-            label=block_label(entry), classes="body",
+            label=block_label(entry), classes="body", max_lines=max_lines, limit_expanded=True,
         )
     if isinstance(entry, NoticeEntry) and entry.notice_kind == "context":
         return ClampedBlock(
-            body, label=entry.text, classes="body",
-            always_collapsible=True, preview_lines=0,
+            body, label=block_label(entry), classes="body",
+            always_collapsible=True, preview_lines=0, max_lines=max_lines, limit_expanded=True,
         )
     if not clamped(entry):
         assert renderable is not None
@@ -678,6 +678,7 @@ def _body_block(
         always_collapsible=isinstance(entry, ToolEntry),
         streaming=isinstance(entry, AssistantEntry) and entry.streaming,
         preview_lines=preview_lines,
+        max_lines=max_lines, limit_expanded=True,
     )
 
 
@@ -732,11 +733,12 @@ async def update_entry_widget(
         or entry.streaming != previous.streaming
         or entry.reasoning != previous.reasoning
     ):
-        await _sync_reasoning(widget, entry, live_reasoning, body_reader)
+        await _sync_reasoning(widget, entry, live_reasoning, expanded_block_lines, body_reader)
     if entry_body_changed(entry, previous):
         await _sync_body(
             widget, entry,
-            renderable=body_renderable, body_reader=body_reader, before_body_layout=before_body_layout,
+            renderable=body_renderable, max_lines=expanded_block_lines,
+            body_reader=body_reader, before_body_layout=before_body_layout,
         )
     return True
 
@@ -750,13 +752,14 @@ def entry_body_changed(entry: Entry, previous: Entry | None) -> bool:
     )
 
 
-def _reasoning_block(entry: AssistantEntry, live_reasoning: bool, body_reader) -> ClampedBlock:
+def _reasoning_block(entry: AssistantEntry, live_reasoning: bool, max_lines: int, body_reader) -> ClampedBlock:
     ref = entry.reasoning_ref
     if ref and ref.length > len(ref.preview) and body_reader:
         return LazyBodyBlock(
             ref.preview, length=ref.length,
             reader=lambda offset: body_reader(entry.id, "reasoning", offset),
             label="Think", classes="reasoning", always_show_label=True,
+            max_lines=max_lines, limit_expanded=True,
         )
     return ClampedBlock(
         entry.reasoning,
@@ -768,10 +771,13 @@ def _reasoning_block(entry: AssistantEntry, live_reasoning: bool, body_reader) -
         streaming=entry.streaming,
         auto_expand_streaming=live_reasoning,
         preview_lines=0 if entry.streaming and not live_reasoning else BLOCK_PREVIEW_LINES,
+        max_lines=max_lines, limit_expanded=True,
     )
 
 
-async def _sync_reasoning(widget: EntryWidget, entry: AssistantEntry, live_reasoning: bool, body_reader) -> None:
+async def _sync_reasoning(
+    widget: EntryWidget, entry: AssistantEntry, live_reasoning: bool, max_lines: int, body_reader,
+) -> None:
     existing = _child(widget, ".reasoning")
     if not entry.reasoning:
         if existing is not None:
@@ -783,7 +789,7 @@ async def _sync_reasoning(widget: EntryWidget, entry: AssistantEntry, live_reaso
         existing.show(entry.reasoning, streaming=entry.streaming)
         return
     if existing is None:
-        await widget.mount(_reasoning_block(entry, live_reasoning, body_reader), before=0)
+        await widget.mount(_reasoning_block(entry, live_reasoning, max_lines, body_reader), before=0)
 
 
 async def _sync_body(
@@ -791,6 +797,7 @@ async def _sync_body(
     entry: Entry,
     *,
     renderable: Text | Markdown | None,
+    max_lines: int,
     body_reader=None,
     before_body_layout: Callable[[], None] | None = None,
 ) -> None:
@@ -822,7 +829,7 @@ async def _sync_body(
     attachments = _child(widget, ".attachments")
     await widget.mount(
         _body_block(
-            entry, body, renderable=renderable,
+            entry, body, renderable=renderable, max_lines=max_lines,
             body_reader=body_reader, before_body_layout=before_body_layout,
         ),
         before=attachments,

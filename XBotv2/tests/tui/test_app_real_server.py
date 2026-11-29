@@ -3973,6 +3973,34 @@ async def test_real_cli_fullscreen_transcript_stream_and_tool_progress(base_url,
         )
         assert "shell-output.txt" not in complete
         (captures / "completed.txt").write_text(complete, encoding="utf-8")
+
+        def think_heading(screen, marker):
+            return next(
+                (line.index("Think") + 1, number)
+                for number, line in enumerate(screen.splitlines(), 1)
+                if f"{marker} Think" in line
+            )
+
+        def click_cell(x, y):
+            _tmux("send-keys", "-t", name, "-l", f"\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m")
+
+        click_cell(*think_heading(complete, "▸"))
+        expanded = await _wait_for_tmux_screen(
+            name, lambda screen: "▾ Think" in screen, description="the clicked Think heading",
+        )
+        x, y = think_heading(expanded, "▾")
+        _tmux("send-keys", "-t", name, "-l", f"\x1b[<65;{x};{y + 2}M" * 12)
+        scrolled = await _wait_for_tmux_screen(
+            name, lambda screen: "REASONING-TAIL" in screen and "▾ Think" in screen,
+            description="the end of the Think body alongside its heading",
+        )
+        assert think_heading(scrolled, "▾") == (x, y)
+        click_cell(x, y)
+        await _wait_for_tmux_screen(
+            name, lambda screen: "▸ Think" in screen and REPLY in screen,
+            description="the Think body folded by clicking its heading after scrolling",
+        )
+
         _resize_tmux_window(name, 80, 45)
         _tmux("send-keys", "-t", name, "-l", "draft after resize")
         resized = await _wait_for_tmux_screen(

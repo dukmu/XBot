@@ -1652,6 +1652,88 @@ async def test_expanding_think_keeps_the_final_reply_at_the_following_tail() -> 
         )
 
 
+@pytest.mark.parametrize("navigation", ["wheel", "page", "thumb"])
+async def test_scrolled_thinking_can_be_closed_by_its_heading(navigation) -> None:
+    from textual.events import MouseScrollUp
+
+    from XBotv2.agentloop.api.outputs import AssistantReasoningDelta, AssistantTextDelta
+    from XBotv2.tui.impl.events import LocalNotice
+    from XBotv2.tui.impl.view.blocks import ClampedBlock
+
+    app = tui_app(ScriptedBackend(), expanded_block_lines=8)
+    reasoning = "\n".join(f"thought {index}" for index in range(45))
+    async with app.run_test(size=(90, 24)) as pilot:
+        await settle(pilot)
+        history = "\n".join(f"previous answer row {index}" for index in range(35))
+        app.controller.dispatch(AssistantTextDelta(text=history))
+        app.controller.dispatch(AssistantRecord.model_validate(assistant_record("previous", history)))
+        app.controller.dispatch(AssistantReasoningDelta(text=reasoning))
+        await settle(pilot)
+        block = app.query_one(".reasoning", ClampedBlock)
+        transcript = app.query_one(TranscriptScroll)
+        heading = block.head_widget
+        assert block.region.height == 8
+        assert block.scroll_y == block.max_scroll_y > 0
+        assert transcript.scroll_y == transcript.max_scroll_y > 0
+        header_y = heading.region.y
+
+        if navigation == "wheel":
+            await pilot._post_mouse_events([MouseScrollUp], offset=(heading.region.x + 4, header_y + 2))
+        elif navigation == "page":
+            block.focus(scroll_visible=False)
+            await pilot.press("pageup")
+        else:
+            scrollbar = block.vertical_scrollbar
+            bottom = scrollbar.region.height - 1
+            assert await pilot.mouse_down(scrollbar, offset=(0, bottom))
+            await pilot.hover(scrollbar, offset=(0, bottom - 2))
+            await pilot.mouse_up(scrollbar, offset=(0, bottom - 2))
+            await pilot.pause(0.15)
+        await settle(pilot)
+        position = block.scroll_y
+        assert 0 < position < block.max_scroll_y
+        assert heading.region.y == header_y
+
+        reasoning += "\nnew thought"
+        app.controller.dispatch(LocalNotice(notice_kind="thread", text="Thread notice"))
+        app.controller.dispatch(AssistantReasoningDelta(text="\nnew thought"))
+        await settle(pilot)
+        assert block.scroll_y == position
+        assert heading.region.y == header_y
+        app.controller.dispatch(AssistantRecord.model_validate(
+            assistant_record("answer", "the answer", reasoning=reasoning),
+        ))
+        await settle(pilot)
+        assert block.expanded and block.scroll_y == position
+
+        assert await pilot.click(heading)
+        await settle(pilot)
+        assert not block.expanded
+        assert heading.region.overlaps(transcript.scrollable_content_region)
+        assert heading.content.plain.startswith("▸ Think")
+
+
+async def test_short_terminal_keeps_the_active_thinking_heading_in_view() -> None:
+    from XBotv2.agentloop.api.outputs import AssistantReasoningDelta
+    from XBotv2.tui.impl.view.blocks import ClampedBlock
+
+    app = app_for(ScriptedBackend())
+    async with app.run_test(size=(80, 12)) as pilot:
+        await settle(pilot)
+        app.controller.dispatch(AssistantReasoningDelta(text="one thought\n" * 40))
+        await settle(pilot)
+        block = app.query_one(".reasoning", ClampedBlock)
+        transcript = app.query_one(TranscriptScroll)
+        for height in (12, 24, 11):
+            await pilot.resize_terminal(80, height)
+            await settle(pilot)
+            assert block.head_widget.region.overlaps(transcript.scrollable_content_region)
+            assert block.region.height <= transcript.scrollable_content_region.height
+        assert await pilot.click(block.head_widget)
+        await settle(pilot)
+        assert not block.expanded
+
+
 async def test_detail_off_only_shows_the_streaming_think_heading() -> None:
     from XBotv2.agentloop.api.outputs import AssistantReasoningDelta
     from XBotv2.tui.impl.view.blocks import ClampedBlock

@@ -16,6 +16,7 @@ scroll container, which is the only thing that actually knows.
 from __future__ import annotations
 
 import asyncio
+from weakref import ReferenceType, ref
 
 from rich.markdown import Markdown
 from rich.text import Text
@@ -34,6 +35,7 @@ from XBotv2.tui.impl.state import (
 )
 from XBotv2.tui.impl.timeline import AssistantEntry, Entry, ToolEntry
 from XBotv2.tui.impl.config import DEFAULT_EXPANDED_BLOCK_LINES
+from XBotv2.tui.impl.view.blocks import ClampedBlock
 from XBotv2.tui.impl.view.entries import (
     ArchivedMessageBody,
     EntryWidget,
@@ -64,6 +66,7 @@ class TranscriptScroll(VerticalScroll):
     def scroll_history(self, *, older: bool, rows: float | None = None) -> None:
         """Move the reader and load an adjacent page at the requested edge."""
         distance = self.scrollable_content_region.height if rows is None else rows
+        self._reading_block = None
         self.cancel_tail_follow()
         self.cancel_reader_restore()
         target = self.scroll_y + (-distance if older else distance)
@@ -100,6 +103,7 @@ class TranscriptScroll(VerticalScroll):
         super().__init__(*args, **kwargs)
         self._reader_anchor: Widget | None = None
         self._reader_anchor_y: int | None = None
+        self._reading_block: ReferenceType[ClampedBlock] | None = None
         self._tail_follow_pending = False
         self._tail_follow_remaining = 0
         self._tail_follow_generation = 0
@@ -109,8 +113,26 @@ class TranscriptScroll(VerticalScroll):
 
     @property
     def following_tail(self) -> bool:
-        """Whether the reader is at the tail or a post-layout tail pin is due."""
+        """Whether incoming transcript rows may move the viewport."""
+        block = self._reading_block() if self._reading_block is not None else None
+        if block is not None and block.is_attached and block.expanded:
+            return False
         return self._tail_follow_pending or self.is_vertical_scroll_end
+
+    @on(ClampedBlock.Reading)
+    def _pause_for_block_reader(self, event: ClampedBlock.Reading) -> None:
+        if self._reading_block is not None and self._reading_block() is event.block:
+            return
+        self._reading_block = ref(event.block)
+        self.cancel_tail_follow()
+        self.cancel_reader_restore()
+        self._remember_reader_anchor()
+
+    def resume_live_body(self) -> None:
+        block = self._reading_block() if self._reading_block is not None else None
+        self._reading_block = None
+        if block is not None and block.is_attached and block.expanded and block.plan.streaming:
+            block.scroll_end(animate=False, immediate=True)
 
     def watch_scroll_y(self, old_value: float, new_value: float) -> None:
         super().watch_scroll_y(old_value, new_value)
@@ -129,6 +151,9 @@ class TranscriptScroll(VerticalScroll):
             self._remember_reader_anchor()
 
     def on_resize(self) -> None:
+        height = self.scrollable_content_region.height
+        for block in self.query(ClampedBlock):
+            block.fit_height(height)
         self.load_visible_archive_after_refresh()
         anchor = self._reader_anchor
         y = self._reader_anchor_y
@@ -136,7 +161,7 @@ class TranscriptScroll(VerticalScroll):
             self.call_after_refresh(lambda: self.scroll_relative(
                 y=anchor.region.y - self.region.y - y, animate=False, immediate=True
             ))
-        else:
+        elif self.following_tail:
             self.call_after_refresh(self.scroll_to_tail)
 
     def load_visible_archive_after_refresh(self) -> None:
@@ -667,6 +692,7 @@ class TranscriptView:
 
     async def go_to_tail(self, state: SessionState) -> None:
         self._anchor = None
+        self.container.resume_live_body()
         async with self._lock:
             await self._render_locked(state)
         # This is a command, not an incidental render.  Its contract is to put

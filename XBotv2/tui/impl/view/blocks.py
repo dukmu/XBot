@@ -2,7 +2,7 @@
 
 The transcript is a conversation, not a log viewer. A tool result, a reasoning
 trace or a long answer shows a summary and short preview when collapsed.
-Expanded content grows naturally so the transcript owns reading and scrolling.
+Bounded transcript blocks keep their headings above the scrolling body.
 
 What a block shows is a pure function of the text, so it is tested without a
 terminal; the widget only mounts what that function returns.
@@ -13,10 +13,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from rich.text import Text
+from textual import on
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import VerticalScroll
 from textual.events import Click, MouseDown, MouseScrollDown, MouseScrollUp
+from textual.geometry import Size
+from textual.message import Message
+from textual.scrollbar import ScrollDown, ScrollTo, ScrollUp
+from textual.widget import Widget
 from textual.widgets import Static
 from XBotv2.tui.impl.config import DEFAULT_EXPANDED_BLOCK_LINES as BLOCK_MAX_LINES
 from XBotv2.tui.impl.view.display import terminal_body, terminal_label
@@ -36,6 +41,12 @@ ClampedBlock > .block-head {{
     height: auto;
     width: 1fr;
     color: $text-muted;
+}}
+ClampedBlock.bounded.expanded {{
+    min-height: 1;
+}}
+ClampedBlock.bounded.expanded > .block-head {{
+    dock: top;
 }}
 ClampedBlock > .block-body {{
     height: auto;
@@ -145,6 +156,11 @@ class ClampedBlock(VerticalScroll):
         Binding("space", "toggle", "Expand or collapse", show=False),
     ]
 
+    class Reading(Message):
+        def __init__(self, block: ClampedBlock) -> None:
+            super().__init__()
+            self.block = block
+
     def __init__(
         self,
         text: str,
@@ -174,6 +190,7 @@ class ClampedBlock(VerticalScroll):
         self._text = text
         self.max_lines = max_lines
         self.limit_expanded = limit_expanded
+        self._viewport_lines = max_lines
         self.marker_style = marker_style
         self.preview_lines = preview_lines
         self.inline_label = inline_label
@@ -194,6 +211,7 @@ class ClampedBlock(VerticalScroll):
         self._renderable = renderable
         self.head_widget: Static | None = None
         self.body_widget: Static | None = None
+        self.set_class(limit_expanded, "bounded")
         self._apply_height()
 
     # --- what this block is -------------------------------------------
@@ -241,12 +259,27 @@ class ClampedBlock(VerticalScroll):
         yield self.body_widget
 
     # --- changing it ---------------------------------------------------
+    def on_mount(self) -> None:
+        if self.limit_expanded:
+            for ancestor in self.ancestors:
+                if isinstance(ancestor, VerticalScroll):
+                    self.fit_height(ancestor.scrollable_content_region.height)
+                    break
+
+    def fit_height(self, viewport_lines: int) -> None:
+        if not self.limit_expanded or viewport_lines <= 0:
+            return
+        margin = self.parent.styles.margin.bottom if isinstance(self.parent, Widget) else 0
+        self._viewport_lines = min(self.max_lines, max(1, viewport_lines - margin))
+        self._apply_height()
+
     def action_toggle(self) -> None:
         self.toggle()
 
     def toggle(self) -> None:
         if not self._plan.collapsible:
             return
+        self.anchor(False)
         self._expanded = not self._expanded
         self._manual_expanded = self._expanded
         self._replan(streaming=self._plan.streaming)
@@ -265,6 +298,9 @@ class ClampedBlock(VerticalScroll):
         previous_renderable = self._renderable
         previous_marker = self.marker_style
         was_streaming = self._plan.streaming
+        following = (
+            self.limit_expanded and streaming and self.max_scroll_y > 0 and self.is_vertical_scroll_end
+        )
         self._text = text
         self._renderable = renderable
         if marker_style is not None:
@@ -281,26 +317,81 @@ class ClampedBlock(VerticalScroll):
         self._replan(streaming=streaming)
         if self._plan == previous_plan and renderable == previous_renderable and self.marker_style == previous_marker:
             return
+        if not streaming or not self.expanded:
+            self.anchor(False)
         self._apply()
+        if following and self.expanded:
+            self.anchor()
+            self.call_after_refresh(self.anchor, False)
+
+    def watch_virtual_size(self, previous: Size, current: Size) -> None:
+        if (
+            self.limit_expanded and self.expanded and self._plan.streaming
+            and previous.height <= self.container_size.height and current.height > previous.height
+        ):
+            self.call_after_refresh(self._scroll_new_stream_to_end)
+
+    def _scroll_new_stream_to_end(self) -> None:
+        if self.expanded and self._plan.streaming and self._manual_expanded is None and self.max_scroll_y:
+            self.scroll_end(animate=False, immediate=True)
+
+    def focus_on_click(self) -> bool:
+        return False
 
     def on_click(self, event: Click) -> None:
         if self.head_widget is not None and self.head_widget.region.contains(event.screen_x, event.screen_y):
-            self.focus()
             self.toggle()
+            if self.limit_expanded and self.expanded:
+                self.call_after_refresh(self.scroll_visible, animate=False, immediate=True)
 
     def _keep_open_for_reader(self) -> None:
         if self.collapse_after_streaming and self._plan.streaming and self._expanded:
             self._manual_expanded = True
+            self.anchor(False)
+        if self.limit_expanded and self.expanded:
+            self.post_message(self.Reading(self))
 
     def on_mouse_down(self, event: MouseDown) -> None:
         if self.body_widget is not None and self.body_widget.region.contains(event.screen_x, event.screen_y):
             self._keep_open_for_reader()
 
-    def on_mouse_scroll_down(self) -> None:
-        self._keep_open_for_reader()
+    @on(MouseScrollDown)
+    @on(MouseScrollUp)
+    @on(ScrollDown)
+    @on(ScrollUp)
+    @on(ScrollTo)
+    def _pin_while_scrolling(
+        self, event: MouseScrollUp | MouseScrollDown | ScrollUp | ScrollDown | ScrollTo,
+    ) -> None:
+        if isinstance(event, (MouseScrollUp, MouseScrollDown)) and (event.ctrl or event.shift):
+            return
+        if isinstance(event, ScrollTo):
+            if event.y is None:
+                return
+            target = min(max(0, event.y), self.max_scroll_y)
+            if target == self.scroll_y:
+                return
+            older = target < self.scroll_y
+        else:
+            older = isinstance(event, (MouseScrollUp, ScrollUp))
+        if self._can_scroll_body(older):
+            self._keep_open_for_reader()
 
-    def on_mouse_scroll_up(self) -> None:
+    def _can_scroll_body(self, older: bool) -> bool:
+        return self.scroll_y > 0 if older else not self.is_vertical_scroll_end
+
+    def page_body(self, *, older: bool) -> bool:
+        """Move a focused disclosure's reader by one page."""
+        if not self.limit_expanded or not self.expanded or not self._can_scroll_body(older):
+            return False
+        distance = self.scrollable_content_region.height
+        if self.head_widget is not None:
+            distance -= self.head_widget.region.height
+        if distance <= 0:
+            return False
         self._keep_open_for_reader()
+        self.scroll_relative(y=-distance if older else distance, animate=False, immediate=True)
+        return True
 
     def _replan(self, *, streaming: bool = False) -> None:
         self._plan = plan_block(
@@ -346,7 +437,7 @@ class ClampedBlock(VerticalScroll):
         self._apply_height()
 
     def _apply_height(self) -> None:
-        self.styles.max_height = self.max_lines if self.limit_expanded or not self._expanded else None
+        self.styles.max_height = self._viewport_lines if self.limit_expanded or not self._expanded else None
 
     def _render_head(self, head: str) -> Text:
         text = Text(head)
