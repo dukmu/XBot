@@ -24,8 +24,7 @@ from XBotv2.persistence.api.contracts import Domain, PERSISTENCE, ThreadScope
 from XBotv2.session.api.storage import COPY_SESSION, SESSION_LEASE, THREAD_REPOSITORY
 from XBotv2.agents.api.events import AGENT_CONFIGURED, COLLECT_AGENT_PLUGIN_SETTINGS, AgentConfigured
 from XBotv2.agents.api.contracts import AgentCatalogPort, AgentDefinition
-from XBotv2.agentloop.api.events import THREAD_INITIALIZED
-from XBotv2.agentloop.api.events import ThreadInitialized
+from XBotv2.agentloop.api.events import RUNTIME_EVENT, THREAD_INITIALIZED, RuntimeEvent, ThreadInitialized
 from XBotv2.config.api.events import PLUGIN_CONFIG_CHANGED, PluginConfigChanged
 from XBotv2.core.api.tools import ToolCall
 from XBotv2.core.api.variables import RuntimeVariables
@@ -284,6 +283,13 @@ async def mount_thread(ctx: Context, config: PermissionConfig) -> None:
             )
         ))
         ctx.on(Events.SESSION_CLOSE, lambda _event: waiter.cancel_all("session_closed"))
+
+        async def announce_handoff(event: RuntimeEvent) -> None:
+            request = event.event
+            if isinstance(request, PermissionRequest) and request.review_reason:
+                await reviewer.publish(ctx, request, "needs_human", request.review_reason)
+
+        ctx.on(RUNTIME_EVENT, announce_handoff)
     settings = ctx.require(SETTINGS)
     grants = PermissionGrants(
         ctx.require(_GRANTS_DATA).at(

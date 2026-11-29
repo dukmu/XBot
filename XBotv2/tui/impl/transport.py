@@ -202,6 +202,10 @@ class SessionBackend(Protocol):
 
     async def interrupt(self, session_id: str, thread_id: str) -> InterruptResponse: ...
 
+    async def take_over_permission_review(
+        self, session_id: str, thread_id: str, *, request_id: str | None = None,
+    ) -> bool: ...
+
     async def respond_permission(
         self,
         session_id: str,
@@ -622,6 +626,11 @@ class TransportSession:
                     applied += 1
                     if frame.sequence:
                         self._baseline_rebuilds = 0
+                    if (
+                        frame.kind == "permission_review" and frame.payload.get("status") == "needs_human"
+                        and frame.payload.get("thread_id") != frame.thread_id
+                    ):
+                        await self._refresh_delegated_approvals((frame.session_id, frame.thread_id))
                     if applied % 64 == 0:
                         await asyncio.sleep(0)
 
@@ -876,6 +885,23 @@ class TransportSession:
             self._emit(InterruptFailed(message=f"Could not stop the task: {exc}"))
             return
         self._emit(InterruptSettled())
+
+    async def take_over_permission_review(self, request_id: str | None) -> bool:
+        if self.archived or not self._session_id:
+            return False
+        try:
+            accepted = await self._backend.take_over_permission_review(
+                self._session_id, self._thread_id, request_id=request_id,
+            )
+        except Exception as exc:
+            if request_id is None and isinstance(exc, XBotClientError) and exc.status_code == 404:
+                return False  # The server may have no permissions plugin.
+            self._emit(LocalNotice(
+                notice_kind="permission", level="error", text=f"Could not take over automatic review: {exc}",
+            ))
+            return True
+        # A verdict can arrive just before Esc. Never cancel the turn on that key press.
+        return accepted or request_id is not None
 
 
 __all__ = ["SessionBackend", "TransportConfig", "TransportSession"]

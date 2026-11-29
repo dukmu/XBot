@@ -21,6 +21,10 @@ class PermissionResponseRecorded(WireModel):
     pending_ids: tuple[str, ...] = ()
 
 
+class PermissionReviewTakeoverRequest(WireModel):
+    request_id: str | None = Field(default=None, min_length=1)
+
+
 class PermissionReviewStatus(WireModel):
     kind: Literal["permission_review"] = "permission_review"
     interaction_id: str
@@ -33,5 +37,6 @@ class PermissionReviewStatus(WireModel):
 __all__ = [
     "PermissionResponseRequest",
     "PermissionResponseRecorded",
+    "PermissionReviewTakeoverRequest",
     "PermissionReviewStatus",
 ]

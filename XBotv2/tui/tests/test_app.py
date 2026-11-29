@@ -440,7 +440,7 @@ async def test_escape_denies_a_permission_instead_of_abandoning_it() -> None:
         source="permissions",
         subject=NamedPermission(tool="shell"),
         reason="Run a command",
-        review_reason="Review provider returned HTTP 503.",
+        review_reason="Automatic review was interrupted for manual approval.",
     )
     async with app.run_test(size=(100, 24)) as pilot:
         await settle(pilot)
@@ -454,7 +454,7 @@ async def test_escape_denies_a_permission_instead_of_abandoning_it() -> None:
         await pilot.pause()
         panel = app.query_one(SelectionPanel)
         assert "Run a command" in panel.description_text
-        assert "Auto-review · Review provider returned HTTP 503." in panel.description_text
+        assert f"Auto-review · {request.review_reason}" in panel.description_text
         assert all(row.tooltip is None for row in panel.query(".selection-row"))
         assert "! Auto-review · shell · Awaiting human review" in transcript_text(app)
         assert "Approval required" in status_text(app)
@@ -470,6 +470,32 @@ async def test_escape_denies_a_permission_instead_of_abandoning_it() -> None:
             "decision": "deny",
             "scope": "once",
         }
+
+
+@pytest.mark.parametrize("route_missing", [False, True])
+async def test_escape_does_not_stop_turn_when_the_review_has_just_finished(route_missing: bool) -> None:
+    class Backend(ScriptedBackend):
+        async def take_over_permission_review(self, session_id, thread_id, *, request_id=None):
+            if route_missing and request_id is None:
+                raise XBotClientError(404, ErrorResponse(code="not_found", message="Not Found"))
+            return await super().take_over_permission_review(session_id, thread_id, request_id=request_id)
+
+    backend = Backend()
+    app = app_for(backend)
+    async with app.run_test(size=(100, 24)) as pilot:
+        await settle(pilot)
+        assert app.controller is not None
+        review = PermissionReviewStatus(
+            interaction_id="reviewed-request", thread_id=THREAD, subject="edit", status="reviewing",
+        )
+        app.controller.dispatch(review)
+        await pilot.press("escape")
+        assert backend.review_takeovers == [(SESSION, THREAD, review.interaction_id)]
+        assert not backend.interrupts
+
+        app.controller.dispatch(review.model_copy(update={"status": "denied", "reason": "Scope too broad."}))
+        await pilot.press("escape")
+        assert backend.interrupts == 1
 
 
 async def test_external_interaction_resolution_closes_its_stale_prompt() -> None:

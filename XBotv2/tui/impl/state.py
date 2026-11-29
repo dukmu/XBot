@@ -170,6 +170,7 @@ class SessionState:
     # this, so several concurrent prompts cannot lose one another.
     pending_interactions: dict[str, InteractionRequest] = field(default_factory=dict)
     delegated_approvals: dict[str, tuple[str, PermissionRequest]] = field(default_factory=dict)
+    reviewing_permission: PermissionReviewStatus | None = None
     status_slots: dict[str, str] = field(default_factory=dict)
     runtime_selection: ResolvedRuntimeSelection | None = None
     usage: UsageSnapshot = field(default_factory=UsageSnapshot)
@@ -385,8 +386,15 @@ def reduce(state: SessionState, event: UiEvent, *, now: float | None = None) -> 
         _refresh_interaction_facts(state)
 
     elif isinstance(event, PermissionReviewStatus):
+        if event.status == "reviewing":
+            state.reviewing_permission = event
+        elif state.reviewing_permission and state.reviewing_permission.interaction_id == event.interaction_id:
+            state.reviewing_permission = None
         origin = f"{event.thread_id} · " if state.thread_id and event.thread_id != state.thread_id else ""
-        outcome = "Awaiting human review" if event.status == "needs_human" else event.status.capitalize()
+        outcome = {
+            "reviewing": "Reviewing · Esc for manual approval",
+            "needs_human": "Awaiting human review",
+        }.get(event.status, event.status.capitalize())
         state.timeline.upsert(NoticeEntry(
             id=f"permission_review:{event.interaction_id}", notice_kind="permission_review",
             text=f"Auto-review · {origin}{event.subject} · {outcome}", detail=event.reason,
@@ -799,6 +807,7 @@ def _reset_thread(state: SessionState, session_id: str, thread_id: str) -> None:
     state.pending_submissions.clear()
     state.pending_interactions.clear()
     state.delegated_approvals.clear()
+    state.reviewing_permission = None
     state.facts = replace(state.facts, interaction=Interaction.NONE)
     if changed:
         state.turn = 0

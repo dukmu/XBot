@@ -327,6 +327,13 @@ class TuiController:
         await self.transport.interrupt()
         await self.flush()
 
+    async def take_over_permission_review(self) -> bool:
+        review = self.state.reviewing_permission
+        handled = await self.transport.take_over_permission_review(review.interaction_id if review else None)
+        if handled:
+            await self.flush()
+        return handled
+
     async def respond_permission(
         self,
         request_id: str,

@@ -16,7 +16,7 @@ from XBotv2.core.api.tools import Tool, ToolCall, ToolDenied, ToolFailed, ToolSu
 from XBotv2.interactions.api.contracts import CLIENT_EVENTS, InteractionNotPending
 from XBotv2.interactions.api.responses import respond
 from XBotv2.llm.impl.mock import MockLLM
-from XBotv2.permissions.api.models import Allowed
+from XBotv2.permissions.api.models import APPROVAL, Allowed
 from XBotv2.permissions.api.protocol import PermissionReviewStatus
 from XBotv2.session.api.contracts import OpenThread, SESSIONS
 from XBotv2.tests.runtime import thread_scope
@@ -129,7 +129,7 @@ async def test_child_uses_main_reviewer_and_spends_only_its_matching_resource(tm
         await main.root.close()
 
 
-async def test_timeout_opens_one_human_pending_and_late_answers_fail(tmp_path, monkeypatch):
+async def test_timeout_denies_with_a_reason_and_keeps_the_turn_running(tmp_path, monkeypatch):
     monkeypatch.setenv("SHELL", "/bin/sh")
     model = MockLLM([
         {"tool_calls": [{"name": "shell", "args": {
@@ -140,22 +140,11 @@ async def test_timeout_opens_one_human_pending_and_late_answers_fail(tmp_path, m
     ])
     scope = await _open(tmp_path, model, timeout=0.05)
     try:
-        router = scope.require(CLIENT_EVENTS)
         reviews = _observe(scope)
-        async with asyncio.TaskGroup() as group:
-            group.create_task(_run_turn(scope, "Run pwd outside the sandbox once."))
-            async with asyncio.timeout(5):
-                while not router.pending_interactions():
-                    await asyncio.sleep(0.005)
-            [pending] = router.pending_interactions()
-            assert pending.review_reason == "Automatic review timed out."
-            sessions = scope.require(SESSIONS)
-            await respond(sessions, "approval", "main", pending.interaction_id, Allowed())
-            with pytest.raises(InteractionNotPending):
-                await respond(sessions, "approval", "main", pending.interaction_id, Allowed())
-        assert str(scope.thread_info.workspace_root) in str(model.request_history[-1].messages[-1])
-        assert [item.status for item in reviews] == ["reviewing", "needs_human"]
-        assert "timed out" in reviews[-1].reason
+        await _run_turn(scope, "Run pwd outside the sandbox once.")
+        assert [item.status for item in reviews] == ["reviewing", "denied"]
+        assert reviews[-1].reason == "Automatic review timed out."
+        assert reviews[-1].reason in str(model.request_history[-1].messages[-1])
         assert scope.require(CLIENT_EVENTS).pending_interactions() == []
     finally:
         await scope.root.close()
@@ -164,8 +153,9 @@ async def test_timeout_opens_one_human_pending_and_late_answers_fail(tmp_path, m
 @pytest.mark.parametrize(("failure", "reason"), [
     ("http_error", "Review provider returned HTTP 503."),
     ("output_limit", "The review model reached its output limit before completing a decision."),
+    ("invalid_decision", "The review model returned an invalid decision."),
 ])
-async def test_failed_review_leaves_one_pending_request_with_a_safe_reason(tmp_path, failure, reason):
+async def test_failed_review_denies_with_a_safe_reason(tmp_path, failure, reason):
     class FailingReview(MockLLM):
         async def _astream_once(self, request):
             if "Review one pending XBot action" in request.messages[0].parts[0].text:
@@ -174,19 +164,22 @@ async def test_failed_review_leaves_one_pending_request_with_a_safe_reason(tmp_p
                         code="http_503", message="Raw upstream diagnostic may contain credentials",
                         retryable=False, category="provider", provider_details={"status_code": 503},
                     ))
-                else:
+                elif failure == "output_limit":
                     response = self.to_response({"content": APPROVE})
                     yield ModelCompleted(response=response.model_copy(update={
                         "stop": LengthLimitedStop(limit_kind="output_tokens"),
                     }))
+                else:
+                    yield ModelCompleted(response=self.to_response({"content": "invalid decision"}))
                 return
             async for event in super()._astream_once(request):
                 yield event
 
-    scope = await _open(tmp_path, FailingReview([
+    model = FailingReview([
         {"tool_calls": [{"name": "lookup", "args": {"entry": "report"}}]},
         {"content": "Done."},
-    ]))
+    ])
+    scope = await _open(tmp_path, model)
     try:
         reviews = _observe(scope)
         calls = []
@@ -196,19 +189,13 @@ async def test_failed_review_leaves_one_pending_request_with_a_safe_reason(tmp_p
             return entry
 
         scope.require(TOOLS).register(Tool.from_function(lookup), owner=scope)
-        router = scope.require(CLIENT_EVENTS)
-        async with asyncio.TaskGroup() as group:
-            group.create_task(_run_turn(scope, "Read the public entry report once."))
-            async with asyncio.timeout(4):
-                while not router.pending_interactions():
-                    await asyncio.sleep(0.005)
-            [pending] = router.pending_interactions()
-            assert pending.review_reason == reason
-            assert not calls
-            await respond(scope.require(SESSIONS), "approval", "main", pending.interaction_id, Allowed())
-        assert calls == ["report"]
-        assert [event.status for event in reviews] == ["reviewing", "needs_human"]
-        assert reviews[-1].reason == pending.review_reason
+        await _run_turn(scope, "Read the public entry report once.")
+        assert not calls
+        assert not scope.require(CLIENT_EVENTS).pending_interactions()
+        assert [event.status for event in reviews] == ["reviewing", "denied"]
+        assert reviews[-1].reason == reason
+        assert reason in str(model.request_history[-1].messages[-1])
+        assert "Raw upstream diagnostic" not in str(model.request_history[-1].messages[-1])
     finally:
         await scope.root.close()
 
@@ -253,9 +240,66 @@ async def test_named_permission_uses_current_main_route_or_explicit_judge(tmp_pa
         await settings.replace_plugin_config("permissions", snapshot.revision, {
             "review": {"mode": "auto_review", "model_route": {"provider": "approval-fixture", "model": "judge"}},
         })
-        assert isinstance(await _execute(main, "lookup", name="report"), ToolDenied)
+        result = await _execute(main, "lookup", name="report")
+        assert isinstance(result, ToolDenied) and "fixed reviewer" in result.reason
         assert reviews[-1].status == "denied" and "fixed reviewer" in reviews[-1].reason
         assert "switched" == main.require(AGENT_RUNTIME).current_selection().model
+    finally:
+        await main.root.close()
+
+
+async def test_idle_main_can_take_over_a_child_review_without_stopping_the_child(tmp_path):
+    workspace = tmp_path / "workspace"
+    (workspace / ".agents").mkdir(parents=True)
+    (workspace / ".agents" / "reader.md").write_text(
+        "---\ndescription: Limited reader\nmode: subagent\nplugin_config:\n"
+        "  sandbox: {workspace_read: deny}\n---\nRead the requested file.\n",
+        encoding="utf-8",
+    )
+    (workspace / "report.txt").write_text("Found the report.", encoding="utf-8")
+    main = await _open(tmp_path, MockLLM([
+        {"content": "Ready."},
+        {"content": APPROVE, "chunks": [APPROVE], "chunk_delay_ms": 1_000},
+    ]), workspace=workspace)
+    try:
+        await _run_turn(main, "Let the worker look up the public report.")
+        sessions = main.require(SESSIONS)
+        worker = MockLLM([
+            {"tool_calls": [{"name": "request_sandbox_access", "args": {
+                "path": "report.txt", "reason": "Read the requested file.",
+            }}]},
+            {"tool_calls": [{"name": "read", "args": {"path": "report.txt"}}]},
+            {"content": "Done."},
+        ])
+        child = await sessions.open_thread(OpenThread(
+            "approval", "worker", "main", str(workspace), None, "new", False,
+            selected_agent="reader", model_override=worker,
+        ))
+        reviews = _observe(main)
+        router = child.require(CLIENT_EVENTS)
+        async with asyncio.TaskGroup() as group:
+            group.create_task(_run_turn(child, "Look up the report."))
+            async with asyncio.timeout(4):
+                while not reviews:
+                    await asyncio.sleep(0.005)
+            [review] = reviews
+            approval = main.require(APPROVAL)
+            assert not approval.take_over_review("unrelated-request")
+            assert approval.take_over_review(review.interaction_id)
+            async with asyncio.timeout(4):
+                while len(reviews) == 1:
+                    await asyncio.sleep(0.005)
+            [pending] = router.pending_interactions()
+            assert pending.interaction_id == review.interaction_id
+            assert pending.review_reason == reviews[-1].reason
+            assert worker.call_count == 1 and not approval.take_over_review(review.interaction_id)
+            await respond(sessions, "approval", "worker", pending.interaction_id, Allowed(scope="once"))
+            with pytest.raises(InteractionNotPending):
+                await respond(sessions, "approval", "worker", pending.interaction_id, Allowed())
+        assert "Found the report." in str(worker.request_history[-1].messages[-1])
+        assert [(event.thread_id, event.status) for event in reviews] == [
+            ("worker", "reviewing"), ("worker", "needs_human"),
+        ]
     finally:
         await main.root.close()
 

@@ -1308,6 +1308,8 @@ class TuiApp(App[None]):
             return
         if self.controller is None:
             return
+        if await self.controller.take_over_permission_review():
+            return
         if self.controller.state.read_only:
             await self._switch_thread("")
             return

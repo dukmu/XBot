@@ -48,7 +48,7 @@ async def request_tool_permission(
     ],
     review_action: ReviewAction | None = None,
 ) -> ToolSucceeded | ToolFailed:
-    """Ask the human to approve a restricted permission rule for one tool."""
+    """Request approval for a restricted permission rule on one tool."""
     if not tool.strip():
         raise ValueError("tool must not be empty")
     if not reason.strip():

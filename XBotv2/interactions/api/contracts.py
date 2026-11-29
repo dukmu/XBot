@@ -120,6 +120,8 @@ __all__ = [
 
 
 class ClientEventsPort(Protocol):
+    interactive: bool
+
     async def request(
         self,
         event: InteractionRequest,

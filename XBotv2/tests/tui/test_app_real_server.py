@@ -76,9 +76,10 @@ async def base_url(
     _LONG_HISTORY_GATE = None
     data_dir = tmp_path / "data"
     scenario = getattr(request, "param", "core")
+    auto_review = scenario in {"permission_review_unavailable", "permission_review_takeover"}
     no_plugins = scenario in {
         "core", "existing_state", "resume_history", "permission", "permission_deny", "interaction", "thinking_stream",
-        "permission_review_unavailable",
+        "permission_review_unavailable", "permission_review_takeover",
         "thinking_activity", "queue_stream", "long_history_stream",
         "minimax_thinking", "transcript_product", "catalog_effort",
         "unicode_tool",
@@ -235,7 +236,7 @@ async def base_url(
             "name": "permissions",
             "config": {
                 "default_decision": "allow",
-                "review": {"mode": "auto_review" if scenario == "permission_review_unavailable" else "human"},
+                "review": {"mode": "auto_review" if auto_review else "human"},
                 "rules": [
                     {"tool_pattern": "ask_user", "decision": "ask"},
                     {"tool_pattern": "edit", "decision": "ask"},
@@ -331,7 +332,7 @@ async def base_url(
                     yield event
 
         model_factory = FailureOnceMockLLM
-    elif scenario in {"permission", "permission_deny", "permission_review_unavailable"}:
+    elif auto_review or scenario in {"permission", "permission_deny"}:
         file_name = "denied.txt" if scenario == "permission_deny" else "approval.txt"
         file_content = (
             "approved by the user"
@@ -352,10 +353,12 @@ async def base_url(
             },
             answer,
         ]
-        if scenario == "permission_review_unavailable":
-            class UnavailableReview(MockLLM):
+        if auto_review:
+            class ReviewModel(MockLLM):
                 async def _astream_once(self, request):
                     if "Review one pending XBot action" in request.messages[0].parts[0].text:
+                        if scenario == "permission_review_takeover":
+                            await asyncio.Event().wait()
                         yield ModelFailed(error=ProviderError(
                             code="http_503", message="Upstream unavailable", retryable=False,
                             category="provider", provider_details={"status_code": 503},
@@ -364,7 +367,7 @@ async def base_url(
                     async for event in super()._astream_once(request):
                         yield event
 
-            model_factory = UnavailableReview
+            model_factory = ReviewModel
     elif scenario == "interaction":
         model_responses = [
             {
@@ -2585,27 +2588,59 @@ async def test_real_permission_request_can_be_approved_from_the_tui(
 
 
 @pytest.mark.parametrize("base_url", ["permission_review_unavailable"], indirect=True)
-async def test_real_manual_approval_shows_review_failure_after_reconnecting(real_client, tmp_path):
+async def test_real_review_failure_denies_and_displays_the_reason(real_client, tmp_path):
     from XBotv2.tui.impl.view.selection import SelectionPanel
 
     app = tui(real_client)
-    target = tmp_path / "workspace" / "approval.txt"
     async with app.run_test(size=(68, 20)) as pilot:
         await wait_for(pilot, lambda: connected_and_idle(app), description="Ready")
         app.query_one("#composer", Composer).load_text("Write the sample once I approve it.")
         await pilot.press("enter")
-        await wait_for(pilot, lambda: bool(app.query(SelectionPanel)), description="manual approval")
-        chooser = app.query_one(SelectionPanel)
-        assert "Auto-review · Review provider returned HTTP 503." in chooser.description_text
-        assert "503" in app.export_screenshot() and "Deny" in app.export_screenshot()
-        assert not target.exists()
+        await wait_for(pilot, lambda: REPLY in transcript_text(app), description="reply after automatic denial")
+        assert "Auto-review · edit · Denied" in transcript_text(app)
+        assert "Review provider returned HTTP 503." in transcript_text(app)
+        assert not app.query(SelectionPanel)
+        assert not (tmp_path / "workspace" / "approval.txt").exists()
+
+
+@pytest.mark.parametrize("base_url", ["permission_review_takeover"], indirect=True)
+@pytest.mark.parametrize("reattach_before_escape", [False, True])
+async def test_real_escape_takes_over_review_and_keeps_the_turn_running(
+    real_client, tmp_path, reattach_before_escape,
+):
+    from XBotv2.tui.impl.view.selection import SelectionPanel
+
+    app = tui(real_client)
+    target = tmp_path / "workspace" / "approval.txt"
+    reason = "Automatic review was interrupted for manual approval."
+    async with app.run_test(size=(68, 20)) as pilot:
+        await wait_for(pilot, lambda: connected_and_idle(app), description="Ready")
+        app.query_one("#composer", Composer).load_text("Write the sample once I approve it.")
+        await pilot.press("enter")
+        await wait_for(pilot, lambda: "Esc for manual approval" in transcript_text(app), description="running review")
+        assert app.controller is not None and app.controller.state.reviewing_permission is not None
+        request_id = app.controller.state.reviewing_permission.interaction_id
+        if not reattach_before_escape:
+            await pilot.press("escape")
+            await wait_for(pilot, lambda: bool(app.query(SelectionPanel)), description="manual approval")
+            assert reason in app.query_one(SelectionPanel).description_text
+            assert not target.exists()
 
     resumed = tui(real_client, mode="resume")
     async with resumed.run_test(size=(68, 20)) as pilot:
+        if reattach_before_escape:
+            await wait_for(
+                pilot, lambda: bool(resumed.controller and resumed.controller.state.thread),
+                description="reattached thread",
+            )
+            assert resumed.controller.state.reviewing_permission is None
+            await pilot.press("escape")
         await wait_for(pilot, lambda: bool(resumed.query(SelectionPanel)), description="pending approval after reconnect")
         chooser = resumed.query_one(SelectionPanel)
-        assert "Auto-review · Review provider returned HTTP 503." in chooser.description_text
+        assert reason in chooser.description_text
         assert all(row.tooltip is None for row in chooser.query(".selection-row"))
+        assert set(resumed.controller.state.pending_interactions) == {request_id}
+        assert not await real_client.take_over_permission_review(SESSION_ID, THREAD_ID, request_id=request_id)
         await pilot.press("enter")
         await wait_for(pilot, lambda: REPLY in transcript_text(resumed), description="reply after manual approval")
         assert target.read_text(encoding="utf-8") == "approved by the user"

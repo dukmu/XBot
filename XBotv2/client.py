@@ -27,7 +27,7 @@ from XBotv2.interactions.api.protocol import (
 from XBotv2.jobs.api.protocol import JobListResponse, JobStopResponse
 from XBotv2.llm.api.protocol import EffortSelectionRequest, EffortSelectionResponse, ProviderSelectionRequest, ProviderSelectionResponse
 from XBotv2.llm.api.contracts import ProviderCatalog
-from XBotv2.permissions.api.protocol import PermissionResponseRequest
+from XBotv2.permissions.api.protocol import PermissionResponseRequest, PermissionReviewTakeoverRequest
 from XBotv2.protocol.api.models import ErrorResponse, HealthResponse, HelloRequest, HelloResponse, ServerEvent, WireModel
 from XBotv2.protocol.api.models import OperationRequest, OperationThreadScope
 from XBotv2.agentloop.api.models import AttachmentInput, HistoryMutation, MediaInput
@@ -664,6 +664,16 @@ class XBotClient:
                 decision=decision,
                 scope=scope,
             ),
+        )
+
+    async def take_over_permission_review(
+        self, session_id: str, thread_id: str, *, request_id: str | None = None,
+    ) -> bool:
+        return await self._request(
+            "POST",
+            f"{thread_path(session_id, thread_id)}/interactions/permission-review/takeover",
+            bool,
+            PermissionReviewTakeoverRequest(request_id=request_id),
         )
 
     async def respond_user_input(

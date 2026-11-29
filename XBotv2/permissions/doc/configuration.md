@@ -197,18 +197,22 @@ and effort at the start of the review, even after the main thread switches model
 The selected model's output budget includes reasoning. `review.timeout_seconds`
 defaults to 30.
 
-Only pending approvals qualify. Exact tool calls and scoped resource requests
-can be approved once, denied, or handed to the human. For `request_permission`,
-automatic review requires literal constraints for the whole tool schema.
-Broad patterns still open a human prompt. All one-use resource grants apply to
-a matching filesystem tool in the requesting thread. The judge receives recent
-main-thread user instructions and the bounded
-action. Large or potentially sensitive inputs, incomplete or invalid responses, provider
-failures, and timeouts go to the existing human approval flow. The TUI shows
-the requesting thread, review status, and reason. When a review goes to the
-human, the pending request keeps the review reason alongside the original
-request explanation across client reconnects. Review prompts and rationale
-stay outside the model conversation history.
+Only requests that pass the configured permission and sandbox checks qualify.
+The judge can approve the exact action once or deny it with a reason. For
+`request_permission`, automatic review requires literal constraints for the
+whole tool schema. Broad requests, sensitive evidence, invalid responses, busy
+reviewers, provider failures, and timeouts are denied with an explanation. A
+one-use resource grant applies to a matching filesystem tool in the requesting
+thread. The judge receives recent main-thread user instructions and the
+bounded action. The TUI displays the requesting thread, outcome, and reason.
+
+Press `Esc` while the TUI shows an active review to stop the judge and move
+that request to the standard manual approval prompt. A human can allow once,
+allow for the session within the request's scope, or deny. The request ID,
+arguments, and origin stay the same across client reconnects. The running turn
+waits for that decision, and future requests still use the session's configured
+review mode. The judge prompt stays outside the conversation. On denial, the
+ordinary tool outcome carries the reason back to the requesting Agent.
 
 ## Plugin guidance
 

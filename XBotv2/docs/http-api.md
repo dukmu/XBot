@@ -311,6 +311,7 @@ an unsupported kind instead of silently skipping it.
 |---|---|---|---|
 | GET | `/sessions/{session_id}/interactions/pending` | `list_pending_interactions` | `PendingSessionInteractions` |
 | POST | `/sessions/{session_id}/threads/{thread_id}/interactions/permission-response` | `respond_permission` | `InteractionResponse` |
+| POST | `/sessions/{session_id}/threads/{thread_id}/interactions/permission-review/takeover` | `take_over_permission_review` | `bool` |
 | POST | `/sessions/{session_id}/threads/{thread_id}/interactions/user-input` | `respond_user_input` | `InteractionResponse` |
 
 Permission response bodies are owned by `permissions`; user-input bodies are
@@ -318,6 +319,14 @@ owned by `interactions`. A response ID is opaque and is not parsed by clients.
 The session-level list returns pending requests in active threads as
 `{thread_id, request}` items. Use the originating `thread_id` when responding.
 Each thread's stream and pending list still report its own requests.
+
+The takeover body accepts an optional `request_id`. A main thread may take
+over its own or a child thread's current review. Use the ID when known so a
+delayed action cannot take over a newer request. `true` means the takeover was
+accepted. `false` means there was no matching
+interruptible review. Wait for the ordinary permission request in the origin
+thread before sending a response. Takeover leaves the turn running and the
+session's review mode unchanged.
 
 ## Commands and Tools
 

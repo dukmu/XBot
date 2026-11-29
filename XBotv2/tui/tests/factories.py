@@ -317,6 +317,7 @@ class ScriptedBackend:
     jobs_error: BaseException | None = None
     job_reads: list[tuple[str, str]] = field(default_factory=list)
     interrupts: int = 0
+    review_takeovers: list[tuple[str, str, str | None]] = field(default_factory=list)
     interaction_responses: list[dict[str, Any]] = field(default_factory=list)
     interrupt_cancelled: bool = True
     interrupt_error: BaseException | None = None
@@ -567,6 +568,12 @@ class ScriptedBackend:
             {"session_id": session_id, "thread_id": thread_id,
              "status": "interrupting", "cancelled": self.interrupt_cancelled},
         )()
+
+    async def take_over_permission_review(
+        self, session_id: str, thread_id: str, *, request_id: str | None = None,
+    ) -> bool:
+        self.review_takeovers.append((session_id, thread_id, request_id))
+        return False
 
     async def respond_permission(
         self,

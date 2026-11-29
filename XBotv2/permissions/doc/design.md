@@ -12,7 +12,7 @@ Tree `permissions` binds its process grant domain and a required child policy fa
 
 ### Events and failure behavior
 
-`THREAD_INITIALIZED`, `AGENT_CONFIGURED` and `PLUGIN_CONFIG_CHANGED` apply the thread policy. The main thread's reviewer reads its `LOOP_STATE`, `MODEL`, and `LLM` services. Child threads share that reviewer through their existing parent link. The reviewer emits typed `permission_review` status frames. A child frame also reaches the main thread's client stream with its original thread ID. A fallback opens a human pending interaction in the requesting thread. Closing a thread cancels its live tool calls and approvals.
+`THREAD_INITIALIZED`, `AGENT_CONFIGURED` and `PLUGIN_CONFIG_CHANGED` apply the thread policy. The main thread's reviewer reads its `LOOP_STATE`, `MODEL`, and `LLM` services. Child threads share that reviewer through their existing parent link. The reviewer emits typed `permission_review` status frames. A child frame also reaches the main thread's client stream with its original thread ID. Explicit takeover cancels only the auxiliary judge and opens the same request through the interaction router in its originating thread. The permissions plugin announces the handoff after the manual waiter is registered. Closing a thread cancels its live tool calls and approvals.
 
 ### Model context and cache
 
@@ -20,7 +20,7 @@ Approvals and policy status are client facts. Review uses a separate, tool-free 
 
 ### State and lifecycle
 
-The plugin owns persisted human grants scoped by thread. The session overlay stores review settings. One-use decisions and pending waiters are live-only. The shared reviewer admits one active model call per session and hands further requests to the existing human flow while busy. Changes to review settings invalidate in-flight verdicts. Parent policy can forbid or require approval for a child operation. Approved grants stay with the requesting thread. The sandbox owns and applies resource grants.
+The plugin owns persisted human grants scoped by thread. The session overlay stores review settings. One-use decisions and pending waiters are live-only. The shared reviewer admits one active model call per session and denies further automatic reviews while busy. Changes to review settings invalidate in-flight verdicts. Parent policy can forbid or require approval for a child operation. Approved grants stay with the requesting thread. The sandbox owns and applies resource grants.
 
 ### Verification
 
