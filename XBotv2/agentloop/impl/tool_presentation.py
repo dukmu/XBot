@@ -1,7 +1,6 @@
 """Present a compact model tool set while keeping all authorization in the registry."""
 
 import re
-from collections.abc import Collection
 from heapq import nlargest
 
 from XBotv2.agentloop.api.contracts import ToolRegistration
@@ -29,21 +28,28 @@ class ToolPresentation:
     def __init__(self, registry: ToolRegistry) -> None:
         self._registry = registry
         self._revealed: dict[str, ToolRegistration] = {}
+        self._available: tuple[ToolSchema, ...] | None = None
+        self._groups: dict[str, list[ToolRegistration]] = {}
+        self._schema_by_name: dict[str, ToolSchema] = {}
+        self._base: tuple[ToolSchema, ...] = ()
+        self._presented: tuple[ToolSchema, ...] | None = None
 
-    def _groups(self, enabled: Collection[str]) -> dict[str, list[ToolRegistration]]:
-        groups: dict[str, list[ToolRegistration]] = {}
-        for entry in self._registry.registered_entries():
-            if (group := entry.tool.disclosure_group) and entry.tool.name in enabled:
-                groups.setdefault(group, []).append(entry)
-        return groups
-
-    def schemas(self) -> tuple[ToolSchema, ...]:
+    def _refresh(self) -> None:
         schemas = self._registry.schemas()
-        if self._registry.get(DISCOVERY_TOOL) is None:
+        if schemas is self._available:
+            return
+        self._available = schemas
+        self._schema_by_name = available = {schema.name: schema for schema in schemas}
+        self._groups = groups = {}
+        self._presented = None
+        for entry in self._registry.registered_entries():
+            if (group := entry.tool.disclosure_group) and entry.tool.name in available:
+                groups.setdefault(group, []).append(entry)
+        discovery = available.get(DISCOVERY_TOOL)
+        if discovery is None:
             self._revealed.clear()
-            return schemas
-        available = {schema.name: schema for schema in schemas}
-        groups = self._groups(available.keys())
+            self._base = schemas
+            return
         optional = {
             entry.registered_name: entry for entries in groups.values() for entry in entries
         }
@@ -51,20 +57,25 @@ class ToolPresentation:
             name: entry for name, entry in self._revealed.items() if optional.get(name) is entry
         }
         if not groups:
-            return tuple(schema for schema in schemas if schema.name != DISCOVERY_TOOL)
+            self._base = tuple(schema for schema in schemas if schema is not discovery)
+            return
         names = {entry.tool.name for entry in optional.values()}
-        discovery = available[DISCOVERY_TOOL]
         families = ", ".join(sorted(groups))
         discovery_with_families = discovery.model_copy(update={
             "description": f"{discovery.description}\n\nAvailable families: {families}.",
         })
-        return (
-            *(
-                discovery_with_families if schema is discovery else schema
-                for schema in schemas if schema.name not in names
-            ),
-            *(available[entry.tool.name] for entry in self._revealed.values()),
+        self._base = tuple(
+            discovery_with_families if schema is discovery else schema
+            for schema in schemas if schema.name not in names
         )
+
+    def schemas(self) -> tuple[ToolSchema, ...]:
+        self._refresh()
+        if self._presented is None:
+            self._presented = self._base + tuple(
+                self._schema_by_name[entry.tool.name] for entry in self._revealed.values()
+            )
+        return self._presented
 
     def discover_tools(self, group: str = "", query: str = "") -> str:
         """Find optional tools by a name or brief task, then load matching schemas.
@@ -75,7 +86,8 @@ class ToolPresentation:
         commas, to load them together. Loaded schemas are visible on the next
         step.
         """
-        groups = self._groups({schema.name for schema in self._registry.schemas()})
+        self._refresh()
+        groups = self._groups
         group = group.strip().casefold()
         query = query.strip().casefold()
         phrase = _words(query)
@@ -134,8 +146,9 @@ class ToolPresentation:
             names = ", ".join(entry.tool.name for entry in matches)
             return f"Choose up to three {group} tools by exact name in one query: {names}"
         for entry in matches:
-            if self._revealed.get(entry.registered_name) is not entry:
+            if DISCOVERY_TOOL in self._schema_by_name and self._revealed.get(entry.registered_name) is not entry:
                 self._revealed.pop(entry.registered_name, None)
                 self._revealed[entry.registered_name] = entry
+                self._presented = None
         names = ", ".join(entry.tool.name for entry in matches)
         return f"Schemas available on the next model step: {names}"

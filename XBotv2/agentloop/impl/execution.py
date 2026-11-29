@@ -178,8 +178,13 @@ class AgentLoop:
         return router._turn_id if router is not None else None
 
     @property
+    def running_input_ids(self) -> tuple[str, ...]:
+        router = self._active_router
+        return router.input_ids if router is not None and router.execution_started else ()
+
+    @property
     def pending_input_count(self) -> int:
-        return self._engine.pending_input_count
+        return len(self.inbox)
 
     @property
     def wakeup_pending(self) -> bool:
@@ -341,9 +346,7 @@ class AgentLoop:
             self.publish_event(event.event)
 
     def pending_inputs(self) -> tuple[PendingInputData, ...]:
-        return tuple(
-            _pending_input_snapshot(item) for item in self._engine.pending_inputs
-        )
+        return tuple(_pending_input_snapshot(item) for item in self.inbox.pending)
 
     async def update_pending_input(
         self,
@@ -353,11 +356,11 @@ class AgentLoop:
     ) -> tuple[PendingInputData, ...]:
         try:
             if action == "edit":
-                await self._engine.edit_input(message_id, content)
+                await self.inbox.edit(message_id, content)
             elif action == "remove":
-                await self._engine.remove_input(message_id)
+                await self.inbox.remove(message_id)
             elif action == "steer":
-                await self._engine.retarget_input(message_id, InboxTarget.NEXT_STEP)
+                await self.inbox.retarget(message_id, InboxTarget.NEXT_STEP)
                 self._request_wakeup(message_id)
             else:
                 raise ValueError(f"Unsupported pending input action: {action}")
@@ -438,18 +441,14 @@ class AgentLoop:
         if not accepted:
             # A retry after a committed accept may not emit Inserted again.
             # Wake only the retried item if it is still unclaimed.
-            pending = next(
-                (pending for pending in self._engine.pending_inputs if pending.id == item.id), None
-            )
+            pending = self.inbox.get_pending(item.id)
             if pending is not None:
                 self._request_wakeup(item.id)
                 return busy, InputSubmission(item.id, pending.target, duplicate=True)
             return busy, InputSubmission(item.id, "completed", duplicate=True)
         # Recovery of an uncertain accept can restore an existing item without
         # emitting a new Inserted event. Register only this still-unclaimed input.
-        if busy and item.id not in self._wake_inputs and any(
-            pending.id == item.id for pending in self._engine.pending_inputs
-        ):
+        if busy and item.id not in self._wake_inputs and self.inbox.get_pending(item.id):
             self._request_wakeup(item.id)
         return busy, InputSubmission(item.id, item.target)
 
@@ -477,22 +476,16 @@ class AgentLoop:
         async with self._submission_lock:
             async with AsyncExitStack() as resources:
                 media, attachments = [], []
-                for item in request.media:
-                    async def chunks():
-                        yield _upload_bytes(item.data)
-                    media.append(await resources.enter_async_context(
-                        self._context.artifacts.prepare_stream(
-                            ArtifactKind.MEDIA, chunks(), media_type=item.media_type, name=item.name
-                        )
-                    ))
-                for item in request.attachments:
-                    async def chunks():
-                        yield _upload_bytes(item.data)
-                    attachments.append(await resources.enter_async_context(
-                        self._context.artifacts.prepare_stream(
-                            ArtifactKind.ATTACHMENT, chunks(), media_type=item.media_type, name=item.name
-                        )
-                    ))
+                for kind, items, refs in (
+                    (ArtifactKind.MEDIA, request.media, media),
+                    (ArtifactKind.ATTACHMENT, request.attachments, attachments),
+                ):
+                    for item in items:
+                        refs.append(await resources.enter_async_context(
+                            self._context.artifacts.prepare_stream(
+                                kind, _upload_chunks(item.data), media_type=item.media_type, name=item.name
+                            )
+                        ))
                 busy, submission = await self._accept_message(
                     request.content,
                     request.request_id,
@@ -540,7 +533,7 @@ class AgentLoop:
             history=HistoryPage(
                 items=conversation_replay(page.items), older_cursor=page.older_cursor
             ),
-            stats=conversation_stats(history.snapshot()),
+            stats=conversation_stats(history),
         )
 
     async def interrupt(self, *, expected_execution_id: str | None = None) -> bool:
@@ -570,9 +563,9 @@ class AgentLoop:
         try:
             if self._turn_lock.locked():
                 return
-            self._wake_inputs.intersection_update(
-                item.id for item in self._engine.pending_inputs
-            )
+            self._wake_inputs = {
+                identity for identity in self._wake_inputs if self.inbox.get_pending(identity)
+            }
             if not self._wake_inputs:
                 return
             await self._start_turn()
@@ -689,20 +682,13 @@ class AgentLoop:
             continuation.cancel()
             await asyncio.gather(continuation, return_exceptions=True)
         self.wakeup_task = None
-        failure: BaseException | None = None
         try:
             try:
                 await self._engine.close_session()
-            except BaseException as exc:
-                if failure is None:
-                    failure = exc
-                else:
-                    failure.add_note(f"Engine close also failed: {exc!r}")
-            self._event_stream.close()
+            finally:
+                self._event_stream.close()
         finally:
             self._context.require(LOOP_STATE).session.status = "closed"
-        if failure is not None:
-            raise failure
 
 
 class TurnEventRouter:
@@ -715,12 +701,12 @@ class TurnEventRouter:
     ) -> None:
         self._runtime = runtime
         self._turn_id = turn_id
-        self.input_ids: list[str] = []
+        self.input_ids: tuple[str, ...] = ()
         self.final_message_id: str | None = None
         self.execution_started = False
 
     async def claim(self, identities) -> None:
-        combined = list(dict.fromkeys((*self.input_ids, *identities)))
+        combined = tuple(dict.fromkeys((*self.input_ids, *identities)))
         if self.execution_started and self.input_ids != combined:
             await self.record_running(combined)
         self.input_ids = combined
@@ -728,10 +714,12 @@ class TurnEventRouter:
 
     async def record_running(self, identities) -> None:
         runtime = self._runtime
-        record = ExecutionRecord(turn_id=self._turn_id, input_ids=tuple(identities), status="running")
+        input_ids = tuple(identities)
+        record = ExecutionRecord(turn_id=self._turn_id, input_ids=input_ids, status="running")
         await runtime._context.require(ARCHIVE)._record_execution(
             runtime.session_id, runtime.thread_id, record, lease=runtime._context.require(SESSION_LEASE)
         )
+        self.input_ids = input_ids
         self.execution_started = True
 
     def emit(self, event) -> None:
@@ -809,7 +797,7 @@ async def _execute_turn(
         record = None
         try:
             if router.execution_started:
-                record = ExecutionRecord(turn_id=router._turn_id, input_ids=tuple(router.input_ids),
+                record = ExecutionRecord(turn_id=router._turn_id, input_ids=router.input_ids,
                     status=status, final_message_id=router.final_message_id if status == "completed" else None)
                 try:
                     await archive._record_execution(
@@ -841,8 +829,8 @@ async def _execute_turn(
                 runtime._start_wakeup()
 
 
-def _upload_bytes(value):
+async def _upload_chunks(value):
     try:
-        return base64.b64decode(value, validate=True)
+        yield base64.b64decode(value, validate=True)
     except (ValueError, binascii.Error) as exc:
         raise OperationError("invalid_upload", "Invalid base64 upload") from exc

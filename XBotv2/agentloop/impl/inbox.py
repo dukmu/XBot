@@ -6,8 +6,8 @@ import asyncio
 import hashlib
 import json
 from contextlib import AsyncExitStack
-from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from itertools import chain
 from XBotv2.agentloop.api.contracts import (
     Claimed,
     Consumed,
@@ -39,20 +39,18 @@ class AgentInbox:
         sink: InboxSink,
         items: Iterable[InboxItem] = (),
     ) -> None:
-        self._next_turn: deque[InboxItem] = deque()
-        self._next_step: deque[InboxItem] = deque()
-        self._ids: set[str] = set()
-        self._claimed_ids: set[str] = set()
+        self._next_turn: dict[str, InboxItem] = {}
+        self._next_step: dict[str, InboxItem] = {}
+        self._claimed: dict[str, InboxItem] = {}
         self._observers: set[asyncio.Event] = set()
         self._lock = asyncio.Lock()
         self._needs_refresh = False
         self._sink = sink
         self._events = events
         for item in items:
-            if item.id in self._ids:
+            if item.id in self._next_step or item.id in self._next_turn:
                 raise ValueError(f"Duplicate restored inbox id: {item.id}")
-            self._queue(item.target).append(item)
-            self._ids.add(item.id)
+            self._queue(item.target)[item.id] = item
 
     async def _synchronize(self) -> set[str]:
         if not self._needs_refresh:
@@ -60,17 +58,12 @@ class AgentInbox:
         # Refresh pending delivery after an uncertain write. Claims still
         # belong to their turn, including an already committed body.
         pending = await self._sink.load()
-        restored = {item.id for item in pending} - self._ids
-        claimed = [item for item in self._items() if item.id in self._claimed_ids]
+        restored = {item.id for item in pending} - self._next_step.keys() - self._next_turn.keys()
         self._next_step.clear()
         self._next_turn.clear()
-        self._ids.clear()
-        for item in [
-            *claimed,
-            *(item for item in pending if item.id not in self._claimed_ids),
-        ]:
-            self._queue(item.target).append(item)
-            self._ids.add(item.id)
+        pending_items = (item for item in pending if item.id not in self._claimed)
+        for item in chain(self._claimed.values(), pending_items):
+            self._queue(item.target)[item.id] = item
         self._needs_refresh = False
         self._notify_observers()
         return restored
@@ -151,8 +144,7 @@ class AgentInbox:
                 raise uncertain
             if not appended:
                 return item.id in restored
-            self._queue(item.target).append(item)
-            self._ids.add(item.id)
+            self._queue(item.target)[item.id] = item
             self._needs_refresh = False
             await self._record(change)
             return True
@@ -160,8 +152,8 @@ class AgentInbox:
     async def claim_turn(self) -> list[InboxItem]:
         async with self._lock:
             await self._synchronize()
-            items = list(self._unclaimed(self._next_step))
-            next_turn = next(self._unclaimed(self._next_turn), None)
+            items = list(self._unclaimed(self._next_step.values()))
+            next_turn = next(self._unclaimed(self._next_turn.values()), None)
             if next_turn is not None:
                 items.append(next_turn)
             return await self._claim(items)
@@ -169,7 +161,7 @@ class AgentInbox:
     async def claim_step(self) -> list[InboxItem]:
         async with self._lock:
             await self._synchronize()
-            items = list(self._unclaimed(self._next_step))
+            items = list(self._unclaimed(self._next_step.values()))
             return await self._claim(items)
 
     async def _claim(self, items: list[InboxItem]) -> list[InboxItem]:
@@ -177,12 +169,12 @@ class AgentInbox:
         # this batch, not claims already owned by the running turn.
         if not items:
             return []
-        claimed_ids = {item.id for item in items}
-        self._claimed_ids.update(claimed_ids)
+        self._claimed.update((item.id, item) for item in items)
         try:
             await self._record(Claimed(ids=tuple(item.id for item in items)))
         except BaseException:
-            self._claimed_ids.difference_update(claimed_ids)
+            for item in items:
+                del self._claimed[item.id]
             raise
         return items
 
@@ -191,31 +183,32 @@ class AgentInbox:
         if not committed:
             return
         async with self._lock:
-            unknown = committed - self._claimed_ids
+            unknown = committed - self._claimed.keys()
             if unknown:
                 raise ValueError("Cannot commit unclaimed inbox ids: " + ", ".join(sorted(unknown)))
-            items = [item for item in self._items() if item.id in committed]
-            change = Consumed(ids=tuple(item.id for item in items))
-            await self._persist(change)
-            self._remove_ids(committed)
-            self._claimed_ids.difference_update(committed)
-            await self._record(change)
+            await self._consume(tuple(item.id for item in self._claims() if item.id in committed))
 
     async def reconcile(self, find_message: Callable[[str], ConversationMessage | None]) -> None:
         """Release all outstanding claims at the end of the owning loop turn."""
         async with self._lock:
             consumed = tuple(
-                item.id for item in self._items()
-                if item.id in self._claimed_ids
-                and isinstance(find_message(item.id), (HumanInputMessage, RuntimeNoticeMessage))
-            ) if self._claimed_ids else ()
+                item.id for item in self._claims()
+                if isinstance(find_message(item.id), (HumanInputMessage, RuntimeNoticeMessage))
+            )
             if consumed:
-                change = Consumed(ids=consumed)
-                await self._persist(change)
-                self._remove_ids(set(consumed))
-            self._claimed_ids.clear()
-            if consumed:
-                await self._record(change)
+                await self._consume(consumed, release_remaining=True)
+            else:
+                self._claimed.clear()
+
+    async def _consume(self, ids: tuple[str, ...], *, release_remaining: bool = False) -> None:
+        change = Consumed(ids=ids)
+        await self._persist(change)
+        for identity in ids:
+            item = self._claimed.pop(identity)
+            del self._queue(item.target)[identity]
+        if release_remaining:
+            self._claimed.clear()
+        await self._record(change)
 
     async def edit(self, input_id: str, content: str) -> InboxItem:
         if not content.strip():
@@ -282,12 +275,9 @@ class AgentInbox:
                     uncertain = error
             if uncertain is not None:
                 raise uncertain
-            queue = self._queue(current.target)
-            if target == current.target:
-                queue[queue.index(current)] = updated
-            else:
-                queue.remove(current)
-                self._queue(target).append(updated)
+            if target != current.target:
+                del self._queue(current.target)[input_id]
+            self._queue(target)[input_id] = updated
             self._needs_refresh = False
             await self._record(change)
             return updated
@@ -298,8 +288,7 @@ class AgentInbox:
             current = self._pending_item(input_id)
             change = Removed(id=current.id)
             await self._persist(change)
-            self._queue(current.target).remove(current)
-            self._ids.remove(input_id)
+            del self._queue(current.target)[input_id]
             await self._record(change)
             return current
 
@@ -313,47 +302,52 @@ class AgentInbox:
             updated = current.model_copy(update={"target": target})
             change = Retargeted(id=current.id, target=target)
             await self._persist(change)
-            self._queue(current.target).remove(current)
-            self._queue(target).append(updated)
+            del self._queue(current.target)[input_id]
+            self._queue(target)[input_id] = updated
             await self._record(change)
             return updated
 
     async def discard(self) -> list[InboxItem]:
         async with self._lock:
             await self._synchronize()
-            items = [*self._next_step, *self._next_turn]
+            items = list(self._items())
             if not items:
                 return []
             change = Discarded(ids=tuple(item.id for item in items))
             await self._persist(change)
             self._next_step.clear()
             self._next_turn.clear()
-            self._ids.clear()
-            self._claimed_ids.clear()
+            self._claimed.clear()
             await self._record(change)
             return items
 
-    def _queue(self, target: InboxTarget) -> deque[InboxItem]:
+    def _queue(self, target: InboxTarget) -> dict[str, InboxItem]:
         return self._next_turn if target is InboxTarget.NEXT_TURN else self._next_step
 
-    def _items(self) -> list[InboxItem]:
-        return [*self._next_step, *self._next_turn]
+    def _items(self) -> Iterator[InboxItem]:
+        return chain(self._next_step.values(), self._next_turn.values())
+
+    def _claims(self) -> Iterator[InboxItem]:
+        # Claim order follows the FIFO within each target. Step inputs precede
+        # turn inputs in consumption records even after additional step claims.
+        return (
+            item for target in (InboxTarget.NEXT_STEP, InboxTarget.NEXT_TURN)
+            for item in self._claimed.values() if item.target is target
+        )
 
     def _unclaimed(self, items: Iterable[InboxItem]) -> Iterator[InboxItem]:
-        return (item for item in items if item.id not in self._claimed_ids)
+        return (item for item in items if item.id not in self._claimed)
+
+    def get_pending(self, input_id: str) -> InboxItem | None:
+        if input_id in self._claimed:
+            return None
+        return self._next_step.get(input_id) or self._next_turn.get(input_id)
 
     def _pending_item(self, input_id: str) -> InboxItem:
-        if input_id in self._claimed_ids:
-            raise KeyError(input_id)
-        item = next((item for item in self._items() if item.id == input_id), None)
+        item = self.get_pending(input_id)
         if item is None:
             raise KeyError(input_id)
         return item
-
-    def _remove_ids(self, input_ids: set[str]) -> None:
-        self._next_step = deque(item for item in self._next_step if item.id not in input_ids)
-        self._next_turn = deque(item for item in self._next_turn if item.id not in input_ids)
-        self._ids.difference_update(input_ids)
 
     async def _record(self, change: InboxChange) -> None:
         self._notify_observers()
@@ -372,7 +366,7 @@ class AgentInbox:
         self._observers.discard(observer)
 
     def __len__(self) -> int:
-        return sum(1 for _ in self._unclaimed(self._items()))
+        return len(self._next_step) + len(self._next_turn) - len(self._claimed)
 
     @property
     def pending(self) -> list[InboxItem]:

@@ -1,8 +1,10 @@
 """Record the context that actually reaches a model request."""
 
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
+from hashlib import blake2b
+from itertools import islice
 
 from XBotv2.agentloop.api.context import CompiledContext, RequestContext
 from XBotv2.agentloop.api.rollout import (
@@ -22,7 +24,7 @@ class RequestTrace:
 
 def describe_request(
     request: ModelRequest, provenance: CompiledContext | None,
-    history: Sequence[ConversationMessage], costs: Sequence[int], total: int, *,
+    costs: Sequence[int], total: int, *,
     turn: int, step: int,
 ) -> RequestContext:
     roles: Counter[str] = Counter()
@@ -35,8 +37,8 @@ def describe_request(
             bucket = "instructions"
         elif message.role == "tool":
             bucket = "tool_results"
-        elif history_count and first <= index < first + history_count:
-            original = history[index - first]
+        elif provenance and first <= index < first + history_count:
+            original = provenance.history_sources[index - first]
             if isinstance(original, CompactionSummaryMessage):
                 bucket = "compaction"
             elif isinstance(original, RuntimeNoticeMessage):
@@ -48,7 +50,7 @@ def describe_request(
         else:
             bucket = "conversation"
         buckets[bucket] += cost
-    buckets["tool_schemas"] = total - sum(costs)
+    buckets["tool_schemas"] = total - sum(buckets.values())
     selection = request.selection
     return RequestContext(
         provider=selection.route.provider, model=selection.route.model, turn=turn, step=step,
@@ -63,9 +65,10 @@ def describe_request(
 def trace_request(
     request: ModelRequest,
     provenance: CompiledContext | None,
-    history: tuple[ConversationMessage, ...],
+    history: Sequence[ConversationMessage],
     revision: int | None,
     *,
+    canonical: bool,
     turn: int,
     step: int,
     response_id: str,
@@ -75,7 +78,6 @@ def trace_request(
     system = request.messages[0] if request.messages else None
     if not isinstance(system, ProviderSystem):
         system = None
-    body = request.messages[1:] if system is not None else request.messages
     sources = provenance if revision is not None else None
     return RequestTrace(
         RequestHeaderChanged(selection=request.selection, tools=request.tools),
@@ -86,63 +88,89 @@ def trace_request(
             response_id=response_id,
             turn_id=turn_id,
             history_revision=revision,
-            context=tuple(_context_components(body, sources, history)),
+            context=tuple(_context_components(
+                request.messages, int(system is not None), sources, history, canonical,
+            )),
             estimated_input_tokens=estimated_input_tokens,
         ),
     )
 
 
 def _context_components(
-    body: tuple[ProviderMessage, ...],
+    messages: tuple[ProviderMessage, ...],
+    body_start: int,
     provenance: CompiledContext | None,
-    history: tuple[ConversationMessage, ...],
-) -> Sequence[RequestComponent]:
+    history: Sequence[ConversationMessage],
+    canonical: bool,
+) -> Iterator[RequestComponent]:
     if provenance is None or not provenance.history_sources:
-        return [LiteralContext(message=message) for message in body]
+        for message in islice(messages, body_start, None):
+            yield LiteralContext(message=message)
+        return
 
     sources = provenance.history_sources
     first = int(provenance.messages[0].role == "system")
-    compiled = provenance.messages[first : first + len(sources)]
-    if sources == history and body[: len(compiled)] == compiled:
-        return [
-            HistorySpan(start=0, stop=len(compiled)),
-            *(LiteralContext(message=message) for message in body[len(compiled) :]),
-        ]
+    count = len(sources)
+    if canonical or (
+        count == len(history)
+        and body_start + count <= len(messages)
+        and all(
+            (source is original or source == original)
+            and (actual is compiled or actual == compiled)
+            for source, original, actual, compiled in zip(
+                sources, history, islice(messages, body_start, body_start + count),
+                islice(provenance.messages, first, first + count), strict=True,
+            )
+        )
+    ):
+        yield HistorySpan(start=0, stop=count)
+        for message in messages[body_start + count :]:
+            yield LiteralContext(message=message)
+        return
 
     # Hooks may insert, filter, reorder or copy context. A surviving message
     # still refers to the durable body even when the full prefix has changed.
     durable = {message.id: (index, message) for index, message in enumerate(history)}
-    positions = {}
-    originals = {}
-    for source, message in zip(sources, compiled, strict=True):
+    positions: dict[int, int] = {}
+    originals: dict[int, ProviderMessage] = {}
+    for source, message in zip(
+        sources, islice(provenance.messages, first, first + count), strict=True,
+    ):
         entry = durable.get(source.id)
         if entry is not None and source == entry[1]:
             positions[id(message)] = entry[0]
             originals[entry[0]] = message
-    copied: dict[str, int] | None = None
-    components: list[RequestComponent] = []
+    copied: dict[bytes, list[int]] | None = None
     start = stop = 0
     next_position = 0
-    for message in body:
+    for message in islice(messages, body_start, None):
         position = positions.get(id(message))
         if position is None and message == originals.get(next_position):
             position = next_position
         if position is None and positions and not isinstance(message, ProviderSystem):
             if copied is None:
-                copied = {original.model_dump_json(): index for index, original in originals.items()}
-            position = copied.get(message.model_dump_json())
+                copied = {}
+                for index, original in originals.items():
+                    copied.setdefault(_message_digest(original), []).append(index)
+            position = next((
+                index for index in reversed(copied.get(_message_digest(message), ()))
+                if message == originals[index]
+            ), None)
         if position is not None:
             next_position = position + 1
         if start < stop and position == stop:
             stop += 1
             continue
         if start < stop:
-            components.append(HistorySpan(start=start, stop=stop))
+            yield HistorySpan(start=start, stop=stop)
         if position is None:
-            components.append(LiteralContext(message=message))
+            yield LiteralContext(message=message)
             start = stop = 0
         else:
             start, stop = position, position + 1
     if start < stop:
-        components.append(HistorySpan(start=start, stop=stop))
-    return components
+        yield HistorySpan(start=start, stop=stop)
+
+
+def _message_digest(message: ProviderMessage) -> bytes:
+    return blake2b(message.model_dump_json().encode(), digest_size=16).digest()

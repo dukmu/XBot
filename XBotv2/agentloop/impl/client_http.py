@@ -219,25 +219,15 @@ class InputOperations:
             duplicate=result.duplicate,
         )
 
-    async def _running_inputs(
-        self, runtime: AgentLoopPort, scope: OperationThreadScope
-    ) -> tuple[str | None, tuple[str, ...]]:
-        if (execution_id := runtime.execution_id) is not None:
-            execution = await self.archive.execution_for_turn(
-                scope.session_id, scope.thread_id, execution_id
-            )
-            if execution is not None and runtime.execution_id == execution_id:
-                return execution_id, tuple(execution.input_ids)
-        return execution_id, ()
-
     async def inspect(self, scope: OperationThreadScope) -> InputState | JSONResponse:
         ctx = await self._locate(scope)
         if isinstance(ctx, JSONResponse):
             return ctx
-        return await self._input_state(ctx.require(AGENT_LOOP), scope)
+        return self._input_state(ctx.require(AGENT_LOOP), scope)
 
-    async def _input_state(self, runtime: AgentLoopPort, scope: OperationThreadScope) -> InputState:
-        _, input_ids = await self._running_inputs(runtime, scope)
+    @staticmethod
+    def _input_state(runtime: AgentLoopPort, scope: OperationThreadScope) -> InputState:
+        input_ids = runtime.running_input_ids
         items = tuple(
             PendingInput(message_id=item.id, target=item.target, input=item.input)
             for item in runtime.inbox.pending
@@ -259,7 +249,7 @@ class InputOperations:
             return InputProblem(
                 status=400, code="invalid_request", message="Input identity is required"
             ).response()
-        if any(item.id == identity for item in runtime.inbox.pending):
+        if runtime.inbox.get_pending(identity) is not None:
             try:
                 await runtime.update_pending_input(identity, "remove")
             except OperationError as error:
@@ -267,11 +257,12 @@ class InputOperations:
                     raise
             else:
                 return InputCancellation(message_id=identity, cancelled=True, status="cancelled")
-        execution, input_ids = await self._running_inputs(runtime, request.scope)
-        if identity in input_ids and await runtime.interrupt(expected_execution_id=execution):
+        if identity in runtime.running_input_ids and await runtime.interrupt(
+            expected_execution_id=runtime.execution_id
+        ):
             return InputCancellation(message_id=identity, cancelled=True, status="interrupting")
         completion = await self._completion(
-            ctx, WaitInputRequest(scope=request.scope, message_id=identity)
+            request.scope, identity,
         )
         if isinstance(completion, InputCompletion):
             return InputCancellation(
@@ -286,7 +277,7 @@ class InputOperations:
         if isinstance(ctx, JSONResponse):
             return ctx
         runtime = ctx.require(AGENT_LOOP)
-        execution, input_ids = await self._running_inputs(runtime, scope)
+        execution, input_ids = runtime.execution_id, runtime.running_input_ids
         cancelled = execution is not None and await runtime.interrupt(
             expected_execution_id=execution
         )
@@ -317,7 +308,7 @@ class InputOperations:
             raise
         except (KeyError, FileNotFoundError, ValueError) as error:
             return InputProblem(status=400, code="invalid_input", message=str(error)).response()
-        return await self._input_state(runtime, request.scope)
+        return self._input_state(runtime, request.scope)
 
     async def wait(self, request: WaitInputRequest) -> InputCompletion | JSONResponse:
         if not math.isfinite(request.timeout_seconds) or request.timeout_seconds < 0:
@@ -337,7 +328,7 @@ class InputOperations:
                 while True:
                     stream = ctx.require(THREAD_EVENTS).subscribe()
                     try:
-                        completion = await self._completion(ctx, request)
+                        completion = await self._completion(request.scope, request.message_id)
                         if completion is not None:
                             return completion
                         async for frame in stream:
@@ -347,7 +338,7 @@ class InputOperations:
                                 and request.message_id in event.execution.input_ids
                             )
                             if finished or isinstance(event, QueueReplacedEvent):
-                                completion = await self._completion(ctx, request)
+                                completion = await self._completion(request.scope, request.message_id)
                                 if completion is not None:
                                     return completion
                         return InputProblem(
@@ -369,10 +360,9 @@ class InputOperations:
             ).response()
 
     async def _completion(
-        self, ctx: Context, request: WaitInputRequest
+        self, scope: OperationThreadScope, identity: str
     ) -> InputCompletion | JSONResponse | None:
-        scope = request.scope
-        sid, tid, identity = scope.session_id, scope.thread_id, request.message_id
+        sid, tid = scope.session_id, scope.thread_id
         saved = await self.archive.input_for_id(sid, tid, identity)
         if saved is None:
             return InputProblem(

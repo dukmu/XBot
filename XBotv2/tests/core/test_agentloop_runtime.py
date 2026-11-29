@@ -1161,7 +1161,7 @@ async def test_failed_provider_turn_is_durable_and_same_runtime_recovers(
             for message in engine_of(services).messages
             if (record := project_message(message)) is not None
         ] == ["human_input", "human_input", "assistant"]
-        assert engine_of(services).pending_input_count == 0
+        assert len(engine_of(services).inbox) == 0
     finally:
         await services.stop()
 
@@ -1281,7 +1281,7 @@ async def test_cancelled_stream_keeps_only_user_input_and_same_runtime_recovers(
         )
         assert isinstance(interrupted_events[-1], LoopTurnEnded)
         assert interrupted_events[-1].outcome.kind == "cancelled"
-        assert engine_of(services).pending_input_count == 0
+        assert len(engine_of(services).inbox) == 0
         assert [
             record.kind
             for message in engine_of(services).messages
@@ -1306,7 +1306,7 @@ async def test_cancelled_stream_keeps_only_user_input_and_same_runtime_recovers(
             for message in engine_of(services).messages
             if (record := project_message(message)) is not None
         ] == ["human_input", "human_input", "assistant"]
-        assert engine_of(services).pending_input_count == 0
+        assert len(engine_of(services).inbox) == 0
     finally:
         release_stream.set()
         await services.stop()

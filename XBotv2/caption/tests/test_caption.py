@@ -31,7 +31,7 @@ from XBotv2.core.api.domain import (
     MessageId,
 )
 from XBotv2.core.api.metadata import ThreadMetadata
-from XBotv2.agentloop.impl.metadata import ThreadMetadataState
+from XBotv2.agentloop.impl.state import ThreadMetadataState
 from XBotv2.core.api.messages import HumanInputMessage, RuntimeNoticeMessage
 from XBotv2.core.api.parts import TextPart
 from XBotv2.core.api.provider import ProviderSystem, ProviderUser

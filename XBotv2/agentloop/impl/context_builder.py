@@ -27,6 +27,7 @@ from XBotv2.core.api.messages import (
     HumanInputMessage,
     RuntimeNoticeMessage,
     ToolMessage,
+    message_artifacts,
 )
 from XBotv2.core.api.parts import MediaPart, TextPart
 from XBotv2.core.api.provider import (
@@ -137,24 +138,11 @@ class ContextBuilder:
 
     @staticmethod
     async def pin_components(built_context, resources, *, artifacts=None):
-        identities = set()
-        for component in built_context.components:
-            if not isinstance(component, HistoryComponent):
-                continue
-            message = component.message
-            refs = ()
-            parts = ()
-            if isinstance(message, (HumanInputMessage, RuntimeNoticeMessage)):
-                refs, parts = message.artifacts, message.parts
-            elif isinstance(message, ToolMessage) and isinstance(
-                message.outcome, (ToolSucceeded, ToolFailed)
-            ):
-                refs = message.outcome.output.artifacts
-                parts = message.outcome.output.parts
-            identities.update(ref.id for ref in refs)
-            identities.update(
-                part.artifact.id for part in parts if isinstance(part, MediaPart)
-            )
+        identities = {
+            ref.id
+            for item in built_context.components if isinstance(item, HistoryComponent)
+            for ref in message_artifacts(item.message)
+        }
         if identities and artifacts is None:
             raise RuntimeError("Context compilation requires an ArtifactStore for references")
         for identity in sorted(identities):
@@ -166,17 +154,15 @@ class ContextBuilder:
         *,
         artifacts: ArtifactStorePort | None = None,
     ) -> list[ProviderMessage]:
-        system_parts: list[str] = []
         result: list[ProviderMessage] = []
         prompts: list[PromptComponent] = []
-        history: list[HistoryComponent] = []
         notes: list[RequestNote] = []
         for component in built_context.components:
             if isinstance(component, (InlinePromptComponent, FilePromptComponent)):
                 if component.text.strip():
                     prompts.append(component)
             elif isinstance(component, HistoryComponent):
-                history.append(component)
+                result.append(_compile_message(component.message, artifacts=artifacts))
             elif isinstance(component, RequestNote):
                 notes.append(component)
             else:
@@ -186,13 +172,11 @@ class ContextBuilder:
         prompts.sort(
             key=lambda component: ContextBuilder.PROMPT_STAGES.index(component.stage)
         )
-        system_parts.extend(_render_system_component(component) for component in prompts)
-        result.extend(
-            _compile_message(component.message, artifacts=artifacts)
-            for component in history
-        )
-        if system_parts:
-            result.insert(0, ProviderSystem(parts=(TextPart(text=prompt_container("xbot_context", system_parts)),)))
+        if prompts:
+            system = prompt_container(
+                "xbot_context", [_render_system_component(component) for component in prompts]
+            )
+            result.insert(0, ProviderSystem(parts=(TextPart(text=system),)))
         result.extend(
             ProviderUser(parts=(TextPart(text=prompt_element(
                 "runtime_context", note.text, attributes={"source": note.source},
@@ -200,8 +184,6 @@ class ContextBuilder:
             for note in notes if note.text.strip()
         )
         return result
-
-
 
 def mount_context(ctx: Context) -> None:
     builder = ContextBuilder(ctx.artifacts)

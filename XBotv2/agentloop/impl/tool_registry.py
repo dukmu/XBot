@@ -103,9 +103,14 @@ class ToolRegistry:
 
     def schemas(self) -> tuple[ToolSchema, ...]:
         if self._enabled_schemas is None or self._parent_allows is not None:
-            self._enabled_schemas = tuple(
+            schemas = tuple(
                 self._schemas[entry.registered_name] for entry in self.visible_entries()
             )
+            previous = self._enabled_schemas
+            if previous is None or len(previous) != len(schemas) or any(
+                old is not new for old, new in zip(previous, schemas)
+            ):
+                self._enabled_schemas = schemas
         return self._enabled_schemas
 
     def names(self) -> list[str]:

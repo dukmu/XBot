@@ -11,7 +11,7 @@ from XBotv2.core.api.domain import (
     StandardGenerationMode,
 )
 from XBotv2.core.api.metadata import ThreadMetadata
-from XBotv2.agentloop.impl.metadata import ThreadMetadataState
+from XBotv2.agentloop.impl.state import ThreadMetadataState
 from XBotv2.session.api.contracts import SessionKey
 from XBotv2.agentloop.impl.state import SessionRuntimeState
 from XBotv2.session.impl.event_stream import SessionEventCursorExpired, SessionEventStream

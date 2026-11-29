@@ -158,6 +158,7 @@ _UNCHANGED = _Unchanged()
 class _ContextReady:
     messages: tuple[ProviderMessage, ...]
     provenance: CompiledContext
+    history_revision: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -203,7 +204,6 @@ class Engine:
         max_tool_calls: int | None = None,
         runtime_log: RuntimeLog = DEFAULT_RUNTIME_LOG,
         inbox: AgentInbox,
-        artifacts=None,
         record_step: Callable[[RequestTrace | ModelRequestFailed], Awaitable[object]] | None = None,
     ) -> None:
         self.model_client = model_client
@@ -216,7 +216,6 @@ class Engine:
         self.max_tool_calls = max_tool_calls
         self._log = runtime_log.bind("agent_loop")
         self.inbox = inbox
-        self.artifacts = artifacts
         self._record_step = record_step
         self.latest_context: RequestContext | None = None
         self._request_id: ContextVar[str] = ContextVar(
@@ -286,30 +285,6 @@ class Engine:
         if self.state.session.status != "active":
             raise OperationError("session_closing", "Thread is closing")
         return await self.inbox.submit(item, wake=wake, resources=resources)
-
-    @property
-    def pending_input_count(self) -> int:
-        return len(self.inbox)
-
-    @property
-    def pending_inputs(self) -> tuple[InboxItem, ...]:
-        return tuple(self.inbox.pending)
-
-    async def edit_input(self, message_id: str, content: str) -> InboxItem:
-        return await self.inbox.edit(message_id, content)
-
-    async def remove_input(self, message_id: str) -> InboxItem:
-        return await self.inbox.remove(message_id)
-
-    async def retarget_input(
-        self,
-        message_id: str,
-        target: InboxTarget,
-    ) -> InboxItem:
-        return await self.inbox.retarget(message_id, target)
-
-    async def discard_inputs(self) -> None:
-        await self.inbox.discard()
 
     def configure(
         self,
@@ -482,6 +457,7 @@ class Engine:
         retry_request: ModelRequest | None = None
         model_request: ModelRequest | None = None
         provenance: CompiledContext | None = None
+        context_revision: str | None = None
         context_messages: tuple[ProviderMessage, ...] = ()
 
         while not turn_complete:
@@ -518,6 +494,7 @@ class Engine:
                         break
                     context_messages = context_build.messages
                     provenance = context_build.provenance
+                    context_revision = context_build.history_revision
                     if finishing_for is not None:
                         notice_at = (
                             1
@@ -563,13 +540,17 @@ class Engine:
             if not same_step:
                 step += 1
             self.latest_context = describe_request(
-                model_request, request_provenance, self.messages, message_costs,
+                model_request, request_provenance, message_costs,
                 estimated_input_tokens, turn=self.turn_count, step=step,
             )
             response_id = MessageId(f"assistant-{self.turn_count}-{step}-{uuid.uuid4().hex}")
             if self._record_step is not None:
                 await self._record_step(trace_request(
-                    model_request, provenance, self.messages.snapshot(), self.messages.committed_version,
+                    model_request, provenance, self.messages, self.messages.committed_version,
+                    canonical=bool(
+                        request_provenance and request_provenance.canonical_history_count
+                        and context_revision == self.messages.surface_revision
+                    ),
                     turn=self.turn_count,
                     step=step,
                     response_id=response_id,
@@ -826,6 +807,7 @@ class Engine:
 
     async def _build_turn_context(self, resources) -> _ContextReady | LoopEvent:
         await self.messages.synchronize()
+        revision = self.messages.surface_revision
         history = self.messages.snapshot()
         build_request = ContextBuildRequest(
             history=history,
@@ -882,7 +864,7 @@ class Engine:
                 "CompleteTurn, or None"
             )
 
-        return _ContextReady(messages=context_messages, provenance=compiled)
+        return _ContextReady(context_messages, compiled, revision)
 
     async def _prepare_model_request(
         self,

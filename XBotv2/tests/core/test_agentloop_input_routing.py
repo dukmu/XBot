@@ -97,12 +97,12 @@ async def test_short_circuited_batch_preserves_unprocessed_user_input(tmp_path, 
         assert any(event.kind == "error" for event in events)
         assert provider.call_count == 0
         assert [message.id for message in engine_of(application).messages] == ["accepted-notice"]
-        assert [item.id for item in engine_of(application).pending_inputs] == [user.id]
+        assert [item.id for item in engine_of(application).inbox.pending] == [user.id]
         if persistent:
             assert [item.id for item in application.require(INBOX).pending] == [user.id]
         retried = [event async for event in engine_of(application).run_pending()]
         assert any(event.kind == "assistant_completed" for event in retried)
-        assert engine_of(application).pending_input_count == 0
+        assert len(engine_of(application).inbox) == 0
         assert provider.call_count == 1
         assert [message.id for message in engine_of(application).messages if message.kind == "human_input"] == [user.id]
     finally:
@@ -162,7 +162,7 @@ async def test_step_short_circuit_is_published_and_leaves_suffix_pending(tmp_pat
         assert provider.call_count == 1
         assert sum(event.kind == "tool_completed" for event in events) == int(with_tool)
         assert sum(event.kind == "turn_ended" for event in events) == 1
-        assert [item.id for item in engine_of(application).pending_inputs] == ["pending-suffix"]
+        assert [item.id for item in engine_of(application).inbox.pending] == ["pending-suffix"]
         assert [message.id for message in engine_of(application).messages if message.kind == "human_input"] == [
             "initial", "accepted-prefix",
         ]
@@ -171,7 +171,7 @@ async def test_step_short_circuit_is_published_and_leaves_suffix_pending(tmp_pat
         retried = [event async for event in engine_of(application).run_pending()]
         assert any(event.kind == "assistant_completed" for event in retried)
         assert provider.call_count == 2
-        assert engine_of(application).pending_input_count == 0
+        assert len(engine_of(application).inbox) == 0
     finally:
         await application.root.close()
 
@@ -210,7 +210,7 @@ async def test_input_hooks_cannot_break_consumption_identity(tmp_path, runtime_n
         retried = [event async for event in engine_of(application).run_pending()]
         assert any(event.kind == "assistant_completed" for event in retried)
         assert engine_of(application).messages[0].id == item.id
-        assert engine_of(application).pending_input_count == 0
+        assert len(engine_of(application).inbox) == 0
     finally:
         await application.root.close()
 
@@ -256,7 +256,7 @@ async def test_resume_reconciles_inbox_against_trace_not_current_surface(tmp_pat
         claimed = [identity for event in events if isinstance(event, InputClaimedEvent) for identity in event.message_ids]
         assert claimed == [pending.id]
         assert not any(event.kind == "error" for event in events)
-        assert engine_of(resumed).pending_input_count == 0
+        assert len(engine_of(resumed).inbox) == 0
     finally:
         await resumed.root.close()
 
@@ -431,7 +431,7 @@ async def test_partial_input_batch_does_not_replay_committed_notice(tmp_path, pe
         assert not any(event.kind == "error" for event in retried)
         messages = engine_of(application).messages
         assert sum(isinstance(message, RuntimeNoticeMessage) for message in messages) == 1
-        assert engine_of(application).pending_input_count == 0
+        assert len(engine_of(application).inbox) == 0
         if persistent:
             stored = await _surface(application)
             assert sum(isinstance(message, RuntimeNoticeMessage) for message in stored) == 1
@@ -490,7 +490,7 @@ async def test_busy_user_input_is_claimed_from_next_step_without_content_side_qu
         assert [_record_text(project_message(message)) for message in engine.messages] == [
             "first", "", "done", "steer", "merged reply",
         ]
-        assert engine.pending_input_count == 0
+        assert len(engine.inbox) == 0
         assert any(event.kind == "message" for event in collected)
         assert collected[-1].kind == "turn_ended"
 
@@ -527,7 +527,7 @@ async def test_injected_notification_is_durable_and_does_not_wake(
         wake=False,
     )
 
-    assert engine.pending_input_count == 1
+    assert len(engine.inbox) == 1
     assert not runtime.busy
 
     await services.root.close()
@@ -587,9 +587,9 @@ async def test_edited_pending_input_is_hydrated_and_consumed_after_reopen(
             ),
             wake=False,
         )
-        await engine.edit_input("keep", "edited durable input")
-        await engine.retarget_input("keep", InboxTarget.NEXT_STEP)
-        await engine.remove_input("remove")
+        await engine.inbox.edit("keep", "edited durable input")
+        await engine.inbox.retarget("keep", InboxTarget.NEXT_STEP)
+        await engine.inbox.remove("remove")
 
         restored_provider = MockLLM(responses=[{"content": "response to restored input"}])
         await services.root.close()
@@ -605,7 +605,7 @@ async def test_edited_pending_input_is_hydrated_and_consumed_after_reopen(
         resumed_engine = engine_of(resumed_services)
         events = await _finished_turn(resumed_services)
         assert events[-1].kind == "turn_ended"
-        assert resumed_engine.pending_input_count == 0
+        assert len(resumed_engine.inbox) == 0
         assert [
             _record_text(project_message(message))
             for message in resumed_engine.messages

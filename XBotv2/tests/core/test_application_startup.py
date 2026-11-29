@@ -1650,7 +1650,7 @@ mount_thread.Config = getattr(ConfiguredPlugin, "Config", None)
             snapshot = await asyncio.wait_for(wait_until_blocked(), timeout=5)
             assert snapshot.activation == "none"
             assert len(llm.request_history) == 1
-            assert engine_of(application).pending_input_count == 0
+            assert len(engine_of(application).inbox) == 0
         finally:
             await application.root.close()
 
