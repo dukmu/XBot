@@ -454,9 +454,10 @@ async def test_hot_unload_removes_reserved_goal_input(tmp_path: Path):
     )
     try:
         # Keep the queued reservation in place until the plugin unloads.
-        async with app.require(AGENT_LOOP)._turn_lock:
+        loop = app.require(AGENT_LOOP)
+        async with loop._turn_lock:
             await app.goal.command("ship")
-            assert engine_of(app).pending_input_count == 1
+            assert loop.pending_input_count == 1
             handle = next(
                 handle for handle in app.registry.handles() if handle.uid == app.goal._events.fiber.uid
             )
