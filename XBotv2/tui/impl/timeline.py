@@ -18,7 +18,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum
 from itertools import islice
-from typing import Any, ClassVar, Iterable, Iterator, Literal, Mapping
+from typing import Any, ClassVar, Iterator, Literal, Mapping
 
 from pydantic import BaseModel, JsonValue
 from XBotv2.session.api.records import DisplayBody
@@ -181,24 +181,6 @@ class Timeline:
         self._entries[entry.id] = entry
         self._pending_sizes.add(entry.id)
 
-    def prepend(self, entries: Iterable[Entry]) -> tuple[str, ...]:
-        """Insert older entries ahead of everything held; return the new ids.
-
-        A loaded page is strictly older than the window it extends, so its order
-        is the reader's order. An entry the timeline already holds is *not* moved
-        to the front -- it is replaced where it stands, because a reader looking
-        at it must not see it jump. Ids already present are therefore left out of
-        the returned tuple: what comes back is exactly what the timeline gained.
-        """
-        gained = []
-        for entry in entries:
-            if entry.id not in self._entries:
-                gained.append(entry.id)
-            self.upsert(entry)
-        for entry_id in reversed(gained):
-            self._entries.move_to_end(entry_id, last=False)
-        return tuple(gained)
-
     def remove(self, entry_id: str) -> bool:
         self._pending_sizes.discard(entry_id)
         self._text_bytes -= self._sizes.pop(entry_id, 0)
@@ -247,11 +229,35 @@ class Timeline:
             self.remove(entry_id)
         return bool(evict)
 
+    def with_page(
+        self, page: Timeline, *, newer: bool, limit: int, budget: int,
+    ) -> tuple[Timeline, bool, bool]:
+        """Merge a history page while retaining the edge it was loaded from."""
+        merged = Timeline()
+        for source in (self, page) if newer else (page, self):
+            source.text_bytes()
+            merged._entries.update(source._entries)
+            merged._sizes.update(source._sizes)
+        merged._text_bytes = sum(merged._sizes.values())
+        boundary = self.tail_id() if newer else self.head_id()
+        removed_before = removed_after = False
+        while len(merged) > 2 and (len(merged) > limit or merged._text_bytes > budget):
+            first, last = next(iter(merged._entries)), next(reversed(merged._entries))
+            # Trim from the far edge unless that would remove the reading anchor.
+            from_start = first != boundary if newer else last == boundary
+            merged.remove(first if from_start else last)
+            removed_before |= from_start
+            removed_after |= not from_start
+        return merged, removed_before, removed_after
+
     def get(self, entry_id: str) -> Entry | None:
         return self._entries.get(entry_id)
 
     def ids(self) -> tuple[str, ...]:
         return tuple(self._entries)
+
+    def head_id(self) -> str | None:
+        return next(iter(self._entries), None)
 
     def tail_id(self) -> str | None:
         return next(reversed(self._entries), None)

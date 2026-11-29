@@ -242,9 +242,9 @@ def main(argv: list[str] | None = None) -> int:
                 parser.print_help()
     except OverlayYamlError as exc:
         if args.command == "tui" and sys.stdin.isatty() and sys.stdout.isatty():
-            from XBotv2.tui.api.service import repair_overlay
+            from XBotv2.tui.impl.terminal import repair_overlay_file
 
-            return 0 if asyncio.run(repair_overlay(exc), loop_factory=_single_io_loop) else 2
+            return 0 if asyncio.run(repair_overlay_file(exc), loop_factory=_single_io_loop) else 2
         parser.exit(2, f"Error: {exc}\n")
     except (ValueError, LoadError) as exc:
         parser.exit(2, f"Error: {exc}\n")
@@ -323,7 +323,7 @@ async def _run_tui(args) -> None:
 
     from XBotv2.core.api.paths import RuntimePaths
     from XBotv2.loader.api.tree import OverlayYamlError
-    from XBotv2.tui.api.service import LocalSessionNavigation, repair_overlay
+    from XBotv2.tui.api.service import LocalSessionNavigation
 
     logging.getLogger("xbotv2").info(
         "starting tui mode data_dir=%s workspace=%s provider=%s server=%s log_file=%s log_level=%s",
@@ -365,7 +365,9 @@ async def _run_tui(args) -> None:
         except OverlayYamlError as exc:
             if not reloading:
                 raise
-            if not await repair_overlay(exc):
+            from XBotv2.tui.impl.terminal import repair_overlay_file
+
+            if not await repair_overlay_file(exc):
                 raise SystemExit(2)
             continue
         if pending is None:

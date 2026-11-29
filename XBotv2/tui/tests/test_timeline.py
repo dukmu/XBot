@@ -228,71 +228,40 @@ def test_tool_entry_keeps_its_full_result_and_status() -> None:
     assert entry.finished_at == 2.0
 
 
-# --- older pages and bounded retention ------------------------------------
-#
-# A windowed client loads pages that are strictly older than everything it
-# holds, and eventually has to let the front go. Prepending must not disturb the
-# order or the entries it already has, and eviction must be an explicit,
-# reported act rather than a side effect of filling up.
+@pytest.mark.parametrize("newer", [False, True])
+def test_history_page_deduplicates_and_keeps_the_anchor(newer: bool) -> None:
+    timeline, page = Timeline(), Timeline()
+    for identity in ("3", "4", "5"):
+        timeline.upsert(assistant(identity, "current " + identity))
+    for identity in (("5", "6", "7") if newer else ("1", "2", "3")):
+        page.upsert(assistant(identity, "archive " + identity))
+
+    merged, trimmed_before, trimmed_after = timeline.with_page(
+        page, newer=newer, limit=3, budget=1000,
+    )
+
+    assert (trimmed_before, trimmed_after) == (newer, not newer)
+    assert merged.ids() == (("5", "6", "7") if newer else ("1", "2", "3"))
+    anchor = merged.get("5" if newer else "3")
+    assert isinstance(anchor, AssistantEntry)
+    assert anchor.content == ("archive 5" if newer else "current 3")
+    assert timeline.ids() == ("3", "4", "5")
 
 
-def test_prepend_puts_older_entries_before_everything_held() -> None:
-    timeline = Timeline()
-    timeline.upsert(assistant("a2", "second"))
-    timeline.upsert(assistant("a3", "third"))
+def test_history_page_reuses_retained_text_sizes(monkeypatch) -> None:
+    from XBotv2.tui.impl import timeline as module
 
-    added = timeline.prepend([user("u1", "first"), assistant("a1", "reply")])
+    held, page = Timeline(), Timeline()
+    held.upsert(assistant("existing", "retained body"))
+    original_size = held.text_bytes()
+    page.upsert(user("loaded", "new body"))
+    estimate = module.estimate_text_bytes
 
-    assert added == ("u1", "a1")
-    assert timeline.ids() == ("u1", "a1", "a2", "a3")
+    def check(value):
+        assert value != "retained body"
+        return estimate(value)
 
-
-def test_prepend_replaces_a_held_entry_without_moving_it() -> None:
-    timeline = Timeline()
-    timeline.upsert(assistant("a2", "second"))
-    timeline.upsert(assistant("a3", "third"))
-
-    added = timeline.prepend([
-        assistant("a3", "third, corrected"),
-        user("u1", "first"),
-    ])
-
-    assert added == ("u1",)
-    assert timeline.ids() == ("u1", "a2", "a3")
-    entry = timeline.get("a3")
-    assert isinstance(entry, AssistantEntry)
-    assert entry.content == "third, corrected"
-
-
-def test_prepend_keeps_the_order_within_its_own_page() -> None:
-    """Pages arrive newest-first, and the caller reverses them; whatever order
-    the page is handed over in is the order the reader must see."""
-    timeline = Timeline()
-    timeline.upsert(assistant("a9", "tail"))
-
-    timeline.prepend([user("u1", "one"), assistant("a1", "two"), user("u2", "three")])
-
-    assert timeline.ids() == ("u1", "a1", "u2", "a9")
-
-
-def test_prepend_of_nothing_changes_nothing() -> None:
-    timeline = Timeline()
-    timeline.upsert(assistant("a1", "only"))
-
-    assert timeline.prepend([]) == ()
-    assert timeline.ids() == ("a1",)
-
-
-
-def test_prepending_an_older_page_keeps_the_order_the_reader_sees() -> None:
-    """Insertion order is the order. A page landing at the front must not
-    disturb the entries already held, and must not need a second counter to
-    agree with itself."""
-    timeline = Timeline()
-    timeline.upsert(assistant("a2", "second"))
-    timeline.upsert(assistant("a3", "third"))
-
-    timeline.prepend([user("u1", "first")])
-
-    assert [entry.id for entry in timeline] == ["u1", "a2", "a3"]
-    assert timeline.window(size=2).ids == ("a2", "a3")
+    monkeypatch.setattr(module, "estimate_text_bytes", check)
+    merged, _, _ = held.with_page(page, newer=False, limit=3, budget=1000)
+    assert merged.ids() == ("loaded", "existing")
+    assert merged.text_bytes() == original_size + page.text_bytes()

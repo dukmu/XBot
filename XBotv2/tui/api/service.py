@@ -6,7 +6,6 @@ from pathlib import Path
 from typing import Protocol
 from XBotv2.agentloop.api.models import MediaInput
 from xcore.api.services import ServiceKey
-from XBotv2.loader.api.tree import OverlayYamlError
 
 
 class TerminalClient(Protocol):
@@ -46,9 +45,3 @@ def resolve_local_workspace(current: Path, name: str | None) -> Path:
     if not workspace.is_dir():
         raise ValueError(f"Workspace does not exist: {workspace}")
     return workspace
-
-
-async def repair_overlay(error: OverlayYamlError) -> bool:
-    from XBotv2.tui.impl.terminal import repair_overlay_file
-
-    return await repair_overlay_file(error)

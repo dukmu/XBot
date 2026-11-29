@@ -24,7 +24,7 @@ from __future__ import annotations
 import time
 import json
 from dataclasses import dataclass, field, replace
-from typing import Mapping
+from typing import Mapping, Sequence
 from XBotv2.compact.api.protocol import (
     COMPACTION_STATUS_SLOT,
     CompactionCompleted,
@@ -65,6 +65,7 @@ from XBotv2.agentloop.api.models import PendingInputData
 from XBotv2.session.api.records import (
     AssistantRecord,
     DisplayBody,
+    DisplayRecord,
     CompactionSummaryRecord,
     ConversationRecord,
     HumanInputRecord,
@@ -275,7 +276,8 @@ def reduce(state: SessionState, event: UiEvent, *, now: float | None = None) -> 
         state.facts = replace(state.facts, server_turn=ServerTurn.IDLE, turn_open=False)
 
     elif isinstance(event, DisplayHistoryLoaded):
-        _rebuild_display_items(state, event.payload.items)
+        state.timeline = display_timeline(event.payload.items)
+        state.stream_entry_id = None
         state.older = _older_from_cursor(event.payload.older_cursor)
 
     elif isinstance(event, AgentConfiguredEvent):
@@ -822,9 +824,8 @@ def _rebuild_from_items(
         state.timeline.upsert(_entry_from_history_item(item, tool_args))
 
 
-def _rebuild_display_items(state: SessionState, items) -> None:
-    state.timeline = Timeline()
-    state.stream_entry_id = None
+def display_timeline(items: Sequence[DisplayRecord]) -> Timeline:
+    timeline = Timeline()
     for item in items:
         fields = item.fields
         if item.kind == "human_input":
@@ -848,7 +849,8 @@ def _rebuild_display_items(state: SessionState, items) -> None:
             )
         else:
             entry = NoticeEntry(id=item.id, notice_kind="compaction", text=fields["summary"].preview, body_ref=fields["summary"], body_field="summary")
-        state.timeline.upsert(entry)
+        timeline.upsert(entry)
+    return timeline
 
 
 def _older_from_cursor(cursor: Cursor | None) -> OlderHistory:

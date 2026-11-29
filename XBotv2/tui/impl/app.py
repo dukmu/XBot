@@ -1533,6 +1533,7 @@ class TuiApp(App[None]):
             offset = page.next_offset
         return "".join(parts)
 
+    @on(TranscriptScroll.HistoryEdge)
     def _history_edge(self, event: TranscriptScroll.HistoryEdge) -> None:
         event.stop()
         if self.controller is None or self.view is None or self._history_loading:

@@ -2840,10 +2840,8 @@ async def test_real_cli_compaction_survives_process_resume_and_continues(
         live.add(resumed_name)
         resumed = await _wait_for_tmux_screen(
             resumed_name,
-            lambda screen: (
-                "question 4" in screen
-            ),
-            description="the preserved transcript and lifetime turn count after resume",
+            lambda screen: "question 4" in screen and pty_connected(screen),
+            description="the preserved transcript and a connected composer after resume",
         )
         (captures / "resumed.txt").write_text(resumed, encoding="utf-8")
 

@@ -12,7 +12,6 @@ tells the views to redraw. Two properties it is responsible for:
 from __future__ import annotations
 
 import asyncio
-from collections import deque
 from contextlib import suppress
 import time
 from dataclasses import replace
@@ -37,8 +36,8 @@ from XBotv2.tui.impl.events import (
 from XBotv2.tui.impl.state import (
     HistoryKnown,
     SessionState,
+    display_timeline,
     reduce,
-    _rebuild_display_items,
     _older_from_cursor,
 )
 from XBotv2.tui.impl.status import ServerTurn, Status, derive
@@ -380,39 +379,23 @@ class TuiController:
             kept.reverse()
         truncated = len(kept) < len(page.items)
         previous = self._history_state or self.state
-        previous_entries = list(previous.timeline)
-        view = replace(self.state, viewing_history=True)
-        _rebuild_display_items(view, tuple(kept))
-        incoming = list(view.timeline)
-        from XBotv2.tui.impl.timeline import Timeline
-        view.timeline = Timeline()
-        ordered = previous_entries + incoming if newer else incoming + previous_entries
-        unique = deque({entry.id: entry for entry in ordered}.values())
         capacity = max(self._config.history_retention, 2 * self._config.history_window)
-        boundary_id = (previous_entries[-1 if newer else 0].id if previous_entries else None)
-        total = sum(estimate_text_bytes(vars(entry)) for entry in unique)
-        removed_before = removed_after = False
-        while len(unique) > 2 and (len(unique) > capacity or total > _HISTORY_TEXT_BUDGET):
-            # Retain the visible boundary and at least one adjacent new entry.
-            from_start = newer
-            if unique[0 if from_start else -1].id == boundary_id:
-                from_start = not from_start
-            removed = unique.popleft() if from_start else unique.pop()
-            total -= estimate_text_bytes(vars(removed))
-            removed_before |= from_start
-            removed_after |= not from_start
-        for entry in unique:
-            view.timeline.upsert(entry)
+        timeline, removed_before, removed_after = previous.timeline.with_page(
+            display_timeline(kept), newer=newer, limit=capacity, budget=_HISTORY_TEXT_BUDGET,
+        )
+        boundary_id = previous.timeline.head_id()
+        view = replace(self.state, viewing_history=True, timeline=timeline, stream_entry_id=None)
         if newer:
             view.older = previous.older
-            self._history_before_id = unique[0].id if removed_before else self._history_before_id
-            self._history_after_id = unique[-1].id if removed_after or truncated else None
+            if removed_before:
+                self._history_before_id = timeline.head_id()
+            self._history_after_id = timeline.tail_id() if removed_after or truncated else None
             self._history_newer = page.newer_cursor
         else:
             view.older = _older_from_cursor(page.older_cursor)
-            self._history_before_id = unique[0].id if removed_before or truncated else None
+            self._history_before_id = timeline.head_id() if removed_before or truncated else None
             if removed_after:
-                self._history_after_id = unique[-1].id
+                self._history_after_id = timeline.tail_id()
             elif self._history_state is None:
                 self._history_newer = None
         self._history_state = view
@@ -422,9 +405,8 @@ class TuiController:
             return False
         if newer:
             await self._view.page_newer(view)
-        else:
-            if not await self._view.page_older(view) and previous_entries:
-                self._view.reveal_loaded_older(view, previous_entries[0].id)
+        elif not await self._view.page_older(view) and boundary_id is not None:
+            self._view.reveal_loaded_older(view, boundary_id)
         return True
 
     async def page_older(self) -> bool:
@@ -449,9 +431,6 @@ class TuiController:
             if isinstance(entry, ToolEntry) and entry.status not in {"pending", "running"}:
                 return await self._show_history_page(before_id=entry.id)
         return False
-
-    async def load_older(self) -> bool:
-        return await self.page_older()
 
     async def page_newer(self) -> bool:
         view = self._history_state or self.state
