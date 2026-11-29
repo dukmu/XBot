@@ -21,6 +21,7 @@ from XBotv2.tui.impl.status import Interaction, Interrupt, ServerTurn, StatusFac
 
 InputDelivery = Literal["queue", "steer"]
 SubmitCallback = Callable[[str, InputDelivery], Awaitable[None] | None]
+HistoryCallback = Callable[[int, bool], Awaitable[bool]]
 
 COMPOSER_CSS = """
 Composer {
@@ -145,12 +146,14 @@ class ComposerInput(TextArea):
         on_submit: SubmitCallback,
         id: str | None = None,
         completion: Any = None,
+        on_history: HistoryCallback | None = None,
     ) -> None:
         super().__init__("", id=id, soft_wrap=True, show_line_numbers=False, compact=True)
         self.on_submit = on_submit
         # An image-only message is legitimate; the model decides.
         self.may_submit_empty = False
         self.completion = completion
+        self.on_history = on_history
         self.turn_running = False
 
     def choose_completion(self, index: int | None = None, *, submit: bool = False) -> None:
@@ -180,6 +183,14 @@ class ComposerInput(TextArea):
                 event.stop()
                 event.prevent_default()
                 completion.dismiss()
+                return
+        if event.key in {"up", "down"} and self.on_history is not None:
+            direction = -1 if event.key == "up" else 1
+            row = self.wrapped_document.location_to_offset(self.cursor_location).y
+            edge = 0 if direction < 0 else self.wrapped_document.height - 1
+            if self.selection.is_empty and await self.on_history(direction, row == edge):
+                event.stop()
+                event.prevent_default()
                 return
         if event.key in {"enter", "ctrl+enter", "alt+s"}:
             event.stop()
@@ -226,6 +237,7 @@ class Composer(Vertical):
         on_submit: SubmitCallback,
         id: str | None = None,
         completion: Any = None,
+        on_history: HistoryCallback | None = None,
     ) -> None:
         super().__init__(id=id)
         self._hint_text = ""
@@ -234,7 +246,7 @@ class Composer(Vertical):
         self._hint = Static("", classes="composer-hint")
         self._prompt = Static("❯", classes="composer-prompt")
         self._input = ComposerInput(
-            on_submit=on_submit, id="composer-input", completion=completion
+            on_submit=on_submit, id="composer-input", completion=completion, on_history=on_history,
         )
 
     def compose(self):

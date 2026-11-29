@@ -3016,6 +3016,18 @@ async def test_two_real_turns_in_a_row(real_client: XBotClient) -> None:
         ]
         assert contents == ["question 1", REPLY, "question 2", REPLY]
 
+        composer.load_text("/help status")
+        await pilot.press("enter")
+        await pilot.pause()
+        composer.load_text("unsent draft")
+        for key, expected in (
+            ("up", "/help status"), ("up", "question 2"),
+            ("down", "/help status"), ("down", "unsent draft"),
+        ):
+            await pilot.press(key)
+            await pilot.pause()
+            assert composer.text == expected
+
 
 @pytest.mark.parametrize("base_url", ["resume_history"], indirect=True)
 async def test_switching_sessions_swaps_the_transcript_and_keeps_chatting(

@@ -12,7 +12,8 @@ from __future__ import annotations
 
 import asyncio
 import subprocess
-from dataclasses import replace
+from collections import deque
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 import os
@@ -32,14 +33,16 @@ from XBotv2.interactions.api.models import UserInputRequest
 from XBotv2.permissions.api.models import PermissionRequest, ToolPermission
 from XBotv2.agentloop.api.models import PendingInputData
 from XBotv2.commands.api.contracts import CommandDescription, CommandsPort, split_command_args
+from XBotv2.core.api.artifacts import ArtifactKind
 from XBotv2.tui.impl.attachments import load_image
-from XBotv2.tui.impl.commands import CommandRegistry, format_command_help
+from XBotv2.tui.impl.commands import CommandRegistry, ParsedCommand, format_command_help
 from XBotv2.tui.impl.controller import TuiController
 from XBotv2.core.api.file_io import run_file_io
 from XBotv2.tui.impl.preferences import save_status_line
 from XBotv2.tui.impl.events import ConnectionChanged, InteractionRequest, LocalNotice
 from XBotv2.tui.impl.theme import TUI_CSS
 from XBotv2.tui.impl.state import SessionState
+from XBotv2.tui.impl.timeline import Delivery, UserEntry
 from XBotv2.tui.impl.transport import (
     SessionBackend,
     TransportConfig,
@@ -67,6 +70,21 @@ from XBotv2.tui.impl.config import (
     DEFAULT_EXPANDED_BLOCK_LINES, DEFAULT_RENDER_INTERVAL, DEFAULT_STATUS_LINE, StatusLineItem,
 )
 from XBotv2.tui.impl.view.transcript import TranscriptScroll, TranscriptView
+
+_SUBMISSION_HISTORY_CHARS = 1024 * 1024
+
+
+@dataclass(slots=True)
+class _InputHistory:
+    scope: tuple[str, str]
+    entries: list[tuple[str | UserEntry, bool]]
+    position: int
+    draft: str
+    literal: bool
+    cursor: tuple[int, int]
+    recalled_text: str | None = None
+    recalled_cursor: tuple[int, int] | None = None
+
 
 class TextualViewAdapter:
     """Renders the controller's models into the mounted widgets."""
@@ -177,7 +195,6 @@ class TuiApp(App[None]):
         Binding("alt+p", "pending_interaction", "Pending interaction", show=False),
         Binding("ctrl+t", "agents", "Agent threads"),
         Binding("ctrl+q", "queue_editor", "Edit queue", priority=True),
-        Binding("ctrl+r", "recall_input", "Recall message", priority=True),
         Binding("ctrl+o", "expand_blocks", "Expand folded content", priority=True),
     ]
 
@@ -227,6 +244,9 @@ class TuiApp(App[None]):
         ) = None
         self._queue_edit: tuple[str, str, str, str] | None = None
         self._recalled_input_is_text = False
+        self._submissions: deque[tuple[tuple[str, str], str, bool, str | None]] = deque()
+        self._submission_chars = 0
+        self._input_history: _InputHistory | None = None
         self._active_panel = None
         self._suspended_settings: tuple[SettingsPanel, Widget | None] | None = None
         self._history_loading = False
@@ -280,7 +300,10 @@ class TuiApp(App[None]):
             )
         yield QueuePanel(id="queue")
         yield CompletionPopup(id="completion", registry=self.commands)
-        yield Composer(id="composer", on_submit=self._submit, completion=self.completion)
+        yield Composer(
+            id="composer", on_submit=self._submit, completion=self.completion,
+            on_history=self._move_input_history,
+        )
         with Horizontal(id="bottom-bar"):
             yield StatusBar(items=self._status_line, id="status")
             yield Static(expand_hint(), id="expand-hint")
@@ -422,7 +445,8 @@ class TuiApp(App[None]):
             text = event.text_area.text
             if not text:
                 self._recalled_input_is_text = False
-            if self._recalled_input_is_text:
+            history = self._input_history
+            if self._recalled_input_is_text or (history is not None and text == history.recalled_text):
                 self.completion.dismiss()
             else:
                 self.completion.refresh(text)
@@ -463,7 +487,11 @@ class TuiApp(App[None]):
             self.view.composer.set_queue_editing(False)
             self.view.composer.load_text(draft)
             return
-        parsed = None if self._recalled_input_is_text else self.commands.parse(text)
+        literal = self._recalled_input_is_text
+        self._input_history = None
+        parsed = None if literal else self.commands.parse(text)
+        state = self.controller.state
+        scope = state.session_id, state.thread_id
         if parsed is None:
             if self.controller.state.facts.connection is not Connection.CONNECTED:
                 self.view.composer.load_text(text)
@@ -476,9 +504,25 @@ class TuiApp(App[None]):
                 )
                 return
             self._recalled_input_is_text = False
-            await self.controller.submit(text, delivery=delivery)
+            identity = await self.controller.submit(text, delivery=delivery)
+            self._remember_submission(scope, text, literal, identity)
             return
-        await self._run_command(parsed, delivery=delivery)
+        identity = await self._run_command(parsed, delivery=delivery)
+        self._remember_submission(scope, text, False, identity)
+
+    def _remember_submission(
+        self, scope: tuple[str, str], text: str, literal: bool, identity: str | None,
+    ) -> None:
+        size = len(text)
+        if size > _SUBMISSION_HISTORY_CHARS or not text.strip():
+            return
+        while self._submissions and (
+            len(self._submissions) >= 100 or self._submission_chars + size > _SUBMISSION_HISTORY_CHARS
+        ):
+            _, evicted, _, _ = self._submissions.popleft()
+            self._submission_chars -= len(evicted)
+        self._submissions.append((scope, text, literal, identity))
+        self._submission_chars += size
 
     def composer_refusal_kind(self) -> str:
         return "thread" if self.controller is not None and self.controller.state.read_only else "composer"
@@ -489,15 +533,15 @@ class TuiApp(App[None]):
         return "There is nothing to send."
 
     async def _run_command(
-        self, parsed, *, delivery: Literal["queue", "steer"]
-    ) -> None:
+        self, parsed: ParsedCommand, *, delivery: Literal["queue", "steer"],
+    ) -> str | None:
         if parsed.description is None:
             self._notify("command", f"Unknown command: {parsed.raw}")
             return
         # Not one of ours. The catalogue says who runs it, so the client never
         # guesses: a prompt command is a prompt template and belongs on the
         # message endpoint; anything else is one command line for the server.
-        kind = parsed.description.kind if parsed.description is not None else "server"
+        kind = parsed.description.kind
         if kind == "client":
             command = self.commands.client_command(parsed.name)
             if command is None or command.handler is None:
@@ -511,8 +555,7 @@ class TuiApp(App[None]):
             return
         if kind == "prompt":
             assert self.controller is not None
-            await self.controller.submit(parsed.raw, delivery=delivery)
-            return
+            return await self.controller.submit(parsed.raw, delivery=delivery)
         await self._run_server_command(parsed)
 
     async def _run_server_command(self, parsed) -> None:
@@ -1125,6 +1168,7 @@ class TuiApp(App[None]):
             detail = str(exc) or type(exc).__name__
             self._notify("thread", f"Could not read thread {label}: {detail}")
             return
+        self._input_history = None
         await self._adopt_commands()
         if self.controller.state.read_only:
             kind = "archived subagent" if self.controller.transport.archived else "subagent"
@@ -1158,6 +1202,7 @@ class TuiApp(App[None]):
             self._notify("session", f"Could not {action}: {exc}", level="warning")
             return
         destination = (state.session_id, state.thread_id)
+        self._input_history = None
         if draft is not None and source != destination:
             if any(source) and (draft.text or draft.attachments):
                 self._native_drafts[source] = draft
@@ -1398,60 +1443,96 @@ class TuiApp(App[None]):
             callback=lambda value: self._chosen(value, recall),
         )
 
-    async def action_recall_input(self) -> None:
-        from XBotv2.tui.impl.timeline import Delivery, UserEntry
-
+    async def _move_input_history(self, direction: int, at_edge: bool) -> bool:
         if self.controller is None or self.view is None or self._queue_edit is not None:
-            return
+            return False
         state = self.controller.state
-        if state.read_only:
-            self._notify("history", "This thread is read-only.")
-            return
-        identity = (state.session_id, state.thread_id)
-        history = self.controller._history_state or state
-        draft = self.view.composer.text
-        entries = [entry for entry in history.timeline if isinstance(entry, UserEntry) and entry.delivery is Delivery.ACCEPTED and entry.id not in {item.message_id for item in state.queue}]
-        if not entries:
-            self._notify("history", "No loaded user messages to recall.")
-            return
-        options = [Option(entry.id, entry.content.replace("\n", " ")[:80]) for entry in reversed(entries)]
-        async def selected(message_id: str) -> None:
-            entry = next(entry for entry in entries if entry.id == message_id)
-            text = entry.content
-            from XBotv2.core.api.artifacts import ArtifactKind
-            original = next((ref for ref in entry.artifacts if ref.kind == ArtifactKind.CONTEXT and ref.name == "original-user-input.txt"), None)
-            if original is not None:
-                try:
-                    text = (await self._backend.read_artifact(*identity, original.id)).decode("utf-8")
-                except Exception as exc:
-                    self._notify("history", f"Could not read original message: {exc}")
-                    return
-            elif entry.body_ref is not None and entry.body_ref.length > len(text):
-                try:
-                    parts = []
-                    offset = 0
-                    while True:
-                        page = await self._backend.read_display_body(*identity, message_id, field="content", offset=offset)
-                        parts.append(page.content)
-                        if page.next_offset is None:
-                            break
-                        offset = page.next_offset
-                    text = "".join(parts)
-                except Exception as exc:
-                    self._notify("history", f"Could not read complete message: {exc}")
-                    return
-            if identity != (state.session_id, state.thread_id) or state.read_only:
-                self._notify("history", "Thread changed; message was not recalled.")
-                return
-            if self.view.composer.text != draft:
-                self._notify("history", "Draft changed; message was not recalled.")
-                return
-            self.view.composer.load_text(text)
-            self.view.composer.focus()
-            self._notify("history", "Recalled as a new draft; history is unchanged. Reattach any files before sending.")
-        await self._show_panel(SelectionPanel("Recall a message as a new draft", options, description="The selected message replaces the current draft.", hint="Up/Down select · Enter recall · Esc cancel"), callback=lambda value: self._chosen(value, selected))
+        scope = state.session_id, state.thread_id
+        editor = self.view.composer.input
+        history = self._input_history
+        if not at_edge and (
+            history is None or history.scope != scope or history.recalled_text != editor.text
+            or history.recalled_cursor != editor.cursor_location
+        ):
+            return False
+        if history is None or history.scope != scope:
+            if direction > 0:
+                return False
+            recent = [
+                (text, literal, identity)
+                for owner, text, literal, identity in self._submissions if owner == scope
+            ]
+            seen = {identity for _, _, identity in recent}
+            queued = {item.message_id for item in state.queue}
+            timeline = self.controller._history_state or state
+            entries = [
+                (entry, True)
+                for entry in timeline.timeline
+                if isinstance(entry, UserEntry) and entry.delivery is Delivery.ACCEPTED
+                and entry.id not in seen and entry.id not in queued and not state.read_only
+            ]
+            entries.extend((text, literal) for text, literal, _ in recent)
+            if not entries:
+                return False
+            history = _InputHistory(
+                scope, entries, len(entries), editor.text,
+                self._recalled_input_is_text, editor.cursor_location,
+            )
+            self._input_history = history
+        position = history.position + direction
+        if position < 0:
+            return True
+        if position == len(history.entries):
+            self._input_history = None
+            self._recalled_input_is_text = history.literal
+            editor.load_text(history.draft)
+            editor.cursor_location = history.cursor
+            return True
 
-    @on(TranscriptScroll.HistoryEdge)
+        entry, literal = history.entries[position]
+        before = editor.text
+        try:
+            text = entry if isinstance(entry, str) else await self._history_body(scope, entry)
+        except Exception as exc:
+            self._notify("history", f"Could not read input: {exc}")
+            return True
+        if (
+            scope != (state.session_id, state.thread_id) or editor.text != before
+            or (isinstance(entry, UserEntry) and state.read_only)
+        ):
+            self._input_history = None
+            return True
+
+        history.position = position
+        history.recalled_text = text
+        self._recalled_input_is_text = literal and self.commands.is_command(text)
+        editor.load_text(text)
+        row = 0 if direction < 0 else editor.document.line_count - 1
+        editor.cursor_location = (row, 0 if direction < 0 else len(editor.document.get_line(row)))
+        history.recalled_cursor = editor.cursor_location
+        # Recall takes precedence over completion until the command is edited.
+        self.completion.dismiss()
+        return True
+
+    async def _history_body(self, scope: tuple[str, str], entry: UserEntry) -> str:
+        original = next((
+            ref for ref in entry.artifacts
+            if ref.kind == ArtifactKind.CONTEXT and ref.name == "original-user-input.txt"
+        ), None)
+        if original is not None:
+            return (await self._backend.read_artifact(*scope, original.id)).decode("utf-8")
+        if entry.body_ref is None or entry.body_ref.length <= len(entry.content):
+            return entry.content
+        parts = []
+        offset = 0
+        while offset is not None:
+            page = await self._backend.read_display_body(
+                *scope, entry.id, field="content", offset=offset, limit=16384,
+            )
+            parts.append(page.content)
+            offset = page.next_offset
+        return "".join(parts)
+
     def _history_edge(self, event: TranscriptScroll.HistoryEdge) -> None:
         event.stop()
         if self.controller is None or self.view is None or self._history_loading:
