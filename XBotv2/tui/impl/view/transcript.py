@@ -19,9 +19,11 @@ import asyncio
 
 from rich.markdown import Markdown
 from rich.text import Text
+from textual import on
 from textual.containers import VerticalScroll
 from textual.events import MouseScrollDown, MouseScrollUp
 from textual.message import Message
+from textual.scrollbar import ScrollDown, ScrollTo, ScrollUp
 from textual.widget import Widget
 from textual.widgets import Static
 
@@ -59,24 +61,45 @@ class TranscriptScroll(VerticalScroll):
             super().__init__()
             self.older = older
 
-    def on_mouse_scroll_up(self, event: MouseScrollUp) -> None:
-        if event.ctrl or event.shift:
-            return
+    def scroll_history(self, *, older: bool, rows: float | None = None) -> None:
+        """Move the reader and load an adjacent page at the requested edge."""
+        distance = self.scrollable_content_region.height if rows is None else rows
         self.cancel_tail_follow()
         self.cancel_reader_restore()
-        if self.scroll_y <= 0 and not self._navigating:
-            self.post_message(self.HistoryEdge(older=True))
+        target = self.scroll_y + (-distance if older else distance)
+        self.scroll_to(y=target, animate=False, immediate=True)
+        at_edge = self.scroll_y <= 0 if older else self.is_vertical_scroll_end
+        if at_edge:
+            self.post_message(self.HistoryEdge(older=older))
 
-    def on_mouse_scroll_down(self, event: MouseScrollDown) -> None:
-        if not (event.ctrl or event.shift or self._navigating) and self.is_vertical_scroll_end:
-            self.post_message(self.HistoryEdge(older=False))
+    @on(MouseScrollUp)
+    @on(MouseScrollDown)
+    def _scroll_history_by_wheel(self, event: MouseScrollUp | MouseScrollDown) -> None:
+        if event.ctrl or event.shift:
+            return
+        event.prevent_default()
+        event.stop()
+        self.scroll_history(older=isinstance(event, MouseScrollUp), rows=self.app.scroll_sensitivity_y)
+
+    @on(ScrollUp)
+    @on(ScrollDown)
+    def _scroll_history_by_track(self, event: ScrollUp | ScrollDown) -> None:
+        event.prevent_default()
+        event.stop()
+        self.scroll_history(older=isinstance(event, ScrollUp))
+
+    @on(ScrollTo)
+    def _scroll_history_by_thumb(self, event: ScrollTo) -> None:
+        if event.y is None or event.y == self.scroll_y:
+            return
+        event.prevent_default()
+        event.stop()
+        self.scroll_history(older=event.y < self.scroll_y, rows=abs(event.y - self.scroll_y))
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._reader_anchor: Widget | None = None
         self._reader_anchor_y: int | None = None
-        self._navigation_generation = 0
-        self._navigating = False
         self._tail_follow_pending = False
         self._tail_follow_remaining = 0
         self._tail_follow_generation = 0
@@ -94,10 +117,6 @@ class TranscriptScroll(VerticalScroll):
         if old_value == new_value:
             return
         self.load_visible_archive_after_refresh()
-        if not self._navigating and new_value <= 0 and old_value > new_value:
-            self.post_message(self.HistoryEdge(older=True))
-        elif not self._navigating and self.is_vertical_scroll_end and new_value > old_value:
-            self.post_message(self.HistoryEdge(older=False))
         if self.is_vertical_scroll_end:
             self._reader_anchor = None
         elif not self._anchor_refresh_pending:
@@ -142,16 +161,6 @@ class TranscriptScroll(VerticalScroll):
                 self._reader_anchor = child
                 self._reader_anchor_y = region.y - viewport.y
                 return
-
-    def suppress_navigation_edges(self) -> None:
-        """Ignore scroll changes caused by restoring a navigation position."""
-        self._navigation_generation += 1
-        generation = self._navigation_generation
-        self._navigating = True
-        def finish() -> None:
-            if generation == self._navigation_generation:
-                self._navigating = False
-        self.call_after_refresh(lambda: self.call_after_refresh(finish))
 
     def preserve_reader_position(self) -> None:
         """Keep the same transcript row at the same screen coordinate."""
@@ -627,13 +636,11 @@ class TranscriptView:
         previous_first = window.ids[0]
         widget = self._widgets.get(previous_first)
         screen_y = widget.region.y if widget is not None else None
-        self.container.suppress_navigation_edges()
         self.container.cancel_tail_follow()
         self._anchor = anchor
         async with self._lock:
             await self._render_locked(state)
         self._keep_reader_place(state, previous_first, screen_y)
-        self.container.suppress_navigation_edges()
         return True
 
     async def page_newer(self, state: SessionState) -> bool:
@@ -643,7 +650,6 @@ class TranscriptView:
             return False
         self._anchor = state.timeline.page_anchor(window, size=self.limit, newer=True)
         previous_last = window.ids[-1]
-        self.container.suppress_navigation_edges()
         self.container.cancel_tail_follow()
         async with self._lock:
             await self._render_locked(state)
@@ -655,7 +661,6 @@ class TranscriptView:
                 y=max(0, widget.virtual_region.bottom - self.container.size.height),
                 animate=False, immediate=True,
             ))
-        self.container.suppress_navigation_edges()
         return True
 
     def reveal_loaded_older(self, state: SessionState, boundary_id: str) -> None:
@@ -675,7 +680,6 @@ class TranscriptView:
             return
         target = self._widgets.get(boundary_id)
         if target is not None:
-            self.container.suppress_navigation_edges()
             self.container.cancel_tail_follow()
             self.container.cancel_reader_restore()
             self._schedule(

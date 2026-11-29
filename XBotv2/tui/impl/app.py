@@ -1558,19 +1558,11 @@ class TuiApp(App[None]):
 
     async def action_older(self) -> None:
         if self.view is not None:
-            scroll = self.view.transcript.container
-            if scroll.scroll_y > 0:
-                scroll.scroll_page_up(animate=False)
-                return
-        self._history_edge(TranscriptScroll.HistoryEdge(older=True))
+            self.view.transcript.container.scroll_history(older=True)
 
     async def action_newer(self) -> None:
         if self.view is not None:
-            scroll = self.view.transcript.container
-            if not scroll.is_vertical_scroll_end:
-                scroll.scroll_page_down(animate=False)
-                return
-        self._history_edge(TranscriptScroll.HistoryEdge(older=False))
+            self.view.transcript.container.scroll_history(older=False)
 
     async def action_live(self) -> None:
         if self.controller is not None:
@@ -1602,7 +1594,6 @@ class TuiApp(App[None]):
                 self.call_after_refresh(container.scroll_to_tail)
             else:
                 container.cancel_tail_follow()
-                container.suppress_navigation_edges()
                 self.call_after_refresh(lambda: container.scroll_to_widget(tool, top=True, animate=False))
 
     async def action_palette(self) -> None:

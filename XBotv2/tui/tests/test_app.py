@@ -12,6 +12,7 @@ import asyncio
 import pytest
 from textual.events import Paste
 from textual.screen import Screen
+from textual.scrollbar import ScrollTo
 from textual.widgets import Button, Checkbox, OptionList, Static
 
 from XBotv2.client import XBotClientError
@@ -899,28 +900,58 @@ async def test_scrolling_loads_adjacent_server_pages_and_keeps_boundary() -> Non
         await settle(pilot)
         transcript = app.view.transcript
         scroll = transcript.container
-        scroll.scroll_home(animate=False, immediate=True)
+        scroll.post_message(ScrollTo(y=0, animate=False))
         boundary = transcript.widget_for("tail-0")
         assert boundary is not None
         await settle(pilot)
         assert len(backend.page_reads) == 1
         assert transcript.widget_for("tail-0") is boundary
         assert abs(boundary.region.y - scroll.region.y) <= 1
-        for _ in range(5):
-            scroll.scroll_home(animate=False, immediate=True)
+        for _ in range(12):
+            await pilot.press("pageup")
             await settle(pilot)
             if len(backend.page_reads) >= 2:
                 break
         assert len(backend.page_reads) == 2
         assert any(name.startswith("earlier-") for name in transcript.mounted_ids)
         assert transcript.widget_count <= transcript.limit
-        for _ in range(8):
-            scroll.scroll_end(animate=False, immediate=True)
+        for _ in range(16):
+            await pilot.press("pagedown")
             await settle(pilot)
             if app.controller._history_state is None:
                 break
         assert app.controller._history_state is None
         assert "tail-9" in transcript.mounted_ids
+
+
+async def test_resizing_at_the_live_tail_leaves_first_key_in_the_composer() -> None:
+    from XBotv2.tui.tests.factories import history_page
+
+    backend = ScriptedBackend(
+        session=snapshot(
+            history=[human_record(f"tail-{i}", f"tail {i}") for i in range(10)],
+            history_cursor="older",
+        ),
+        pages=[history_page(human_record("old", "earlier"))],
+    )
+    app = app_for(backend)
+    async with app.run_test(size=(80, 12)) as pilot:
+        await settle(pilot)
+        scroll = app.view.transcript.container
+        assert scroll.scroll_y > 0 and scroll.following_tail
+
+        await pilot.resize_terminal(80, 50)
+        await pilot.press("q")
+        await settle(pilot)
+        assert app.view.composer.text == "q"
+        assert not backend.page_reads
+        assert not app.controller.composer_model().viewing_history
+
+        await pilot.press("u")
+        assert app.view.composer.text == "qu"
+        await pilot.press("pageup")
+        await settle(pilot)
+        assert backend.page_reads[0]["before_id"] == "tail-0"
 
 
 async def test_pageup_reveals_loaded_history_when_both_pages_fit_the_window() -> None:
