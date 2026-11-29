@@ -30,6 +30,6 @@ def mount_process(ctx, config):
     ACPComponent().apply(ctx, config)
 
 
-mount_process.inject = getattr(ACPComponent, "inject", ())
+mount_process.inject = ACPComponent.inject
 mount_process.provide = (ACP_SERVER,)
-mount_process.Config = getattr(ACPComponent, "Config", None)
+mount_process.Config = ACPComponent.Config

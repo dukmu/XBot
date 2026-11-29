@@ -24,10 +24,12 @@ def elapsed_label(seconds: float) -> str:
 
 @dataclass(slots=True)
 class TurnMetrics:
+    turn: int
     started_at: float
     elapsed: float | None = None
     tokens: TokenCounters = field(default_factory=TokenCounters)
     usage_observed: bool = False
+    model_requests: int = 0
     last_timing: ModelTiming | None = None
     prefill_tokens: int = 0
     prefill_ms: float = 0
@@ -46,6 +48,18 @@ class TurnMetrics:
             if timing.decode_ms and tokens.output:
                 self.decode_tokens += tokens.output
                 self.decode_ms += timing.decode_ms
+
+    def finish(self, elapsed: float, tokens: TokenCounters | None, model_requests: int) -> None:
+        self.elapsed = elapsed
+        self.model_requests = model_requests
+        if tokens is None:
+            return
+        if tokens != self.tokens:
+            # Timings from a partial event stream cannot describe the whole turn.
+            self.prefill_tokens = self.decode_tokens = 0
+            self.prefill_ms = self.decode_ms = 0
+        self.tokens = tokens
+        self.usage_observed = True
 
     @property
     def input_rate(self) -> float | None:
@@ -66,4 +80,8 @@ class TurnMetrics:
         )
         if (hit := cache_hit_rate(tokens)) is not None:
             details.append(f"{hit:.0%} cache hit")
+            details.append(f"{input_total(tokens) - tokens.cache_read:,} cache-miss in")
+        if self.model_requests:
+            noun = "request" if self.model_requests == 1 else "requests"
+            details.append(f"{self.model_requests} model {noun}")
         return " · ".join(details)

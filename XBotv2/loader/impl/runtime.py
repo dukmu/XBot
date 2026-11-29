@@ -106,11 +106,12 @@ class Loader:
         module = self._module(entry.name)
         for kind in ("thread", "session", "process"):
             facet = _facet(module, kind)
-            if facet is not None:
-                definition = resolve_plugin(facet)
-                if definition is None:
-                    raise TypeError(f"plugin {entry.id!r} has no XCore plugin definition")
-                return definition.config_schema
+            if facet is None:
+                continue
+            definition = resolve_plugin(facet)
+            if definition is None:
+                raise TypeError(f"plugin {entry.id!r} has no XCore plugin definition")
+            return definition.config_schema
         raise ImportError(f"plugin {entry.name!r} declares no mount_process/session/thread facet")
 
     def _permits(self, entry):
@@ -175,11 +176,18 @@ class Loader:
                 if error is not None and not isinstance(error, Exception):
                     raise error
                 if activation_errors:
-                    detail = f"{entry.id}: " + "; ".join(f"{owner}: {type(failure).__name__}: {failure}" for owner, failure in activation_errors)
+                    messages = (
+                        f"{owner}: {type(failure).__name__}: {failure}"
+                        for owner, failure in activation_errors
+                    )
+                    detail = f"{entry.id}: " + "; ".join(messages)
                 elif error is not None:
                     detail = f"{entry.id}: {type(error).__name__}: {error}"
                 else:
-                    detail = f"{entry.id}: unresolved dependencies {tuple(handle.missing_dependencies)}, absent provides {absent} (missing or cyclic)"
+                    detail = (
+                        f"{entry.id}: unresolved dependencies {handle.missing_dependencies}, "
+                        f"absent provides {absent} (missing or cyclic)"
+                    )
                 if entry.optional:
                     logger.warning("optional facet unavailable scope=%s kind=%s: %s", ctx.name, kind, detail)
                     await handle.dispose()
@@ -193,8 +201,11 @@ class Loader:
                     plugin_id for plugin_id, name in self._child_requirements.get(parent_thread, {}).items()
                     if child_requirements.get(plugin_id) != name
                 )
-            if failures or missing:
-                raise LoadError(f"Cannot open {kind} scope: " + "; ".join([*failures, *([f"missing required services: {missing}"] if missing else [])])) from (errors[0] if errors else None)
+            if missing:
+                failures.append(f"missing required services: {missing}")
+            if failures:
+                cause = errors[0] if errors else None
+                raise LoadError(f"Cannot open {kind} scope: " + "; ".join(failures)) from cause
             if child_requirements:
                 self._child_requirements[ctx] = child_requirements
             log = logger.info if kind == "process" else logger.debug

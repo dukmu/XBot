@@ -58,6 +58,6 @@ def mount_thread(ctx, config):
 
 
 mount_thread.supports_subagents = True
-mount_thread.inject = getattr(CompactPlugin, "inject", ())
+mount_thread.inject = CompactPlugin.inject
 mount_thread.provide = ('compact',)
-mount_thread.Config = getattr(CompactPlugin, "Config", None)
+mount_thread.Config = CompactPlugin.Config

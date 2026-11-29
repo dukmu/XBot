@@ -174,4 +174,3 @@ def mount_process(ctx, config):
 
 mount_process.inject = ("runtime_log",)
 mount_process.provide = ("server", "server_info", HTTP_LISTENER)
-mount_process.Config = getattr(ServerComponent, "Config", None)

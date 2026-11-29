@@ -23,6 +23,7 @@ JobStateName = Literal[
     "queued", "running", "succeeded", "failed_before_start", "failed_running",
     "cancelled_before_start", "cancelled_running",
 ]
+ACTIVE_JOB_STATES: frozenset[JobStateName] = frozenset({"queued", "running"})
 WaitMode = Literal["any", "all"]
 MAX_SUMMARY_CHARS = 256
 

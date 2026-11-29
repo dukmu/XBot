@@ -9,7 +9,6 @@ from functools import partial
 from xcore.api.context import Context
 from XBotv2.agentloop.api.events import RUNTIME_EVENT, RuntimeEvent
 
-from XBotv2.interactions.api.contracts import InteractionWaiterPort
 from XBotv2.interactions.api.contracts import ClientEventsPort
 from XBotv2.interactions.api.contracts import (
     InteractionNotPending,
@@ -133,12 +132,6 @@ class ClientEventRouter(ClientEventsPort):
                 f"Interaction {registration.kind!r} requires resolution "
                 f"{expected}, got {type(resolution).__name__}"
             )
-
-    def waiter_for(self, request: InteractionRequest) -> InteractionWaiterPort:
-        return self._registration_for(request).waiter
-
-    def timeout_for(self, request: InteractionRequest) -> float | None:
-        return self._registration_for(request).timeout_seconds(request)
 
     def resolve(
         self,

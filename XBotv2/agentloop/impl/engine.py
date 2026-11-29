@@ -92,6 +92,7 @@ from XBotv2.core.api.domain import (
     RequestObservation,
     TurnRequest,
     ToolTiming,
+    UsageDelta,
 )
 from XBotv2.agentloop.impl.history import ConversationHistory
 from XBotv2.core.api.errors import OperationError
@@ -352,6 +353,8 @@ class Engine:
         turn_started = False
         turn_ended = False
         turn_started_at = time.perf_counter()
+        turn_usage: UsageDelta | None = None
+        model_requests = 0
         outcome = "completed"
         self._log.info(
             "turn.start",
@@ -368,10 +371,19 @@ class Engine:
                 async for event in events:
                     if event.kind == "turn_started":
                         turn_started = True
+                    elif isinstance(event, AssistantCompleted):
+                        model_requests += 1
+                    elif isinstance(event, UsageObserved):
+                        counters = event.usage.counters
+                        if turn_usage is not None:
+                            counters = turn_usage.counters.add(counters)
+                        turn_usage = UsageDelta(counters=counters)
                     elif event.kind == "turn_ended":
                         turn_ended = True
                         event = event.model_copy(update={
                             "duration_ms": round((time.perf_counter() - turn_started_at) * 1000, 3),
+                            "usage": turn_usage,
+                            "model_requests": model_requests,
                         })
                     yield event
         except asyncio.CancelledError:
@@ -396,6 +408,8 @@ class Engine:
                     turn=self.turn_count,
                     outcome=TurnCancelled(reason="client_interrupt"),
                     duration_ms=round((time.perf_counter() - turn_started_at) * 1000, 3),
+                    usage=turn_usage,
+                    model_requests=model_requests,
                 )
             raise
         except Exception as exc:
@@ -420,6 +434,8 @@ class Engine:
                     turn=self.turn_count,
                     outcome=TurnFinished(stop_reason="error"),
                     duration_ms=round((time.perf_counter() - turn_started_at) * 1000, 3),
+                    usage=turn_usage,
+                    model_requests=model_requests,
                 )
         finally:
             try:

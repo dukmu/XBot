@@ -12,7 +12,7 @@ from typing import Literal
 from pydantic import JsonValue
 from XBotv2.core.api.artifacts import ArtifactRef, ArtifactStorePort
 from XBotv2.core.api.parts import TextPart
-from XBotv2.core.api.tools import Tool, ToolError, ToolFailed, ToolOutput, ToolSucceeded
+from XBotv2.core.api.tools import Tool, ToolFailed, ToolOutput, ToolSucceeded, failed_text, succeeded_text
 from XBotv2.core.api.process import (
     ESCALATION_JUSTIFICATION,
     ShellExecutor,
@@ -32,14 +32,6 @@ from XBotv2.jobs.api.contracts import (
     WaitResult,
     parse_job_status,
 )
-
-
-def _success(text: str) -> ToolSucceeded:
-    return ToolSucceeded(output=ToolOutput(parts=(TextPart(text=text),)))
-
-
-def _failure(code: str, message: str) -> ToolFailed:
-    return ToolFailed(error=ToolError(code=code, message=message), output=ToolOutput())
 
 
 class ShellCommandError(JobExecutionError):
@@ -174,12 +166,12 @@ async def start_shell(
         timeout_seconds: Runtime limit in seconds; 0 is unlimited.
     """
     if not command.strip():
-        return _failure("invalid_command", "Command cannot be empty")
+        return failed_text("invalid_command", "Command cannot be empty")
     if not math.isfinite(timeout_seconds) or timeout_seconds < 0:
-        return _failure("invalid_arguments", "timeout_seconds must be finite and non-negative")
+        return failed_text("invalid_arguments", "timeout_seconds must be finite and non-negative")
     if sandbox_permissions == "require_escalated":
         if not justification or not justification.strip():
-            return _failure(
+            return failed_text(
                 "invalid_sandbox_request",
                 ESCALATION_JUSTIFICATION,
             )
@@ -197,10 +189,10 @@ async def start_shell(
             name=name,
         )
     except JobRegistryClosed:
-        return _failure("session_closing", "Session is closing")
+        return failed_text("session_closing", "Session is closing")
     runner_sandbox = None if sandbox_permissions == "require_escalated" else sandbox
     job_registry.start(job.id, ShellRunner(spec, artifacts=artifacts, sandbox=runner_sandbox))
-    return _success(f"Started {job.id}")
+    return succeeded_text(f"Started {job.id}")
 
 
 async def list_shells(
@@ -221,7 +213,7 @@ async def list_shells(
     payload = {
         "shells": [summary.model_dump(mode="json", exclude_none=True) for summary in summaries]
     }
-    return _success(json.dumps(payload, ensure_ascii=False))
+    return succeeded_text(json.dumps(payload, ensure_ascii=False))
 
 
 async def wait_shell(
@@ -243,7 +235,7 @@ async def wait_shell(
         timeout_ms: Maximum wait in milliseconds. Omit to wait indefinitely, or use 0 to poll.
     """
     if timeout_ms is not None and timeout_ms < 0:
-        return _failure("invalid_wait", "timeout_ms must be non-negative")
+        return failed_text("invalid_wait", "timeout_ms must be non-negative")
     try:
         result = await job_registry.wait(
             ids or [],
@@ -252,7 +244,7 @@ async def wait_shell(
             kind="shell",
         )
     except JobNotFound:
-        return _failure("shell_not_found", "Unknown shell job id")
+        return failed_text("shell_not_found", "Unknown shell job id")
     payload = _wait_payload(result)
     artifacts = tuple(
         output.output_ref for _, output in result.results if isinstance(output, ShellJobResult)
@@ -289,14 +281,14 @@ async def read_shell(
     del stream
     job = job_registry.get_or_none(id)
     if job is None or job.kind != "shell":
-        return _failure("shell_not_found", f"Unknown shell job: {id}")
+        return failed_text("shell_not_found", f"Unknown shell job: {id}")
     result = job.result
     if not isinstance(result, ShellJobResult):
         if job.status in {"queued", "running"}:
-            return _failure("shell_not_complete", "Shell output is not available yet")
-        return _failure("shell_output_unavailable", "Shell job has no captured output")
+            return failed_text("shell_not_complete", "Shell output is not available yet")
+        return failed_text("shell_output_unavailable", "Shell job has no captured output")
     if not 1 <= max_bytes <= 65536 or (cursor is not None and cursor < 0):
-        return _failure(
+        return failed_text(
             "invalid_arguments",
             "cursor must be non-negative; max_bytes must be 1..65536",
         )
@@ -318,7 +310,7 @@ async def read_shell(
         eof=end >= result.output_ref.size,
         truncated=end < result.output_ref.size,
     )
-    return _success(json.dumps(asdict(page), ensure_ascii=False))
+    return succeeded_text(json.dumps(asdict(page), ensure_ascii=False))
 
 
 async def cancel_shell(
@@ -333,9 +325,9 @@ async def cancel_shell(
     """
     job = job_registry.get_or_none(id)
     if job is None or job.kind != "shell":
-        return _failure("shell_not_found", f"Unknown shell job: {id}")
+        return failed_text("shell_not_found", f"Unknown shell job: {id}")
     result = await job_registry.cancel(id)
-    return _success(f"Shell {id} {result.status}")
+    return succeeded_text(f"Shell {id} {result.status}")
 
 
 def _wait_payload(result: WaitResult) -> dict[str, JsonValue]:

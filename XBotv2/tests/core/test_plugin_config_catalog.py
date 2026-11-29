@@ -45,6 +45,28 @@ def test_catalog_exposes_declared_schema_without_plugin_specific_rules(tmp_path)
     assert llm.config_schema["properties"]["providers"]["type"] == "object"
 
 
+def test_catalog_uses_one_overlay_revision_even_if_file_changes(tmp_path, monkeypatch):
+    from hashlib import sha256
+    from XBotv2.config.impl import plugin_catalog as catalog_module
+
+    paths = RuntimePaths.from_data_dir(tmp_path / "data")
+    ensure_initial_config(paths)
+    overlay = paths.config_dir / "plugins.yaml"
+    original = b"- id: compact\n  config: {keep_recent_turns: 2}\n"
+    overlay.write_bytes(original)
+    inherited_tree = catalog_module._layer_tree
+
+    def replace_during_read(*args, **options):
+        overlay.write_text("- id: compact\n  config: {keep_recent_turns: 3}\n")
+        return inherited_tree(*args, **options)
+
+    monkeypatch.setattr(catalog_module, "_layer_tree", replace_during_read)
+    catalog = plugin_config_catalog(paths, tmp_path, "global")
+    compact = next(item for item in catalog.plugins if item.plugin_id == "compact")
+    assert compact.scope_config["keep_recent_turns"] == compact.effective_config["keep_recent_turns"] == 2
+    assert catalog.revision == sha256(original).hexdigest()
+
+
 def test_bundled_tree_lists_every_plugin_and_provider_setting():
     for entry in PluginTree.from_yaml(DEFAULT_TREE).entries:
         schema = loader.config_schema(entry)

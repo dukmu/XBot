@@ -18,7 +18,6 @@ from XBotv2.core.api.errors import OperationError
 from XBotv2.agentloop.api.contracts import TOOLS, AgentLoopPort, InboxItem, RuntimeInput
 from XBotv2.core.api.tools import Tool, ToolOutcome, failed_text, succeeded_text
 from xcore.api.events import EventDispatch
-from XBotv2.agentloop.api.events import SessionLifecycle
 from XBotv2.core.api.domain import InboxTarget
 from XBotv2.core.api.prompts import prompt_container, prompt_element
 from XBotv2.coretools.api.execution import SELECT_SHELL_EXECUTOR, SelectShellExecutor
@@ -212,14 +211,15 @@ class JobHandlers:
     def defer_idle_unload(self, _key) -> str | None:
         return "background work is still active" if self._registry.is_busy() else None
 
-    async def close(self, _event: SessionLifecycle) -> None:
-        await self._registry.shutdown()
-
 
 async def mount_thread(ctx, config):
     registry = ctx.require(JOB_REGISTRY)
-    for field in config.model_fields_set:
-        if getattr(config, field) != getattr(registry, "_" + field):
+    budgets = {
+        "completed_limit": registry.completed_limit,
+        "completed_bytes": registry.completed_bytes,
+    }
+    for field, value in config.model_dump(exclude_unset=True).items():
+        if value != budgets[field]:
             raise ValueError(f"jobs.{field} is process-scoped and cannot be overridden per thread")
     await ctx.plugin(JobsRuntimeComponent(), config)
 

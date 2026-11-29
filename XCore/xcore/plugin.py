@@ -904,29 +904,23 @@ class PluginHandle:
     @property
     def activation_errors(self) -> tuple[tuple[str, BaseException], ...]:
         """Failures in this owner and its independently activated children."""
-        errors = []
-        for fiber in self._fiber.ctx.registry._all_fibers():
-            ancestor = fiber
-            while isinstance(ancestor, Fiber):
-                if ancestor is self._fiber:
-                    if fiber._error is not None:
-                        errors.append((fiber.name, fiber._error))
-                    break
-                ancestor = ancestor.parent.fiber
-        return tuple(errors)
+        ctx = self._fiber.ctx
+        return tuple(
+            (fiber.name, fiber._error)
+            for fiber in ctx.registry._fibers_in_scope(ctx)
+            if fiber._error is not None
+        )
 
     @property
     def missing_dependencies(self) -> tuple[str, ...]:
         """Required services currently unavailable to this plugin."""
-        missing = set()
-        for fiber in self._fiber.ctx.registry._all_fibers():
-            ancestor = fiber
-            while isinstance(ancestor, Fiber):
-                if ancestor is self._fiber:
-                    missing.update(name for name, required in fiber.inject.items()
-                                   if required and fiber.ctx.get(name, strict=True) is None)
-                    break
-                ancestor = ancestor.parent.fiber
+        ctx = self._fiber.ctx
+        missing = {
+            name
+            for fiber in ctx.registry._fibers_in_scope(ctx)
+            for name, required in fiber.inject.items()
+            if required and fiber.ctx.get(name, strict=True) is None
+        }
         return tuple(sorted(missing))
 
     async def dispose(self) -> None:

@@ -221,6 +221,6 @@ def mount_thread(ctx, config):
 
 
 mount_thread.supports_subagents = True
-mount_thread.inject = getattr(BrowserPlugin, "inject", ())
+mount_thread.inject = BrowserPlugin.inject
 mount_thread.provide = ()
-mount_thread.Config = getattr(BrowserPlugin, "Config", None)
+mount_thread.Config = BrowserPlugin.Config

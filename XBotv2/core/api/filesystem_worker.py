@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import fnmatch
 import hashlib
+import io
 import json
 import mimetypes
 import os
@@ -71,9 +72,43 @@ def _read(
             "offset and char_offset must be >= 0; limit and max_chars must be >= 1",
             path=path,
         )
-    metadata = _file_metadata(target, inspect_text=False, capture_version=capture_version)
-    handle = target.open("r", encoding="utf-8", newline="")
+    with target.open("rb", buffering=0) as source, _ReadStream(source) as stream:
+        metadata = _file_metadata(target, inspect_text=False, source=stream)
+        stream.seek(0)
+        with io.TextIOWrapper(stream, encoding="utf-8", newline="") as text:
+            try:
+                is_text = not _contains_binary_controls(text.read(8192))
+            except UnicodeDecodeError:
+                is_text = False
+            text.seek(0)
+            if capture_version:
+                stream.digest = hashlib.sha256()
+            try:
+                if is_text:
+                    metadata.update(_read_text_page(text, path, offset, limit, char_offset, max_chars))
+            except UnicodeDecodeError:
+                is_text = False
+            if not is_text:
+                metadata.update(is_text=False, content="")
+            if stream.digest is not None:
+                # A decoder may reject a binary file before reaching the end.
+                while stream.read1(1024 * 1024):
+                    pass
+                metadata["sha256"] = stream.digest.hexdigest()
+            return metadata
 
+
+class _ReadStream(io.BufferedReader):
+    digest = None
+
+    def read1(self, size=-1):
+        data = super().read1(size)
+        if self.digest is not None:
+            self.digest.update(data)
+        return data
+
+
+def _read_text_page(handle, path, offset, limit, char_offset, max_chars) -> dict[str, JsonValue]:
     parts: list[str] = []
     chars = 0
     total_lines = 0
@@ -82,45 +117,36 @@ def _read(
     next_char_offset = char_offset
     partial = False
     first_selected_seen = False
-    try:
-        with handle:
-            sample = handle.read(8192)
-            if _contains_binary_controls(sample):
-                return {**metadata, "is_text": False, "content": ""}
-            handle.seek(0)
-            for index, line in enumerate(handle):
-                total_lines = index + 1
-                if index < offset or partial or returned_lines >= limit:
-                    continue
-                skip = char_offset if not first_selected_seen else 0
-                first_selected_seen = True
-                if skip > len(line):
-                    raise FilesystemError(
-                        "invalid_range",
-                        f"char_offset {char_offset} exceeds line {offset + 1}",
-                        path=path,
-                    )
-                segment = line[skip:]
-                remaining = max_chars - chars
-                if len(segment) > remaining:
-                    parts.append(segment[:remaining])
-                    chars += remaining
-                    next_offset = index
-                    next_char_offset = skip + remaining
-                    partial = True
-                    continue
-                parts.append(segment)
-                chars += len(segment)
-                returned_lines += 1
-                next_offset = index + 1
-                next_char_offset = 0
-    except UnicodeDecodeError:
-        return {**metadata, "is_text": False, "content": ""}
+    for index, line in enumerate(handle):
+        total_lines = index + 1
+        if index < offset or partial or returned_lines >= limit:
+            continue
+        skip = char_offset if not first_selected_seen else 0
+        first_selected_seen = True
+        if skip > len(line):
+            raise FilesystemError(
+                "invalid_range",
+                f"char_offset {char_offset} exceeds line {offset + 1}",
+                path=path,
+            )
+        segment = line[skip:]
+        remaining = max_chars - chars
+        if len(segment) > remaining:
+            parts.append(segment[:remaining])
+            chars += remaining
+            next_offset = index
+            next_char_offset = skip + remaining
+            partial = True
+            continue
+        parts.append(segment)
+        chars += len(segment)
+        returned_lines += 1
+        next_offset = index + 1
+        next_char_offset = 0
 
     content = "".join(parts)
     truncated_after = partial or next_offset < total_lines
     return {
-        **metadata,
         "is_text": True,
         "line_count": total_lines,
         "offset": offset,
@@ -532,9 +558,9 @@ def _lf_lines(text: str) -> list[str]:
 
 
 def _file_metadata(
-    path: Path, *, inspect_text: bool, capture_version: bool = False,
+    path: Path, *, inspect_text: bool, capture_version: bool = False, source=None,
 ) -> dict[str, JsonValue]:
-    stat = path.stat()
+    stat = path.stat() if source is None else os.fstat(source.fileno())
     media_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
     result: dict[str, JsonValue] = {
         "path": str(path),
@@ -549,7 +575,7 @@ def _file_metadata(
         result["sha256"] = _sha256_file(path)
     if inspect_text:
         result["is_text"] = _is_text(path)
-    image = _image_metadata(path)
+    image = _image_metadata(path, source)
     if image:
         result["image"] = image
         result["media_type"] = {
@@ -764,51 +790,57 @@ def _contains_binary_controls(value: str) -> bool:
     return bool(value) and controls / len(value) > 0.1
 
 
-def _image_metadata(path: Path) -> dict[str, JsonValue] | None:
+def _image_metadata(path: Path, source=None) -> dict[str, JsonValue] | None:
     try:
+        if source is not None:
+            return _image_header(source)
         with path.open("rb") as handle:
-            header = handle.read(32)
-            if header.startswith(b"\x89PNG\r\n\x1a\n") and len(header) >= 24:
-                width, height = struct.unpack(">II", header[16:24])
-                return {"format": "PNG", "width": width, "height": height}
-            if header[:6] in {b"GIF87a", b"GIF89a"} and len(header) >= 10:
-                width, height = struct.unpack("<HH", header[6:10])
-                return {"format": "GIF", "width": width, "height": height}
-            if header.startswith(b"\xff\xd8"):
-                handle.seek(2)
-                while True:
-                    prefix = handle.read(1)
-                    if not prefix:
-                        break
-                    if prefix != b"\xff":
-                        continue
-                    marker = handle.read(1)
-                    while marker == b"\xff":
-                        marker = handle.read(1)
-                    if not marker or marker in {b"\x00", b"\xd8"}:
-                        continue
-                    if marker == b"\x01" or 0xD0 <= marker[0] <= 0xD7:
-                        continue
-                    if marker in {b"\xd9", b"\xda"}:
-                        break
-                    length_data = handle.read(2)
-                    if len(length_data) < 2:
-                        break
-                    length = struct.unpack(">H", length_data)[0]
-                    if length < 2:
-                        break
-                    if marker[0] in {
-                        0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
-                        0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF,
-                    }:
-                        data = handle.read(5)
-                        if len(data) < 5:
-                            break
-                        height, width = struct.unpack(">HH", data[1:5])
-                        return {"format": "JPEG", "width": width, "height": height}
-                    handle.seek(length - 2, os.SEEK_CUR)
+            return _image_header(handle)
     except (OSError, struct.error):
         return None
+
+
+def _image_header(handle) -> dict[str, JsonValue] | None:
+    header = handle.read(32)
+    if header.startswith(b"\x89PNG\r\n\x1a\n") and len(header) >= 24:
+        width, height = struct.unpack(">II", header[16:24])
+        return {"format": "PNG", "width": width, "height": height}
+    if header[:6] in {b"GIF87a", b"GIF89a"} and len(header) >= 10:
+        width, height = struct.unpack("<HH", header[6:10])
+        return {"format": "GIF", "width": width, "height": height}
+    if header.startswith(b"\xff\xd8"):
+        handle.seek(2)
+        while True:
+            prefix = handle.read(1)
+            if not prefix:
+                break
+            if prefix != b"\xff":
+                continue
+            marker = handle.read(1)
+            while marker == b"\xff":
+                marker = handle.read(1)
+            if not marker or marker in {b"\x00", b"\xd8"}:
+                continue
+            if marker == b"\x01" or 0xD0 <= marker[0] <= 0xD7:
+                continue
+            if marker in {b"\xd9", b"\xda"}:
+                break
+            length_data = handle.read(2)
+            if len(length_data) < 2:
+                break
+            length = struct.unpack(">H", length_data)[0]
+            if length < 2:
+                break
+            if marker[0] in {
+                0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
+                0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF,
+            }:
+                data = handle.read(5)
+                if len(data) < 5:
+                    break
+                height, width = struct.unpack(">HH", data[1:5])
+                return {"format": "JPEG", "width": width, "height": height}
+            handle.seek(length - 2, os.SEEK_CUR)
     return None
 
 

@@ -130,10 +130,6 @@ class ClientEventsPort(Protocol):
         registration: InteractionRegistration,
     ) -> Callable[[], bool]: ...
 
-    def waiter_for(self, request: InteractionRequest) -> InteractionWaiterPort: ...
-
-    def timeout_for(self, request: InteractionRequest) -> float | None: ...
-
     def resolve(
         self,
         interaction_id: str,

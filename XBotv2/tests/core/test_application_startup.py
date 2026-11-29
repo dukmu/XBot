@@ -6,15 +6,12 @@ from XBotv2.tests.runtime import engine_of
 from XBotv2.loader.api.contracts import LoadError
 from XBotv2.session.api.contracts import SESSIONS, OpenThread
 from XBotv2.llm.api.contracts import LLM
-from XBotv2.core.api.errors import OperationError
 """Tests for application startup and instance construction."""
 
 import asyncio
 import base64
 import json
 import sys
-from dataclasses import replace
-from functools import partial
 from pathlib import Path
 
 import pytest
@@ -77,7 +74,6 @@ def _write_runtime_config(data_dir, config):
 
 from XBotv2.core.api.paths import RuntimePaths
 import yaml
-from xcore.api.errors import ServiceNotFoundError
 from XBotv2.tests.runtime import thread_scope
 from XBotv2.runtime import open_runtime
 from XBotv2.loader.api.contracts import PluginOverlay
@@ -1523,26 +1519,26 @@ mount_thread.Config = getattr(ConfiguredPlugin, "Config", None)
             return "".join(part.text for part in outcome.output.parts if isinstance(part, TextPart))
 
         try:
-            result = content(await call("spawn_subagent", agent="reviewer", prompt="first"))
-            child = result.split()[2].rstrip(":")
-            assert result.endswith("accepted") or result.endswith("started")
-            assert "ready" in content(await call("wait_subagent", ids=[child], timeout_ms=10000))
-            assert "first child reply" in content(await call("read_subagent", id=child))
+            result = json.loads(content(await call("subagent", action="spawn", agent="reviewer", prompt="first")))
+            child = result["thread_id"]
+            assert result["state"] in {"running", "idle"}
+            assert "ready" in content(await call("interact", action="wait", thread_ids=[child], timeout_seconds=10))
+            assert "first child reply" in content(await call("interact", action="read", thread_id=child))
             tool_results = [
                 part.text for request in llm.requests for message in request.messages
                 if isinstance(message, ProviderTool) for part in message.parts if isinstance(part, TextPart)
             ]
             assert any("Permission denied" in text for text in tool_results)
             assert all("parent-only content" not in text for text in tool_results)
-            assert isinstance(await call("spawn_subagent", agent="reviewer", prompt="too many"), ToolFailed)
-            content(await call("followup_task", target=child, message="continue"))
-            assert "ready" in content(await call("wait_subagent", ids=[child], timeout_ms=10000))
-            assert "second child reply" in content(await call("read_subagent", id=child))
-            content(await call("close_subagent", id=child))
-            assert "second child reply" in content(await call("read_subagent", id=child))
-            content(await call("send_message", target=child, message="remember this"))
-            assert isinstance(await call("spawn_subagent", agent="reviewer", prompt="still full"), ToolFailed)
-            content(await call("close_subagent", id=child))
+            assert isinstance(await call("subagent", action="spawn", agent="reviewer", prompt="too many"), ToolFailed)
+            content(await call("interact", action="send", thread_id=child, message="continue"))
+            assert "ready" in content(await call("interact", action="wait", thread_ids=[child], timeout_seconds=10))
+            assert "second child reply" in content(await call("interact", action="read", thread_id=child))
+            content(await call("interact", action="close", thread_id=child))
+            assert "second child reply" in content(await call("interact", action="read", thread_id=child))
+            content(await call("interact", action="send", thread_id=child, message="remember this", wake=False, reopen=True))
+            assert isinstance(await call("subagent", action="spawn", agent="reviewer", prompt="still full"), ToolFailed)
+            content(await call("interact", action="close", thread_id=child))
         finally:
             await host.close()
 
@@ -1552,7 +1548,7 @@ mount_thread.Config = getattr(ConfiguredPlugin, "Config", None)
                 session_id="continuous-child", thread_id="main", mode="resume",
                 provider_name="default", workspace_root=str(temp_workspace), no_plugins=False,
             )
-            assert "second child reply" in content(await call("read_subagent", id=child))
+            assert "second child reply" in content(await call("interact", action="read", thread_id=child))
         finally:
             await host.close()
 
@@ -1593,14 +1589,15 @@ mount_thread.Config = getattr(ConfiguredPlugin, "Config", None)
             return "".join(part.text for part in outcome.output.parts if isinstance(part, TextPart))
 
         try:
-            child = text(await call("spawn_subagent", agent="reviewer", prompt="start")).split()[2].rstrip(":")
+            result = json.loads(text(await call("subagent", action="spawn", agent="reviewer", prompt="start")))
+            child = result["thread_id"]
             await asyncio.wait_for(started.wait(), 10)
-            text(await call("cancel_subagent", id=child))
-            assert "cancelled" in text(await call("wait_subagent", ids=[child], timeout_ms=10000))
-            assert isinstance(await call("read_subagent", id=child), ToolFailed)
-            text(await call("followup_task", target=child, message="continue"))
-            assert "ready" in text(await call("wait_subagent", ids=[child], timeout_ms=10000))
-            assert "reply after cancellation" in text(await call("read_subagent", id=child))
+            text(await call("interact", action="interrupt", thread_id=child))
+            assert "cancelled" in text(await call("interact", action="wait", thread_ids=[child], timeout_seconds=10))
+            assert isinstance(await call("interact", action="read", thread_id=child), ToolFailed)
+            text(await call("interact", action="send", thread_id=child, message="continue"))
+            assert "ready" in text(await call("interact", action="wait", thread_ids=[child], timeout_seconds=10))
+            assert "reply after cancellation" in text(await call("interact", action="read", thread_id=child))
         finally:
             await host.close()
 

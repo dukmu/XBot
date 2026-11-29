@@ -3,7 +3,9 @@
 import pytest
 from types import SimpleNamespace
 from pydantic import TypeAdapter, ValidationError
-from XBotv2.agentloop.api.outputs import LoopEvent, LoopTurnStarted, is_loop_event
+from XBotv2.agentloop.api.outputs import (
+    LoopEvent, LoopTurnEnded, LoopTurnStarted, TurnFinished, is_loop_event,
+)
 from XBotv2.core.api.domain import (
     AgentExecutionLimits,
     Cursor,
@@ -14,8 +16,10 @@ from XBotv2.core.api.domain import (
     ResolvedModelSelection,
     ResolvedRuntimeSelection,
     SessionScope,
+    TokenCounters,
     TurnId,
     TurnScope,
+    UsageDelta,
 )
 from XBotv2.core.api.history import HistoryPage
 from XBotv2.core.api.timing import SessionStats
@@ -44,6 +48,23 @@ def _mutation(*, removed_turns: int = 0, turns: int = 0) -> HistoryMutation:
         history=HistoryPage(items=(), older_cursor=None),
         stats=SessionStats(turns=turns),
     )
+
+
+def test_python_stream_can_request_the_turn_usage_fields():
+    frame = SessionEventFrame(
+        sequence=7,
+        scope=TurnScope(TurnId("turn-17")),
+        event=LoopTurnEnded(
+            turn=3, outcome=TurnFinished(stop_reason="completed"), duration_ms=1250,
+            usage=UsageDelta(counters=TokenCounters(input=15, output=7, cache_read=200)),
+            model_requests=2,
+        ),
+    )
+    default = _decode(_format_sse(frame, session_id="s1", thread_id="main"))
+    assert set(default.payload) == {"turn", "outcome", "duration_ms"}
+    measured = _decode(_format_sse(frame, session_id="s1", thread_id="main", turn_usage=True))
+    assert measured.payload["usage"]["counters"]["cache_read"] == 200
+    assert measured.payload["model_requests"] == 2
 
 
 def test_session_frame_encodes_scope_kind_and_payload():

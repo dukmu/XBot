@@ -41,6 +41,6 @@ def mount_thread(ctx, config):
 
 
 mount_thread.supports_subagents = False
-mount_thread.inject = getattr(CaptionPlugin, "inject", ())
+mount_thread.inject = CaptionPlugin.inject
 mount_thread.provide = ("caption",)
-mount_thread.Config = getattr(CaptionPlugin, "Config", None)
+mount_thread.Config = CaptionPlugin.Config

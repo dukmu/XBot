@@ -4,20 +4,19 @@ from __future__ import annotations
 from XBotv2.agentloop.api.models import PendingInputData
 from XBotv2.agentloop.api.context import RequestContext
 
-import re
 import secrets
 from dataclasses import dataclass
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncIterator
 from contextlib import AbstractAsyncContextManager
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol, TypeVar
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 from XBotv2.core.api.history import HistoryPage
-from XBotv2.core.api.messages import CompactionSummaryMessage, ConversationMessage
 from XBotv2.core.api.metadata import ThreadMetadata
 from XBotv2.core.api.timing import SessionStats
-from XBotv2.core.api.domain import EventScope, InboxTarget, UsageSnapshot
+from XBotv2.core.api.messages import ConversationMessage
+from XBotv2.core.api.domain import EventScope, UsageSnapshot
 from XBotv2.session.api.records import ConversationRecord
 
 if TYPE_CHECKING:
@@ -78,26 +77,6 @@ class SessionEventSubscription(AsyncIterator[SessionEventFrame], Protocol):
     """A live cursor over one session's event stream."""
 
     async def aclose(self) -> None: ...
-
-
-def compaction_summary_text(messages: Iterable[ConversationMessage]) -> str:
-    """Read the summary text out of a compaction replacement.
-
-    The replacement message carries the summary inside a
-    ``conversation_summary`` prompt container; clients render that text as
-    the expandable compaction entry.
-    """
-    for message in messages:
-        content = (
-            message.summary if isinstance(message, CompactionSummaryMessage) else ""
-        )
-        match = re.search(
-            r"<conversation_summary[^>]*>([\s\S]*?)</conversation_summary>",
-            content,
-        )
-        if match:
-            return match.group(1).strip()
-    return ""
 
 
 @dataclass(frozen=True, slots=True)

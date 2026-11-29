@@ -216,6 +216,6 @@ def mount_thread(ctx, config):
 
 
 mount_thread.supports_subagents = True
-mount_thread.inject = getattr(CoreToolsComponent, "inject", ())
+mount_thread.inject = CoreToolsComponent.inject
 mount_thread.provide = ()
-mount_thread.Config = getattr(CoreToolsComponent, "Config", None)
+mount_thread.Config = CoreToolsComponent.Config

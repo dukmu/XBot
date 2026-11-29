@@ -291,6 +291,5 @@ def mount_thread(ctx, config):
 
 
 mount_thread.supports_subagents = True
-mount_thread.inject = getattr(SkillsPlugin, "inject", ())
+mount_thread.inject = SkillsPlugin.inject
 mount_thread.provide = ()
-mount_thread.Config = getattr(SkillsPlugin, "Config", None)

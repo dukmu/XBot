@@ -751,9 +751,12 @@ class XBotClient:
         *,
         after: int | None = None,
     ) -> AsyncGenerator[ServerEvent, None]:
+        params: dict[str, JsonValue] = {"turn_usage": True}
+        if after is not None:
+            params["after"] = after
         return self._stream(
             f"{thread_path(session_id, thread_id)}/events",
-            params={"after": after} if after is not None else None,
+            params=params,
         )
 
     def stream_workspace_events(

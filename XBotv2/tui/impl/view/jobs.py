@@ -4,11 +4,10 @@ from __future__ import annotations
 
 from typing import Sequence
 
-from XBotv2.jobs.api.contracts import JobView
+from XBotv2.jobs.api.contracts import ACTIVE_JOB_STATES, JobView
 from XBotv2.tui.impl.view.display import clip_cells, terminal_label
 from XBotv2.tui.impl.view.rows import KeyedRows
 
-_UNFINISHED = frozenset({"queued", "running"})
 
 # A glyph marks the state visually; the state *word* is the server's own, so the
 # panel cannot drift from the vocabulary the protocol uses.
@@ -40,8 +39,8 @@ def order_jobs(jobs: Sequence[JobView]) -> tuple[JobView, ...]:
     The user cares about what is still running; a stable sort keeps equal keys in
     the order the server reported them.
     """
-    unfinished = [job for job in jobs if job.state in _UNFINISHED]
-    finished = [job for job in jobs if job.state not in _UNFINISHED]
+    unfinished = [job for job in jobs if job.state in ACTIVE_JOB_STATES]
+    finished = [job for job in jobs if job.state not in ACTIVE_JOB_STATES]
     finished.sort(key=lambda job: job.elapsed_ms, reverse=True)
     return tuple(unfinished) + tuple(finished)
 
@@ -67,7 +66,7 @@ def job_row(job: JobView, *, width: int = 80) -> str:
 
 
 def _elapsed(job: JobView) -> str:
-    if job.state in _UNFINISHED:
+    if job.state in ACTIVE_JOB_STATES:
         return ""
     return f"{job.elapsed_ms / 1000:.1f}s"
 

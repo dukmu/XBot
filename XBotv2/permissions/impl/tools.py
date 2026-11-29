@@ -8,7 +8,6 @@ from pathlib import Path
 import secrets
 import re
 from typing import TYPE_CHECKING
-from XBotv2.core.api.tools import tool_parameters_schema
 from XBotv2.core.api.parts import TextPart
 from XBotv2.core.api.tools import Tool, ToolError, ToolFailed, ToolOutput, ToolSucceeded
 from XBotv2.permissions.api.models import Allowed, Approval, ApprovalPort, NamedPermission, PermissionRequest
@@ -23,7 +22,7 @@ if TYPE_CHECKING:
 
 def exact_permission_args(tool: Tool, patterns: dict[str, str]) -> dict[str, str] | None:
     """A named request is reviewable when every argument has one literal value."""
-    schema = tool_parameters_schema(tool)
+    schema = tool.parameters
     properties = schema.get("properties", {})
     if schema.get("additionalProperties") is not False or patterns.keys() != properties.keys():
         return None

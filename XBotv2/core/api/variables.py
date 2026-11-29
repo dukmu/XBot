@@ -8,7 +8,6 @@ from collections.abc import Iterator, Mapping
 from pathlib import Path
 from types import MappingProxyType
 from XBotv2.core.api.paths import RuntimePaths, ThreadPaths
-from XBotv2.core.api.artifacts import ArtifactKind
 
 _NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _REFERENCE = re.compile(r"\$\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
@@ -113,7 +112,7 @@ class RuntimeVariables(Mapping[str, str]):
         values.update(
             {
                 "artifacts": thread.artifacts_dir,
-                "tool_results": thread.artifact_dir(ArtifactKind.TOOL_RESULT),
+                "tool_results": thread.artifacts_dir,
                 "session_id": thread.session_id,
                 "thread_id": thread.thread_id,
             }

@@ -13,6 +13,19 @@ from typing import Annotated, Literal, Mapping, NewType, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
+
+def merge_json_objects(
+    base: Mapping[str, JsonValue], overlay: Mapping[str, JsonValue],
+) -> dict[str, JsonValue]:
+    """Merge nested objects, with overlay values replacing all other values."""
+    merged = dict(base)
+    for key, value in overlay.items():
+        current = merged.get(key)
+        if isinstance(current, dict) and isinstance(value, dict):
+            value = merge_json_objects(current, value)
+        merged[key] = value
+    return merged
+
 MessageId = NewType("MessageId", str)
 TurnId = NewType("TurnId", str)
 InteractionId = NewType("InteractionId", str)

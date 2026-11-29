@@ -238,14 +238,6 @@ class CommandRegistry:
         ranked.sort(key=lambda item: (item[0], item[1]))
         return tuple(spec for _, _, spec in ranked)
 
-    def labels(self) -> tuple[str, ...]:
-        return tuple(
-            f"{spec.name}  {spec.description}"
-            for spec in (self.get(name) for name in self.names())
-            if spec is not None
-        )
-
-
 def format_command_help(spec: CommandDescription) -> str:
     """Render the public catalog entry without restating command metadata."""
     lines = [f"{spec.slash} — {spec.description}", f"Usage: {spec.usage}"]

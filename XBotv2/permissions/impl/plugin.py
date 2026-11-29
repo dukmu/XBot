@@ -459,9 +459,9 @@ async def mount_thread(ctx, config):
 
 mount_thread.supports_subagents = True
 mount_thread.required_in_subagents = True
-mount_thread.inject = getattr(PermissionsComponent, "inject", ())
+mount_thread.inject = PermissionsComponent.inject
 mount_thread.provide = (APPROVAL, PERMISSIONS, _REVIEWER)
-mount_thread.Config = getattr(PermissionsComponent, "Config", None)
+mount_thread.Config = PermissionsComponent.Config
 
 
 def mount_process(ctx, config):

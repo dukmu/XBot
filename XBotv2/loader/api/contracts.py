@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, TextIO
 import yaml
 from pydantic import JsonValue, TypeAdapter
+from XBotv2.core.api.domain import merge_json_objects
 from XBotv2.core.api.variables import expand_env_refs
 
 
@@ -288,21 +289,6 @@ class PluginTree:
         ])
 
 
-def _merge_config(
-    base: dict[str, JsonValue],
-    overlay: dict[str, JsonValue],
-) -> dict[str, JsonValue]:
-    merged = dict(base)
-    for key, value in overlay.items():
-        current = merged.get(key)
-        merged[key] = (
-            _merge_config(current, value)
-            if isinstance(current, dict) and isinstance(value, dict)
-            else value
-        )
-    return merged
-
-
 def _merge_entry(current: PluginEntry, patch: PluginPatch) -> PluginEntry:
     return PluginEntry(
         id=patch.id,
@@ -310,7 +296,7 @@ def _merge_entry(current: PluginEntry, patch: PluginPatch) -> PluginEntry:
         config=(
             current.config
             if isinstance(patch.config, _Unset)
-            else _merge_config(current.config, patch.config)
+            else merge_json_objects(current.config, patch.config)
         ),
         disabled=(
             current.disabled

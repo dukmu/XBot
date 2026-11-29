@@ -32,7 +32,6 @@ import yaml
 from rich.cells import cell_len
 from fastapi import FastAPI, Request
 from fastapi.responses import StreamingResponse
-from textual.widgets import Static
 from XBotv2.client import XBotClient, XBotClientError
 from XBotv2.core.api.domain import ProviderError
 from XBotv2.core.api.history import SurfaceReplaced
@@ -50,8 +49,7 @@ from XBotv2.tui.tests.factories import PNG_BYTES, tui_app
 from XBotv2.tui.impl.app import TuiApp
 from XBotv2.tui.impl.transport import TransportConfig
 from XBotv2.tui.impl.view.composer import Composer, ComposerInput, composer_can_submit
-from XBotv2.tui.impl.view.jobs import JobPanel
-from XBotv2.tui.impl.view.status_bar import StatusBar, StatusPanel
+from XBotv2.tui.impl.view.status_bar import StatusBar
 from XBotv2.tui.impl.view.transcript import TranscriptScroll
 
 SESSION_ID = "tui-e2e"
@@ -523,6 +521,13 @@ async def base_url(
                 "input_tokens": 60, "output_tokens": 24,
                 "cache_read_input_tokens": 30, "cache_creation_input_tokens": 10,
             },
+        }, {
+            "content": "A second measured answer",
+            "chunks": [{"content": "A second "}, {"content": "measured answer"}],
+            "chunk_delay_ms": 200,
+            "usage_metadata": {
+                "input_tokens": 7, "output_tokens": 6, "cache_read_input_tokens": 96,
+            },
         }]
     elif scenario == "queue_stream":
         model_responses = [
@@ -584,12 +589,13 @@ async def base_url(
                     {"tool_calls": [{
                         "id": "discover-reviewer-tools",
                         "name": "discover_tools",
-                        "args": {"group": "subagents", "query": "spawn_subagent wait_subagent"},
+                        "args": {"group": "subagents", "query": "subagent interact"},
                     }]},
                     {"tool_calls": [{
                         "id": "spawn-reviewer",
-                        "name": "spawn_subagent",
+                        "name": "subagent",
                         "args": {
+                            "action": "spawn",
                             "agent": "reviewer",
                             "prompt": "Inspect the proposed change.",
                         },
@@ -599,8 +605,8 @@ async def base_url(
                     self.parent_responses.extend([
                         {"tool_calls": [{
                             "id": "wait-reviewer",
-                            "name": "wait_subagent",
-                            "args": {"mode": "all"},
+                            "name": "interact",
+                            "args": {"action": "wait", "mode": "all"},
                         }]},
                         {"content": "The delegated review is complete."},
                     ])
@@ -3651,7 +3657,7 @@ async def test_a_real_server_command_runs_and_answers(real_client: XBotClient) -
 # --- the client-side report and the pickers, over real HTTP ---------------
 
 
-async def test_status_panel_reports_the_attached_thread_over_http(real_client: XBotClient) -> None:
+async def test_status_transcript_reports_the_attached_thread_over_http(real_client: XBotClient) -> None:
     app = tui(real_client)
     async with app.run_test(size=(100, 24)) as pilot:
         await wait_for(pilot, lambda: connected_and_idle(app), description="connected")
@@ -3671,10 +3677,12 @@ async def test_status_panel_reports_the_attached_thread_over_http(real_client: X
                     break
         app.query_one("#composer", Composer).load_text("/status")
         await pilot.press("enter")
-        await wait_for(pilot, lambda: bool(app.query(StatusPanel)), description="TUI status panel")
-        with app.console.capture() as capture:
-            app.console.print(app.query_one(StatusPanel).details.content)
-        report = capture.get()
+        await wait_for(
+            pilot, lambda: "Latest model request" in transcript_text(app),
+            description="status output in the conversation",
+        )
+        report = transcript_text(app)
+        assert app._active_panel is None
         assert SESSION_ID in report
         assert f"{THREAD_ID} · main" in report
         assert "Context and thread usage" in report
@@ -3705,30 +3713,27 @@ async def test_real_cli_reports_turn_usage_and_rates_at_narrow_width(
         assert "A measured answer" in completed
         (tmp_path / "turn-summary.txt").write_text(completed, encoding="utf-8")
 
+        _tmux("send-keys", "-t", name, "-l", "measure a different request")
+        _tmux("send-keys", "-t", name, "Enter")
+        second = await _wait_for_tmux_screen(
+            name, lambda screen: "103 in / 6 out" in screen and "93% cache hit" in screen,
+            description="only the second turn's reported model usage",
+        )
+        assert "A second measured answer" in second
+        assert "203 in / 30 out" not in second
+
         _tmux("send-keys", "-t", name, "-l", "/sta")
         await _wait_for_tmux_screen(
             name, lambda screen: "/statusline" in screen and "/status " in screen,
             description="the two aligned slash matches",
         )
         _tmux("send-keys", "-t", name, "Enter")
-        await _wait_for_tmux_screen(name, lambda screen: "Context and thread usage" in screen, description="the complete status panel")
-        _tmux("send-keys", "-t", name, "PageDown")
-        await _wait_for_tmux_screen(
-            name, lambda screen: "Latest model request" in screen or "Last turn" in screen,
-            description="the first page of status details",
-        )
-        _tmux("send-keys", "-t", name, "PageDown")
         report = await _wait_for_tmux_screen(
-            name, lambda screen: "Input rate" in screen and "Output rate" in screen and "out t/s" in screen,
-            description="the measured input and output rates",
+            name, lambda screen: "Input rate" in screen and "Output rate" in screen,
+            description="the status report in the transcript",
         )
         assert "in t/s" in report
         (tmp_path / "status-rates.txt").write_text(report, encoding="utf-8")
-        _tmux("send-keys", "-t", name, "Escape")
-        await _wait_for_tmux_screen(
-            name, lambda screen: "Elapsed" not in screen and "Esc close" not in screen,
-            description="the status report to close before opening its preferences",
-        )
         _tmux("send-keys", "-t", name, "-l", "/statusline")
         await _wait_for_tmux_screen(
             name, lambda screen: "❯ /statusline" in screen,

@@ -52,7 +52,7 @@ class Delivery(Enum):
 # row all speak one vocabulary, with no translation table to drift.
 ToolStatus = Literal["pending", "running", "success", "error", "denied", "cancelled"]
 
-_UNFINISHED_TOOL_STATUSES: frozenset[str] = frozenset({"pending", "running"})
+OPEN_TOOL_STATUSES: frozenset[str] = frozenset({"pending", "running"})
 
 
 @dataclass(frozen=True)

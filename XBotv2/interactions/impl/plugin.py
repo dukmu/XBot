@@ -173,9 +173,8 @@ async def mount_thread(ctx, config):
 
 
 mount_thread.supports_subagents = True
-mount_thread.inject = getattr(InteractionsComponent, "inject", ())
+mount_thread.inject = InteractionsComponent.inject
 mount_thread.provide = ("client_events", "interactions")
-mount_thread.Config = getattr(InteractionsComponent, "Config", None)
 
 
 async def mount_client_http(ctx):

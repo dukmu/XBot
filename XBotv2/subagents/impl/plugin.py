@@ -7,7 +7,7 @@ from XBotv2.agents.api.contracts import AGENT_CATALOG, AGENT_RUNTIME
 from XBotv2.agentloop.api.contracts import TOOLS, INBOX
 from XBotv2.agentloop.api.storage import ARCHIVE
 from xcore.api.context import Context
-from XBotv2.subagents.impl.service import SubagentCatalogPrompt, SubagentLauncher, SubagentTools
+from XBotv2.subagents.impl.service import SubagentCatalogPrompt, SubagentLauncher
 from XBotv2.agentloop.api.context_events import CONTEXT_COMPONENTS_BUILT
 from XBotv2.core.api.tools import Tool
 from XBotv2.subagents.api.contracts import SubagentsConfig, SUBAGENTS, SUBAGENT_CONTROL
@@ -37,12 +37,6 @@ class SubagentsRuntimeComponent:
         config: SubagentsConfig,
     ) -> None:
         timeout_seconds = config.timeout_seconds
-        # The catalog is contributed per build (dynamic content), not as a
-        # static prompt component registered from an out-of-apply listener.
-        ctx.on(
-            CONTEXT_COMPONENTS_BUILT,
-            SubagentCatalogPrompt(ctx.require(AGENT_CATALOG), ctx.require(TOOLS)).contribute,
-        )
         runtime = ctx.require(AGENT_RUNTIME)
         launcher = SubagentLauncher(
             catalog=ctx.require(AGENT_CATALOG),
@@ -55,37 +49,16 @@ class SubagentsRuntimeComponent:
             inbox=ctx.require(INBOX),
             allowed_model_routes=config.allowed_model_routes,
         )
-        handlers = SubagentTools(
-            launcher=launcher,
-        )
+        tools = ctx.require(TOOLS)
+        ctx.on(CONTEXT_COMPONENTS_BUILT, SubagentCatalogPrompt(launcher, tools).contribute)
         control = ChildControl(
             launcher, lambda: runtime.current_selection().active, timeout_seconds
         )
         ctx.provide(SUBAGENT_CONTROL, control)
         ctx.pre_stop(launcher.close)
-        tools = ctx.require(TOOLS)
         for name, handler in (("subagent", control.subagent), ("interact", control.interact_tool)):
             tools.register(
                 replace(Tool.from_function(handler, name=name), disclosure_group="subagents")
-            )
-        ctx.require(TOOLS).register(
-            replace(Tool.from_function(handlers.spawn_subagent), disclosure_group="subagents"),
-            timeout_seconds=timeout_seconds or None,
-        )
-        for handler in (
-            handlers.send_message,
-            handlers.followup_task,
-            handlers.list_subagents,
-            handlers.wait_subagent,
-            handlers.read_subagent,
-            handlers.cancel_subagent,
-            handlers.close_subagent,
-        ):
-            ctx.require(TOOLS).register(
-                replace(
-                    Tool.from_function(handler),
-                    disclosure_group="subagents",
-                )
             )
 
 

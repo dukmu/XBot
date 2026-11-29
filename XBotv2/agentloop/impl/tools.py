@@ -37,7 +37,7 @@ from XBotv2.core.api.provider import ToolSchema
 from XBotv2.core.api.runtime_logging import DEFAULT_RUNTIME_LOG, RuntimeLog
 from XBotv2.core.api.tools import (
     ContinueTurn, GuardDecision, Tool, ToolCall, ToolCallRef, ToolCancelled, ToolDenied,
-    ToolError, ToolExecution, ToolFailed, ToolInvocation, ToolOutcome, ToolOutput, ToolSucceeded,
+    ToolExecution, ToolFailed, ToolInvocation, ToolOutcome, ToolOutput, ToolSucceeded, failed_text,
 )
 
 
@@ -286,10 +286,6 @@ class ToolDispatchTimeoutError(TimeoutError):
     """The dispatch deadline elapsed, as distinct from a timeout inside a tool."""
 
 
-def _failure(code: str, message: str) -> ToolFailed:
-    return ToolFailed(error=ToolError(code=code, message=message), output=ToolOutput())
-
-
 async def execute_tools(
     tool_calls: list[ToolCall],
     registry: ToolRegistry,
@@ -306,7 +302,7 @@ async def execute_tools(
     for index, call in enumerate(tool_calls):
         started = time.perf_counter()
         if max_calls is not None and index >= max_calls:
-            outcome = _failure("tool_budget_exhausted", "Tool call limit reached before dispatch.")
+            outcome = failed_text("tool_budget_exhausted", "Tool call limit reached before dispatch.")
         else:
             call, outcome = await _execute_one(
                 call,
@@ -359,7 +355,7 @@ async def _execute_one(
 ) -> tuple[ToolCall, ToolOutcome]:
     entry = registry.get(call.name)
     if entry is None:
-        return call, _failure("not_registered", f"Tool not registered: {call.name}")
+        return call, failed_text("not_registered", f"Tool not registered: {call.name}")
     invocation = (
         ToolInvocation(assistant_message_id, call.id) if assistant_message_id is not None else None
     )
@@ -372,13 +368,13 @@ async def _execute_one(
         # Eligibility can change while a hook is suspended.
         entry = registry.get(call.name)
         if entry is None:
-            return call, _failure("not_registered", f"Tool not registered: {call.name}")
+            return call, failed_text("not_registered", f"Tool not registered: {call.name}")
     tool = entry.tool
     args = dict(call.args)
     try:
         Draft202012Validator(tool.parameters).validate(args)
     except ValidationError as exc:
-        return call, _failure("invalid_arguments", exc.message)
+        return call, failed_text("invalid_arguments", exc.message)
     escape = tool.sandbox_escape(args) if tool.sandbox_escape is not None else None
     if escape is not None and not approval_layer_active:
         return call, ToolDenied(reason="Sandbox escape requires an active approval layer")
@@ -398,10 +394,10 @@ async def _execute_one(
         else:
             outcome = ToolSucceeded(output=_coerce_output(value))
     except ToolDispatchTimeoutError as exc:
-        outcome = _failure("tool_timeout", str(exc))
+        outcome = failed_text("tool_timeout", str(exc))
     except Exception as exc:
         runtime_log.exception("tool.execute.failed", error_type=type(exc).__name__, tool=call.name)
-        outcome = _failure("tool_error", str(exc))
+        outcome = failed_text("tool_error", str(exc))
     return call, outcome
 
 

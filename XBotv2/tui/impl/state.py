@@ -58,7 +58,7 @@ from XBotv2.core.api.domain import (
     ResolvedRuntimeSelection,
     UsageSnapshot,
 )
-from XBotv2.jobs.api.contracts import JobView
+from XBotv2.jobs.api.contracts import ACTIVE_JOB_STATES, JobView
 from XBotv2.permissions.api.models import NamedPermission, PermissionRequest, ToolPermission
 from XBotv2.permissions.api.protocol import PermissionResponseRecorded, PermissionReviewStatus
 from XBotv2.agentloop.api.models import PendingInputData
@@ -85,6 +85,7 @@ from XBotv2.tui.impl.events import (
     InteractionRequest,
     InteractionResolved,
     InterruptAsked,
+    InterruptFailed,
     InterruptSettled,
     LocalNotice,
     TranscriptCleared,
@@ -99,6 +100,7 @@ from XBotv2.tui.impl.events import (
 from XBotv2.tui.impl.turn_metrics import TurnMetrics
 from XBotv2.tui.impl.status import Interaction, Interrupt, ServerTurn, StatusFacts
 from XBotv2.tui.impl.timeline import (
+    OPEN_TOOL_STATUSES,
     AssistantEntry,
     Delivery,
     Entry,
@@ -109,12 +111,6 @@ from XBotv2.tui.impl.timeline import (
     ToolStatus,
     UserEntry,
 )
-
-# A tool is unfinished until a result arrives; these are the two client-side
-# states, the other four are the server's own result statuses.
-_UNFINISHED_TOOL_STATUSES: frozenset[str] = frozenset({"pending", "running"})
-_RUNNING_JOB_STATUSES: frozenset[str] = frozenset({"queued", "running"})
-
 
 # ``ThreadSummary.kind`` is the authority for these two words
 # (``tests/tui/test_reuse.py`` pins them to the wire's Literal).
@@ -410,7 +406,7 @@ def reduce(state: SessionState, event: UiEvent, *, now: float | None = None) -> 
 
     elif isinstance(event, LoopTurnStarted):
         state.turn = event.turn
-        state.active_turn_metrics = TurnMetrics(started_at=clock)
+        state.active_turn_metrics = TurnMetrics(turn=event.turn, started_at=clock)
         state.facts = replace(
             state.facts,
             server_turn=ServerTurn.RUNNING,
@@ -435,11 +431,18 @@ def reduce(state: SessionState, event: UiEvent, *, now: float | None = None) -> 
         )
 
         metrics, state.active_turn_metrics = state.active_turn_metrics, None
+        if metrics is not None and metrics.turn != state.turn:
+            metrics = None
         duration = event.payload.duration_ms
+        usage = event.payload.usage
         if metrics is None and duration is not None:
-            metrics = TurnMetrics(started_at=clock)
+            metrics = TurnMetrics(turn=state.turn, started_at=clock)
         if metrics is not None:
-            metrics.elapsed = duration / 1000 if duration is not None else max(0, clock - metrics.started_at)
+            elapsed = duration / 1000 if duration is not None else max(0, clock - metrics.started_at)
+            metrics.finish(
+                elapsed, usage.counters if usage is not None else None,
+                event.payload.model_requests,
+            )
             state.last_turn_metrics = metrics
             outcome = event.payload.outcome
             verb = "Turn interrupted after" if isinstance(event, TurnCancelled) else "Worked for"
@@ -463,29 +466,17 @@ def reduce(state: SessionState, event: UiEvent, *, now: float | None = None) -> 
         state.facts = replace(state.facts, interrupt=Interrupt.REQUESTED)
 
     elif isinstance(event, InterruptSettled):
-        if event.cancelled:
-            _close_stream(state)
-            _finalize_open_tools(state, "cancelled", clock)
-            state.facts = replace(
-                state.facts,
-                interrupt=Interrupt.NONE,
-                server_turn=ServerTurn.IDLE,
-                turn_open=False,
-            )
-        else:
-            # The server answered "idle": nothing was running, so the local turn
-            # flag is stale. Confirming it instead of adopting the answer kept
-            # the status on "Running" (derive() trusts turn_open) and left the
-            # turn's tools running for good -- ported from the runtime-compat
-            # work on fix-runtime-stream-context-compat.
-            _close_stream(state)
-            _finalize_open_tools(state, "cancelled", clock)
-            state.facts = replace(
-                state.facts,
-                interrupt=Interrupt.NONE,
-                server_turn=ServerTurn.IDLE,
-                turn_open=False,
-            )
+        _close_stream(state)
+        _finalize_open_tools(state, "cancelled", clock)
+        state.facts = replace(
+            state.facts, interrupt=Interrupt.NONE, server_turn=ServerTurn.IDLE, turn_open=False,
+        )
+
+    elif isinstance(event, InterruptFailed):
+        state.facts = replace(state.facts, interrupt=Interrupt.NONE)
+        state.timeline.upsert(ErrorEntry(
+            id=state.next_local_id("error"), message=event.message,
+        ))
 
     elif isinstance(event, (AssistantTextDelta, AssistantReasoningDelta)):
         if isinstance(event, AssistantReasoningDelta):
@@ -579,7 +570,7 @@ def reduce(state: SessionState, event: UiEvent, *, now: float | None = None) -> 
         _update_job(state, event.view)
 
     elif isinstance(event, JobListResponse):
-        state.jobs = {job.id: job for job in event.jobs if job.state in _RUNNING_JOB_STATUSES}
+        state.jobs = {job.id: job for job in event.jobs if job.state in ACTIVE_JOB_STATES}
         state.facts = replace(state.facts, jobs_running=len(state.jobs))
 
     else:  # pragma: no cover - the union is closed
@@ -589,7 +580,7 @@ def reduce(state: SessionState, event: UiEvent, *, now: float | None = None) -> 
 
 
 def _update_job(state: SessionState, job: JobView) -> None:
-    if job.state in _RUNNING_JOB_STATUSES:
+    if job.state in ACTIVE_JOB_STATES:
         state.jobs[job.id] = job
     else:
         state.jobs.pop(job.id, None)
@@ -675,7 +666,7 @@ def _close_stream(state: SessionState) -> None:
 
 def _finalize_open_tools(state: SessionState, status: ToolStatus, now: float) -> None:
     for entry in list(state.timeline):
-        if isinstance(entry, ToolEntry) and entry.status in _UNFINISHED_TOOL_STATUSES:
+        if isinstance(entry, ToolEntry) and entry.status in OPEN_TOOL_STATUSES:
             state.timeline.upsert(replace(entry, status=status, finished_at=now))
 
 

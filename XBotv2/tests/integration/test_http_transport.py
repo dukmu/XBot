@@ -48,7 +48,6 @@ from XBotv2.interactions.api.contracts import CLIENT_EVENTS
 from xcore.api.context import Context
 from XBotv2.llm.api.contracts import LLM
 from XBotv2.usage.api.service import USAGE
-from XBotv2.persistence.api.contracts import PERSISTENCE
 from XBotv2.agentloop.api.storage import ARCHIVE
 from XBotv2.session.api.storage import THREAD_REPOSITORY
 from XBotv2.core.api.artifacts import ArtifactKind
@@ -67,12 +66,10 @@ from XBotv2.jobs.impl.shell import ShellJobResult, ShellJobSpec, ShellRunner, st
 from httpx import ASGITransport
 from XBotv2.llm.impl.mock import MockLLM
 from XBotv2.llm.impl.openai import OpenAICompatibleProvider
-from XBotv2.interactions.api.models import Answered
 from XBotv2.agentloop.api.events import RUNTIME_EVENT
 from XBotv2.agentloop.api.events import RuntimeEvent
 from XBotv2.runtime import open_runtime
 from XBotv2.protocol.api.version import PROTOCOL_VERSION
-from XBotv2.interactions.api.contracts import InteractionReceipt
 from XBotv2.session.api.contracts import OpenSession, OpenThread
 from XBotv2.agentloop.api.models import SendMessage
 from XBotv2.session.api.contracts import SessionEvent, SessionResourceChanged
@@ -98,7 +95,6 @@ from XBotv2.session.api.records import project_message
 from XBotv2.core.api.messages import AssistantMessage, HumanInputMessage, RuntimeNoticeMessage
 from XBotv2.permissions.api.models import PermissionPolicy, PermissionRule
 from XBotv2.interactions.api.models import ClientNotice
-from XBotv2.session.impl.event_stream import SessionEventStream
 from XBotv2.usage.api.events import UsageUpdated
 
 
@@ -6342,7 +6338,6 @@ async def test_http_interrupt_emits_turn_cancelled_on_sse(
 
     import socket
     import threading
-    import time
     import uvicorn
 
     release = asyncio.Event()
@@ -6504,12 +6499,10 @@ async def test_subagent_message_and_followup_share_one_hosted_child_thread(
                 return
 
             names = {tool.name for tool in request.tools}
-            planned_tools = {
-                0: "spawn_subagent", 1: "send_message", 2: "wait_subagent", 3: "read_subagent",
-                5: "send_message", 7: "followup_task", 8: "wait_subagent", 9: "read_subagent",
-                11: "followup_task", 12: "wait_subagent", 13: "read_subagent", 15: "send_message",
-            }
-            needed = planned_tools.get(self.parent_step)
+            interaction_steps = {1, 2, 3, 5, 7, 8, 9, 11, 12, 13, 15}
+            needed = "subagent" if self.parent_step == 0 else None
+            if self.parent_step in interaction_steps:
+                needed = "interact"
             if "discover_tools" not in names:
                 yield ModelCompleted(response=self.to_response({"content": "Collaboration session"}))
                 return
@@ -6524,18 +6517,19 @@ async def test_subagent_message_and_followup_share_one_hosted_child_thread(
             if self.parent_step == 0:
                 response = {"tool_calls": [{
                     "id": "spawn-reviewer",
-                    "name": "spawn_subagent",
-                    "args": {"agent": "reviewer", "prompt": "Inspect ownership."},
+                    "name": "subagent",
+                    "args": {"action": "spawn", "agent": "reviewer", "prompt": "Inspect ownership."},
                 }]}
             elif self.parent_step == 1:
-                matched = re.search(r"Subagent thread ([^:]+):", text)
+                matched = re.search(r'"thread_id": "([^"]+)"', text)
                 assert matched is not None
                 self.target = matched.group(1)
                 response = {"tool_calls": [{
                     "id": "message-reviewer",
-                    "name": "send_message",
+                    "name": "interact",
                     "args": {
-                        "target": self.target,
+                        "action": "send", "wake": False,
+                        "thread_id": self.target,
                         "message": "Focus on runtime ownership.",
                     },
                 }]}
@@ -6543,23 +6537,24 @@ async def test_subagent_message_and_followup_share_one_hosted_child_thread(
                 self.release_child.set()
                 response = {"tool_calls": [{
                     "id": "wait-initial",
-                    "name": "wait_subagent",
-                    "args": {"mode": "all"},
+                    "name": "interact",
+                    "args": {"action": "wait", "mode": "all", "thread_ids": [self.target]},
                 }]}
             elif self.parent_step == 3:
                 response = {"tool_calls": [{
                     "id": "read-initial",
-                    "name": "read_subagent",
-                    "args": {"id": self.target},
+                    "name": "interact",
+                    "args": {"action": "read", "thread_id": self.target},
                 }]}
             elif self.parent_step == 4:
                 response = {"content": "Initial collaboration complete."}
             elif self.parent_step == 5:
                 response = {"tool_calls": [{
                     "id": "queue-idle-message",
-                    "name": "send_message",
+                    "name": "interact",
                     "args": {
-                        "target": self.target,
+                        "action": "send", "wake": False,
+                        "thread_id": self.target,
                         "message": "Remember the queued detail.",
                     },
                 }]}
@@ -6568,55 +6563,58 @@ async def test_subagent_message_and_followup_share_one_hosted_child_thread(
             elif self.parent_step == 7:
                 response = {"tool_calls": [{
                     "id": "followup-reviewer",
-                    "name": "followup_task",
+                    "name": "interact",
                     "args": {
-                        "target": self.target,
+                        "action": "send", "reopen": True,
+                        "thread_id": self.target,
                         "message": "Continue with the follow-up.",
                     },
                 }]}
             elif self.parent_step == 8:
                 response = {"tool_calls": [{
                     "id": "wait-followup",
-                    "name": "wait_subagent",
-                    "args": {"mode": "all"},
+                    "name": "interact",
+                    "args": {"action": "wait", "mode": "all", "thread_ids": [self.target]},
                 }]}
             elif self.parent_step == 9:
                 response = {"tool_calls": [{
                     "id": "read-followup",
-                    "name": "read_subagent",
-                    "args": {"id": self.target},
+                    "name": "interact",
+                    "args": {"action": "read", "thread_id": self.target},
                 }]}
             elif self.parent_step == 10:
                 response = {"content": "Follow-up collaboration complete."}
             elif self.parent_step == 11:
                 response = {"tool_calls": [{
                     "id": "resume-reviewer",
-                    "name": "followup_task",
+                    "name": "interact",
                     "args": {
-                        "target": self.target,
+                        "action": "send", "reopen": True,
+                        "thread_id": self.target,
                         "message": "Resume this persisted reviewer.",
                     },
                 }]}
             elif self.parent_step == 12:
                 response = {"tool_calls": [{
                     "id": "wait-resumed",
-                    "name": "wait_subagent",
-                    "args": {"mode": "all"},
+                    "name": "interact",
+                    "args": {"action": "wait", "mode": "all", "thread_ids": [self.target]},
                 }]}
             elif self.parent_step == 13:
                 response = {"tool_calls": [{
                     "id": "read-resumed",
-                    "name": "read_subagent",
-                    "args": {"id": self.target},
+                    "name": "interact",
+                    "args": {"action": "read", "thread_id": self.target},
                 }]}
             elif self.parent_step == 14:
                 response = {"content": "Resumed collaboration complete."}
             elif self.parent_step == 15:
                 response = {"tool_calls": [{
                     "id": "message-foreign-child",
-                    "name": "send_message",
+                    "name": "interact",
                     "args": {
-                        "target": self.foreign_target,
+                        "action": "send", "wake": False,
+                        "thread_id": self.foreign_target,
                         "message": "This must be rejected.",
                     },
                 }]}
@@ -6716,10 +6714,10 @@ async def test_subagent_message_and_followup_share_one_hosted_child_thread(
             event.execution.message.outcome
             for event in rejected
             if event.kind == "tool_completed"
-            and event.execution.message.call.name == "send_message"
+            and event.execution.message.call.name == "interact"
         )
         assert isinstance(rejection, ToolFailed)
-        assert rejection.error.code == "subagent_message_failed"
+        assert rejection.error.code == "not_subagent"
         assert (await skills_app.state.manager.locate(session_id, llm.foreign_target)).require(AGENT_LOOP).pending_inputs() == ()
 
         manager = skills_app.state.manager
@@ -6743,8 +6741,8 @@ async def test_subagent_message_and_followup_share_one_hosted_child_thread(
         racing_send = asyncio.create_task(
             parent_runtime.require(TOOLS).execute_all([ToolCall(
                 id="message-during-parent-close",
-                name="send_message",
-                args={"target": llm.target, "message": "Closing race."},
+                name="interact",
+                args={"action": "send", "thread_id": llm.target, "message": "Closing race.", "wake": False},
             )])
         )
         await asyncio.wait_for(submit_entered.wait(), timeout=1)
@@ -6828,17 +6826,15 @@ async def test_followup_resumes_the_same_child_after_server_restart(
         await _collect_turn(parent, "Persist the parent.", "persist-parent")
         started = await execute(
             parent,
-            "spawn_subagent",
-            {"agent": "reviewer", "prompt": "Initial review."},
+            "subagent",
+            {"action": "spawn", "agent": "reviewer", "prompt": "Initial review."},
             "spawn-before-restart",
         )
-        match = re.search(r"Subagent thread ([^:]+):", started)
-        assert match is not None
-        child_id = match.group(1)
+        child_id = json.loads(started)["thread_id"]
         await execute(
             parent,
-            "wait_subagent",
-            {"ids": [child_id]},
+            "interact",
+            {"action": "wait", "thread_ids": [child_id]},
             "wait-before-restart",
         )
     finally:
@@ -6857,25 +6853,25 @@ async def test_followup_resumes_the_same_child_after_server_restart(
             mode="resume",
             no_plugins=False,
         )
-        cold_response = await execute(parent, "read_subagent", {"id": child_id}, "read-before-resume")
+        cold_response = await execute(parent, "interact", {"action": "read", "thread_id": child_id}, "read-before-resume")
         assert "review response 1" in cold_response
         followed = await execute(
             parent,
-            "followup_task",
-            {"target": child_id, "message": "Review again after restart."},
+            "interact",
+            {"action": "send", "thread_id": child_id, "message": "Review again after restart.", "reopen": True},
             "followup-after-restart",
         )
         assert child_id in followed
         await execute(
             parent,
-            "wait_subagent",
-            {"ids": [child_id]},
+            "interact",
+            {"action": "wait", "thread_ids": [child_id]},
             "wait-after-restart",
         )
         response = await execute(
             parent,
-            "read_subagent",
-            {"id": child_id},
+            "interact",
+            {"action": "read", "thread_id": child_id},
             "read-after-restart",
         )
         assert "review response 2" in response

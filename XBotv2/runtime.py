@@ -64,7 +64,6 @@ async def open_runtime(
     ctx = Context(data_dir=paths.data_dir)
     ctx.set("runtime_paths", paths)
     ctx.set("runtime_log", DEFAULT_RUNTIME_LOG)
-    ctx.set("client_profile", profile == "client")
     ctx.set("core_only", core_only)
     ctx.set("plugin_dirs", plugin_dirs)
     if services:

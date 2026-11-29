@@ -4,22 +4,42 @@ from hashlib import sha256
 
 from XBotv2.agentloop.api.contracts import AGENT_LOOP, InboxItem, RuntimeInput
 from XBotv2.core.api.domain import InboxTarget, MessageId
+from XBotv2.persistence.api.contracts import Domain, SessionScope
 from XBotv2.session.api.contracts import SessionNotFound, ThreadNotActive
 from XBotv2.session.api.storage import THREAD_REPOSITORY
 from XBotv2.team.api.models import DeliveryResult, Published
+from XBotv2.team.api.service import TEAM
 from XBotv2.team.impl.storage import TeamFailure, TeamStorage
 
 
 class TeamService:
-    def __init__(self, storage: TeamStorage, sessions, archive):
+    def __init__(self, domain: Domain, session_id: str, sessions, archive, *, lease=None):
         self.sessions = sessions
-        self.session_id = storage.session_id
-        self.storage = storage
+        self.session_id = session_id
+        self.storage = TeamStorage(domain.at(SessionScope(session_id), lease), session_id)
         self.archive = archive
+        self._read_only = lease is None
+
+    @classmethod
+    async def for_actor(cls, domain: Domain, sessions, archive, actor):
+        try:
+            scope = await sessions.locate(actor.session_id, actor.thread_id)
+        except ThreadNotActive:
+            return cls(domain, actor.session_id, sessions, archive)
+        except (SessionNotFound, ValueError) as error:
+            raise TeamFailure(
+                404, "thread_not_found", "Thread does not exist in this session"
+            ) from error
+        service = scope.get(TEAM, strict=False)
+        if service is None:
+            raise TeamFailure(503, "capability_unavailable", "Teams is disabled")
+        return service
 
     async def _thread(self, session_id, thread_id, *, active=False, durable=False):
         if session_id != self.session_id or not thread_id:
             raise TeamFailure(404, "thread_not_found", "Thread does not exist in this session")
+        if active and self._read_only:
+            raise TeamFailure(409, "thread_closed", "Thread is closed")
         try:
             scope = await self.sessions.locate(session_id, thread_id)
         except ThreadNotActive as error:

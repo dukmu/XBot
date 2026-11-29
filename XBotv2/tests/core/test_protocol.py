@@ -1,9 +1,7 @@
 """Tests for protocol-adjacent provider and configuration behavior."""
 
 from collections.abc import AsyncIterator
-import yaml
 import pytest
-from XBotv2.core.api.paths import RuntimePaths
 from XBotv2.core.api.domain import SessionScope
 from XBotv2.llm.api.contracts import LlmConfig, ModelConfig, ProviderConfig
 from XBotv2.core.api.history import HistoryPage
@@ -153,12 +151,12 @@ class TestProviderConfigLoader:
     """Provider config loading from the llm plugin's tree config."""
 
     def test_selects_named_provider_section(self, tmp_path, monkeypatch):
-        """parse_provider_config validates one catalog provider entry."""
-        from XBotv2.llm.impl.config import parse_provider_config
+        """ProviderConfig validates one catalog provider entry."""
+        from XBotv2.llm.api.contracts import ProviderConfig
 
         monkeypatch.setenv("TEST_API_KEY", "sk-test-123")
 
-        deepseek = parse_provider_config({
+        deepseek = ProviderConfig.model_validate({
             "protocol": "openai",
             "base_url": "https://api.example.com/v1",
             "api_key": "sk-test-123",
@@ -175,7 +173,7 @@ class TestProviderConfigLoader:
         assert deepseek.base_url == "https://api.example.com/v1"
         assert deepseek.api_key == "sk-test-123"  # boundary-expanded value
 
-        openai = parse_provider_config({
+        openai = ProviderConfig.model_validate({
             "protocol": "openai",
             "default_model": "gpt-4o",
             "models": [{"model": "gpt-4o"}],
@@ -186,9 +184,9 @@ class TestProviderConfigLoader:
         assert openai.api_key == "sk-openai-xxx"
 
     def test_preserves_reasoning_configuration(self):
-        from XBotv2.llm.impl.config import parse_provider_config
+        from XBotv2.llm.api.contracts import ProviderConfig
 
-        config = parse_provider_config({
+        config = ProviderConfig.model_validate({
             "protocol": "anthropic",
             "api_key": "test-key",
             "default_model": "MiniMax-M3",

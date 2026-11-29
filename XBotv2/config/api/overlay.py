@@ -1,7 +1,7 @@
 """Document operations for raw plugin overlays, including startup repair."""
 
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 from pathlib import Path
 
@@ -38,7 +38,7 @@ def write_overlay_file(path: Path, document: PluginOverlayDocument) -> PluginOve
     with checked_overlay(path, document.revision):
         validate_overlay_document(document.text)
         write_text_atomic(path, document.text)
-        return read_overlay_file(path, document.scope)
+        return replace(document, revision=_revision(document.text.encode("utf-8")), source=path)
 
 
 def validate_overlay_document(text: str) -> None:

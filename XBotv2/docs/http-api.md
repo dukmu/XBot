@@ -161,6 +161,11 @@ status is `idle`, `cancelled`, or `error`. Both runtimes publish live text as
 starting at zero, separately for each message and channel. Other event kinds
 follow the runtime's plugin contracts.
 
+On the Python event stream, `turn_usage=true` includes the reported turn
+usage and the number of completed model requests in `turn_ended`. The Python
+client requests these fields. The shared `xbot.v4` lifecycle envelope keeps
+its existing shape.
+
 Use `server.stream.inspect` to read `first_cursor` and `last_event_id` for a
 scope. Add `snapshot=1` to read the retained window and close the response.
 To resume, pass the last SSE event ID in `Last-Event-ID` or set `after`

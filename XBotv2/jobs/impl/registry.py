@@ -71,8 +71,8 @@ class JobRegistry(JobsPort):
         self._completion_events: dict[JobId, asyncio.Event] = {}
         self._completed: OrderedDict[JobId, int] = OrderedDict()
         self._completed_size = 0
-        self._completed_limit = completed_limit
-        self._completed_bytes = completed_bytes
+        self.completed_limit = completed_limit
+        self.completed_bytes = completed_bytes
         self._waiters: dict[JobId, int] = {}
         self._cancel_pending = set()
         self._runners: dict[JobId, JobRunner] = {}
@@ -401,7 +401,7 @@ class JobRegistry(JobsPort):
         self._evict_completed()
 
     def _evict_completed(self) -> None:
-        while len(self._completed) > self._completed_limit or self._completed_size > self._completed_bytes:
+        while len(self._completed) > self.completed_limit or self._completed_size > self.completed_bytes:
             evict = next((job_id for job_id in self._completed if job_id not in self._waiters), None)
             if evict is None:
                 break

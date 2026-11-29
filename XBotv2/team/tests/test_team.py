@@ -117,6 +117,12 @@ async def test_board_management_publication_and_fork(temp_data_dir, temp_workspa
                 "delivery": "queue",
                 "operation_id": "publish-once",
             }
+            rejected = await operation(
+                client, "publish",
+                {**notice, "actor": actor("child"), "operation_id": "closed-publish"},
+                status=409,
+            )
+            assert rejected["code"] == "thread_closed"
             first = await operation(client, "publish", notice)
             message = first["message"]
             assert first["deliveries"][0]["accepted"] is False

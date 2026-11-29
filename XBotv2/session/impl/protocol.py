@@ -68,7 +68,7 @@ from XBotv2.session.api.protocol import (
 )
 
 
-def _session_event_payload(event: object) -> dict[str, JsonValue]:
+def _session_event_payload(event: object, *, turn_usage: bool) -> dict[str, JsonValue]:
     """Encode a typed internal event at the sole SSE boundary."""
     from XBotv2.agentloop.api.outputs import (
         AssistantCompleted,
@@ -86,6 +86,8 @@ def _session_event_payload(event: object) -> dict[str, JsonValue]:
         return project_message(event.execution.message).model_dump(mode="json")
     if isinstance(event, UsageObserved):
         return event.usage.model_dump(mode="json")
+    if isinstance(event, LoopTurnEnded) and not turn_usage:
+        return event.model_dump(mode="json", exclude={"kind", "usage", "model_requests"})
     if is_loop_event(event):
         return event.model_dump(mode="json", exclude={"kind"})
     if isinstance(event, BaseModel):
@@ -99,6 +101,7 @@ async def _session_sse(
     thread_id: str,
     *,
     protocol_version: str = PROTOCOL_VERSION,
+    turn_usage: bool = False,
     after: int | None = None,
     through: int | None = None,
 ) -> AsyncIterator[bytes]:
@@ -125,6 +128,7 @@ async def _session_sse(
                 session_id=session_id,
                 thread_id=thread_id,
                 protocol_version=protocol_version,
+                turn_usage=turn_usage,
             )
             if through is not None and frame.sequence >= through:
                 return
@@ -141,6 +145,7 @@ def _format_sse(
     session_id: str,
     thread_id: str,
     protocol_version: str = PROTOCOL_VERSION,
+    turn_usage: bool = False,
 ) -> bytes:
     """Encode a complete typed session frame at the HTTP boundary."""
     event = frame.event
@@ -173,7 +178,7 @@ def _format_sse(
             "event": {"text": event.text, "message_id": event.message_id, "offset": event.offset},
         }
     else:
-        payload = _session_event_payload(event)
+        payload = _session_event_payload(event, turn_usage=turn_usage)
     return encode_server_event(
         ServerEvent(
             protocol_version=protocol_version,
@@ -397,6 +402,7 @@ def build_session_router(
         thread_id: str,
         after: str | None = Query(default=None),
         protocol_version: str = Query(default=PROTOCOL_VERSION),
+        turn_usage: bool = Query(default=False),
         snapshot: str | None = Query(default=None),
         last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
     ) -> Response:
@@ -457,6 +463,7 @@ def build_session_router(
                 session_id,
                 thread_id,
                 protocol_version=version,
+                turn_usage=turn_usage,
                 after=cursor,
                 through=through,
             ),

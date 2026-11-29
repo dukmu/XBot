@@ -64,7 +64,7 @@ from XBotv2.tui.impl.view.entries import block_choice, format_payload
 from XBotv2.tui.impl.view.jobs import JobPanel
 from XBotv2.tui.impl.view.interaction import InteractionInputPanel
 from XBotv2.tui.impl.view.queue import QueuePanel
-from XBotv2.tui.impl.view.status_bar import StatusBar, StatusLine, StatusPanel, expand_hint
+from XBotv2.tui.impl.view.status_bar import StatusBar, StatusLine, expand_hint, status_report
 from XBotv2.tui.impl.view.status_setup import StatusLineSetup
 from XBotv2.tui.impl.config import (
     DEFAULT_EXPANDED_BLOCK_LINES, DEFAULT_RENDER_INTERVAL, DEFAULT_STATUS_LINE, StatusLineItem,
@@ -100,7 +100,6 @@ class TextualViewAdapter:
         panels: Horizontal,
         composer: Composer,
         present_interaction: Callable[[InteractionRequest | None], Awaitable[None]],
-        show_status_details: Callable[[StatusLine], None],
     ) -> None:
         self.transcript = transcript
         self.status = status
@@ -110,7 +109,6 @@ class TextualViewAdapter:
         self.panels = panels
         self.composer = composer
         self.present_interaction = present_interaction
-        self.show_status_details = show_status_details
         self.git_workspace = ""
         self.git_branch = ""
 
@@ -127,7 +125,6 @@ class TextualViewAdapter:
         if model.workspace == self.git_workspace:
             model = replace(model, git_branch=self.git_branch)
         self.status.show(model)
-        self.show_status_details(model)
 
     def render_jobs(self, jobs: Sequence[JobView]) -> None:
         self.jobs.show(jobs, width=self.jobs.size.width or 80)
@@ -325,7 +322,6 @@ class TuiApp(App[None]):
             panels=self.query_one("#panels", Horizontal),
             composer=self.query_one("#composer", Composer),
             present_interaction=self._present_interaction,
-            show_status_details=self._show_status_details,
         )
         self.controller = TuiController(
             self._backend,
@@ -549,10 +545,11 @@ class TuiApp(App[None]):
                 self._notify("command", f"Client command /{parsed.name} is unavailable.")
                 return
             result = await command.handler(parsed.args)
-            if result.status == "error":
-                self._notify(parsed.name, result.message)
-            elif result.message:
-                self._notify(parsed.name, result.message)
+            if result.message:
+                self._notify(
+                    parsed.name, result.message,
+                    level="error" if result.status == "error" else "info",
+                )
             return
         if kind == "prompt":
             assert self.controller is not None
@@ -992,32 +989,10 @@ class TuiApp(App[None]):
             return
         assert self.controller is not None
         state = self.controller.state
-        panel = StatusPanel(self.controller.status_model(), state)
-        await self._show_panel(panel, callback=lambda _: None)
-        if self._active_panel is panel:
-            self.run_worker(self._refresh_status(panel), name="status-refresh")
-
-    def _show_status_details(self, model: StatusLine) -> None:
-        if isinstance(self._active_panel, StatusPanel) and self.controller is not None:
-            self._active_panel.show_report(model, self.controller.state)
-
-    async def _refresh_status(self, panel: StatusPanel) -> None:
-        assert self.controller is not None
-        state = self.controller.state
         identity = state.session_id, state.thread_id
-        problem = ""
-        if all(identity) and state.facts.connection is Connection.CONNECTED:
-            try:
-                summary = await self._backend.get_thread(*identity)
-            except (OSError, ValueError, XBotClientError) as exc:
-                problem = f"Could not refresh thread timing · {exc}"
-            else:
-                if identity != (state.session_id, state.thread_id):
-                    return
-                state.thread = summary
         model = await self._status_with_branch()
-        if identity == (state.session_id, state.thread_id) and self._active_panel is panel:
-            panel.show_report(model, state, problem=problem)
+        if state is self.controller.state and identity == (state.session_id, state.thread_id):
+            self._notify("status", status_report(model, state))
 
     async def _status_with_branch(self) -> StatusLine:
         assert self.controller is not None
@@ -1034,8 +1009,11 @@ class TuiApp(App[None]):
             stdout = b""
         self.view.git_workspace = model.workspace
         self.view.git_branch = stdout.decode(errors="replace").strip()
+        model = self.controller.status_model()
         self.view.render_status(model)
-        return replace(model, git_branch=self.view.git_branch)
+        if model.workspace == self.view.git_workspace:
+            return replace(model, git_branch=self.view.git_branch)
+        return model
 
     async def _cmd_statusline(self, args: str) -> None:
         if args.strip():

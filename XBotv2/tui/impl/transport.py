@@ -53,6 +53,7 @@ from XBotv2.tui.impl.events import (
     ConnectionChanged,
     DisplayHistoryLoaded,
     InterruptAsked,
+    InterruptFailed,
     InterruptSettled,
     LocalNotice,
     StreamGapDetected,
@@ -293,10 +294,6 @@ class TransportSession:
         """The last applied sequence; the point a resubscription resumes from."""
         return self._cursor
 
-    @cursor.setter
-    def cursor(self, value: int) -> None:
-        self._cursor = max(0, int(value))
-
     @property
     def session_id(self) -> str:
         return self._session_id
@@ -491,19 +488,6 @@ class TransportSession:
         if not listing.threads:
             raise ValueError(f"session {session_id!r} has no main thread to attach to")
         return listing.threads[0].thread_id
-
-    async def configuration(self) -> ConfigurationCatalog:
-        return await self._backend.list_configuration(
-            self._session_id, self._thread_id, overlay_only=self.archived,
-        )
-
-    async def configuration_document(self, resource_id: str, *, scope: PluginConfigScope) -> ConfigurationDocument:
-        return await self._backend.get_configuration(
-            self._session_id, self._thread_id, resource_id, scope=scope, overlay_only=self.archived,
-        )
-
-    async def save_configuration(self, document: ConfigurationDocument) -> ConfigurationDocument:
-        return await self._backend.save_configuration(self._session_id, self._thread_id, document)
 
     async def list_commands(self) -> Sequence[CommandDescription]:
         """The commands the server offers for the attached thread."""
@@ -885,14 +869,13 @@ class TransportSession:
         """Ask the server to stop the running turn."""
         self._emit(InterruptAsked())
         try:
-            result = await self._backend.interrupt(self._session_id, self._thread_id)
+            await self._backend.interrupt(self._session_id, self._thread_id)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            self._emit(LoopError(code="interrupt_failed", message=str(exc)))
-            self._emit(InterruptSettled(cancelled=False))
+            self._emit(InterruptFailed(message=f"Could not stop the task: {exc}"))
             return
-        self._emit(InterruptSettled(cancelled=result.cancelled))
+        self._emit(InterruptSettled())
 
 
 __all__ = ["SessionBackend", "TransportConfig", "TransportSession"]

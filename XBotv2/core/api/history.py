@@ -77,15 +77,6 @@ class TrajectoryRead:
     newest_position: int
 
 
-class HistoryReader(Protocol):
-    def page(
-        self,
-        *,
-        limit: int,
-        cursor: Cursor | None = None,
-    ) -> HistoryPage[ConversationMessage]: ...
-
-
 class HistorySink(Protocol):
     """Append-only trajectory boundary used by one conversation history."""
 
@@ -137,9 +128,6 @@ class History(Protocol):
 
     @property
     def surface_revision(self) -> HistoryRevision: ...
-
-    @property
-    def transcript_revision(self) -> HistoryRevision: ...
 
     async def append(
         self, message: ConversationMessage, *, starts_turn: bool = False

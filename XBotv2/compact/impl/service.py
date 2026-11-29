@@ -5,7 +5,6 @@ from XBotv2.agentloop.api.context import ContextCompiler
 from xcore.api.events import EventDispatch
 import asyncio
 import logging
-from collections.abc import Callable
 from contextlib import AsyncExitStack
 from dataclasses import replace
 from pydantic import JsonValue
@@ -15,7 +14,6 @@ from XBotv2.core.api.providers import ProviderFailure
 from XBotv2.core.api.tokens import (
     context_token_limit,
     estimate_messages_tokens,
-    estimate_request_tokens,
 )
 from XBotv2.core.api.messages import ConversationMessage
 from XBotv2.core.api.domain import (
@@ -29,7 +27,6 @@ from XBotv2.core.api.domain import (
     UsageDelta,
 )
 from XBotv2.agentloop.api.events import (
-    Events,
     BeforeContextBuild,
     KeepContextRequest,
     ModelRequestReady,
@@ -66,7 +63,6 @@ from XBotv2.compact.api.events import (
     AfterCompact,
     BeforeCompact,
 )
-from XBotv2.compact.impl.history import history_chars
 
 logger = logging.getLogger("xbotv2.compact")
 
@@ -152,13 +148,14 @@ class CompactService:
             return None
         request = event.request
         messages = list(self.state.messages)
+        input_tokens = estimate_messages_tokens(messages)
         proposal = await self._compact(
             messages,
             reason="manual",
             selection=event.request.runtime_selection.model,
-            context_tokens_before=estimate_messages_tokens(messages),
+            context_tokens_before=input_tokens,
             estimate_source="estimated_history",
-            request_estimate=estimate_request_tokens(messages, ()),
+            request_estimate=input_tokens,
         )
         if proposal is None:
             return KeepContextRequest()

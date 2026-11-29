@@ -33,7 +33,6 @@ class ConversationHistory(Sequence[ConversationMessage]):
         self._storage_version = committed_version
         self._mutation_lock = asyncio.Lock()
         self._surface_revision = uuid4().hex
-        self._transcript_revision = uuid4().hex
 
     def snapshot(self) -> tuple[ConversationMessage, ...]:
         """The current surface: the conversation as it stands, identities in it."""
@@ -54,10 +53,6 @@ class ConversationHistory(Sequence[ConversationMessage]):
     def committed_version(self) -> int | None:
         return self._storage_version
 
-    @property
-    def transcript_revision(self) -> HistoryRevision:
-        return HistoryRevision(self._transcript_revision)
-
     async def synchronize(self):
         if self._sink is None:
             return
@@ -67,7 +62,6 @@ class ConversationHistory(Sequence[ConversationMessage]):
             self._surface = list(messages)
             self._surface_by_id = {message.id: message for message in messages}
             self._surface_revision = uuid4().hex
-            self._transcript_revision = uuid4().hex
 
     async def append(
         self, message: ConversationMessage, *, starts_turn: bool = False
@@ -155,8 +149,6 @@ class ConversationHistory(Sequence[ConversationMessage]):
                     except Exception as recovery_error:
                         raise error from recovery_error
                     raise
-            if not preserve_transcript:
-                self._transcript_revision = uuid4().hex
             self._surface[start:end] = replacement
             for identity in source_ids:
                 del self._surface_by_id[identity]

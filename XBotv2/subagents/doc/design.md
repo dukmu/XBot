@@ -26,9 +26,27 @@ Persisted identities and records survive runtime unload. The coordinator opens a
 
 Use `subagents/tests/test_subagents.py` for lifecycle and reuse, plus `tests/tui/test_app_real_server.py` for read-only inspection across restart.
 
-The `subagents` tool group exposes `subagent` and `interact`. Use `subagent` to spawn a child with a stable thread ID, list direct children, or browse visible Agent definitions. `subagent(action="inspect", thread_id=...)` reports a direct child's model binding, including when it is closed. Pass `agent` to inspect a role's model policy, tool policy and limits. Inspect without either name lists allowed model routes. Use `interact` to send a message, wait for child state, interrupt, close, or resume. `send` accepts `queue` or `steer`, and wait accepts `any` or `all`. Wait, interrupt, close, and resume operate on direct children. Live threads in the same session can exchange messages. Closing a child releases its live slot and preserves its history for resume or `/thread` inspection.
+The `subagents` tool group exposes two tools. Use `subagent` to spawn a child,
+list direct children, or browse available roles. A list call takes a limit
+(default 100) and returns `items`, `previous_cursor`, and `next_cursor`. Pass a
+cursor to visit the adjacent page. Inspect a child by its thread ID or an agent
+by its name. Inspect with neither to see the selectable model routes.
 
-Clients can call `subagent.spawn`, `subagent.list`, and `subagent.interact` through `/operations`. The list request accepts `session_id` and `parent_thread_id`. Spawn and interaction return the scoped thread record with `thread_id`, `agent`, `state`, `session_id`, and `parent_thread_id`. A wait returns `reason` and the selected `threads`. The operations belong to the `subagents` capability, version 8.
+Use `interact` to send work, wait, read a result, interrupt, close, or resume.
+Send accepts `queue` or `steer`. Set `wake=false` to leave a message for the
+child's next work, or `reopen=true` to reopen a closed direct child. Live
+threads in the same session can send messages to one another. Wait, read,
+interrupt, close, and resume require a direct child. Wait supports any or all
+of the selected children, and returns when the selected work is ready, the
+wait times out, or a new instruction steers the caller. Read returns the
+latest completed task reply with a character cursor for long replies.
+Closing a child releases its live slot and preserves its history.
+
+Clients use `subagent.spawn`, `subagent.list`, and `subagent.interact` through
+`/operations`. They use the same child ownership and task handling as the
+tools. The list request can filter by session and parent thread. A wait
+returns its reason and selected thread records. A read returns the task
+status, text, and the next cursor when more text is available.
 
 The session stores child identities, parent links, role and model selection,
 conversation history, and referenced artifacts. Reopen the session and use
@@ -57,12 +75,8 @@ thread of origin and submits decisions to the requesting thread's interaction
 endpoint. Pending requests are kept out of the parent thread's event stream and
 conversation.
 
-`spawn_subagent` returns a stable thread ID and acceptance status. `send_message` delivers a steer without waking an idle child; `followup_task` starts another task on the same thread. `list_subagents`, `wait_subagent`, `read_subagent`, `cancel_subagent`, and `close_subagent` use thread IDs. Wait defaults to any active direct child and can return ready, empty, timeout, or steered. Reading pages the latest completed response from the archive using a character cursor. An unfinished archived task without a matching live execution or pending input is reported as interrupted. Cancelling retains the thread; closing releases its live slot.
-
-`SubagentsConfig.max_live_threads` defaults to `None`, allowing unlimited live child threads. A limit counts all open child threads in a session, including idle and nested children. Reopening a child consumes a slot again. Zero disables new child activation. `timeout_seconds` defaults to 600. The common spawn operation can override the child deadline, and zero disables the deadline. An `interact` wait timeout limits the wait itself.
-
-`list_subagents` accepts `limit` (1–100, default 100) and an optional opaque
-`cursor`. Its JSON text result contains `items` with each direct child's thread
-ID, state, and agent, plus `previous_cursor` and `next_cursor`. Pass either
-cursor to fetch another page; null marks that end. The order is thread ID, and
-pages reflect live changes rather than a fixed snapshot.
+`SubagentsConfig.max_live_threads` defaults to `None`, allowing unlimited live
+child threads. A limit counts all open children in a session, including idle and
+nested children. Reopening a child consumes a slot again. Zero disables new child
+activation. `timeout_seconds` defaults to 600. Spawn can override the deadline,
+and zero disables it. An `interact` wait timeout limits the wait itself.

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 from pydantic import BaseModel, JsonValue
@@ -19,15 +18,15 @@ from XBotv2.config.api.contracts import (
 )
 from XBotv2.config.api.overlay import (
     PluginOverlayDocument,
-    overlay_revision,
     read_overlay_file,
     write_overlay_file,
 )
 from XBotv2.core.api.paths import RuntimePaths
-from XBotv2.loader.api.contracts import PluginEntry, load_plugin_yaml
+from XBotv2.core.api.domain import merge_json_objects
+from XBotv2.loader.api.contracts import PluginEntry, PluginOverlay, load_plugin_yaml, plugin_document_entries
 
 
-def _layer_tree(paths, workspace, scope, session_id, *, include_scope=True, expand_env=True):
+def _layer_tree(paths, workspace, scope, session_id, *, expand_env):
     return resolve_agent_tree(
         paths=paths,
         workspace_root=workspace,
@@ -35,9 +34,9 @@ def _layer_tree(paths, workspace, scope, session_id, *, include_scope=True, expa
         plugin_dirs=None,
         extra_plugins=None,
         session_id=session_id,
-        include_global=include_scope or scope != "global",
-        include_workspace=scope == "session" or (include_scope and scope == "workspace"),
-        include_session=include_scope and scope == "session",
+        include_global=scope != "global",
+        include_workspace=scope == "session",
+        include_session=False,
         profile=None,
         expand_env=expand_env,
     )
@@ -45,7 +44,7 @@ def _layer_tree(paths, workspace, scope, session_id, *, include_scope=True, expa
 
 def read_inherited_plugin_config(paths, workspace, scope, session_id, plugin_id):
     entry = _layer_tree(
-        paths, workspace, scope, session_id, include_scope=False, expand_env=False,
+        paths, workspace, scope, session_id, expand_env=False,
     ).entry(plugin_id)
     return entry.config if entry is not None else {}
 
@@ -59,9 +58,12 @@ def plugin_config_catalog(
 ) -> PluginConfigCatalog:
     """Describe resolved plugin declarations without mounting their lifecycles."""
     workspace = Path(workspace_root).resolve()
-    overlay_path = _overlay_path(paths, workspace, scope, session_id)
-    scope_configs = _overlay_configs(overlay_path)
-    tree = _layer_tree(paths, workspace, scope, session_id, expand_env=False)
+    document = read_overlay_document(paths, workspace, scope, session_id)
+    overlay = PluginOverlay.parse(load_plugin_yaml(document.text), expand_env=False)
+    scope_configs = {
+        patch.id: patch.config for patch in overlay.patches if isinstance(patch.config, dict)
+    }
+    tree = _layer_tree(paths, workspace, scope, session_id, expand_env=False).patched_with(overlay)
     plugins = [
         _descriptor(entry, scope_configs.get(entry.id, {}), loader)
         for entry in tree.entries
@@ -69,7 +71,7 @@ def plugin_config_catalog(
     return PluginConfigCatalog(
         scope=scope,
         workspace_root=str(workspace),
-        revision=overlay_revision(overlay_path),
+        revision=document.revision,
         # Session-scope overlays are read live by the settings service
         # (policy/user_context), but a mounted plugin keeps the config it
         # applied with until it is next mounted: the catalog therefore does
@@ -89,33 +91,34 @@ def prepare_plugin_config(
 ) -> PluginOverlayDocument:
     """Resolve the schema and prepare a complete replacement document."""
     workspace = Path(workspace_root).resolve()
-    path = _overlay_path(paths, workspace, patch.scope, session_id)
-    document = read_overlay_file(path, patch.scope)
+    document = read_overlay_document(paths, workspace, patch.scope, session_id)
     if patch.revision != document.revision:
         raise PluginConfigConflict(
             "Plugin configuration changed on disk; reload before saving."
         )
 
-    lower_tree = _layer_tree(paths, workspace, patch.scope, session_id, include_scope=False)
-    try:
-        entry = _entry(lower_tree.entries, plugin_id)
+    lower_tree = _layer_tree(paths, workspace, patch.scope, session_id, expand_env=True)
+    entry = lower_tree.entry(plugin_id)
+    if entry is not None:
         base_config = entry.config
-    except PluginConfigUnavailable:
+    else:
         # A plugin may first be declared in the layer being edited.
-        current_tree = _layer_tree(paths, workspace, patch.scope, session_id)
-        entry = _entry(current_tree.entries, plugin_id)
+        overlay = PluginOverlay.parse(load_plugin_yaml(document.text))
+        entry = lower_tree.patched_with(overlay).entry(plugin_id)
+        if entry is None:
+            raise PluginConfigUnavailable(f"Unknown plugin id: {plugin_id}")
         base_config = {}
     schema = _declared_schema(entry, loader)
-    effective = _merge_config(base_config, patch.config)
-    try:
-        validate_plugin_config(schema, effective)
-    except ValueError as exc:
-        raise ValueError(str(exc)) from exc
-
+    validate_plugin_config(schema, merge_json_objects(base_config, patch.config))
     return edit_plugin_overrides(document, plugin_id, patch.config)
 
 
-def read_overlay_document(paths: RuntimePaths, workspace_root: Path | str, scope: PluginConfigScope, session_id: str | None) -> PluginOverlayDocument:
+def read_overlay_document(
+    paths: RuntimePaths,
+    workspace_root: Path | str,
+    scope: PluginConfigScope,
+    session_id: str | None,
+) -> PluginOverlayDocument:
     path = _overlay_path(paths, Path(workspace_root).resolve(), scope, session_id)
     return read_overlay_file(path, scope)
 
@@ -165,13 +168,6 @@ def _declared_schema(entry: PluginEntry, loader) -> type[BaseModel]:
     return schema
 
 
-def _entry(entries: list[PluginEntry], plugin_id: str) -> PluginEntry:
-    for entry in entries:
-        if entry.id == plugin_id:
-            return entry
-    raise PluginConfigUnavailable(f"Unknown plugin id: {plugin_id}")
-
-
 def _overlay_path(
     paths: RuntimePaths,
     workspace: Path,
@@ -187,54 +183,14 @@ def _overlay_path(
     return paths.session(session_id).config_file
 
 
-def _overlay_configs(path: Path) -> dict[str, dict[str, JsonValue]]:
-    document = _overlay_document(path)
-    configs: dict[str, dict[str, JsonValue]] = {}
-    for row in _document_rows(document):
-        plugin_id = row.get("id", row.get("name"))
-        config = row.get("config")
-        if isinstance(plugin_id, str) and isinstance(config, dict):
-            configs[plugin_id] = dict(config)
-    return configs
-
-
-def _overlay_document(path: Path) -> list[JsonValue] | dict[str, JsonValue]:
-    if not path.exists():
-        return []
-    value = load_plugin_yaml(path.read_text(encoding="utf-8"))
-    if value is None:
-        return []
-    if not isinstance(value, (list, dict)):
-        raise ValueError(f"{path} must contain a plugin list or mapping")
-    return value
-
-
-def _document_rows(
-    document: list[JsonValue] | dict[str, JsonValue],
-) -> list[dict[str, JsonValue]]:
-    values: JsonValue
-    if isinstance(document, list):
-        values = document
-    else:
-        present = [key for key in ("plugins", "entries") if key in document]
-        if len(present) != 1:
-            raise ValueError("plugin overlay must contain exactly one of plugins or entries")
-        values = document[present[0]]
-    if not isinstance(values, list) or not all(isinstance(row, dict) for row in values):
-        raise ValueError("plugin overlay entries must be mappings")
-    return values
-
-
 def _source_entry(text, plugin_id):
     document = load_plugin_yaml(text)
     if document is None:
         return ("plugins",), (), None
-    prefix = (
-        ()
-        if isinstance(document, list)
-        else (("plugins",) if "plugins" in document else ("entries",))
-    )
-    rows = _document_rows(document)
+    rows = plugin_document_entries(document)
+    if not all(isinstance(row, dict) for row in rows):
+        raise ValueError("Plugin overlay entries must be mappings.")
+    prefix = tuple(document) if isinstance(document, dict) else ()
     index = next(
         (i for i, row in enumerate(rows) if row.get("id", row.get("name")) == plugin_id),
         None,
@@ -272,21 +228,6 @@ def edit_plugin_overrides(
     if saved_index is None or saved_rows[saved_index].get("config", {}) != overrides:
         raise ValueError("Plugin configuration edit could not be applied")
     return replace(document, text=draft.text)
-
-
-def _merge_config(
-    base: Mapping[str, JsonValue],
-    overlay: Mapping[str, JsonValue],
-) -> dict[str, JsonValue]:
-    merged = dict(base)
-    for key, value in overlay.items():
-        current = merged.get(key)
-        merged[key] = (
-            _merge_config(current, value)
-            if isinstance(current, dict) and isinstance(value, dict)
-            else value
-        )
-    return merged
 
 
 __all__ = [

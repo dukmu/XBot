@@ -9,7 +9,7 @@ import os
 from pydantic import JsonValue
 
 from XBotv2.llm.api.contracts import InvalidProviderConfig, ModelConfig, ProviderConfig
-from XBotv2.llm.impl.config import merge_request_extras
+from XBotv2.core.api.domain import merge_json_objects
 
 logger = logging.getLogger("xbotv2.llm")
 
@@ -63,7 +63,7 @@ def _provider_arguments(
     return {
         "api_key": api_key,
         "base_url": provider_config.base_url,
-        "extra_body": merge_request_extras(
+        "extra_body": merge_json_objects(
             derived_extra_body,
             model_config.extra_body,
         ),

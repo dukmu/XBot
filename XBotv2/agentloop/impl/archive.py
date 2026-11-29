@@ -203,14 +203,10 @@ class ArchiveService:
 
     async def recovery_text(self, session_id, thread_id, input_id) -> str | None:
         store = self._store(session_id, thread_id)
-        progress = await store.input_progress(input_id)
-        if progress is None or progress.status != "consumed" or progress.execution_status != "interrupted":
-            return None
-        saved = await store.inbox.input_for_id(input_id)
+        saved = await store.recovery_input(input_id)
         if saved is None or not isinstance(saved[0].input, HumanInput):
             return None
-        item, _ = saved
-        digest = await store.inbox.current_content_sha256(input_id)
+        item, digest = saved
         if content_digest(item.input.content) == digest:
             return item.input.content or None
         # The original digest identifies the full text after any input projection.
@@ -446,7 +442,8 @@ def _body_window(chunks: Iterable[str], offset: int, limit: int) -> tuple[str, i
 
 def _display_record(message, args=None):
     tool = message if isinstance(message, ToolMessage) else None
-    body = message
+    notice = message if isinstance(message, RuntimeNoticeMessage) else None
+    body = message if isinstance(message, (HumanInputMessage, RuntimeNoticeMessage)) else None
     if tool is not None:
         fields = ("args", "result")
         if isinstance(tool.outcome, (ToolSucceeded, ToolFailed)):
@@ -463,11 +460,12 @@ def _display_record(message, args=None):
         previews[field] = DisplayBody(preview=preview, length=length)
     return DisplayRecord(
         kind=message.kind, id=str(message.id), fields=previews,
-        source=getattr(message, "source", ""), event=getattr(message, "event", ""),
+        source=notice.source if notice is not None else "",
+        event=notice.event if notice is not None else "",
         media=tuple(
-            part.artifact for part in getattr(body, "parts", ()) if isinstance(part, MediaPart)
-        ),
-        artifacts=getattr(body, "artifacts", ()),
+            part.artifact for part in body.parts if isinstance(part, MediaPart)
+        ) if body is not None else (),
+        artifacts=body.artifacts if body is not None else (),
         tool_name=tool.call.name if tool else "",
         call_id=str(tool.call.id) if tool else "",
         outcome=tool.outcome.kind if tool else "",

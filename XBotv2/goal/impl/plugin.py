@@ -917,9 +917,8 @@ def mount_thread(ctx, config):
 
 
 mount_thread.supports_subagents = True
-mount_thread.inject = getattr(GoalPlugin, "inject", ())
+mount_thread.inject = GoalPlugin.inject
 mount_thread.provide = ("goal",)
-mount_thread.Config = getattr(GoalPlugin, "Config", None)
 
 
 def mount_process(ctx, config):

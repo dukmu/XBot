@@ -390,27 +390,19 @@ class SandboxPolicy(SandboxPort):
             return _absolute_path(p)
         return _absolute_path(self.workspace_root / p)
 
-    def resolve_write_path(self, path: str) -> Path:
-        p = Path(path)
-        if p.is_absolute():
-            return _absolute_path(p)
-        return _absolute_path(self.workspace_root / p)
-
     def resolve_filesystem_args(
         self,
         operation: str,
         args: dict[str, JsonValue],
     ) -> dict[str, JsonValue]:
         resolved = dict(args)
-        for field, access in PATH_ACCESS.get(operation, ()):
+        for field, _ in PATH_ACCESS.get(operation, ()):
             value = args.get(field)
             if not isinstance(value, str):
                 continue
             if self.artifacts is not None:
                 value = self.artifacts.resolve_model_path(value)
-            write = access == "write"
-            path = self.resolve_write_path(value) if write else self.resolve_read_path(value)
-            resolved[field] = str(path)
+            resolved[field] = str(self.resolve_read_path(value))
         return resolved
 
     def check_filesystem_access(

@@ -16,12 +16,10 @@ from XBotv2.agentloop.api.contracts import HumanInput, InboxItem, RuntimeInput
 from XBotv2.core.api.domain import InboxTarget
 from XBotv2.session.api.records import AssistantRecord, HumanInputRecord, RuntimeNoticeRecord, ToolRecord
 from XBotv2.session.api.records import project_message
-from XBotv2.core.api.tools import ToolFailed, ToolSucceeded, Tool
-from XBotv2.agentloop.impl.execution import AgentLoop
+from XBotv2.core.api.tools import ToolSucceeded, Tool
 
 from XBotv2.session.api.records import conversation_replay
 from XBotv2.tests.runtime import thread_scope, engine_of
-from XBotv2.core.api.messages import AssistantMessage
 from XBotv2.core.api.paths import RuntimePaths
 from XBotv2.persistence.api.contracts import SessionScope
 from XBotv2.persistence.impl.store import Store
@@ -29,7 +27,6 @@ from XBotv2.core.api.parts import TextPart
 from XBotv2.core.api.provider import ProviderUser
 from XBotv2.permissions.api.models import PermissionPolicy, PermissionRule
 from XBotv2.llm.impl.mock import MockLLM
-from XBotv2.session.impl.manager import SessionManager
 
 
 async def _finished_turn(scope):
@@ -629,12 +626,19 @@ async def test_edited_pending_input_is_hydrated_and_consumed_after_reopen(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("long_input", [False, True], ids=["inline", "artifact"])
 async def test_inflight_provider_stream_is_discarded_but_input_history_survives_crash(
     temp_data_dir,
     temp_workspace,
     tmp_path,
+    long_input,
 ):
     marker = tmp_path / "provider-request-started"
+    content = "request interrupted by owner crash"
+    if long_input:
+        content += "\n" + ("长输入原文\n" * 10_000)
+    input_file = tmp_path / "interrupted-input.txt"
+    input_file.write_text(content, encoding="utf-8")
     child_program = """
 import asyncio
 import sys
@@ -661,7 +665,7 @@ async def main():
         llm_override=BlockedProvider(),
     )
     await app.require(AGENT_LOOP).send_message(
-        'request interrupted by owner crash', 'crashed-active-request',
+        Path(sys.argv[4]).read_text(encoding='utf-8'), 'crashed-active-request',
     )
     await asyncio.Event().wait()
 
@@ -680,6 +684,7 @@ asyncio.run(main())
             str(temp_data_dir),
             str(temp_workspace),
             str(marker),
+            str(input_file),
         ],
         cwd=repository_root,
         env={**os.environ, "PYTHONPATH": python_path},
@@ -722,11 +727,15 @@ asyncio.run(main())
             if (record := project_message(message)) is not None
         ]
         assert [record.kind for record in recovered] == ["human_input"]
-        assert recovered[0].content == "request interrupted by owner crash"
+        if long_input:
+            assert recovered[0].content != content
+            assert recovered[0].artifacts
+        else:
+            assert recovered[0].content == content
         assert provider.call_count == 0
         assert await resumed.root.require(ARCHIVE).recovery_text(
             "crashed-active-turn", "main", "crashed-active-request",
-        ) == "request interrupted by owner crash"
+        ) == content
 
         await resumed.require(AGENT_LOOP).send_message(
             "continue after interrupted turn", "after-crash-follow-up",

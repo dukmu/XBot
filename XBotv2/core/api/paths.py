@@ -63,10 +63,6 @@ class SessionPaths:
         return self.runtime.sessions_dir / self.session_id
 
     @property
-    def database_file(self) -> Path:
-        return self.root / "state.sqlite3"
-
-    @property
     def config_file(self) -> Path:
         settings = self.runtime.settings_root
         return (settings / "sessions" / self.session_id if settings else self.root) / "config.yaml"
@@ -110,9 +106,6 @@ class ThreadPaths:
     def artifacts_dir(self) -> Path:
         return self.session.root / "objects"
 
-    def artifact_dir(self, kind: ArtifactKind) -> Path:
-        return self.artifacts_dir
-
     def artifact_file(self, artifact_id: str) -> Path:
         """Resolve one validated logical artifact id to its physical file."""
         parts = artifact_id.split("/")
@@ -120,7 +113,7 @@ class ThreadPaths:
             raise ValueError(f"Invalid artifact id: {artifact_id!r}")
         category, filename = parts
         try:
-            kind = ArtifactKind(category)
+            ArtifactKind(category)
         except ValueError as exc:
             raise ValueError(f"Unknown artifact kind: {category!r}") from exc
         if not filename or filename in {".", ".."} or Path(filename).name != filename:

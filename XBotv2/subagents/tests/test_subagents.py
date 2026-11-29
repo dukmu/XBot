@@ -5,6 +5,7 @@ import pytest
 from XBotv2.agents.api.contracts import AgentDefinition, AgentSelection
 from XBotv2.session.api.contracts import ThreadSummary
 from XBotv2.subagents.api.contracts import SubagentAgentError, SubagentsConfig
+from XBotv2.subagents.impl.control import ChildControl
 from XBotv2.subagents.impl.service import SubagentLauncher, SubagentCoordinator
 
 
@@ -131,18 +132,18 @@ async def test_launcher_resumes_only_a_direct_inactive_child():
 @pytest.mark.asyncio
 async def test_wait_freezes_the_current_child_turn():
     import asyncio
-    from XBotv2.subagents.impl.service import SubagentTools, _Turn
+    from XBotv2.subagents.impl.service import _Turn
 
     child = ThreadSummary(session_id="parent-session", thread_id="child", status="active", kind="subagent", parent_thread_id="parent-thread", agent="explorer")
     launcher, _ = _launcher(_definition(), threads=(child,))
     first = _Turn("first")
-    launcher._coordinator.turns["child"] = first
-    tools = SubagentTools(launcher=launcher)
-    waiting = asyncio.create_task(tools.wait_subagent(ids=["child"], timeout_ms=1000))
+    launcher.coordinator.turns["child"] = first
+    tools = ChildControl(launcher, lambda: 'explorer', 600)
+    waiting = asyncio.create_task(tools.interact_tool("wait", thread_ids=["child"], timeout_seconds=1))
     await asyncio.sleep(0)
     first.status = "completed"
     first.done.set()
-    launcher._coordinator.turns["child"] = _Turn("second")
+    launcher.coordinator.turns["child"] = _Turn("second")
     outcome = await waiting
     assert "ready" in outcome.output.parts[0].text
     assert "completed" in outcome.output.parts[0].text
@@ -152,7 +153,6 @@ async def test_removed_unclaimed_task_is_not_confused_with_older_execution():
     from XBotv2.agentloop.api.storage import InputRecord
     from XBotv2.core.api.domain import InboxTarget
     from XBotv2.core.api.tools import ToolFailed
-    from XBotv2.subagents.impl.service import SubagentTools
 
     child = ThreadSummary(session_id="parent-session", thread_id="child", status="inactive", kind="subagent", parent_thread_id="parent-thread", agent="explorer")
     launcher, _ = _launcher(_definition(), threads=(child,))
@@ -167,10 +167,10 @@ async def test_removed_unclaimed_task_is_not_confused_with_older_execution():
             return None
 
     launcher._archive = Archive()
-    tools = SubagentTools(launcher=launcher)
-    waited = await tools.wait_subagent(ids=["child"])
+    tools = ChildControl(launcher, lambda: 'explorer', 600)
+    waited = await tools.interact_tool("wait", thread_ids=["child"])
     assert "cancelled" in waited.output.parts[0].text
-    assert isinstance(await tools.read_subagent(id="child"), ToolFailed)
+    assert isinstance(await tools.interact_tool("read", thread_id="child"), ToolFailed)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("active,started", [(False, True), (False, False), (True, True), (True, False)])
@@ -180,7 +180,6 @@ async def test_cold_unfinished_child_is_interrupted(active, started):
     from XBotv2.agentloop.api.storage import ExecutionRecord, InputRecord
     from XBotv2.core.api.domain import InboxTarget
     from XBotv2.session.api.contracts import THREAD_EVENTS, ThreadNotActive
-    from XBotv2.subagents.impl.service import SubagentTools
 
     child = ThreadSummary(session_id="parent-session", thread_id="child", status="active" if active else "inactive", kind="subagent", parent_thread_id="parent-thread", agent="explorer")
     launcher, sessions = _launcher(_definition(), threads=(child,))
@@ -204,10 +203,11 @@ async def test_cold_unfinished_child_is_interrupted(active, started):
         async def execution_for_input(self, *args):
             return ExecutionRecord(turn_id="old-turn", input_ids=("old",), status="running") if started else None
     launcher._archive = Archive()
-    tools = SubagentTools(launcher=launcher)
-    waited = await tools.wait_subagent(ids=["child"], timeout_ms=10)
-    assert "ready: child: interrupted" in waited.output.parts[0].text
-    result = await tools.read_subagent(id="child")
+    tools = ChildControl(launcher, lambda: 'explorer', 600)
+    waited = await tools.interact_tool("wait", thread_ids=["child"], timeout_seconds=0.01)
+    assert "ready" in waited.output.parts[0].text
+    assert "interrupted" in waited.output.parts[0].text
+    result = await tools.interact_tool("read", thread_id="child")
     assert "interrupted" in result.output.parts[0].text
 
 
@@ -257,7 +257,6 @@ async def test_expired_event_window_uses_frozen_execution():
 @pytest.mark.asyncio
 async def test_list_subagents_pages_direct_children():
     import json
-    from XBotv2.subagents.impl.service import SubagentTools
 
     threads = tuple(
         ThreadSummary(
@@ -272,11 +271,11 @@ async def test_list_subagents_pages_direct_children():
         kind="subagent", parent_thread_id="other-parent",
     )
     launcher, _ = _launcher(_definition(), threads=(*threads, sibling))
-    tools = SubagentTools(launcher=launcher)
+    tools = ChildControl(launcher, lambda: 'explorer', 600)
     cursor = None
     seen = []
     while True:
-        page = json.loads((await tools.list_subagents(limit=100, cursor=cursor)).output.parts[0].text)
+        page = json.loads((await tools.subagent("list", limit=100, cursor=cursor)).output.parts[0].text)
         seen.extend(item["thread_id"] for item in page["items"])
         cursor = page["next_cursor"]
         if cursor is None:

@@ -27,6 +27,7 @@ from XBotv2.agentloop.api.outputs import (
     AssistantTextDelta,
     LoopError,
     LoopTurnEnded,
+    UsageObserved,
     StartedToolCall,
     ToolCallsStarted as LoopToolCallsStarted,
     TurnCancelled as CancelledOutcome,
@@ -54,6 +55,7 @@ from XBotv2.core.api.domain import (
     TokenCounters,
     TurnId,
     TurnRequest,
+    UsageDelta,
     UsageSnapshot,
 )
 from XBotv2.core.api.history import HistoryPage
@@ -94,6 +96,7 @@ from XBotv2.tui.impl.events import (
     InteractionOpened,
     InteractionResolved,
     InterruptAsked,
+    InterruptFailed,
     InterruptSettled,
     StreamGapDetected,
     TurnCancelled,
@@ -107,7 +110,7 @@ from XBotv2.tui.impl.state import (
     SessionState,
     reduce,
 )
-from XBotv2.tui.impl.status import Connection, Interaction, Interrupt, ServerTurn, Status, derive
+from XBotv2.tui.impl.status import Connection, Interrupt, ServerTurn, Status, derive
 from XBotv2.tui.impl.timeline import (
     AssistantEntry,
     Delivery,
@@ -1033,7 +1036,7 @@ def test_settled_interrupt_that_never_landed_does_not_claim_success() -> None:
     tools open for good. Ported from the runtime-compat work on
     ``fix-runtime-stream-context-compat``.
     """
-    state = session(connected(), turn_started(), InterruptAsked(), InterruptSettled(cancelled=False))
+    state = session(connected(), turn_started(), InterruptAsked(), InterruptSettled())
     assert state.facts.interrupt is Interrupt.NONE
     assert state.facts.server_turn is ServerTurn.IDLE
     assert state.facts.turn_open is False
@@ -1045,9 +1048,41 @@ def test_settled_interrupt_that_never_landed_does_not_claim_success() -> None:
 
 
 def test_settled_interrupt_ends_the_turn() -> None:
-    state = session(connected(), turn_started(), InterruptAsked(), InterruptSettled(cancelled=True))
+    state = session(connected(), turn_started(), InterruptAsked(), InterruptSettled())
     assert state.facts.turn_open is False
     assert derive(state.facts) is Status.READY
+
+
+def test_failed_interrupt_keeps_the_turn_and_its_tools_running() -> None:
+    state = session(
+        connected(), turn_started(), tool_started(call("c1")), InterruptAsked(),
+        InterruptFailed(message="Could not stop the task: connection lost"),
+    )
+    assert derive(state.facts) is Status.RUNNING
+    assert state.facts.interrupt is Interrupt.NONE
+    assert state.timeline.get("c1").status == "running"
+    assert any(getattr(entry, "message", "").endswith("connection lost") for entry in state.timeline)
+
+
+def test_turn_summary_uses_server_totals_when_some_events_were_missed() -> None:
+    def finish(turn, uncached, cached, output, requests):
+        counters = TokenCounters(input=uncached, cache_read=cached, output=output)
+        return TurnFinished(payload=LoopTurnEnded(
+            turn=turn, outcome=FinishedOutcome(stop_reason="completed"), duration_ms=1200,
+            usage=UsageDelta(counters=counters), model_requests=requests,
+        ))
+
+    state = session(
+        connected(), turn_started(1), finish(1, 20, 80, 12, 1),
+        turn_started(2), UsageObserved(usage=UsageDelta(counters=TokenCounters(input=4))),
+        finish(2, 5, 295, 7, 3),
+    )
+    first = state.timeline.get("local:turn-summary:1").text
+    second = state.timeline.get("local:turn-summary:2").text
+    assert "100 in / 12 out" in first and "1 model request" in first
+    assert "300 in / 7 out" in second and "3 model requests" in second
+    assert "5 cache-miss in" in second
+    assert state.last_turn_metrics.tokens.input == 5
 
 
 # --- interactions ---------------------------------------------------------
@@ -1327,7 +1362,7 @@ def test_an_interrupt_that_found_nothing_running_settles_the_turn() -> None:
         turn_started(),
         tool_started(call("c1")),
         InterruptAsked(),
-        InterruptSettled(cancelled=False),
+        InterruptSettled(),
     )
     assert state.facts.server_turn is ServerTurn.IDLE, "the server's answer is adopted"
     assert state.facts.turn_open is False, "a local flag must not outlive it"

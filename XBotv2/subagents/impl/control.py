@@ -1,7 +1,6 @@
 """Model and HTTP adapters for child-thread lifecycle operations."""
 
 from collections.abc import Callable
-import asyncio
 import json
 import math
 from typing import Literal
@@ -18,9 +17,7 @@ from XBotv2.core.api.domain import OperationThreadScope
 from XBotv2.server.api.contracts import contribute_operations, operation
 from XBotv2.session.api.contracts import (
     SESSIONS,
-    THREAD_EVENTS,
     THREAD_INFO,
-    SessionEventCursorExpired,
     SessionExists,
     SessionNotFound,
     ThreadNotActive,
@@ -30,6 +27,7 @@ from XBotv2.subagents.api.contracts import (
     ChildError,
     ChildInteraction,
     ChildList,
+    ChildRead,
     ChildSpawn,
     ChildState,
     ChildWait,
@@ -54,11 +52,12 @@ def thread_state(summary, status=None):
         provider=summary.provider,
         model=summary.model,
         reasoning_effort=summary.model_mode,
+        task_status=status or "",
     )
 
 
 def running(loop):
-    return loop.busy or bool(loop.pending_input_count)
+    return loop.busy or loop.wakeup_pending
 
 
 async def describe(sessions, summary):
@@ -72,39 +71,24 @@ async def describe(sessions, summary):
     return thread_state(summary)
 
 
-async def observe_idle(scope, ready):
-    loop = scope.require(AGENT_LOOP)
-    try:
-        while running(loop):
-            subscription = scope.require(THREAD_EVENTS).subscribe()
-            try:
-                if not running(loop):
-                    break
-                async for _ in subscription:
-                    if not running(loop):
-                        return
-                return
-            except SessionEventCursorExpired:
-                continue
-            finally:
-                await subscription.aclose()
-    finally:
-        ready.set()
+async def child_page(sessions, session_id, parent_thread_id, *, limit=100, cursor=None):
+    page = await sessions.list_threads(
+        session_id, cursor=cursor, limit=limit,
+        parent_thread_id=parent_thread_id, kind="subagent",
+    )
+    children = [await describe(sessions, child) for child in page.items]
+    return children, page.previous_cursor, page.next_cursor
 
 
 async def child_list(sessions, request: ChildList) -> list[ChildState]:
     async def read_session(session_id):
         cursor = None
         while True:
-            page = await sessions.list_threads(
-                session_id,
-                cursor=cursor,
-                parent_thread_id=request.parent_thread_id,
-                kind="subagent",
+            children, _, cursor = await child_page(
+                sessions, session_id, request.parent_thread_id, cursor=cursor,
             )
-            for child in page.items:
-                yield await describe(sessions, child)
-            cursor = page.next_cursor
+            for child in children:
+                yield child
             if not cursor:
                 break
 
@@ -127,7 +111,7 @@ class ChildControl:
         self._agent = agent
         self._timeout = timeout
         self.scope = OperationThreadScope(
-            session_id=launcher._session.session_id, thread_id=launcher.parent_thread_id
+            session_id=launcher.session.session_id, thread_id=launcher.parent_thread_id
         )
 
     async def spawn(self, request: ChildSpawn):
@@ -140,7 +124,7 @@ class ChildControl:
             return ChildError(code="invalid_spawn", message="Provide a prompt and parent scope")
         identity = request.thread_id
         try:
-            definition = self._launcher._definition(
+            definition = self._launcher.definition(
                 request.agent or self._launcher.default_child(self._agent())
             )
             agent = definition.name
@@ -149,7 +133,7 @@ class ChildControl:
             )
             if identity:
                 try:
-                    await self._launcher._sessions.thread_summary(self.scope.session_id, identity)
+                    await self._launcher.sessions.thread_summary(self.scope.session_id, identity)
                 except SessionNotFound:
                     pass
                 else:
@@ -159,7 +143,7 @@ class ChildControl:
                         thread_id=identity,
                     )
             else:
-                identity = await self._launcher._coordinator.allocate(agent)
+                identity = await self._launcher.coordinator.allocate(agent)
             await self._launcher.start(
                 identity,
                 agent,
@@ -170,7 +154,7 @@ class ChildControl:
             )
             if not request.background:
                 await self._wait([identity], "any", None)
-            return await describe(self._launcher._sessions, await self._launcher.resolve(identity))
+            return await describe(self._launcher.sessions, await self._launcher.resolve(identity))
         except (ValueError, RuntimeError, SessionNotFound) as error:
             return _failure(error, identity, "subagent_start_failed")
 
@@ -192,16 +176,12 @@ class ChildControl:
                 return ChildError(
                     code="self_interaction", message="Choose another thread", thread_id=identity
                 )
-            summary = await self._launcher._sessions.thread_summary(self.scope.session_id, identity)
-            owned = summary.kind == "subagent" and summary.parent_thread_id == self.scope.thread_id
             if request.action == "send":
-                return await self._send(request, summary, owned)
-            if not owned:
-                return ChildError(
-                    code="not_subagent",
-                    message="Control actions require your direct child thread",
-                    thread_id=identity,
-                )
+                summary = await self._launcher.sessions.thread_summary(self.scope.session_id, identity)
+                return await self._send(request, summary)
+            summary = await self._launcher.resolve(identity)
+            if request.action == "read":
+                return await self._read(request)
             if request.action == "resume":
                 await self._launcher.ensure_open(identity, summary.agent)
             elif request.action == "close":
@@ -211,12 +191,12 @@ class ChildControl:
                 turn = await self._launcher.current_turn(identity, summary)
                 if not turn.done.is_set():
                     await self._launcher.interrupt(identity, turn)
-            return await describe(self._launcher._sessions, await self._launcher.resolve(identity))
+            return await describe(self._launcher.sessions, await self._launcher.resolve(identity))
         except (ValueError, RuntimeError, SessionNotFound) as error:
             return _failure(error, identity, "interaction_failed")
 
     async def _wait(self, identities, mode, timeout):
-        sessions = self._launcher._sessions
+        sessions = self._launcher.sessions
         if not identities:
             identities = [
                 scope.require(THREAD_INFO).thread_id
@@ -224,51 +204,56 @@ class ChildControl:
                 if scope.require(THREAD_INFO).parent_thread_id == self.scope.thread_id
                 and running(scope.require(AGENT_LOOP))
             ]
-        targets, watchers = {}, []
-        try:
-            for identity in dict.fromkeys(identities):
-                summary = await self._launcher.resolve(identity)
-                ready = asyncio.Event()
-                if summary.status == "active":
-                    try:
-                        scope = await sessions.locate(self.scope.session_id, identity)
-                    except ThreadNotActive:
-                        ready.set()
-                    else:
-                        watchers.append(asyncio.create_task(observe_idle(scope, ready)))
-                else:
-                    ready.set()
-                targets[identity] = (ready.is_set, ready)
-            reason = await wait_for_targets(
-                targets,
-                mode=mode,
-                timeout=timeout,
-                inbox=self._launcher._inbox,
-                completion_event="subagent/completed",
-            )
-            states = [
-                await describe(sessions, await self._launcher.resolve(identity))
-                for identity in targets
-            ]
-            return ChildWait(reason=reason, threads=tuple(states))
-        finally:
-            for watcher in watchers:
-                watcher.cancel()
-            await asyncio.gather(*watchers, return_exceptions=True)
+        turns = {}
+        for identity in dict.fromkeys(identities):
+            summary = await self._launcher.resolve(identity)
+            turns[identity] = await self._launcher.current_turn(identity, summary)
+        reason = await wait_for_targets(
+            {identity: (turn.done.is_set, turn.done) for identity, turn in turns.items()},
+            mode=mode,
+            timeout=timeout,
+            inbox=self._launcher.inbox,
+            completion_event="subagent/completed",
+        )
+        states = [
+            thread_state(await self._launcher.resolve(identity), turn.status)
+            for identity, turn in turns.items()
+        ]
+        return ChildWait(reason=reason, threads=tuple(states))
 
-    async def _send(self, request, summary, owned):
+    async def _read(self, request: ChildInteraction) -> ChildRead | ChildError:
+        page, status = await self._launcher.read(
+            request.thread_id, offset=request.cursor or 0, limit=request.max_chars,
+        )
+        if page is None:
+            if status in {"failed", "cancelled"}:
+                return ChildError(
+                    code="subagent_failed", message=status, thread_id=request.thread_id,
+                )
+            return ChildRead(status=status)
+        return ChildRead(status=status, content=page.content, next_cursor=page.next_offset)
+
+    async def _send(self, request, summary):
         identity = summary.thread_id
-        if summary.status != "active":
-            return ChildError(
-                code="scope_closed", message="Target thread is closed", thread_id=identity
-            )
+        owned = self._launcher.owns(summary)
         if not request.message.strip():
             return ChildError(
                 code="invalid_message", message="Provide a message", thread_id=identity
             )
-        scope = await self._launcher._sessions.locate(self.scope.session_id, identity)
+        if not request.wake and not owned:
+            return ChildError(
+                code="not_subagent", message="Only a direct child can hold a passive message",
+                thread_id=identity,
+            )
+        if summary.status != "active":
+            if not (owned and request.reopen):
+                return ChildError(
+                    code="scope_closed", message="Target thread is closed", thread_id=identity,
+                )
+            await self._launcher.ensure_open(identity, summary.agent)
+        scope = await self._launcher.sessions.locate(self.scope.session_id, identity)
         loop = scope.require(AGENT_LOOP)
-        if owned and not loop.busy and not loop.pending_input_count:
+        if owned and request.wake and not running(loop):
             turn = await self._launcher.start(
                 identity,
                 summary.agent,
@@ -279,7 +264,7 @@ class ChildControl:
             return thread_state(await self._launcher.resolve(identity), turn.status)
         delivery = (
             InboxTarget.NEXT_STEP
-            if request.delivery == "steer" and loop.busy
+            if not request.wake or (request.delivery == "steer" and loop.busy)
             else InboxTarget.NEXT_TURN
         )
         item = _message_item(
@@ -290,10 +275,10 @@ class ChildControl:
             target=delivery,
             parent=owned,
         )
-        await self._launcher.submit(identity, item, wake=True)
+        await self._launcher.submit(identity, item, wake=request.wake)
         return thread_state(
-            await self._launcher._sessions.thread_summary(self.scope.session_id, identity),
-            "accepted",
+            await self._launcher.sessions.thread_summary(self.scope.session_id, identity),
+            "accepted" if request.wake else None,
         )
 
     async def subagent(
@@ -306,6 +291,8 @@ class ChildControl:
         provider: str = "",
         model: str = "",
         reasoning_effort: str = "",
+        limit: int = 100,
+        cursor: str | None = None,
     ):
         """Create a child thread or inspect direct children and available agent definitions.
 
@@ -313,7 +300,7 @@ class ChildControl:
         Omit the model fields to use the role policy and inherit the parent model.
         Explicit provider and model must be supplied together. Reasoning effort
         can also override the default for the selected route on its own.
-        List returns direct children. Agents lists visible roles. Inspect with a
+        List pages direct children; pass next_cursor as cursor. Agents lists visible roles. Inspect with a
         thread_id shows the child's binding; with an agent name it shows the role
         policy and selectable routes. Inspect with neither lists selectable routes.
         """
@@ -325,24 +312,27 @@ class ChildControl:
                 ]
             )
         if action == "list":
-            children = await child_list(
-                self._launcher._sessions,
-                ChildList(
-                    session_id=self.scope.session_id,
-                    parent_thread_id=self.scope.thread_id,
-                ),
-            )
-            return _tool_json([child.model_dump() for child in children])
+            try:
+                children, previous, following = await child_page(
+                    self._launcher.sessions, self.scope.session_id, self.scope.thread_id,
+                    limit=limit, cursor=cursor,
+                )
+            except ValueError as error:
+                return failed_text("invalid_page", str(error))
+            return _tool_json({
+                "items": [child.model_dump() for child in children],
+                "previous_cursor": previous, "next_cursor": following,
+            })
         if action == "inspect":
             try:
                 if thread_id:
                     summary = await self._launcher.resolve(thread_id)
-                    return _tool_json((await describe(self._launcher._sessions, summary)).model_dump())
+                    return _tool_json((await describe(self._launcher.sessions, summary)).model_dump())
                 result = {"allowed_model_routes": [
                     route.model_dump() for route in self._launcher.allowed_model_routes()
                 ]}
                 if agent:
-                    definition = self._launcher._definition(agent)
+                    definition = self._launcher.definition(agent)
                     result["agent"] = definition.model_dump(
                         include={"name", "description", "mode", "model_policy", "tool_policy", "limits"},
                     )
@@ -367,21 +357,27 @@ class ChildControl:
 
     async def interact_tool(
         self,
-        action: Literal["send", "wait", "interrupt", "close", "resume"] = "wait",
+        action: Literal["send", "wait", "read", "interrupt", "close", "resume"] = "wait",
         thread_id: str = "",
         message: str = "",
         delivery: Literal["steer", "queue"] = "steer",
+        wake: bool = True,
+        reopen: bool = False,
         timeout_seconds: float = 0,
         thread_ids: list[str] | None = None,
         mode: Literal["any", "all"] = "any",
+        cursor: int | None = None,
+        max_chars: int = 8000,
     ):
         """Send work, wait for children, or control a direct child thread.
 
         Send takes thread_id and message. Choose steer for the next step or
-        queue for a later turn. Wait accepts thread_ids and mode any or all.
-        Omit thread_ids to wait for running children. Zero timeout waits without
-        a deadline. Interrupt stops the current task. Close releases the child
-        slot. Resume reuses the saved thread and its context.
+        queue for a later turn. Set wake=false to leave a message without starting
+        work, or reopen=true to reopen a closed direct child. Wait takes thread_ids
+        and mode any or all. Omit thread_ids to wait for running children. Zero
+        timeout means no deadline. Read pages the latest task reply by next_cursor.
+        Interrupt stops the current task. Close releases the child slot.
+        Resume reuses the saved thread and its context.
         """
         return _tool_reply(
             await self.interact(
@@ -391,9 +387,13 @@ class ChildControl:
                     thread_id=thread_id,
                     message=message,
                     delivery=delivery,
+                    wake=wake,
+                    reopen=reopen,
                     timeout_seconds=timeout_seconds,
                     thread_ids=tuple(thread_ids or ()),
                     mode=mode,
+                    cursor=cursor,
+                    max_chars=max_chars,
                 )
             )
         )

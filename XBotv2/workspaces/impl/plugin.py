@@ -107,6 +107,5 @@ async def mount_process(ctx, config):
     await WorkspacesPlugin().apply(ctx, config)
 
 
-mount_process.inject = getattr(WorkspacesPlugin, "inject", ())
+mount_process.inject = WorkspacesPlugin.inject
 mount_process.provide = ("workspaces", "workspace_events", "workspace_directories")
-mount_process.Config = getattr(WorkspacesPlugin, "Config", None)

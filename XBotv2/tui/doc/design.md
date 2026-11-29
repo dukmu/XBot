@@ -96,17 +96,19 @@ terminal selection through OSC 52.
 Use `/statusline` to select and order footer items. Space toggles, Left and Right
 reorder, Enter saves, and Escape cancels. The footer wraps selected items across
 rows. Local preferences live in `config/textual-statusline.json` and override
-the bundled defaults. `/status` opens a scrollable overlay and keeps the
-transcript at its existing size. Close it with Escape or the Close button.
-It reports the current turn and model step, thread
-identity, usage, cache hits and timing. It also shows the latest model request's
+the bundled defaults. `/status` writes its report into the transcript and
+leaves focus in the composer. It reports the current turn and model step,
+thread identity, usage, cache hits and timing. It also shows the latest model request's
 estimated input by component, including instructions, conversation, injected
 context, tool results and schemas, and compaction summaries. This breakdown is
 available once the running service has prepared a request for the thread.
-Turn summaries display the live turn's wall time and provider
-token counters. Input rate uses time to first delta, including request latency.
-Output rate uses decode time. These rates use measured samples from the current
-client, and unavailable measurements are labeled accordingly.
+Each turn ends with its wall time and the provider-reported input and output
+across the turn's model requests. Cached input is included in the total. The
+summary also shows how many requests contributed, how much input missed the
+cache, and the hit rate. The server carries the turn totals in its final event,
+so missing individual step events does not alter the totals. The thread totals
+in `/status` include auxiliary model usage. Input rate uses time to first delta
+and output rate uses decode time. Missing timing samples are labeled accordingly.
 
 On a native Linux terminal the CLI TUI uses its event loop for terminal and
 transport I/O and one worker for blocking operations such as Markdown layout.

@@ -99,6 +99,8 @@ class LoopTurnEnded(_LoopEventModel):
     turn: int = Field(ge=1)
     outcome: TurnOutcome
     duration_ms: float | None = Field(default=None, ge=0)
+    usage: UsageDelta | None = None
+    model_requests: int = Field(default=0, ge=0)
 
 
 class LoopError(_LoopEventModel):

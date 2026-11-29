@@ -239,15 +239,6 @@ class Tool:
         }
 
 
-def provider_tool_schema(tool: Tool) -> dict[str, Any]:
-    return tool.provider_schema()
-
-
-def tool_parameters_schema(tool: Tool) -> dict[str, Any]:
-    """Return the JSON Schema declared by one registered XBot ``Tool``."""
-    return tool.parameters
-
-
 def _parameters_schema(
     signature: inspect.Signature,
     type_hints: dict[str, Any] | None = None,

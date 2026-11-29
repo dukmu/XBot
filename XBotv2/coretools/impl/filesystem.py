@@ -31,7 +31,7 @@ from XBotv2.core.api.artifacts import ArtifactKind, ArtifactStorePort
 from XBotv2.core.api.parts import MediaPart, TextPart
 from XBotv2.core.api.tools import (
     Tool,
-    ToolError,
+    failed_text,
     ToolFailed,
     ToolOutput,
     ToolSucceeded,
@@ -50,10 +50,6 @@ def _success(text: str, *, artifacts=(), media=()) -> ToolSucceeded:
     parts = [TextPart(text=text)]
     parts.extend(MediaPart(artifact=ref) for ref in media)
     return ToolSucceeded(output=ToolOutput(parts=tuple(parts), artifacts=tuple(artifacts)))
-
-
-def _failure_result(code: str, message: str) -> ToolFailed:
-    return ToolFailed(error=ToolError(code=code, message=message), output=ToolOutput())
 
 
 # ----------------------------------------------------------------------
@@ -189,7 +185,7 @@ async def read(
                 {"path": path, **directory_options},
                 sandbox,
             )
-        return _failure_result("invalid_mode", f"Unknown read mode: {mode}")
+        return failed_text("invalid_mode", f"Unknown read mode: {mode}")
 
 
 MAX_CONTENT_BYTES = 25 * 1024 * 1024
@@ -226,7 +222,7 @@ async def _read_media(
     """
     sources = [value for value in (path, url, data) if value]
     if len(sources) != 1:
-        return _failure_result(
+        return failed_text(
             "invalid_content_source",
             "read media mode requires exactly one of path, url, or data",
         )
@@ -242,7 +238,7 @@ async def _read_media(
                 str(data or ""), media_type
             )
         if len(payload) > MAX_CONTENT_BYTES:
-            return _failure_result(
+            return failed_text(
                 "content_too_large",
                 f"Content exceeds {MAX_CONTENT_BYTES} bytes",
             )
@@ -258,7 +254,7 @@ async def _read_media(
             media_type=selected,
         )
     except _ImageError as exc:
-        return _failure_result(exc.code, exc.message)
+        return failed_text(exc.code, exc.message)
 
     return _success(
         f"Image content loaded: {selected} ({len(payload)} bytes)",
@@ -479,7 +475,7 @@ async def edit(
     """
     if mode == "write":
         if content is None:
-            return _failure_result(
+            return failed_text(
                 "invalid_arguments", "write mode requires content"
             )
         return await _structured_operation(
@@ -487,7 +483,7 @@ async def edit(
         )
     if mode == "replace":
         if old_text is None or new_text is None:
-            return _failure_result(
+            return failed_text(
                 "invalid_arguments",
                 "replace mode requires old_text and new_text. To write a whole file, set mode to write and pass content.",
             )
@@ -503,13 +499,13 @@ async def edit(
         )
     if mode == "patch":
         if patch is None:
-            return _failure_result(
+            return failed_text(
                 "invalid_arguments", "patch mode requires a patch"
             )
         return await _structured_operation(
             "patch", {"path": path, "patch": patch}, sandbox
         )
-    return _failure_result("invalid_mode", f"Unknown edit mode: {mode}")
+    return failed_text("invalid_mode", f"Unknown edit mode: {mode}")
 
 
 # ----------------------------------------------------------------------
@@ -549,7 +545,7 @@ async def path(
     """
     if operation in ("move", "copy"):
         if source is None or destination is None:
-            return _failure_result(
+            return failed_text(
                 "invalid_arguments", f"{operation} requires source and destination"
             )
         return await _structured_operation(
@@ -559,17 +555,17 @@ async def path(
         )
     if operation == "delete":
         if not path:
-            return _failure_result("invalid_arguments", "delete requires path")
+            return failed_text("invalid_arguments", "delete requires path")
         return await _structured_operation(
             "delete", {"path": path, "recursive": recursive}, sandbox
         )
     if operation == "mkdir":
         if not path:
-            return _failure_result("invalid_arguments", "mkdir requires path")
+            return failed_text("invalid_arguments", "mkdir requires path")
         return await _structured_operation(
             "mkdir", {"path": path, "parents": parents}, sandbox
         )
-    return _failure_result("invalid_operation", f"Unknown path operation: {operation}")
+    return failed_text("invalid_operation", f"Unknown path operation: {operation}")
 
 
 # ----------------------------------------------------------------------
@@ -647,7 +643,7 @@ async def search(
             },
             sandbox,
         )
-    return _failure_result("invalid_mode", f"Unknown search mode: {mode}")
+    return failed_text("invalid_mode", f"Unknown search mode: {mode}")
 
 
 # ----------------------------------------------------------------------
@@ -811,7 +807,7 @@ def _parse_result(value: str) -> dict[str, JsonValue]:
 
 def _failure(data: dict[str, JsonValue]) -> ToolFailed:
     error = data.get("error") or {}
-    return _failure_result(
+    return failed_text(
         str(error.get("code") or "filesystem_error"),
         str(error.get("message") or "Filesystem operation failed"),
     )

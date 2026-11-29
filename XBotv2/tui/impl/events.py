@@ -104,7 +104,12 @@ class InterruptAsked:
 
 @dataclass(frozen=True)
 class InterruptSettled:
-    cancelled: bool = False
+    pass
+
+
+@dataclass(frozen=True)
+class InterruptFailed:
+    message: str
 
 
 # --- conversation content -------------------------------------------------
@@ -186,6 +191,7 @@ UiEvent = Union[
     TurnFinished,
     TurnCancelled,
     InterruptAsked,
+    InterruptFailed,
     InterruptSettled,
     AssistantTextDelta | AssistantReasoningDelta,
     AssistantRecord,

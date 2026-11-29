@@ -41,7 +41,9 @@ from XBotv2.tui.impl.state import (
     _older_from_cursor,
 )
 from XBotv2.tui.impl.status import ServerTurn, Status, derive
-from XBotv2.tui.impl.timeline import AssistantEntry, Delivery, ToolEntry, UserEntry, estimate_text_bytes
+from XBotv2.tui.impl.timeline import (
+    OPEN_TOOL_STATUSES, AssistantEntry, Delivery, ToolEntry, UserEntry, estimate_text_bytes,
+)
 from XBotv2.tui.impl.transport import TransportConfig, TransportSession
 from XBotv2.tui.impl.view.composer import ComposerModel
 from XBotv2.tui.impl.view.status_bar import StatusLine, status_line_for
@@ -197,7 +199,7 @@ class TuiController:
             return (
                 entry.id == stream_id
                 or (isinstance(entry, UserEntry) and entry.delivery is Delivery.PENDING)
-                or (isinstance(entry, ToolEntry) and entry.status in {"pending", "running"})
+                or (isinstance(entry, ToolEntry) and entry.status in OPEN_TOOL_STATUSES)
             )
 
         self._live_trimmed |= self.state.timeline.trim(
@@ -253,7 +255,7 @@ class TuiController:
         latest = self.state.timeline.get(self.state.timeline.tail_id())
         if isinstance(latest, AssistantEntry) and latest.completed:
             return False
-        return not (isinstance(latest, ToolEntry) and latest.status in {"pending", "running"})
+        return not (isinstance(latest, ToolEntry) and latest.status in OPEN_TOOL_STATUSES)
 
     # --- actions ------------------------------------------------------
 
@@ -428,7 +430,7 @@ class TuiController:
                 return await self._show_history_page(before_id=entry.id)
             if isinstance(entry, AssistantEntry) and not entry.streaming and not entry.id.startswith("local:"):
                 return await self._show_history_page(before_id=entry.id)
-            if isinstance(entry, ToolEntry) and entry.status not in {"pending", "running"}:
+            if isinstance(entry, ToolEntry) and entry.status not in OPEN_TOOL_STATUSES:
                 return await self._show_history_page(before_id=entry.id)
         return False
 

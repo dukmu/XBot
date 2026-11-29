@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 
 from xcore.api.services import ServiceKey
+from XBotv2.agentloop.api.contracts import InboxItem
 from XBotv2.agentloop.api.storage import ExecutionRecord, InputProgress
 from XBotv2.agentloop.api.rollout import ExecutionInterrupted, ExecutionUpdated, ForkProjected, InboxUpdated, ModelRequestFailed
 from XBotv2.agentloop.impl.journal import CHECKPOINT, ThreadJournal
@@ -76,15 +77,17 @@ _EXECUTION_FOR_INPUT = Query(
     "WHERE i.input_id = :input_id ORDER BY i.ordinal DESC LIMIT 1",
     _EXECUTION_FIELDS,
 )
+_LATEST_INPUT_EXECUTION = (
+    " FROM inputs h LEFT JOIN execution_inputs i ON i.input_id = h.id "
+    "LEFT JOIN executions e ON e.turn_id = i.turn_id "
+    "WHERE h.id = :input_id ORDER BY i.ordinal DESC LIMIT 1"
+)
 _INPUT_PROGRESS = Query(
     "input_progress",
     "thread",
     "SELECT h.status, h.target, e.status AS execution_status, "
     "CASE WHEN e.status <> 'running' THEN json_extract(e.input_ids, '$[0]') END AS turn_message_id, "
-    "e.final_message_id "
-    "FROM inputs h LEFT JOIN execution_inputs i ON i.input_id = h.id "
-    "LEFT JOIN executions e ON e.turn_id = i.turn_id "
-    "WHERE h.id = :input_id ORDER BY i.ordinal DESC LIMIT 1",
+    "e.final_message_id" + _LATEST_INPUT_EXECUTION,
     (
         Field("status", ValueType.TEXT),
         Field("target", ValueType.TEXT),
@@ -92,6 +95,13 @@ _INPUT_PROGRESS = Query(
         Field("turn_message_id", ValueType.TEXT, nullable=True),
         _EXECUTION_FIELDS[-1],
     ),
+)
+_RECOVERY_INPUT = Query(
+    "recovery_input",
+    "thread",
+    "SELECT CASE WHEN h.status = 'consumed' AND e.status = 'interrupted' "
+    "THEN h.item END AS item, h.digest" + _LATEST_INPUT_EXECUTION,
+    (Field("item", ValueType.TEXT, nullable=True), Field("digest", ValueType.TEXT)),
 )
 _RUNNING = Query(
     "running_execution",
@@ -128,6 +138,7 @@ SCHEMA = OwnerSchema(
         _LATEST_EXECUTION,
         _EXECUTION_FOR_INPUT,
         _INPUT_PROGRESS,
+        _RECOVERY_INPUT,
         _RUNNING,
         _RECOVERABLE,
         *(query for _, query in FORK_RECORDS),
@@ -275,6 +286,14 @@ class ConversationStore:
             row["status"], InboxTarget(row["target"]), row["execution_status"],
             row["turn_message_id"], row["final_message_id"],
         ) if row is not None else None
+
+    async def recovery_input(self, identity: str) -> tuple[InboxItem, str] | None:
+        row = await run_file_io(
+            self.data.read, lambda tx: tx.one(_RECOVERY_INPUT, {"input_id": identity}),
+        )
+        if row is None or row["item"] is None:
+            return None
+        return InboxItem.model_validate_json(row["item"]), row["digest"]
 
 
 THREAD_STORE = ServiceKey[ConversationStore]("agentloop.thread_store")

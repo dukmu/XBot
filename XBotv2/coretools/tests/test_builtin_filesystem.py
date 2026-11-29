@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import base64
-import io
+from hashlib import sha256
 from pathlib import Path
 import json
 import pytest
@@ -114,6 +114,29 @@ def test_native_edit_preserves_crlf_and_write_replaces_final_symlinks(tmp_path):
     assert result["ok"]
     assert alias.read_bytes() == b"new regular file\n"
     assert target.read_bytes() == after
+
+
+def test_versioned_read_keeps_one_open_file_when_path_is_replaced(tmp_path, monkeypatch):
+    target = tmp_path / "notes.txt"
+    replacement = tmp_path / "replacement.txt"
+    original = "旧版\r\n".encode() * 4096
+    target.write_bytes(original)
+    replacement.write_text("new version\n")
+    image_header = filesystem_operations._image_header
+
+    def replace_after_header(handle):
+        result = image_header(handle)
+        replacement.replace(target)
+        return result
+
+    monkeypatch.setattr(filesystem_operations, "_image_header", replace_after_header)
+    result = filesystem_operations.execute(
+        "read", {"path": str(target), "limit": 1, "capture_version": True},
+    )
+    assert result["ok"]
+    assert result["content"] == "旧版\r\n"
+    assert result["line_count"] == 4096
+    assert result["sha256"] == sha256(original).hexdigest()
 
 
 async def test_binary_mode_reports_metadata_without_loading_full_bytes(tmp_path, monkeypatch):

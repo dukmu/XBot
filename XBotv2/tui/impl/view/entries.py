@@ -47,6 +47,7 @@ from XBotv2.tui.impl.view.blocks import (
 )
 from XBotv2.tui.impl.view.display import clip_cells, terminal_body, terminal_label
 from XBotv2.tui.impl.timeline import (
+    OPEN_TOOL_STATUSES,
     AssistantEntry,
     Delivery,
     Entry,
@@ -311,7 +312,6 @@ _DELIVERY_NOTES: dict[Delivery, str] = {
     Delivery.FAILED: "not delivered",
 }
 
-_UNFINISHED_TOOL_STATUSES = frozenset({"pending", "running"})
 
 #: Notices the user explicitly asked for: reference output, not chatter.
 _REQUESTED_REPORTS = frozenset({"help", "status", "jobs", "client", "provider"})
@@ -336,6 +336,8 @@ def entry_header(entry: Entry, *, assistant_label: str = "Assistant") -> str:
     if isinstance(entry, ToolEntry):
         return _tool_call_label(entry)
     if isinstance(entry, NoticeEntry):
+        if entry.notice_kind == "status" and not _inline_notice(entry):
+            return "/status"
         if entry.notice_kind in _NOTICE_HEADERS:
             return _interaction_summary(entry)
         if entry.notice_kind in {"completion_notice", "turn_summary", "permission_review"}:
@@ -878,7 +880,7 @@ def _header(entry: Entry, assistant_label: str) -> Text:
 def _tool_call_label(entry: ToolEntry) -> str:
     command = entry.args.get("command") or _archived_command(entry)
     if entry.name in {"shell", "start_shell"} and isinstance(command, str) and command.strip():
-        if entry.status in _UNFINISHED_TOOL_STATUSES:
+        if entry.status in OPEN_TOOL_STATUSES:
             verb = "Running" if entry.status == "running" else "Preparing"
         else:
             verb = "Started" if entry.name == "start_shell" and entry.status == "success" else "Ran"
@@ -889,7 +891,7 @@ def _tool_call_label(entry: ToolEntry) -> str:
         call = f"{call}({arguments})"
     elif entry.args_ref is not None and entry.args_ref.length > 2:
         call = f"{call}(…)"
-    elif entry.status in _UNFINISHED_TOOL_STATUSES:
+    elif entry.status in OPEN_TOOL_STATUSES:
         call = f"{call}(*)"
     return f"● {call}"
 
@@ -908,7 +910,7 @@ def _archived_command(entry: ToolEntry) -> str:
 
 
 def _tool_outcome_label(entry: ToolEntry, result: str) -> str:
-    if entry.status in _UNFINISHED_TOOL_STATUSES:
+    if entry.status in OPEN_TOOL_STATUSES:
         return ""
     preview = clip_cells(terminal_label(result.lstrip().partition("\n")[0]), 36)
     if entry.status == "success":
@@ -919,7 +921,7 @@ def _tool_outcome_label(entry: ToolEntry, result: str) -> str:
 
 
 def _tool_marker_style(entry: ToolEntry) -> str:
-    if entry.status in _UNFINISHED_TOOL_STATUSES:
+    if entry.status in OPEN_TOOL_STATUSES:
         return "magenta"
     return "bold green" if entry.status == "success" else "bold red"
 

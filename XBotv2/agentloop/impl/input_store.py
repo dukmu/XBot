@@ -14,6 +14,7 @@ from XBotv2.agentloop.api.contracts import (
     Inserted,
     Removed,
     Retargeted,
+    RuntimeInput,
 )
 from XBotv2.agentloop.api.storage import InputRecord
 from XBotv2.agentloop.impl.artifacts import remember_artifact
@@ -201,6 +202,7 @@ class InputRepository:
 def project_input(transaction, change: InboxMutation) -> bool:
     if isinstance(change, Inserted):
         item = change.item
+        runtime_input = item.input if isinstance(item.input, RuntimeInput) else None
         fingerprint = change.request_fingerprint or input_fingerprint(item.input)
         if _accepted(transaction.one(_INPUT_HEADER, {"id": str(item.id)}), fingerprint):
             return False
@@ -214,8 +216,8 @@ def project_input(transaction, change: InboxMutation) -> bool:
                 "digest": change.content_sha256 or content_digest(item.input.content),
                 "wake": change.wake or isinstance(item.input, HumanInput),
                 "status": "pending",
-                "source": getattr(item.input, "source", None),
-                "event": getattr(item.input, "event", None),
+                "source": runtime_input.source if runtime_input is not None else None,
+                "event": runtime_input.event if runtime_input is not None else None,
                 "target": item.target.value,
                 "ordinal": ordinal,
                 "accepted_ordinal": ordinal,

@@ -183,9 +183,9 @@ async def mount_thread(ctx, config):
 
 mount_thread.supports_subagents = True
 mount_thread.required_in_subagents = True
-mount_thread.inject = getattr(SandboxComponent, "inject", ())
+mount_thread.inject = SandboxComponent.inject
 mount_thread.provide = ("sandbox",)
-mount_thread.Config = getattr(SandboxComponent, "Config", None)
+mount_thread.Config = SandboxComponent.Config
 
 
 def mount_process(ctx: Context, config: SandboxConfig) -> None:

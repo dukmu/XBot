@@ -49,13 +49,17 @@ class ChildList(StrictModel):
 
 class ChildInteraction(StrictModel):
     sender: OperationThreadScope
-    action: Literal["send", "wait", "interrupt", "close", "resume"] = "wait"
+    action: Literal["send", "wait", "read", "interrupt", "close", "resume"] = "wait"
     thread_id: str = ""
     message: str = ""
     delivery: Literal["steer", "queue"] = "steer"
+    wake: bool = True
+    reopen: bool = False
     timeout_seconds: float = 0
     thread_ids: tuple[str, ...] = ()
     mode: Literal["any", "all"] = "any"
+    cursor: int | None = Field(default=None, ge=0)
+    max_chars: int = Field(default=8000, ge=1)
 
 
 class ChildState(StrictModel):
@@ -67,6 +71,7 @@ class ChildState(StrictModel):
     provider: str = ""
     model: str = ""
     reasoning_effort: str = ""
+    task_status: str = ""
 
 
 class ChildError(StrictModel):
@@ -78,3 +83,9 @@ class ChildError(StrictModel):
 class ChildWait(StrictModel):
     reason: Literal["ready", "steered", "timeout", "empty"]
     threads: tuple[ChildState, ...]
+
+
+class ChildRead(StrictModel):
+    status: str
+    content: str = ""
+    next_cursor: int | None = None

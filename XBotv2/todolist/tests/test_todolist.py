@@ -160,10 +160,9 @@ async def test_task_tool_failures_are_typed_and_the_turn_continues(
     ``ctx.tools.register`` → engine tool dispatch → durable history.
     """
     from XBotv2.agentloop.api.outputs import LoopError
-    from XBotv2.core.api.messages import AssistantMessage, ToolMessage
+    from XBotv2.core.api.messages import AssistantMessage
     from XBotv2.core.api.parts import TextPart
     from XBotv2.core.api.tools import ToolFailed, ToolSucceeded
-    from XBotv2.core.api.paths import RuntimePaths
 
     application, _llm = await _start(temp_data_dir, temp_workspace, [
         {"tool_calls": [
@@ -695,7 +694,6 @@ def test_dependency_ids_accept_integer_strings():
 
 def test_task_update_parameters_schema_accepts_integer_id_lists():
     """Schema validation must allow int-id arrays, not just strings."""
-    from XBotv2.core.api.tools import tool_parameters_schema
     from XBotv2.todolist.impl.plugin import TaskService, _task_tool, TaskConfig
     from jsonschema import Draft202012Validator
 
@@ -711,7 +709,7 @@ def test_task_update_parameters_schema_accepts_integer_id_lists():
         _types.MethodType(TaskService.task_update, _FakeService()),
         cfg,
     )
-    schema = tool_parameters_schema(tool)
+    schema = tool.parameters
     Draft202012Validator(schema).validate({"taskId": "11", "add_blocked_by": [9]})
     Draft202012Validator(schema).validate({"taskId": "11", "add_blocked_by": [9, 10]})
     Draft202012Validator(schema).validate({"taskId": "11", "add_blocks": ["2"]})

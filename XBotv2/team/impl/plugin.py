@@ -15,7 +15,7 @@ from XBotv2.session.api.storage import COPY_SESSION, SESSION_LEASE, CopySession
 from XBotv2.team.api.service import TEAM
 from XBotv2.team.impl.http import mount_operations
 from XBotv2.team.impl.service import TeamService
-from XBotv2.team.impl.storage import FORK_RECORDS, SCHEMA, TeamStorage
+from XBotv2.team.impl.storage import FORK_RECORDS, SCHEMA
 from XBotv2.team.impl.tools import ReadParameters, TeamTools
 
 
@@ -48,12 +48,10 @@ mount_process.provide = (_DATA,)
 
 
 def mount_session(ctx, config):
-    info = ctx.require(SESSION_INFO)
-    store = TeamStorage(
-        ctx.require(_DATA).at(SessionScope(info.session_id), ctx.require(SESSION_LEASE)),
-        info.session_id,
-    )
-    ctx.provide(TEAM, TeamService(store, ctx.require(SESSIONS), ctx.require(ARCHIVE)))
+    ctx.provide(TEAM, TeamService(
+        ctx.require(_DATA), ctx.require(SESSION_INFO).session_id,
+        ctx.require(SESSIONS), ctx.require(ARCHIVE), lease=ctx.require(SESSION_LEASE),
+    ))
 
 
 mount_session.inject = (_DATA, SESSION_LEASE, SESSIONS, SESSION_INFO, ARCHIVE)

@@ -6,12 +6,9 @@ from dataclasses import dataclass, field
 from pathlib import PurePath
 from typing import Mapping
 from rich.cells import cell_len
-from rich.console import Console, Group
+from rich.console import Console
 from rich.style import Style
-from rich.table import Table
 from rich.text import Text
-from textual.app import ComposeResult
-from textual.containers import VerticalScroll
 from textual.events import Resize
 from textual.widgets import Static
 from XBotv2.core.api.domain import ProviderMeasured, UsageSnapshot
@@ -19,8 +16,7 @@ from XBotv2.tui.impl.config import DEFAULT_STATUS_LINE, StatusLineItem
 from XBotv2.tui.impl.state import SUBAGENT_THREAD_KIND, SessionState
 from XBotv2.tui.impl.status import ServerTurn, Status, StatusFacts, derive, status_label
 from XBotv2.tui.impl.turn_metrics import TurnMetrics, cache_hit_rate, elapsed_label, input_total
-from XBotv2.tui.impl.view.display import terminal_body, terminal_label
-from XBotv2.tui.impl.view.panel import Panel, panel_heading
+from XBotv2.tui.impl.view.display import terminal_label
 
 _BADGE_STYLE: dict[Status, str] = {
     Status.CONNECTING: "dim",
@@ -210,9 +206,9 @@ def _item_values(model: StatusLine) -> dict[str, str]:
     }
 
 
-def status_report(model: StatusLine, state: SessionState, *, problem: str = "") -> Group:
+def status_report(model: StatusLine, state: SessionState) -> str:
     """Describe the attached thread and label the measurement boundaries."""
-    sections: list[Text | Table] = []
+    sections: list[str] = []
     values = _item_values(model)
     counters = model.usage.total_counters
     turn = model.last_turn
@@ -228,16 +224,9 @@ def status_report(model: StatusLine, state: SessionState, *, problem: str = "") 
 
     def group(title: str, rows: tuple[tuple[str, str], ...]) -> None:
         if sections:
-            sections.append(Text(""))
-        sections.append(Text(title, style="bold"))
-        table = Table.grid(padding=(0, 1))
-        table.add_column()
-        table.add_column(width=17, style="dim")
-        table.add_column()
-        for name, value in rows:
-            if value:
-                table.add_row("", name, Text(terminal_label(value)))
-        sections.append(table)
+            sections.append("")
+        sections.append(title)
+        sections.extend(f"  {name}: {terminal_label(value)}" for name, value in rows if value)
 
     group(
         "Runtime",
@@ -326,6 +315,11 @@ def status_report(model: StatusLine, state: SessionState, *, problem: str = "") 
                 if turn and turn.usage_observed
                 else "Unavailable",
             ),
+            ("Model requests", str(turn.model_requests) if turn and turn.model_requests else ""),
+            (
+                "Uncached input",
+                f"{turn.tokens.input:,} tokens" if turn and turn.usage_observed else "",
+            ),
             (
                 "Cache hit rate",
                 f"{rate:.1%} of input tokens"
@@ -367,43 +361,7 @@ def status_report(model: StatusLine, state: SessionState, *, problem: str = "") 
                 ),
             ),
         )
-    if problem:
-        sections.append(Text(terminal_body(problem), style="yellow"))
-    return Group(*sections)
-
-
-class StatusPanel(Panel[None]):
-    DEFAULT_CSS = """
-    StatusPanel { height: 24; }
-    StatusPanel > .panel-heading { margin-bottom: 1; }
-    #status-report-scroll { height: 1fr; }
-    """
-
-    def __init__(self, model: StatusLine, state: SessionState) -> None:
-        super().__init__()
-        self.details = Static()
-        self._facts = None
-        self._problem = ""
-        self.show_report(model, state)
-
-    def compose(self) -> ComposeResult:
-        yield panel_heading("Status", title_id="status-title", close_id="status-close")
-        with VerticalScroll(id="status-report-scroll"):
-            yield self.details
-
-    def on_mount(self) -> None:
-        self.query_one("#status-report-scroll", VerticalScroll).focus(scroll_visible=False)
-
-    def show_report(self, model: StatusLine, state: SessionState, *, problem: str | None = None) -> None:
-        if problem is not None:
-            self._problem = problem
-        facts = (
-            model, state.turn, state.latest_context, state.thread,
-            len(state.pending_interactions), len(state.delegated_approvals), self._problem,
-        )
-        if facts != self._facts:
-            self._facts = facts
-            self.details.update(status_report(model, state, problem=self._problem))
+    return "\n".join(sections)
 
 
 def _compact_count(value: int) -> str:

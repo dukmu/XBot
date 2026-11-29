@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from functools import cached_property
 
-from pydantic import Field, JsonValue, SkipValidation, ValidationError
+from pydantic import Field, SkipValidation, ValidationError
 
 from XBotv2.llm.api import contracts
 
@@ -48,38 +48,5 @@ class MountLlmConfig(contracts.LlmConfig):
         return catalog, invalid, ""
 
 
-def merge_request_extras(
-    derived: dict[str, JsonValue],
-    configured: dict[str, JsonValue],
-) -> dict[str, JsonValue]:
-    """Deep-merge adapter-derived request extras under configured values.
-
-    Vendor-specific ``extra_body`` standards are declared in the model
-    catalog; configured values win over the adapter defaults so a vendor can
-    restate or extend fields (e.g. Anthropic ``thinking`` needs
-    ``budget_tokens`` on some endpoints).
-    """
-    merged = dict(derived)
-    for key, value in configured.items():
-        current = merged.get(key)
-        merged[key] = (
-            merge_request_extras(current, value)
-            if isinstance(current, dict) and isinstance(value, dict)
-            else value
-        )
-    return merged
-
-
-def parse_provider_config(
-    raw: dict[str, JsonValue],
-) -> contracts.ProviderConfig:
-    """Validate one provider entry after configuration expansion."""
-    # Environment references were expanded at the config-load boundary
-    # (``expand_env_refs`` over the plugin tree); this parser validates only.
-    return contracts.ProviderConfig.model_validate(raw)
-
-
 __all__ = [
-    "merge_request_extras",
-    "parse_provider_config",
 ]

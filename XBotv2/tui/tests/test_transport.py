@@ -30,6 +30,7 @@ from XBotv2.tui.impl.events import (
     ConnectionChanged,
     InteractionOpened,
     InterruptAsked,
+    InterruptFailed,
     InterruptSettled,
     StreamGapDetected,
     TurnFinished,
@@ -655,7 +656,8 @@ async def test_interrupt_reports_the_servers_answer(backend: ScriptedBackend) ->
     transport = await connected(backend, recorder)
     await transport.interrupt()
     assert recorder.only(InterruptAsked)
-    assert recorder.only(InterruptSettled).cancelled is False
+    assert recorder.only(InterruptSettled)
+    assert not recorder.of(InterruptFailed)
 
 
 async def test_interrupt_failure_is_visible_and_not_claimed_as_success(
@@ -665,8 +667,9 @@ async def test_interrupt_failure_is_visible_and_not_claimed_as_success(
     recorder = Recorder()
     transport = await connected(backend, recorder)
     await transport.interrupt()
-    assert recorder.of(LoopError)
-    assert recorder.only(InterruptSettled).cancelled is False
+    assert "no route" in recorder.only(InterruptFailed).message
+    assert not recorder.of(InterruptSettled)
+    assert not recorder.of(LoopError)
 
 
 # --- end to end through the reducer --------------------------------------

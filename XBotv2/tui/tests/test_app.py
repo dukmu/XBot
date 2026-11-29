@@ -13,7 +13,7 @@ import pytest
 from textual.events import Paste
 from textual.screen import Screen
 from textual.scrollbar import ScrollTo
-from textual.widgets import Button, Checkbox, OptionList, Static
+from textual.widgets import Button, Static
 
 from XBotv2.client import XBotClientError
 from XBotv2.interactions.api.models import Answered, UserInputRecorded, UserInputRequest
@@ -30,8 +30,7 @@ from XBotv2.tui.impl.view.interaction import InteractionInputPanel
 from XBotv2.tui.impl.view.jobs import JobPanel
 from XBotv2.tui.impl.view.queue import QueuePanel
 from XBotv2.tui.impl.view.selection import SelectionPanel
-from XBotv2.tui.impl.view.settings import SettingsPanel
-from XBotv2.tui.impl.view.status_bar import StatusBar, StatusPanel
+from XBotv2.tui.impl.view.status_bar import StatusBar
 from XBotv2.tui.impl.view.transcript import TranscriptScroll
 from XBotv2.tui.tests.factories import (
     PNG_BYTES,
@@ -2220,23 +2219,13 @@ async def test_status_uses_the_tui_report_with_the_server_catalog_present() -> N
         app.query_one("#composer", Composer).load_text("/status")
         await pilot.press("enter")
         await settle(pilot)
-        panel = app.query_one(StatusPanel)
         assert transcript.region == previous_region
-        with app.console.capture() as capture:
-            app.console.print(panel.details.content)
-        report = capture.get()
+        assert app._active_panel is None
+        report = transcript_text(app)
         assert "Context and thread usage" in report
         assert "Cache hit rate" in report
         assert "Input rate" in report and "Output rate" in report
         assert backend.command_calls == []
-        await pilot.press("pagedown")
-        await settle(pilot)
-        assert panel.query_one("#status-report-scroll").scroll_y > 0
-        assert transcript.region == previous_region
-        await pilot.click("#status-close")
-        await settle(pilot)
-        assert not app.query(StatusPanel)
-        assert transcript.region == previous_region
         await pilot.press("x")
         assert app.query_one("#composer", Composer).text == "x"
 
