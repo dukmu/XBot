@@ -938,8 +938,7 @@ mount_thread.Config = getattr(NormalClosePlugin, "Config", None)""",
             "search",
             "ask_user",
             "request_permission",
-            "list_shells",
-            "wait_shell",
+            "job",
         } <= tool_names
         assert "ask" not in tool_names
 
@@ -1007,9 +1006,8 @@ mount_thread.Config = getattr(NormalClosePlugin, "Config", None)""",
         assert {
             "ask_user",
             "path",
-            "list_shells",
+            "job",
             "request_permission",
-            "wait_shell",
         } <= set(engine_of(application).tools.names())
         assert (
             engine_of(application).tools.names()

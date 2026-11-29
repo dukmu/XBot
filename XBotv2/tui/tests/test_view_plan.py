@@ -32,7 +32,7 @@ def _timeline(entries):
 
 def plan_window(entries, mounted, *, anchor=None, limit):
     window = _timeline(entries).window(size=limit, end=anchor)
-    return plan_entries(window.ids, mounted, at_tail=window.at_tail)
+    return plan_entries(window.ids, mounted)
 
 
 def page_anchor(entries, mounted, *, newer=False, limit=None):
@@ -53,7 +53,6 @@ def test_an_empty_timeline_plans_nothing() -> None:
     assert plan.mounted == ()
     assert plan.mount == ()
     assert plan.remove == ()
-    assert plan.at_tail is True
 
 
 def test_a_fresh_view_mounts_the_newest_entries_up_to_the_limit() -> None:
@@ -61,13 +60,11 @@ def test_a_fresh_view_mounts_the_newest_entries_up_to_the_limit() -> None:
     assert plan.mounted == ("e6", "e7", "e8", "e9")
     assert plan.mount == ("e6", "e7", "e8", "e9")
     assert plan.remove == ()
-    assert plan.at_tail is True
 
 
 def test_a_short_timeline_mounts_everything() -> None:
     plan = plan_window(ids(2), (), limit=10)
     assert plan.mounted == ("e0", "e1")
-    assert plan.at_tail is True
 
 
 def test_planning_the_same_window_twice_changes_nothing() -> None:
@@ -89,7 +86,6 @@ def test_a_new_entry_at_the_tail_pays_for_itself_by_dropping_the_oldest() -> Non
     assert plan.mounted == ("e1", "e2", "e3")
     assert plan.mount == ("e3",)
     assert plan.remove == ("e0",)
-    assert plan.at_tail is True
 
 
 def test_a_new_entry_while_paged_back_leaves_the_window_alone() -> None:
@@ -103,7 +99,6 @@ def test_a_new_entry_while_paged_back_leaves_the_window_alone() -> None:
     assert after.mounted == ("e1", "e2")
     assert after.mount == ()
     assert after.remove == ()
-    assert after.at_tail is False
 
 
 def test_returning_to_the_tail_shows_everything_that_arrived() -> None:
@@ -112,7 +107,6 @@ def test_returning_to_the_tail_shows_everything_that_arrived() -> None:
     assert plan.mounted == ("e3", "e4", "e5")
     assert plan.mount == ("e3", "e4", "e5")
     assert plan.remove == ("e1", "e2")
-    assert plan.at_tail is True
 
 
 # --- paging ---------------------------------------------------------------
@@ -121,7 +115,6 @@ def test_returning_to_the_tail_shows_everything_that_arrived() -> None:
 def test_an_anchored_window_ends_at_its_anchor() -> None:
     plan = plan_window(ids(10), (), anchor="e5", limit=3)
     assert plan.mounted == ("e3", "e4", "e5")
-    assert plan.at_tail is False
 
 
 def test_paging_up_keeps_the_overlap_and_drops_the_newest() -> None:

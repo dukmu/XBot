@@ -92,8 +92,8 @@ def _service(storage, *, jobs=None, usage=None, interactive=True) -> tuple[GoalS
 async def _checkpoint(service: GoalService) -> None:
     state = (await service.snapshot()).state
     assert isinstance(state, ActiveGoal)
-    result = await service.update_goal(
-        state.goal_id, state.revision, "checkpoint",
+    result = await service.goal(
+        "checkpoint", goal_id=state.goal_id, revision=state.revision,
         progress="Verification passed", next_action="Review the result",
     )
     assert result.kind == "succeeded"
@@ -281,11 +281,11 @@ async def test_control_update_is_cas_and_removes_queued_continuation(goal_storag
     await service.command("tests pass")
     current = (await service.snapshot()).state
     assert isinstance(current, ActiveGoal)
-    stale = await service.update_goal(current.goal_id, 99, "complete", "verified")
+    stale = await service.goal("complete", goal_id=current.goal_id, revision=99, reason="verified")
     assert stale.kind == "failed"
     assert len(engine.pending_inputs) == 1
-    result = await service.update_goal(
-        current.goal_id, current.revision, "complete", "pytest passed"
+    result = await service.goal(
+        "complete", goal_id=current.goal_id, revision=current.revision, reason="pytest passed",
     )
     assert result.kind == "succeeded"
     snapshot = await service.snapshot()
@@ -333,7 +333,7 @@ async def test_resume_lifecycle_disarms_without_resetting_statistics(goal_storag
 async def test_background_completion_wakes_deferred_goal_once(goal_storage):
     jobs = SimpleNamespace(views=lambda: [SimpleNamespace(state="running")])
     service, engine = _service(goal_storage, jobs=jobs)
-    await service.create_goal("background result verified")
+    await service.goal("start", objective="background result verified")
     assert (await service.snapshot()).state.stats.rounds_started == 1
     await _checkpoint(service)
     await service.on_turn_end(TurnEnded(history=(), stop_reason="completed"))
@@ -399,7 +399,7 @@ async def test_terminal_update_tool_is_counted_at_standard_after_tool_boundary(g
     await service.on_turn_input(OnTurnInput(engine.pending_inputs.pop(), ()))
     await service.on_tool_message(None)
     current = (await service.snapshot()).state
-    await service.update_goal(current.goal_id, current.revision, "complete", "verified")
+    await service.goal("complete", goal_id=current.goal_id, revision=current.revision, reason="verified")
     await service.on_tool_message(None)
     usage.counters = TokenCounters(input=12, output=3)
     await service.on_turn_end(TurnEnded(history=(), stop_reason="completed"))

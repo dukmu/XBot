@@ -109,7 +109,7 @@ def test_tail_window_is_anchored_at_the_newest_entry() -> None:
         timeline.upsert(user(f"u{index}", str(index)))
     window = timeline.window(size=3)
     assert window.ids == ("u2", "u3", "u4")
-    assert window.at_tail is True
+    assert window.newer_count == 0
     assert window.newer_count == 0
     assert window.total == 5
 
@@ -121,7 +121,7 @@ def test_window_anchored_at_an_entry_reports_what_is_below_it() -> None:
         timeline.upsert(user(f"u{index}", str(index)))
     window = timeline.window(size=2, end="u2")
     assert window.ids == ("u1", "u2")
-    assert window.at_tail is False
+    assert window.newer_count > 0
     assert window.newer_count == 3
     assert window.total == 6
 
@@ -132,7 +132,7 @@ def test_window_smaller_than_the_requested_size_is_clamped() -> None:
     window = timeline.window(size=10, end="u0")
     assert window.ids == ("u0",)
     assert window.start_index == 0
-    assert window.at_tail is True
+    assert window.newer_count == 0
 
 
 def test_unknown_anchor_fails_loudly() -> None:
@@ -172,7 +172,7 @@ def test_returning_to_the_tail_shows_everything_that_arrived() -> None:
         timeline.upsert(user(f"u{index}", str(index)))
     at_tail = timeline.window(size=10)
     assert at_tail.ids == ("u0", "u1", "u2", "u3")
-    assert at_tail.at_tail is True
+    assert at_tail.newer_count == 0
     assert at_tail.newer_count == 0
 
 
@@ -193,7 +193,7 @@ def test_a_window_anchored_on_a_missing_entry_fails_loudly() -> None:
         timeline.window(size=2, end="u0")
     survivor = timeline.window(size=10, end="u2")
     assert survivor.ids == ("u1", "u2")
-    assert survivor.at_tail is False
+    assert survivor.newer_count > 0
 
 
 # --- payload fidelity -----------------------------------------------------

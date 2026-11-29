@@ -412,7 +412,9 @@ async def test_failed_result_estimator_error_still_completes():
 
 
 async def test_shell_job_details_survive_runtime_restart(tmp_path):
+    from XBotv2.agentloop.api.contracts import TOOLS
     from XBotv2.commands.api.contracts import COMMANDS
+    from XBotv2.agentloop.impl.tools import invoke_tool_function
     from XBotv2.core.api.paths import RuntimePaths
     from XBotv2.jobs.api.contracts import JOBS
     from XBotv2.jobs.impl.shell import start_shell
@@ -450,6 +452,12 @@ async def test_shell_job_details_survive_runtime_restart(tmp_path):
         output = await jobs_command.handler(f"history {job.id} 6")
         assert output.status == "ok"
         assert output.message.endswith("output")
+        tool = scope.require(TOOLS).resolve("job")
+        saved = await invoke_tool_function(tool, {
+            "action": "history", "id": job.id, "cursor": 6,
+        })
+        assert saved.kind == "succeeded"
+        assert saved.output.parts[0].text == output.message
     finally:
         await reopened.close()
 

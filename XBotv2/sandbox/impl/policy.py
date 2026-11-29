@@ -98,11 +98,6 @@ class SandboxPolicy(SandboxPort):
     def backend_available(self) -> bool:
         return backend_available()
 
-    def add_rule(self, path: str, access: PathAccess) -> SandboxResourceRule:
-        rule = SandboxResourceRule(path=path, access=access)
-        self._rules.insert(0, rule)
-        return rule
-
     def replace_config(self, config: SandboxConfig) -> None:
         """Replace policy state without invalidating runtime references.
 
@@ -627,33 +622,6 @@ class SandboxPolicy(SandboxPort):
         if rules:
             d["resources"] = rules
         return d
-
-    def save(self, path: Path | str) -> None:
-        """Persist the live sandbox config to *path* as YAML.
-
-        The file is written atomically: a temporary sibling is
-        created, populated, and then renamed over *path*.
-        """
-
-        import tempfile
-
-        import yaml
-
-        target = Path(path)
-        content = yaml.safe_dump(
-            self.export_config(),
-            allow_unicode=True,
-            sort_keys=False,
-            default_flow_style=False,
-        )
-        fd, tmp = tempfile.mkstemp(dir=str(target.parent), prefix=".sandbox-", suffix=".tmp")
-        try:
-            os.write(fd, content.encode("utf-8"))
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        os.replace(tmp, str(target))
-
 
 def _path_kind(path_str: str) -> Literal["file", "dir"]:
     p = Path(path_str)

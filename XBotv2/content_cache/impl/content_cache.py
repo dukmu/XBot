@@ -6,7 +6,7 @@ from XBotv2.content_cache.api.models import ContentCachePolicy, ExternalizedCont
 from XBotv2.core.api.artifacts import ArtifactKind, ArtifactStorePort
 from XBotv2.core.api.messages import ConversationMessage, HumanInputMessage
 from XBotv2.core.api.parts import TextPart
-from XBotv2.core.api.tools import ToolExecution, ToolFailed, ToolOutput, ToolSucceeded
+from XBotv2.core.api.tools import ToolExecution, ToolFailed, ToolSucceeded
 
 
 async def externalize_text(
@@ -44,7 +44,6 @@ async def externalize_text(
     return ExternalizedContent(
         preview=f"{head}{marker}{tail}",
         original=artifact,
-        original_chars=len(text),
     )
 
 

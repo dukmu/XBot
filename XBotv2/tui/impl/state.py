@@ -24,7 +24,7 @@ from __future__ import annotations
 import time
 import json
 from dataclasses import dataclass, field, replace
-from typing import Mapping, Sequence
+from typing import ClassVar, Mapping, Sequence
 from XBotv2.compact.api.protocol import (
     COMPACTION_STATUS_SLOT,
     CompactionCompleted,
@@ -138,6 +138,18 @@ class HistoryAvailable(HistoryKnown):
 OlderHistory = HistoryComplete | HistoryAvailable
 
 
+@dataclass(slots=True)
+class HistoryWindow:
+    session_id: str
+    thread_id: str
+    timeline: Timeline
+    older: OlderHistory
+    before_id: str | None = None
+    after_id: str | None = None
+    newer_cursor: Cursor | None = None
+    stream_entry_id: ClassVar[None] = None
+
+
 @dataclass
 class SessionState:
     """Everything the UI needs to render one attached thread.
@@ -179,7 +191,6 @@ class SessionState:
     # its oldest entry starts, whether one is in flight, and why the last one
     # failed. There is no cursor field to fall back to and none to contradict it.
     older: OlderHistory = field(default_factory=HistoryComplete)
-    viewing_history: bool = False
     _local_counter: int = 0
 
 

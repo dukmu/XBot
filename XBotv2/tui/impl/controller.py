@@ -14,7 +14,6 @@ from __future__ import annotations
 import asyncio
 from contextlib import suppress
 import time
-from dataclasses import replace
 from typing import Any, Awaitable, Callable, Literal, Protocol, Sequence
 
 from XBotv2.jobs.api.contracts import JobView
@@ -35,6 +34,7 @@ from XBotv2.tui.impl.events import (
 )
 from XBotv2.tui.impl.state import (
     HistoryKnown,
+    HistoryWindow,
     SessionState,
     display_timeline,
     reduce,
@@ -59,7 +59,7 @@ class ViewPort(Protocol):
     """
 
     async def render_transcript(
-        self, state: SessionState, *, thinking: bool
+        self, state: SessionState | HistoryWindow, *, thinking: bool
     ) -> bool: ...
 
     @property
@@ -75,13 +75,13 @@ class ViewPort(Protocol):
 
     async def render_interaction(self, request: InteractionRequest | None) -> None: ...
 
-    async def page_older(self, state: SessionState) -> bool: ...
+    async def page_older(self, state: SessionState | HistoryWindow) -> bool: ...
 
-    async def page_newer(self, state: SessionState) -> bool: ...
+    async def page_newer(self, state: SessionState | HistoryWindow) -> bool: ...
 
-    def reveal_loaded_older(self, state: SessionState, boundary_id: str) -> None: ...
+    def reveal_loaded_older(self, state: SessionState | HistoryWindow, boundary_id: str) -> None: ...
 
-    async def go_to_tail(self, state: SessionState) -> None: ...
+    async def go_to_tail(self, state: SessionState | HistoryWindow) -> None: ...
 
 
 class TuiController:
@@ -101,11 +101,8 @@ class TuiController:
         config = config or TransportConfig()
         self._config = config
         self.state = SessionState()
-        self._history_state: SessionState | None = None
+        self._history_state: HistoryWindow | None = None
         self._history_generation = 0
-        self._history_newer = None
-        self._history_before_id: str | None = None
-        self._history_after_id: str | None = None
         self._live_trimmed = False
         self._view = view
         self._clock = clock
@@ -128,6 +125,10 @@ class TuiController:
     # --- state --------------------------------------------------------
 
     @property
+    def transcript(self) -> SessionState | HistoryWindow:
+        return self._history_state or self.state
+
+    @property
     def dirty(self) -> bool:
         return self._changed.is_set()
 
@@ -143,9 +144,6 @@ class TuiController:
         if isinstance(event, (OpenSessionResponse, ArchivedThreadOpened, HistoryUpdatedEvent, TranscriptCleared)):
             self._history_generation += 1
             self._history_state = None
-            self._history_newer = None
-            self._history_before_id = None
-            self._history_after_id = None
             self._live_trimmed = False
         continued = False
         if isinstance(event, (AssistantTextDelta, AssistantReasoningDelta)):
@@ -175,7 +173,7 @@ class TuiController:
         if full:
             self._view.render_status(self.status_model())
         await self._view.render_transcript(
-            self._history_state or self.state,
+            self.transcript,
             thinking=self._history_state is None and self.thinking_activity_visible(),
         )
         if full:
@@ -380,26 +378,30 @@ class TuiController:
         if not newer:
             kept.reverse()
         truncated = len(kept) < len(page.items)
-        previous = self._history_state or self.state
+        previous = self.transcript
         capacity = max(self._config.history_retention, 2 * self._config.history_window)
         timeline, removed_before, removed_after = previous.timeline.with_page(
             display_timeline(kept), newer=newer, limit=capacity, budget=_HISTORY_TEXT_BUDGET,
         )
         boundary_id = previous.timeline.head_id()
-        view = replace(self.state, viewing_history=True, timeline=timeline, stream_entry_id=None)
+        old_window = self._history_state
+        view = HistoryWindow(
+            self.state.session_id, self.state.thread_id, timeline, previous.older,
+        )
+        if old_window is not None:
+            view.before_id = old_window.before_id
+            view.after_id = old_window.after_id
+            view.newer_cursor = old_window.newer_cursor
         if newer:
-            view.older = previous.older
             if removed_before:
-                self._history_before_id = timeline.head_id()
-            self._history_after_id = timeline.tail_id() if removed_after or truncated else None
-            self._history_newer = page.newer_cursor
+                view.before_id = timeline.head_id()
+            view.after_id = timeline.tail_id() if removed_after or truncated else None
+            view.newer_cursor = page.newer_cursor
         else:
             view.older = _older_from_cursor(page.older_cursor)
-            self._history_before_id = timeline.head_id() if removed_before or truncated else None
+            view.before_id = timeline.head_id() if removed_before or truncated else None
             if removed_after:
-                self._history_after_id = timeline.tail_id()
-            elif self._history_state is None:
-                self._history_newer = None
+                view.after_id = timeline.tail_id()
         self._history_state = view
         self._invalidate()
         await self.flush()
@@ -412,13 +414,16 @@ class TuiController:
         return True
 
     async def page_older(self) -> bool:
-        view = self._history_state or self.state
+        generation = self._history_generation
+        view = self.transcript
         if await self._view.page_older(view):
             await self.flush()
             return True
-        if self._history_state is not None:
-            if self._history_before_id is not None:
-                return await self._show_history_page(before_id=self._history_before_id)
+        if generation != self._history_generation:
+            return False
+        if isinstance(view, HistoryWindow):
+            if view.before_id is not None:
+                return await self._show_history_page(before_id=view.before_id)
             if not isinstance(view.older, HistoryKnown):
                 return False
             return await self._show_history_page(cursor=view.older.cursor)
@@ -435,24 +440,24 @@ class TuiController:
         return False
 
     async def page_newer(self) -> bool:
-        view = self._history_state or self.state
+        generation = self._history_generation
+        view = self.transcript
         if await self._view.page_newer(view):
             await self.flush()
             return True
-        if self._history_state is not None:
-            if self._history_after_id is not None:
-                return await self._show_history_page(after_id=self._history_after_id, newer=True)
-            if self._history_newer is not None:
-                return await self._show_history_page(cursor=self._history_newer, newer=True)
+        if generation != self._history_generation:
+            return False
+        if isinstance(view, HistoryWindow):
+            if view.after_id is not None:
+                return await self._show_history_page(after_id=view.after_id, newer=True)
+            if view.newer_cursor is not None:
+                return await self._show_history_page(cursor=view.newer_cursor, newer=True)
         await self.go_to_tail()
         return True
 
     async def go_to_tail(self) -> None:
         self._history_generation += 1
         self._history_state = None
-        self._history_newer = None
-        self._history_before_id = None
-        self._history_after_id = None
         self._invalidate()
         await self.flush()
         await self._view.go_to_tail(self.state)

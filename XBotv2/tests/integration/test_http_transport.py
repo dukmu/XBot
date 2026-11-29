@@ -3721,13 +3721,13 @@ async def test_http_goal_continues_in_session_until_model_marks_it_complete(
                     r'goal_id="([a-f0-9]+)", revision=(\d+)', _goal_request_text(request),
                 )[-1]
                 if call == 1:
-                    action = {"status": "checkpoint", "progress": "Initial checks passed.",
+                    action = {"action": "checkpoint", "progress": "Initial checks passed.",
                               "next_action": "Verify the release result."}
                 else:
-                    action = {"status": "complete", "reason": "API verification passed."}
+                    action = {"action": "complete", "reason": "API verification passed."}
                 response = {"tool_calls": [{
-                    "id": f"goal-{action['status']}",
-                    "name": "update_goal",
+                    "id": f"goal-{action['action']}",
+                    "name": "goal",
                     "args": {"goal_id": goal_id, "revision": int(revision), **action},
                 }], "usage_metadata": {"input_tokens": 7, "output_tokens": 2}}
             else:
@@ -3809,13 +3809,13 @@ async def test_completed_todos_do_not_implicitly_complete_goal(
             call = len(self.request_history)
             if call == 1:
                 response = {"tool_calls": [{
-                    "id": "create-task", "name": "task_create",
-                    "args": {"subject": "verify API"},
+                    "id": "create-task", "name": "todo",
+                    "args": {"action": "add", "subject": "verify API"},
                 }]}
             elif call == 2:
                 response = {"tool_calls": [{
-                    "id": "complete-task", "name": "task_update",
-                    "args": {"taskId": "1", "status": "completed"},
+                    "id": "complete-task", "name": "todo",
+                    "args": {"action": "update", "id": "1", "status": "completed"},
                 }]}
             else:
                 response = {"content": "The checklist is complete."}
@@ -4015,11 +4015,11 @@ async def test_goal_identity_survives_compaction_and_explicit_resume(
                 self.goal_updates += 1
                 status = "paused" if self.goal_updates == 1 else "complete"
                 response = {"tool_calls": [{
-                    "id": f"goal-{status}", "name": "update_goal",
+                    "id": f"goal-{status}", "name": "goal",
                     "args": {
                         "goal_id": identity.group(1),
                         "revision": revision,
-                        "status": status,
+                        "action": "pause" if status == "paused" else "complete",
                         "reason": f"Goal {status} around compaction.",
                     },
                 }], "usage_metadata": {"input_tokens": 2, "output_tokens": 1}}
@@ -4147,11 +4147,11 @@ async def test_goal_waits_for_background_job_and_running_steer_then_continues_on
                 assert "job_completed" in text
                 assert "additional user context" in text
                 response = {"tool_calls": [{
-                    "id": "job-goal-complete", "name": "update_goal",
+                    "id": "job-goal-complete", "name": "goal",
                     "args": {
                         "goal_id": identity.group(1),
                         "revision": int(identity.group(2)),
-                        "status": "complete",
+                        "action": "complete",
                         "reason": "Background verification finished.",
                     },
                 }]}
@@ -4909,10 +4909,11 @@ async def test_todo_and_usage_survive_http_close_resume(
             "content": "Planning.",
             "tool_calls": [{
                 "id": "todo-create",
-                "name": "task_create",
+                "name": "todo",
                 "args": {
+                    "action": "add",
                     "subject": "implement",
-                    "active_form": "Implementing",
+                    "activeForm": "Implementing",
                 },
             }],
             "usage": {
@@ -4939,8 +4940,8 @@ async def test_todo_and_usage_survive_http_close_resume(
             "content": "Finishing.",
             "tool_calls": [{
                 "id": "todo-complete",
-                "name": "task_update",
-                "args": {"taskId": "1", "status": "completed"},
+                "name": "todo",
+                "args": {"action": "update", "id": "1", "status": "completed"},
             }],
             "usage": {
                 "prompt_tokens": 29,
@@ -5099,9 +5100,10 @@ async def test_todo_and_usage_survive_http_close_resume(
         "".join(part["text"] for part in item["outcome"]["output"]["parts"])
         for item in messages
         if item["kind"] == "tool"
-        and item["call"]["name"] == "task_create"
+        and item["call"]["name"] == "todo"
+        and item["call"]["id"] == "todo-create"
     ]
-    assert todo_tool_results == ["Created task #1: implement"]
+    assert [json.loads(result)["subject"] for result in todo_tool_results] == ["implement"]
     todo_state = await client.get(
         "/sessions/todo-recovery/threads/main/todos"
     )
@@ -5141,10 +5143,9 @@ async def test_todo_and_usage_survive_http_close_resume(
     assert resumed_thread["usage"] == inactive["usage"]
     assert any(
         item["kind"] == "tool"
-        and item["call"]["name"] == "task_create"
-        and "Created task #1: implement" in "".join(
-            part["text"] for part in item["outcome"]["output"]["parts"]
-        )
+        and item["call"]["name"] == "todo"
+        and item["call"]["id"] == "todo-create"
+        and json.loads(item["outcome"]["output"]["parts"][0]["text"])["subject"] == "implement"
         for item in resumed.json()["data"]["history"]["items"]
     )
     resumed_todos = await client.get(
@@ -5201,9 +5202,10 @@ async def test_todo_and_usage_survive_http_close_resume(
         "".join(part["text"] for part in message["outcome"]["output"]["parts"])
         for message in final_messages
         if message["kind"] == "tool"
-        and message["call"]["name"] == "task_update"
+        and message["call"]["name"] == "todo"
+        and message["call"]["id"] == "todo-complete"
     ]
-    assert "Updated task #1" in projections[-1]
+    assert json.loads(projections[-1])["status"] == "completed"
     assert (
         await client.get("/sessions/todo-recovery/threads/main/todos/completed")
     ).json()["tasks"][0]["status"] == "completed"

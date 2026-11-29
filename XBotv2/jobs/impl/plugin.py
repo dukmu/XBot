@@ -10,13 +10,11 @@ from XBotv2.commands.api.contracts import COMMANDS
 
 import json
 from functools import partial
-from dataclasses import replace
 from xcore.api.context import Context
 from XBotv2.agentloop.api.events import RUNTIME_EVENT
 from XBotv2.agentloop.api.events import RuntimeEvent
 from XBotv2.core.api.errors import OperationError
 from XBotv2.agentloop.api.contracts import TOOLS, AgentLoopPort, InboxItem, RuntimeInput
-from XBotv2.core.api.tools import Tool, ToolOutcome, failed_text, succeeded_text
 from xcore.api.events import EventDispatch
 from XBotv2.core.api.domain import InboxTarget
 from XBotv2.core.api.prompts import prompt_container, prompt_element
@@ -37,7 +35,7 @@ from XBotv2.jobs.api.contracts import (
 )
 from XBotv2.jobs.impl.protocol import build_jobs_router
 from XBotv2.jobs.impl.tools import build_job_tool
-from XBotv2.jobs.impl.shell import shell_job_tools
+from XBotv2.jobs.impl.shell import shell_job_tool
 from XBotv2.jobs.api.protocol import job_completed_event, job_updated_event
 from XBotv2.jobs.impl.registry import JobRegistry
 from XBotv2.jobs.impl.history import JobHistory, SCHEMA
@@ -98,22 +96,6 @@ class JobsRuntimeComponent:
         artifacts = ctx.require("artifacts")
         review = partial(history.review, live=registry, artifacts=artifacts)
 
-        async def job_history(id: str = "", offset: int = 0) -> ToolOutcome:
-            """Inspect saved background jobs in this shared thread.
-
-            Omit id to list saved outcomes. With id, read its output from the
-            specified byte offset. Use the next offset shown to continue.
-            A job interrupted while running can have unknown side effects.
-            Check its workspace evidence before retrying.
-            """
-            if not 0 <= offset < 2**63 or (offset and not id):
-                return failed_text(
-                    "invalid_arguments",
-                    "Use a non-negative byte offset; offsets above zero require a job ID",
-                )
-            message, ok = await review(id, offset)
-            return succeeded_text(message) if ok else failed_text("job_not_found", message)
-
         if commands := ctx.get(COMMANDS, strict=False):
             for command in build_jobs_commands(registry, review):
                 commands.register(command)
@@ -122,14 +104,10 @@ class JobsRuntimeComponent:
             return await ctx.serial(SELECT_SHELL_EXECUTOR, SelectShellExecutor())
 
         tools = ctx.require(TOOLS)
-        tools.register(build_job_tool(registry))
-        for tool in shell_job_tools(
+        tools.register(build_job_tool(registry, artifacts, review))
+        tools.register(shell_job_tool(
             registry, str(ctx.workspace_root), artifacts, select_shell_executor
-        ):
-            tools.register(tool)
-        tools.register(
-            replace(Tool.from_function(job_history), kind="read", disclosure_group="planning")
-        )
+        ))
         handlers = JobHandlers(registry, ctx.require(AGENT_LOOP), ctx)
         ctx.on(JOB_UPDATED, handlers.publish_update)
         ctx.on(JOB_COMPLETED, handlers.publish_completion)

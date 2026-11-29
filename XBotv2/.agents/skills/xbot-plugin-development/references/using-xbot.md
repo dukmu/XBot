@@ -45,7 +45,7 @@ image to the next message when the selected model supports image input.
 | Select or edit an Agent role | `/agent list`, `/agent use <name>`, or `/agent-new <name>` |
 | View a child or older thread | `/thread <id>` |
 | Recover interrupted input or inspect a stopped execution | `/recover`, `/recover-children`, or `/recover-tools` |
-| Inspect background Shell jobs and saved output | `/jobs` and `/jobs history` |
+| Inspect background jobs and saved output | `/jobs` and `/jobs history`. The Agent uses `job` to list, wait, cancel or read output. |
 | Keep a durable objective or compact the model's working set | `/goal` or `/compact` when the corresponding owner is loaded |
 | Inspect permissions and filesystem policy | `/permission` and `/sandbox` |
 

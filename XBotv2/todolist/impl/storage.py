@@ -202,12 +202,25 @@ class TaskStorage:
 
         return await run_file_io(self._data.read, read)
 
+    async def creation_target(self, preferred: str | None) -> tuple[str, int]:
+        def read(tx):
+            counters = tx.get(_COUNTER, _COUNTER_KEY) or _DEFAULTS
+            if preferred is not None:
+                return preferred, counters["version"]
+            candidate = counters["next_id"]
+            while tx.get(_TASK, (str(candidate),)) is not None:
+                candidate += 1
+            return str(candidate), counters["version"]
+
+        return await run_file_io(self._data.read, read)
+
     async def get(self, identity):
         def read(tx):
             row = tx.get(_TASK, (identity,))
             if row is None:
                 return None
-            return _task(row), tuple(_edge(edge) for edge in _rows(tx, _INCIDENT, {"id": identity}))
+            edges = tuple(_edge(edge) for edge in _rows(tx, _INCIDENT, {"id": identity}))
+            return _task(row), edges, tx.get(_COUNTER, _COUNTER_KEY)["version"]
 
         return await run_file_io(self._data.read, read)
 

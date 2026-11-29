@@ -30,10 +30,6 @@ class DependencyEdge(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
-TaskStatusInput = TaskStatus
-TASK_STATUSES = frozenset({"pending", "in_progress", "completed"})
-
-
 class TaskConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -83,14 +79,6 @@ class TaskList(BaseModel):
             raise ValueError("Task dependencies must be acyclic")
         return self
 
-    @classmethod
-    def from_items(cls, items: Iterable[Task]) -> "TaskList":
-        tasks = tuple(items)
-        return cls(
-            next_id=max((_numeric_id(task.id) for task in tasks), default=0) + 1,
-            tasks=tasks,
-        )
-
     def find(self, task_id: str) -> Task | None:
         return next((task for task in self.tasks if task.id == task_id), None)
 
@@ -100,53 +88,6 @@ class TaskList(BaseModel):
             edges=tuple(
                 edge for edge in self.edges if edge.prerequisite not in self.completed_prerequisites
             ),
-        )
-
-    def allocate_id(self) -> str:
-        return str(self.next_id)
-
-    def replace(self, task: Task) -> "TaskList":
-        if self.find(task.id) is None:
-            raise ValueError(f"Unknown task: {task.id}")
-        tasks = tuple(task if existing.id == task.id else existing for existing in self.tasks)
-        return self.model_copy(update={"version": self.version + 1, "tasks": tasks})
-
-    def append(self, task: Task) -> "TaskList":
-        if self.find(task.id) is not None:
-            raise ValueError(f"Duplicate task: {task.id}")
-        return self.model_copy(
-            update={
-                "version": self.version + 1,
-                "next_id": self.next_id + 1,
-                "tasks": (*self.tasks, task),
-            }
-        )
-
-    def remove(self, task_id: str) -> "TaskList":
-        if self.find(task_id) is None:
-            raise ValueError(f"Unknown task: {task_id}")
-        return self.model_copy(
-            update={
-                "version": self.version + 1,
-                "tasks": tuple(task for task in self.tasks if task.id != task_id),
-                "edges": tuple(
-                    edge
-                    for edge in self.edges
-                    if task_id not in {edge.prerequisite, edge.dependent}
-                ),
-            }
-        )
-
-    def add_edge(self, edge: DependencyEdge) -> "TaskList":
-        if edge in self.edges:
-            return self
-        return TaskList(
-            version=self.version + 1,
-            next_id=self.next_id,
-            tasks=self.tasks,
-            edges=(*self.edges, edge),
-            completed_prerequisites=self.completed_prerequisites,
-            completed_count=self.completed_count,
         )
 
     def prerequisites(self, task_id: str) -> tuple[str, ...]:
@@ -185,7 +126,3 @@ def _sort_ids(values: Iterable[str]) -> tuple[str, ...]:
             key=lambda value: (not value.isdigit(), int(value) if value.isdigit() else value),
         )
     )
-
-
-def _numeric_id(task_id: str) -> int:
-    return int(task_id) if task_id.isdigit() else 0

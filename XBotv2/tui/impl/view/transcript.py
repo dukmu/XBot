@@ -31,6 +31,7 @@ from textual.widgets import Static
 from XBotv2.tui.impl.state import (
     HistoryAvailable,
     OlderHistory,
+    HistoryWindow,
     SessionState,
 )
 from XBotv2.tui.impl.timeline import AssistantEntry, Entry, ToolEntry
@@ -350,24 +351,20 @@ class TranscriptView:
     def widget_for(self, entry_id: str) -> Widget | None:
         return self._widgets.get(entry_id)
 
-    def window(self, state: SessionState) -> ViewPlan:
+    def window(self, state: SessionState | HistoryWindow) -> ViewPlan:
         """The plan this view would apply for ``state`` right now."""
         window = state.timeline.window(size=self.limit, end=self._anchor)
-        return plan_entries(
-            window.ids,
-            self._mounted,
-            at_tail=window.at_tail,
-        )
+        return plan_entries(window.ids, self._mounted)
 
     # --- rendering ----------------------------------------------------
 
-    async def render(self, state: SessionState, *, thinking: bool = False) -> bool:
+    async def render(self, state: SessionState | HistoryWindow, *, thinking: bool = False) -> bool:
         """Bring the mounted window in line with ``state``; report if it moved."""
         async with self._lock:
             return await self._render_locked(state, thinking=thinking)
 
     async def _render_locked(
-        self, state: SessionState, *, thinking: bool | None = None
+        self, state: SessionState | HistoryWindow, *, thinking: bool | None = None
     ) -> bool:
         identity = (state.session_id, state.thread_id)
         switching = self._identity != identity
@@ -447,10 +444,10 @@ class TranscriptView:
             self.container.load_visible_archive_after_refresh()
         return changed
 
-    async def _render_older_notice(self, state: SessionState) -> bool:
+    async def _render_older_notice(self, state: SessionState | HistoryWindow) -> bool:
         """Show, above the window, what the client knows about older messages."""
         label = older_history_label(state.older)
-        if state.viewing_history:
+        if isinstance(state, HistoryWindow):
             label = "History · scroll to read · Ctrl+End live" + (f" · {label}" if label else "")
         if label is None:
             if self._notice_mounted:
@@ -562,7 +559,7 @@ class TranscriptView:
         await activity.remove()
         return True
 
-    def _reuse_transition_widgets(self, state: SessionState, plan: ViewPlan) -> ViewPlan:
+    def _reuse_transition_widgets(self, state: SessionState | HistoryWindow, plan: ViewPlan) -> ViewPlan:
         """Keep mounted rows when a batch gives live entries their record IDs."""
         adopted = {}
         for entry_id in plan.mount:
@@ -587,7 +584,7 @@ class TranscriptView:
         if not adopted:
             return plan
         self._mounted = tuple(adopted.get(entry_id, entry_id) for entry_id in self._mounted)
-        return plan_entries(plan.mounted, self._mounted, at_tail=plan.at_tail)
+        return plan_entries(plan.mounted, self._mounted)
 
     async def _refresh_changed(
         self, plan: ViewPlan, prepared: dict[str, tuple[Entry, Text | Markdown | None]],
@@ -629,7 +626,7 @@ class TranscriptView:
 
     # --- paging -------------------------------------------------------
 
-    async def page_older(self, state: SessionState) -> bool:
+    async def page_older(self, state: SessionState | HistoryWindow) -> bool:
         """Move the window one page towards the oldest entry."""
         window = state.timeline.window(size=self.limit, end=self._anchor)
         anchor = state.timeline.page_anchor(window, size=self.limit, newer=False)
@@ -645,7 +642,7 @@ class TranscriptView:
         self._keep_reader_place(state, previous_first, screen_y)
         return True
 
-    async def page_newer(self, state: SessionState) -> bool:
+    async def page_newer(self, state: SessionState | HistoryWindow) -> bool:
         """Move the window one page towards the newest entry, or to the tail."""
         window = state.timeline.window(size=self.limit, end=self._anchor)
         if not window.ids or self._anchor is None:
@@ -665,7 +662,7 @@ class TranscriptView:
             ))
         return True
 
-    def reveal_loaded_older(self, state: SessionState, boundary_id: str) -> None:
+    def reveal_loaded_older(self, state: SessionState | HistoryWindow, boundary_id: str) -> None:
         """Move into a prepended page when it still fits the mounted window.
 
         The server's default history page is smaller than the transcript DOM
@@ -690,7 +687,7 @@ class TranscriptView:
                 )
             )
 
-    async def go_to_tail(self, state: SessionState) -> None:
+    async def go_to_tail(self, state: SessionState | HistoryWindow) -> None:
         self._anchor = None
         self.container.resume_live_body()
         async with self._lock:
@@ -704,7 +701,7 @@ class TranscriptView:
             self.container.scroll_to_tail
         )
 
-    def _keep_reader_place(self, state: SessionState, anchor_entry: str, screen_y: int | None) -> None:
+    def _keep_reader_place(self, state: SessionState | HistoryWindow, anchor_entry: str, screen_y: int | None) -> None:
         """After paging up, hold the entry that was at the top of the viewport.
 
         Anchoring that entry to the top needs no height arithmetic, so it cannot

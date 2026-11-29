@@ -137,23 +137,6 @@ class GoalService:
 
         await run_file_io(self._store.write, save)
 
-    async def create_goal(self, objective: str, round_limit: int | None = None) -> ToolOutcome:
-        """Create a goal only for an explicitly requested persistent task.
-
-        Do not infer a goal merely because work is long. The goal continues in
-        this session until you explicitly call update_goal with complete,
-        blocked, or paused.
-
-        Args:
-            objective: The user's concrete completion objective.
-            round_limit: Maximum total rounds when explicitly requested by the user.
-        """
-        return await self._create(objective, start_now=False, allow_replace=False, round_limit=round_limit)
-
-    async def get_goal(self) -> ToolOutcome:
-        """Read the exact current goal, revision, activation, and status."""
-        return await self.status()
-
     async def goal(
         self,
         action: Literal["start", "checkpoint", "complete", "pause", "block", "snapshot"],
@@ -170,42 +153,20 @@ class GoalService:
         Start only on an explicit user request; set a round limit only if
         requested. Snapshot reads the goal ID and revision. Checkpoint needs
         the current ID, revision, verified progress and one next action.
-        Complete, pause and block need the current ID, revision and a reason.
-        The user resumes a paused or restored goal.
+        Complete after verifying the objective, block if work cannot
+        continue, and pause on the user's request. Each needs the current ID,
+        revision and a reason. The user resumes a paused or restored goal.
         """
         if action == "start":
-            return await self.create_goal(objective, round_limit)
+            return await self._create(
+                objective, start_now=False, allow_replace=False, round_limit=round_limit,
+            )
         if action == "snapshot":
             return await self.status()
         if action == "checkpoint":
             return await self._checkpoint(goal_id, revision, progress, next_action)
         phase = {"complete": "complete", "pause": "paused", "block": "blocked"}[action]
         return await self._transition(goal_id, revision, phase, reason)
-
-    async def update_goal(
-        self,
-        goal_id: str,
-        revision: int,
-        status: Literal["complete", "blocked", "paused", "checkpoint"],
-        reason: str = "",
-        progress: str = "",
-        next_action: str = "",
-    ) -> ToolOutcome:
-        """Record verified progress or change the current goal's phase.
-
-        Args:
-            goal_id: Exact identifier returned by create_goal or get_goal.
-            revision: Exact current revision returned by create_goal or get_goal.
-            status: complete only after checking evidence; blocked only when
-                progress cannot continue; paused only when the user explicitly
-                asked to pause this goal; checkpoint when concrete new progress is verified.
-            reason: Concise evidence or blocking explanation for a phase change.
-            progress: What changed or was verified, required for checkpoint.
-            next_action: One actionable next step, required for checkpoint.
-        """
-        if status == "checkpoint":
-            return await self._checkpoint(goal_id, revision, progress, next_action)
-        return await self._transition(goal_id, revision, status, reason)
 
     async def _checkpoint(self, goal_id: str, revision: int, progress: str, next_action: str) -> ToolOutcome:
         progress, next_action = progress.strip(), next_action.strip()
@@ -871,10 +832,6 @@ class GoalPlugin:
         ctx.on(COLLECT_STATUS_SLOTS, service.contribute_status)
         tools = ctx.require(TOOLS)
         tools.register(replace(Tool.from_function(service.goal), kind="think"))
-        for function in (service.create_goal, service.get_goal, service.update_goal):
-            tools.register(
-                replace(Tool.from_function(function), kind="think", disclosure_group="goals")
-            )
         if commands := ctx.get(COMMANDS, strict=False):
             commands.register(
                 Command(

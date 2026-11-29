@@ -139,6 +139,30 @@ def test_versioned_read_keeps_one_open_file_when_path_is_replaced(tmp_path, monk
     assert result["sha256"] == sha256(original).hexdigest()
 
 
+@pytest.mark.parametrize(("data", "is_text"), [
+    ("原始记录\r\n".encode() * 4096, True),
+    (b"\xff" + b"x" * (2 * 1024 * 1024), False),
+])
+def test_versioned_stat_uses_one_file_for_text_detection_and_digest(
+    tmp_path, monkeypatch, data, is_text
+):
+    target = tmp_path / "record"
+    target.write_bytes(data)
+    file_open = Path.open
+    opened = []
+
+    def count_open(path, *args, **kwargs):
+        opened.append(path)
+        return file_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", count_open)
+    result = filesystem_operations.execute("stat", {"path": str(target), "capture_version": True})
+    assert opened == [target]
+    assert result["ok"]
+    assert result["is_text"] is is_text
+    assert result["sha256"] == sha256(data).hexdigest()
+
+
 async def test_binary_mode_reports_metadata_without_loading_full_bytes(tmp_path, monkeypatch):
     target = tmp_path / "binary.dat"
     target.write_bytes(b"\0" * 2048)

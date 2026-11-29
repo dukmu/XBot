@@ -41,7 +41,7 @@ from XBotv2.core.api.file_io import run_file_io
 from XBotv2.tui.impl.preferences import save_status_line
 from XBotv2.tui.impl.events import ConnectionChanged, InteractionRequest, LocalNotice
 from XBotv2.tui.impl.theme import TUI_CSS
-from XBotv2.tui.impl.state import SessionState
+from XBotv2.tui.impl.state import HistoryWindow, SessionState
 from XBotv2.tui.impl.timeline import Delivery, UserEntry
 from XBotv2.tui.impl.transport import (
     SessionBackend,
@@ -113,7 +113,7 @@ class TextualViewAdapter:
         self.git_branch = ""
 
     async def render_transcript(
-        self, state: SessionState, *, thinking: bool
+        self, state: SessionState | HistoryWindow, *, thinking: bool
     ) -> bool:
         return await self.transcript.render(state, thinking=thinking)
 
@@ -160,16 +160,16 @@ class TextualViewAdapter:
     async def render_interaction(self, request: InteractionRequest | None) -> None:
         await self.present_interaction(request)
 
-    async def page_older(self, state: SessionState) -> bool:
+    async def page_older(self, state: SessionState | HistoryWindow) -> bool:
         return await self.transcript.page_older(state)
 
-    async def page_newer(self, state: SessionState) -> bool:
+    async def page_newer(self, state: SessionState | HistoryWindow) -> bool:
         return await self.transcript.page_newer(state)
 
-    def reveal_loaded_older(self, state: SessionState, boundary_id: str) -> None:
+    def reveal_loaded_older(self, state: SessionState | HistoryWindow, boundary_id: str) -> None:
         self.transcript.reveal_loaded_older(state, boundary_id)
 
-    async def go_to_tail(self, state: SessionState) -> None:
+    async def go_to_tail(self, state: SessionState | HistoryWindow) -> None:
         await self.transcript.go_to_tail(state)
 
 
@@ -1436,7 +1436,7 @@ class TuiApp(App[None]):
             ]
             seen = {identity for _, _, identity in recent}
             queued = {item.message_id for item in state.queue}
-            timeline = self.controller._history_state or state
+            timeline = self.controller.transcript
             entries = [
                 (entry, True)
                 for entry in timeline.timeline

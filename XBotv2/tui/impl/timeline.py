@@ -159,10 +159,6 @@ class TimelineWindow:
     newer_count: int
     total: int
 
-    @property
-    def at_tail(self) -> bool:
-        return self.newer_count == 0
-
 
 class Timeline:
     """Insertion-ordered entries, addressed by stable id."""

@@ -12,21 +12,19 @@ class ViewPlan:
     mounted: tuple[str, ...]
     mount: tuple[str, ...]
     remove: tuple[str, ...]
-    at_tail: bool
 
 
-def plan_entries(window: tuple[str, ...], current: tuple[str, ...], *, at_tail: bool) -> ViewPlan:
+def plan_entries(window: tuple[str, ...], current: tuple[str, ...]) -> ViewPlan:
     if window == current:
-        return ViewPlan(mounted=window, mount=(), remove=(), at_tail=at_tail)
+        return ViewPlan(mounted=window, mount=(), remove=())
     positions = {entry_id: index for index, entry_id in enumerate(window)}
     inside = [positions[entry_id] for entry_id in current if entry_id in positions]
     if any(left > right for left, right in zip(inside, inside[1:])):
-        return ViewPlan(mounted=window, mount=window, remove=current, at_tail=at_tail)
+        return ViewPlan(mounted=window, mount=window, remove=current)
 
     mounted = set(current)
     return ViewPlan(
         mounted=window,
         mount=tuple(entry_id for entry_id in window if entry_id not in mounted),
         remove=tuple(entry_id for entry_id in current if entry_id not in positions),
-        at_tail=at_tail,
     )

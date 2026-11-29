@@ -8,7 +8,7 @@ Tree `goal` is optional and its thread facet supports eligible child roles. Goal
 
 ### Public surfaces and ownership
 
-`goal` exposes its own service, grouped goal tools and the owner human command. Goal records hold the objective, phase, checkpoint and bounded progress state.
+`goal` exposes its own service, the `goal` tool and the owner human command. Goal records hold the objective, phase, checkpoint and bounded progress state.
 
 ### Events and failure behavior
 
@@ -34,7 +34,7 @@ An Agent step or tool-call limit pauses the goal, preserving its checkpoint and 
 
 An execution error on a goal-owned turn blocks that goal and preserves its progress. Provider failures show a category alongside the live runtime error. Inspect recorded tool output in the transcript and verify workspace effects before resuming. The resumed Agent receives the saved next action and a reminder to check earlier effects before repeating changes.
 
-The model uses `goal` to start, inspect, checkpoint, pause, block, or complete a goal. A checkpoint needs the current goal ID and revision, new `progress`, and one `next_action`. A successful round can schedule one continuation for that checkpoint. Running background jobs defer an eligible continuation until completion. The continuation carries the objective, progress, and next action in a runtime input. A human turn with an armed goal receives an attributed note after the conversation history. The note is scoped to the request, so a phase change leaves the existing system and history prefix intact.
+The model uses `goal` to start, inspect, checkpoint, pause, block, or complete a goal. Starting requires explicit user authorization. Starting through the tool cannot replace an active goal or trigger another turn by itself. A checkpoint needs the current goal ID and revision, new `progress`, and one `next_action`. A successful round can schedule one continuation for that checkpoint. Running background jobs defer an eligible continuation until completion. The continuation carries the objective, progress, and next action in a runtime input. A human turn with an armed goal receives an attributed note after the conversation history. The note is scoped to the request, so a phase change leaves the existing system and history prefix intact.
 
 `api/models.py` defines the states, usage stats, and snapshot. The `goal` namespace stores the snapshot, usage baseline, and the last dispatched revision. An interruption, error, or scope close disarms the running instance. Stats account for goal rounds, tool calls, and model usage.
 

@@ -38,14 +38,13 @@ from XBotv2.agentloop.api.events import (
 )
 from XBotv2.agentloop.api.state import LoopState, ThreadExecution
 from XBotv2.core.api.artifacts import ArtifactStorePort
-from XBotv2.commands.api.contracts import CommandResult
+from XBotv2.commands.api.contracts import CommandResult, command_usage
 from XBotv2.llm.api.contracts import (
     AUXILIARY_USAGE_OBSERVED, AuxiliaryUsageObserved, LlmSelectionError, LlmServicePort, ModelPort,
 )
 from XBotv2.llm.api.invoke import auxiliary_model
 from XBotv2.session.api.contracts import HISTORY_CHANGED, HistoryChanged
 from XBotv2.session.api.events import StatusSlots
-from XBotv2.compact.impl.commands import run_compact_command
 from XBotv2.compact.impl.compactor import build_compaction_plan
 from XBotv2.compact.api.contracts import CompactConfig, CompactionPlan
 from XBotv2.compact.api.protocol import (
@@ -122,25 +121,32 @@ class CompactService:
         self._manual_requested = False
         return True
 
-    async def _compact_command(
-        self,
-        raw_args: str,
-    ) -> CommandResult:
-        return await run_compact_command(self, raw_args)
-
-    async def _compact_current_history(
-        self,
-    ) -> tuple[bool, CompactionMetrics | None]:
-        await self.state.history.synchronize()
-        messages = list(self.state.messages)
-        proposal = await self._compact(
-            messages,
-            reason="manual",
-            selection=self.state.metadata.value.runtime_selection.model,
-            context_tokens_before=estimate_messages_tokens(messages),
-            estimate_source="estimated_history",
+    async def compact_command(self, raw_args: str) -> CommandResult:
+        if raw_args.strip():
+            return command_usage("/compact")
+        try:
+            await self.state.history.synchronize()
+            messages = list(self.state.messages)
+            proposal = await self._compact(
+                messages,
+                reason="manual",
+                selection=self.state.metadata.value.runtime_selection.model,
+                context_tokens_before=estimate_messages_tokens(messages),
+                estimate_source="estimated_history",
+            )
+        except Exception as error:
+            return CommandResult(f"Conversation compaction failed: {error}", status="error")
+        if proposal is None:
+            return CommandResult("Conversation history is too short to compact.")
+        metrics = proposal.metrics
+        return CommandResult(
+            "Conversation history compacted "
+            f"from about {metrics.context_tokens_before} to "
+            f"{metrics.context_tokens_after_estimate} context tokens; "
+            f"summary model used {metrics.model_usage.input} input and "
+            f"{metrics.model_usage.output} output tokens.",
+            effects=("history", "thread"),
         )
-        return proposal is not None, proposal.metrics if proposal is not None else None
 
     async def _on_before_context(self, event: BeforeContextBuild):
         manual = self._consume_manual_request()

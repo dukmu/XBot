@@ -15,7 +15,7 @@ from XBotv2.agentloop.api.outputs import AssistantReasoningDelta, AssistantTextD
 from XBotv2.jobs.api.contracts import JobView
 from XBotv2.tui.impl.controller import TuiController
 from XBotv2.tui.impl.events import ConnectionChanged, LocalNotice
-from XBotv2.tui.impl.status import Connection, ServerTurn, Status, derive
+from XBotv2.tui.impl.status import Connection, Status, derive
 from XBotv2.tui.impl.transport import TransportConfig
 from XBotv2.tui.tests.factories import (
     SESSION,
@@ -764,7 +764,7 @@ async def test_merged_archive_respects_text_budget_and_retains_boundary(backend:
     assert entries[-1].id == "live"
     assert any(entry.id.startswith("old-") for entry in entries)
     assert sum(controller_module.estimate_text_bytes(vars(entry)) for entry in entries) <= 4000
-    assert control._history_before_id == entries[0].id
+    assert control._history_state.before_id == entries[0].id
 
 
 async def test_retention_keeps_in_flight_entries(backend: ScriptedBackend) -> None:

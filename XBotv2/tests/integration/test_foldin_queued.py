@@ -618,8 +618,8 @@ async def test_shell_output_pages_are_continuable_through_shell_tools(
     monkeypatch.setattr("XBotv2.jobs.impl.shell.run_shell_command", run)
     tools = ctx.require(TOOLS)
     start_shell = tools.resolve("start_shell", include_disabled=True)
-    read_shell = tools.resolve("read_shell", include_disabled=True)
-    assert start_shell is not None and read_shell is not None
+    job_tool = tools.resolve("job", include_disabled=True)
+    assert start_shell is not None and job_tool is not None
 
     started = await invoke_tool_function(start_shell, {"command": "emit output"})
     job_id = started.output.parts[0].text.removeprefix("Started ")
@@ -632,11 +632,11 @@ async def test_shell_output_pages_are_continuable_through_shell_tools(
     assert job.result.output_ref.kind.value == "tool_results"
     assert (await ctx.require("artifacts").read(job.result.output_ref)) == b"abcdef"
 
-    first = await invoke_tool_function(read_shell,
-        {"id": job_id, "cursor": None, "max_bytes": 3},
+    first = await invoke_tool_function(job_tool,
+        {"action": "read", "id": job_id, "max_bytes": 3},
     )
-    second = await invoke_tool_function(read_shell,
-        {"id": job_id, "cursor": 3, "max_bytes": 3},
+    second = await invoke_tool_function(job_tool,
+        {"action": "read", "id": job_id, "cursor": 3, "max_bytes": 3},
     )
     assert isinstance(first, ToolSucceeded)
     assert isinstance(second, ToolSucceeded)
@@ -653,7 +653,7 @@ async def test_shell_output_pages_are_continuable_through_shell_tools(
         "truncated": False,
     }
 
-    empty_page = await invoke_tool_function(read_shell, {"id": empty_id})
+    empty_page = await invoke_tool_function(job_tool, {"action": "read", "id": empty_id})
     assert isinstance(empty_page, ToolSucceeded)
     assert json.loads(empty_page.output.parts[0].text) == {
         "data": "",

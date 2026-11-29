@@ -256,12 +256,6 @@ JOB_UPDATED = EventKey[JobView]("job/updated")
 JOB_COMPLETED = EventKey[JobView]("job/completed")
 
 
-def parse_job_status(value: str | None) -> JobStateName | None:
-    if value is None: return None
-    allowed = {"queued", "running", "succeeded", "failed_before_start", "failed_running", "cancelled_before_start", "cancelled_running"}
-    return value if value in allowed else None  # type: ignore[return-value]
-
-
 __all__ = [
     "JOBS", "CancelResult", "CancelledBeforeStart", "CancelledRunning", "FailedBeforeStart", "FailedRunning",
     "Job", "JobCatalog", "JobError", "JobExecutionError", "JobId", "JobIdentity", "JobNotFound",
@@ -269,5 +263,5 @@ __all__ = [
     "JobSpec", "JobState", "JobStateName", "JobToolResult", "JobView", "JobsCommandPort", "JobsPort",
     "JOB_COMPLETED", "JOB_UPDATED", "LIST_JOBS", "MAX_SUMMARY_CHARS", "OutputPage", "Queued",
     "Running", "STOP_ALL_JOBS", "STOP_JOB", "StopJob", "StoppedJobs", "Succeeded",
-    "WaitMode", "WaitResult", "parse_job_status",
+    "WaitMode", "WaitResult",
 ]

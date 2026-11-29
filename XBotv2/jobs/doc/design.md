@@ -8,7 +8,7 @@ Tree `jobs` mounts process registry and child-compatible thread endpoints in Age
 
 ### Public surfaces and ownership
 
-`JOBS` in `api/contracts.py` binds runners to their owner thread. Jobs provides the `shell_jobs` tools, list and stop operations, and `/jobs` when Commands mounts.
+`JOBS` in `api/contracts.py` binds runners to their owner thread. Jobs provides `start_shell` in the `shell_jobs` group, the `job` tool, list and stop operations, and `/jobs` when Commands mounts.
 
 ### Events and failure behavior
 
@@ -63,16 +63,26 @@ A runner may raise `JobExecutionError` with a lightweight terminal result.
 for its output artifact reference and exit code, including timeout output;
 completion notices and job summaries still carry no output body.
 
-## Thread history
+## Agent tools and thread history
 
-Use `/jobs history` to list the latest 20 saved jobs in the current thread.
-Use `/jobs history <id> [offset]` to view the exit code and page through
-captured shell output. Output is read using its scoped artifact reference.
+`start_shell` launches a background command and returns its job ID. The
+`job` tool can then list live jobs, inspect one job, wait, cancel, or read
+captured shell output. Use `kind="shell"` to filter shell jobs when listing
+or waiting. A wait reports ready and pending jobs. Use `poll=true` for an
+immediate check, a positive `timeout_seconds` for a bounded wait, or omit
+the timeout for an unlimited wait. Zero seconds also means unlimited. A
+wait ending early leaves the job running.
 
-The Agent can discover `job_history` in the `planning` family. Omit `id`
-to list saved jobs, or provide `id` and a byte `offset` to read output.
-The terminal command can inspect the same data while a turn is running.
+Use `job(action="read", id=..., cursor=0, max_bytes=8000)` to read the
+combined output of a retained shell job, including output from a failed
+command. Pass `next_cursor` back as `cursor` until `eof` is true.
+
+The `history` action lists the latest 20 saved jobs in the current thread.
+Pass `id` and a byte `cursor` to inspect the saved exit code and page through
+captured shell output. Use the returned next byte offset to continue. The
+terminal equivalents are `/jobs history` and `/jobs history <id> [offset]`.
+They can inspect the same data while a turn is running.
 
 After interruption, the last saved transition shows whether a job was queued
 or running. A running job without a saved terminal state has an unknown
-outcome. Reviewing history does not restart a command.
+outcome. Check workspace evidence before retrying the command.

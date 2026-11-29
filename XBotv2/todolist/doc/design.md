@@ -26,9 +26,9 @@ Task rows, dependency edges and counters belong to the thread. Active work is ca
 
 Use `todolist/tests/test_todolist.py` for dependencies, history pagination, and once-per-trigger reminders after compaction and resume.
 
-The todolist plugin owns task rows, dependency edges, counters and reminder state. The `planning` group exposes `todo` with `add`, `update`, `list`, `remove`, `depends` and `stats`. List returns active `tasks` and blocking `edges`. Starting or completing a task requires its prerequisites to be complete. In the terminal, `/tasks` shows active tasks and blockers. The `task_*` tools cover detailed operations including completed history. Reminders and compaction may add runtime notices to prompts. Defaults are `max_tasks: 50`, `max_subject_chars: 500`, `max_description_chars: 2000`, `max_active_form_chars: 200`, `reminder_after_turns: 3` and `verification_nudge: true`.
+The todolist plugin owns task rows, dependency edges, counters and reminder state. The `planning` group exposes `todo` with `add`, `get`, `update`, `list`, `remove`, `depends` and `stats`. List returns active `tasks` and blocking `edges`. Starting or completing a task requires its prerequisites to be complete. In the terminal, `/tasks` shows active tasks and blockers. Reminders and compaction may add runtime notices to prompts. Defaults are `max_tasks: 50`, `max_subject_chars: 500`, `max_description_chars: 2000`, `max_active_form_chars: 200`, `reminder_after_turns: 3` and `verification_nudge: true`.
 
-`max_tasks` limits pending and in-progress tasks. Completing a task frees a slot. Reopening a completed task requires a free slot and must satisfy dependency constraints. Completed tasks and their full details remain in SQL and can be read by `task_get`. Use `task_list(completed=true, after=0, limit=100)` to read completed history in creation order. The result provides the next `after` cursor. Limits are 1–400, and pages can be traversed without a total-history cap.
+`max_tasks` limits pending and in-progress tasks. Completing a task frees a slot. Reopening a completed task requires a free slot and must satisfy dependency constraints. Completed tasks and their full details remain in SQL and can be read with `todo(action="get", id=...)`. Use `todo(action="list", completed=true, after=0, limit=100)` to read completed history in creation order. Pass `next_after` as `after` for the next page. Limits are 1–400, and pages can be traversed without a total-history cap.
 
 Dispatch `GET_TODOS` with `EmptyRequest()` to read the active `TaskList`; `TaskChanged` and the existing HTTP todos endpoint use the same active view. `tasks` contains only pending and in-progress tasks, `completed_count` counts completed tasks, and `edges` describes dependencies of active tasks. `completed_prerequisites` identifies completed prerequisites referenced by those edges without retaining their full task contents. The model does not include historical completed tasks in the snapshot.
 
@@ -39,4 +39,7 @@ Tasks and edges are copied with the session's consistent database snapshot durin
 
 The owner maintains active and completed counts in the same transaction as each task change. Active snapshots and completed pages use the status and dependency indexes. An unsupported counter schema fails explicitly and is not migrated automatically.
 
-In a new shared data root, the `main` thread uses the session journal for task state. Each `task.changed` record carries one task edit and its expected board revision. The runtime validates the mutation before appending it under the shared session writer lock. Completing or removing a task releases its active dependency edges. Completed tasks stay available through paged history until removed. The standalone native backend uses its own SQL domain.
+Each mutation checks the expected board revision inside the same database
+transaction that updates tasks and counters. Create and update read only the
+fields and rows they need before writing. The owner publishes the active
+board after persistence succeeds.

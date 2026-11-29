@@ -102,20 +102,20 @@ async def test_background_failed_output_and_byte_cursors(scope):
     )
     assert isinstance(result, ToolSucceeded)
     identity = result.output.parts[0].text.split()[-1]
-    waited = await invoke(scope, "wait_shell", {"ids": [identity], "timeout_ms": 5000})
+    waited = await invoke(scope, "job", {"action": "wait", "ids": [identity], "timeout_seconds": 5})
     metadata = json.loads(waited.output.parts[0].text)
     assert metadata["ready"][0]["state"] == "failed_running"
-    assert metadata["ready"][0]["exit_code"] == 7
+    assert metadata["ready"][0]["result"]["exit_code"] == 7
     payload = b"begin" + bytes(range(256)) * 1000 + b"end"
     for offset in [0, 123, len(payload) - 5]:
         result = await invoke(
-            scope, "read_shell", {"id": identity, "cursor": offset, "max_bytes": 500}
+            scope, "job", {"action": "read", "id": identity, "cursor": offset, "max_bytes": 500}
         )
         page = json.loads(result.output.parts[0].text)
         end = min(len(payload), offset + 500)
         assert page["data"] == payload[offset:end].decode("utf-8", errors="replace")
         assert page["next_cursor"] == (end if end < len(payload) else None)
-    invalid = await invoke(scope, "read_shell", {"id": identity, "max_bytes": 65537})
+    invalid = await invoke(scope, "job", {"action": "read", "id": identity, "max_bytes": 65537})
     assert isinstance(invalid, ToolFailed)
     assert invalid.error.code == "invalid_arguments"
 
@@ -125,10 +125,10 @@ async def test_background_timeout_retains_partial_output_and_close_reaps(scope):
         scope, "start_shell", command="printf partial; sleep 10", timeout_seconds=0.15
     )
     identity = result.output.parts[0].text.split()[-1]
-    waited = await invoke(scope, "wait_shell", {"ids": [identity], "timeout_ms": 5000})
+    waited = await invoke(scope, "job", {"action": "wait", "ids": [identity], "timeout_seconds": 5})
     metadata = json.loads(waited.output.parts[0].text)
     assert metadata["ready"][0]["state"] == "failed_running"
-    page = await invoke(scope, "read_shell", {"id": identity})
+    page = await invoke(scope, "job", {"action": "read", "id": identity})
     assert json.loads(page.output.parts[0].text)["data"] == "partial"
     marker = Path(scope.require(AGENT_LOOP).workspace_root) / "must-not-appear"
     running = await approved_shell(

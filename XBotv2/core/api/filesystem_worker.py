@@ -48,7 +48,7 @@ def execute(operation: str, args: dict[str, JsonValue]) -> dict[str, JsonValue]:
 
 def _read_bytes(path: str, include_content: bool = True) -> dict[str, JsonValue]:
     target = _file(path)
-    metadata = _file_metadata(target, inspect_text=False)
+    metadata = _file_metadata(target)
     if include_content:
         metadata["base64"] = base64.b64encode(target.read_bytes()).decode("ascii")
     return metadata
@@ -73,7 +73,7 @@ def _read(
             path=path,
         )
     with target.open("rb", buffering=0) as source, _ReadStream(source) as stream:
-        metadata = _file_metadata(target, inspect_text=False, source=stream)
+        metadata = _file_metadata(target, source=stream)
         stream.seek(0)
         with io.TextIOWrapper(stream, encoding="utf-8", newline="") as text:
             try:
@@ -90,11 +90,7 @@ def _read(
                 is_text = False
             if not is_text:
                 metadata.update(is_text=False, content="")
-            if stream.digest is not None:
-                # A decoder may reject a binary file before reaching the end.
-                while stream.read1(1024 * 1024):
-                    pass
-                metadata["sha256"] = stream.digest.hexdigest()
+            stream.finish_version(metadata)
             return metadata
 
 
@@ -106,6 +102,14 @@ class _ReadStream(io.BufferedReader):
         if self.digest is not None:
             self.digest.update(data)
         return data
+
+    def finish_version(self, metadata: dict[str, JsonValue]) -> None:
+        if self.digest is None:
+            return
+        # Text detection can stop before a binary file reaches EOF.
+        while self.read1(1024 * 1024):
+            pass
+        metadata["sha256"] = self.digest.hexdigest()
 
 
 def _read_text_page(handle, path, offset, limit, char_offset, max_chars) -> dict[str, JsonValue]:
@@ -188,7 +192,15 @@ def _stat(path: str, capture_version: bool = False) -> dict[str, JsonValue]:
         }
     if not target.is_file():
         raise FilesystemError("unsupported_file_type", f"Unsupported file type: {path}", path=path)
-    return _file_metadata(target, inspect_text=True, capture_version=capture_version)
+    with target.open("rb", buffering=0) as source, _ReadStream(source) as stream:
+        metadata = _file_metadata(target, source=stream)
+        stream.seek(0)
+        if capture_version:
+            stream.digest = hashlib.sha256()
+        with io.TextIOWrapper(stream, encoding="utf-8") as text:
+            metadata["is_text"] = _is_text(text)
+            stream.finish_version(metadata)
+        return metadata
 
 
 def _list(
@@ -557,9 +569,7 @@ def _lf_lines(text: str) -> list[str]:
     return re.findall(r"[^\n]*\n|[^\n]+$", text)
 
 
-def _file_metadata(
-    path: Path, *, inspect_text: bool, capture_version: bool = False, source=None,
-) -> dict[str, JsonValue]:
+def _file_metadata(path: Path, *, source=None) -> dict[str, JsonValue]:
     stat = path.stat() if source is None else os.fstat(source.fileno())
     media_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
     result: dict[str, JsonValue] = {
@@ -571,10 +581,6 @@ def _file_metadata(
         "size_bytes": stat.st_size,
         "mtime": stat.st_mtime,
     }
-    if capture_version:
-        result["sha256"] = _sha256_file(path)
-    if inspect_text:
-        result["is_text"] = _is_text(path)
     image = _image_metadata(path, source)
     if image:
         result["image"] = image
@@ -769,13 +775,9 @@ def _apply_file_patch(target: Path, before: str | None, diff: str) -> str | None
     return None if deletes else "".join(result)
 
 
-def _is_text(path: Path) -> bool:
+def _is_text(handle: io.TextIOWrapper) -> bool:
     try:
-        with path.open("r", encoding="utf-8") as handle:
-            for chunk in iter(lambda: handle.read(65536), ""):
-                if _contains_binary_controls(chunk):
-                    return False
-        return True
+        return not any(_contains_binary_controls(chunk) for chunk in iter(lambda: handle.read(65536), ""))
     except UnicodeDecodeError:
         return False
 
@@ -842,14 +844,6 @@ def _image_header(handle) -> dict[str, JsonValue] | None:
                 return {"format": "JPEG", "width": width, "height": height}
             handle.seek(length - 2, os.SEEK_CUR)
     return None
-
-
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _sha256_bytes(value: bytes) -> str:

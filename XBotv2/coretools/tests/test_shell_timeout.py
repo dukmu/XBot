@@ -1,8 +1,8 @@
 """Shell deadlines through the production tool dispatch and job lifecycle."""
 
-from XBotv2.agentloop.api.contracts import TOOLS
 import asyncio
 import sys
+import json
 import pytest
 from pydantic import ValidationError
 from XBotv2.agentloop.impl.tool_registry import ToolRegistry
@@ -11,9 +11,14 @@ from XBotv2.agentloop.impl.artifacts import ArtifactStore
 from XBotv2.core.api.tools import ToolCall, ToolFailed, ToolSucceeded
 from XBotv2.coretools.api.models import CoreToolsConfig
 from XBotv2.coretools.impl.shell import shell_tool
-from XBotv2.jobs.impl.shell import ShellJobResult, ShellJobSpec, ShellRunner, shell_job_tools, wait_shell
+from XBotv2.jobs.impl.shell import ShellJobResult, ShellJobSpec, ShellRunner, shell_job_tool
 from XBotv2.core.api.artifacts import ArtifactKind, ArtifactRef
 from XBotv2.jobs.impl.registry import JobRegistry
+from XBotv2.jobs.impl.tools import build_job_tool
+
+
+async def unused_history(job_id, cursor):
+    pytest.fail("This test does not access saved jobs")
 
 
 @pytest.fixture
@@ -26,8 +31,8 @@ def runtime(tmp_path, artifact_store):
         default_cwd=str(tmp_path), artifacts=artifact_store,
         select_executor=executor, max_timeout_seconds=0.15,
     ))
-    for tool in shell_job_tools(jobs, str(tmp_path), artifact_store, executor):
-        registry.register(tool)
+    registry.register(shell_job_tool(jobs, str(tmp_path), artifact_store, executor))
+    registry.register(build_job_tool(jobs, artifact_store, unused_history))
     return registry, jobs
 
 
@@ -107,7 +112,7 @@ async def test_background_ignores_foreground_cap_and_wait_timeout(runtime, tmp_p
     assert isinstance(result, ToolSucceeded)
     job = jobs.all()[0]
     try:
-        polled = await wait_shell([job.id], timeout_ms=0, job_registry=jobs)
+        polled = await invoke(registry, name="job", action="wait", ids=[job.id], poll=True)
         assert isinstance(polled, ToolSucceeded)
         assert '"timed_out": true' in polled.output.parts[0].text
         await jobs.wait([job.id], timeout=2)
@@ -128,7 +133,7 @@ async def test_background_deadline_is_failed_not_cancelled(runtime, tmp_path):
     await jobs.shutdown()
 
 
-async def test_wait_returns_artifact_even_when_job_is_evicted_after_wait():
+async def test_wait_returns_artifact_even_when_job_is_evicted_after_wait(artifact_store):
     class EvictingRegistry(JobRegistry):
         async def wait(self, ids=None, **kwargs):
             result = await super().wait(ids, **kwargs)
@@ -148,13 +153,14 @@ async def test_wait_returns_artifact_even_when_job_is_evicted_after_wait():
     jobs = EvictingRegistry()
     job = await jobs.create(spec=ShellJobSpec("command", None, False, "command"), owner="test")
     jobs.start(job.id, Runner())
-    result = await wait_shell([job.id], timeout_ms=1000, job_registry=jobs)
+    registry = ToolRegistry()
+    registry.register(build_job_tool(jobs, artifact_store, unused_history))
+    result = await invoke(registry, name="job", action="wait", ids=[job.id], timeout_seconds=1)
     assert jobs.get_or_none(job.id) is None
     assert result.output.artifacts == (ref,)
-    import json
     ready = json.loads(result.output.parts[0].text)["ready"]
-    assert ready[0]["output_artifact_id"] == ref.id
-    assert ready[0]["exit_code"] == 7
+    assert ready[0]["result"]["exit_code"] == 7
+    assert ready[0]["result"]["output_artifact_id"] == ref.id
     await jobs.shutdown()
 
 

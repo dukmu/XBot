@@ -492,30 +492,12 @@ class Context:
     def extend(self, *, fiber: RootFiber | Fiber | None = None) -> "Context":
         """Return a child context inheriting this one's scope (prototypal)."""
         self._assert_open()
-        child = object.__new__(Context)
-        child._name = f"{self._name}/child"
-        child._config = self._config
-        child._parent = self
-        child._data_dir = self._data_dir
-        child._children = []
-        child._destroyed = False
-        child._closing = False
-        child._scope = self._scope
-        child._is_active = False
-        child._ready_complete = False
-        child._root = self._root
-        child._services = self._services
-        child._bus = self._bus
-        child._registry = self._registry
-        child._lifecycle_lock = self._lifecycle_lock
-        child._default_labels = self._default_labels
-        child._middleware = self._middleware
-        child._middleware_seq = self._middleware_seq
-        child._state_service = None
-        child._filters = list(self._filters)
-        child._isolate = dict(self._isolate)
-        child._fiber = fiber if fiber is not None else self._fiber
-        self._children.append(child)
+        child = Context(
+            name=f"{self._name}/child", config=self._config,
+            parent=self, data_dir=self._data_dir,
+        )
+        if fiber is not None:
+            child._fiber = fiber
         return child
 
     def isolate(self, name: ServiceKey | str, label: object | None = None) -> "Context":

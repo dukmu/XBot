@@ -8,6 +8,7 @@ from XBotv2.core.api.artifacts import ArtifactRef, ArtifactStorePort
 from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.file_io import run_file_io
 from XBotv2.jobs.api.contracts import Job, JobView, JobsPort, MAX_SUMMARY_CHARS
+from XBotv2.jobs.impl.shell import read_output_page
 from XBotv2.persistence.api.contracts import (
     Field,
     Index,
@@ -105,12 +106,7 @@ class JobHistory:
         if row["output"] is None:
             return message, True
         ref = ArtifactRef.model_validate_json(row["output"])
-        start = min(offset, ref.size)
-        data = b"".join(
-            [chunk async for chunk in artifacts.read_chunks(ref, offset=start, limit=8192)]
-        )
-        end = start + len(data)
-        text = data.decode(errors="replace")
-        if end < ref.size:
-            text += f"\nNext byte offset: {end}"
-        return f"{message}\n{text}", True
+        page = await read_output_page(artifacts, ref, offset, 8192)
+        if page.next_cursor is not None:
+            return f"{message}\n{page.data}\nNext byte offset: {page.next_cursor}", True
+        return f"{message}\n{page.data}", True

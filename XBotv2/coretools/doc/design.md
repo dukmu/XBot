@@ -34,7 +34,7 @@ CoreTools requires the Tool registry, thread artifacts, and workspace path.
 It registers `read`, `edit`, `path`, `search`, and foreground `shell`.
 An installed Sandbox subscribes to the executor selection hooks and supplies
 the thread's configured process and filesystem executor. Jobs owns
-`start_shell` and the background inspection tools in `shell_jobs`.
+`start_shell` in `shell_jobs`. Use `job` to inspect and control background work.
 
 The default Agent receives these tools directly. `discover_tools` loads
 task-board operations from `planning`, explicit access requests from
@@ -71,8 +71,8 @@ The timeout kills and reaps the process group and returns partial output.
 
 Discover `start_shell` to run a background command through Jobs. A background
 timeout of zero leaves the runtime unbounded until the job is cancelled or
-the thread closes. Jobs exposes the exit code and artifact through its
-existing status and output tools. Output offsets count original bytes.
+the thread closes. Use `job` to check the exit code or page through captured
+output. Output offsets count original bytes.
 
 Both tools can request `sandbox_permissions="require_escalated"` with a
 justification. The Tool registry requires an approval-capable guard before

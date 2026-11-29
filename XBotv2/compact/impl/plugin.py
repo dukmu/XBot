@@ -44,7 +44,7 @@ class CompactPlugin:
                 name="compact",
                 effects=("history", "thread"),
                 description="Compact conversation history immediately while idle.",
-                handler=service._compact_command,
+                handler=service.compact_command,
                 usage="/compact",
                 examples=("/compact",),
             ))

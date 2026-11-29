@@ -942,10 +942,12 @@ async def test_the_notice_is_above_the_window_and_gone_when_nothing_is_missing()
 
 
 async def test_history_page_shows_navigation_notice():
+    from XBotv2.tui.impl.state import HistoryWindow
+
     state = attached(history_user("m1", "one"), cursor="c1")
-    state.viewing_history = True
+    window = HistoryWindow(state.session_id, state.thread_id, state.timeline, state.older)
     async with harness(limit=5) as (app, pilot):
-        await app.view.render(state)
+        await app.view.render(window)
         await pilot.pause()
         assert "History" in str(app.view.older_notice.content)
         assert "Ctrl+End" in str(app.view.older_notice.content)

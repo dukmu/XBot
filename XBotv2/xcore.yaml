@@ -300,17 +300,16 @@
         rules:
           - {tool_pattern: '(?:edit|path|shell|start_shell|.*subagent.*)', decision: deny}
     rules:
-      - {tool_pattern: '(?:goal|create_goal|get_goal|update_goal)', decision: allow}
+      - {tool_pattern: goal, decision: allow}
       - {tool_pattern: compact, decision: allow}
-      - {tool_pattern: '(?:job|list_shells|wait_shell|read_shell|cancel_shell|job_history)', decision: allow}
+      - {tool_pattern: 'job', decision: allow}
       - {tool_pattern: '(?:subagent|interact)', decision: allow}
       - {tool_pattern: '(?:notify_user|ask_user|request_permission|request_sandbox_access)', decision: allow}
       - {tool_pattern: '(?:search|discover_tools|list_models)', decision: allow}
       - {tool_pattern: '(?:web_search|web_fetch|browser_open|browser_snapshot|browser_screenshot|browser_close)', decision: allow}
       - tool_pattern: todo
-        param_patterns: {action: '(?:add|update|list|depends|stats)'}
+        param_patterns: {action: '(?:add|get|update|list|depends|stats)'}
         decision: allow
-      - {tool_pattern: '(?:task_create|task_get|task_update|task_list)', decision: allow}
       - {tool_pattern: read, decision: allow}
       - {tool_pattern: recover_tools, decision: allow}
       - tool_pattern: edit

@@ -1,6 +1,8 @@
 from XBotv2.tests.runtime import engine_of
 """Task-list state owns identity, dependency, and transition invariants."""
 
+import json
+
 import pytest
 from XBotv2.core.api.messages import ToolMessage
 from XBotv2.todolist.api.models import DependencyEdge, Task, TaskList, TaskValidationError
@@ -10,15 +12,6 @@ from XBotv2.todolist.impl.parsing import (
     parse_task_status,
     parse_task_text,
 )
-
-
-def test_task_list_allocates_stable_numeric_identity():
-    tasks = TaskList.from_items((
-        Task(id="2", subject="second"),
-        Task(id="7", subject="seventh"),
-    ))
-    assert tasks.allocate_id() == "8"
-    assert tasks.find("2") == Task(id="2", subject="second")
 
 
 def test_task_list_rejects_duplicate_unknown_and_cyclic_dependencies():
@@ -166,13 +159,14 @@ async def test_task_tool_failures_are_typed_and_the_turn_continues(
 
     application, _llm = await _start(temp_data_dir, temp_workspace, [
         {"tool_calls": [
-            {"id": "good-create", "name": "task_create",
-             "args": {"subject": "Write the report"}},
-            {"id": "empty-subject", "name": "task_create",
-             "args": {"subject": "   "}},
-            {"id": "no-fields", "name": "task_update", "args": {"taskId": "1"}},
-            {"id": "unknown-id", "name": "task_update",
-             "args": {"taskId": "404", "status": "completed"}},
+            {"id": "good-create", "name": "todo",
+             "args": {"action": "add", "subject": "Write the report"}},
+            {"id": "empty-subject", "name": "todo",
+             "args": {"action": "add", "subject": "   "}},
+            {"id": "no-fields", "name": "todo",
+             "args": {"action": "update", "id": "1", "add_blocks": []}},
+            {"id": "unknown-id", "name": "todo",
+             "args": {"action": "update", "id": "404", "status": "completed"}},
         ]},
         {"content": "One task was created; three calls were rejected."},
     ])
@@ -185,9 +179,8 @@ async def test_task_tool_failures_are_typed_and_the_turn_continues(
     assert not [event for event in events if isinstance(event, LoopError)]
     outcomes = _tool_messages(messages)
     assert isinstance(outcomes["good-create"].outcome, ToolSucceeded)
-    assert _outcome_text(outcomes["good-create"].outcome) == (
-        "Created task #1: Write the report"
-    )
+    created = json.loads(_outcome_text(outcomes["good-create"].outcome))
+    assert (created["id"], created["subject"]) == ("1", "Write the report")
     assert outcomes["empty-subject"].outcome.error.code == "invalid_task"
     assert outcomes["no-fields"].outcome.error.code == "invalid_task_update"
     assert outcomes["unknown-id"].outcome.error.code == "task_not_found"
@@ -226,14 +219,14 @@ async def test_config_reaches_the_registry_schema_and_the_task_limit(
                     {
                         "id": "discover",
                         "name": "discover_tools",
-                        "args": {"group": "planning", "query": "task_create"},
+                        "args": {"group": "planning", "query": "todo"},
                     },
                 ]
             },
             {
                 "tool_calls": [
-                    {"id": "first", "name": "task_create", "args": {"subject": "Only task"}},
-                    {"id": "second", "name": "task_create", "args": {"subject": "One too many"}},
+                    {"id": "first", "name": "todo", "args": {"action": "add", "subject": "Only task"}},
+                    {"id": "second", "name": "todo", "args": {"action": "add", "subject": "One too many"}},
                 ]
             },
             {"content": "The list is full."},
@@ -248,14 +241,13 @@ async def test_config_reaches_the_registry_schema_and_the_task_limit(
         await application.root.close()
 
     outcomes = _tool_messages(messages)
-    assert "Created task #1: Only task" in _outcome_text(
-        outcomes["first"].outcome
-    )
+    assert json.loads(_outcome_text(outcomes["first"].outcome))["subject"] == "Only task"
     assert outcomes["second"].outcome.error.code == "task_limit"
-    assert not any(t.name == "task_create" for t in initial.tools)
+    assert not any(t.name == "todo" for t in initial.tools)
     # The configured bound is what the registry advertises to the model.
-    tool = next(t for t in request.tools if t.name == "task_create")
-    assert tool.parameters["properties"]["subject"]["maxLength"] == 80
+    tool = next(t for t in request.tools if t.name == "todo")
+    subject = tool.parameters["properties"]["subject"]["anyOf"][0]
+    assert subject["maxLength"] == 80
 
 
 @pytest.mark.asyncio
@@ -266,26 +258,26 @@ async def test_dependencies_block_start_and_reject_cycles(
     graph never accepts a cycle or a self edge."""
     application, _llm = await _start(temp_data_dir, temp_workspace, [
         {"tool_calls": [
-            {"id": "create-a", "name": "task_create",
-             "args": {"subject": "Ship the module"}},
-            {"id": "create-b", "name": "task_create",
-             "args": {"subject": "Review the module"}},
-            {"id": "link-b", "name": "task_update",
-             "args": {"taskId": "2", "add_blocked_by": ["1"]}},
-            {"id": "start-b-blocked", "name": "task_update",
-             "args": {"taskId": "2", "status": "in_progress"}},
+            {"id": "create-a", "name": "todo",
+             "args": {"action": "add", "subject": "Ship the module"}},
+            {"id": "create-b", "name": "todo",
+             "args": {"action": "add", "subject": "Review the module"}},
+            {"id": "link-b", "name": "todo",
+             "args": {"action": "update", "id": "2", "add_blocked_by": ["1"]}},
+            {"id": "start-b-blocked", "name": "todo",
+             "args": {"action": "update", "id": "2", "status": "in_progress"}},
         ]},
         {"tool_calls": [
-            {"id": "complete-a", "name": "task_update",
-             "args": {"taskId": "1", "status": "completed"}},
-            {"id": "start-b", "name": "task_update",
-             "args": {"taskId": "2", "status": "in_progress"}},
+            {"id": "complete-a", "name": "todo",
+             "args": {"action": "update", "id": "1", "status": "completed"}},
+            {"id": "start-b", "name": "todo",
+             "args": {"action": "update", "id": "2", "status": "in_progress"}},
         ]},
         {"tool_calls": [
-            {"id": "cycle", "name": "task_update",
-             "args": {"taskId": "1", "add_blocked_by": ["2"]}},
-            {"id": "self-edge", "name": "task_update",
-             "args": {"taskId": "1", "add_blocks": ["1"]}},
+            {"id": "cycle", "name": "todo",
+             "args": {"action": "update", "id": "1", "add_blocked_by": ["2"]}},
+            {"id": "self-edge", "name": "todo",
+             "args": {"action": "update", "id": "1", "add_blocks": ["1"]}},
         ]},
         {"content": "Blocked start rejected, unblocked after the prerequisite, "
                     "cycles rejected."},
@@ -297,7 +289,7 @@ async def test_dependencies_block_start_and_reject_cycles(
         await application.root.close()
 
     outcomes = _tool_messages(messages)
-    assert "Updated task #2" in _outcome_text(outcomes["link-b"].outcome)
+    assert json.loads(_outcome_text(outcomes["link-b"].outcome))["id"] == "2"
     blocked = outcomes["start-b-blocked"].outcome
     assert blocked.error.code == "blocked"
     assert "#1" in blocked.error.message
@@ -321,20 +313,20 @@ async def test_plan_can_be_revised_without_false_progress_or_forced_delegation(
     from XBotv2.todolist.api.events import TaskChanged
 
     calls = [
-        ("a", "task_create", {"subject": "Verify implementation"}),
-        ("b", "task_create", {"subject": "Ship result"}),
-        ("invalid-claim", "task_update", {
-            "taskId": "2", "status": "in_progress", "add_blocked_by": ["1"],
+        ("a", "todo", {"action": "add", "subject": "Verify implementation"}),
+        ("b", "todo", {"action": "add", "subject": "Ship result"}),
+        ("invalid-claim", "todo", {"action": "update",
+            "id": "2", "status": "in_progress", "add_blocked_by": ["1"],
         }),
-        ("link", "task_update", {"taskId": "1", "add_blocks": ["2"]}),
-        ("revise", "task_update", {
-            "taskId": "2", "remove_blocked_by": ["1"], "status": "in_progress",
+        ("link", "todo", {"action": "update", "id": "1", "add_blocks": ["2"]}),
+        ("revise", "todo", {"action": "update",
+            "id": "2", "remove_blocked_by": ["1"], "status": "in_progress",
         }),
-        ("same", "task_update", {"taskId": "2", "status": "in_progress"}),
-        ("done-b", "task_update", {"taskId": "2", "status": "completed"}),
-        ("done-a", "task_update", {"taskId": "1", "status": "completed"}),
-        ("edit-done", "task_update", {"taskId": "1", "description": "Evidence recorded"}),
-        ("same-done", "task_update", {"taskId": "1", "status": "completed"}),
+        ("same", "todo", {"action": "update", "id": "2", "status": "in_progress"}),
+        ("done-b", "todo", {"action": "update", "id": "2", "status": "completed"}),
+        ("done-a", "todo", {"action": "update", "id": "1", "status": "completed"}),
+        ("edit-done", "todo", {"action": "update", "id": "1", "description": "Evidence recorded"}),
+        ("same-done", "todo", {"action": "update", "id": "1", "status": "completed"}),
     ]
     application, _ = await _start(temp_data_dir, temp_workspace, [
         {"tool_calls": [{"id": call_id, "name": name, "args": args}]}
@@ -378,20 +370,20 @@ async def test_dependency_revisions_are_atomic_and_survive_resume(
     from XBotv2.todolist.api.events import TaskChanged
 
     calls = [
-        ("a", "task_create", {"subject": "Prepare"}),
-        ("b", "task_create", {"subject": "Deliver"}),
-        ("link", "task_update", {"taskId": "1", "add_blocks": ["2"]}),
-        ("conflict", "task_update", {
-            "taskId": "1", "subject": "Must not be saved",
+        ("a", "todo", {"action": "add", "subject": "Prepare"}),
+        ("b", "todo", {"action": "add", "subject": "Deliver"}),
+        ("link", "todo", {"action": "update", "id": "1", "add_blocks": ["2"]}),
+        ("conflict", "todo", {"action": "update",
+            "id": "1", "subject": "Must not be saved",
             "add_blocks": ["2"], "remove_blocks": ["2"],
         }),
-        ("unlink", "task_update", {"taskId": "1", "remove_blocks": ["2"]}),
-        ("start", "task_update", {"taskId": "2", "status": "in_progress"}),
-        ("block-running", "task_update", {
-            "taskId": "1", "subject": "Also must not be saved", "add_blocks": ["2"],
+        ("unlink", "todo", {"action": "update", "id": "1", "remove_blocks": ["2"]}),
+        ("start", "todo", {"action": "update", "id": "2", "status": "in_progress"}),
+        ("block-running", "todo", {"action": "update",
+            "id": "1", "subject": "Also must not be saved", "add_blocks": ["2"],
         }),
-        ("pause", "task_update", {"taskId": "2", "status": "pending"}),
-        ("relink", "task_update", {"taskId": "2", "add_blocked_by": ["1"]}),
+        ("pause", "todo", {"action": "update", "id": "2", "status": "pending"}),
+        ("relink", "todo", {"action": "update", "id": "2", "add_blocked_by": ["1"]}),
     ]
     application, _ = await _start(temp_data_dir, temp_workspace, [
         {"tool_calls": [{"id": call_id, "name": name, "args": args}]}
@@ -418,8 +410,8 @@ async def test_dependency_revisions_are_atomic_and_survive_resume(
         await application.root.close()
 
     resumed, _ = await _start(temp_data_dir, temp_workspace, [
-        {"tool_calls": [{"id": "blocked-after-resume", "name": "task_update",
-                         "args": {"taskId": "2", "status": "in_progress"}}]},
+        {"tool_calls": [{"id": "blocked-after-resume", "name": "todo",
+                         "args": {"action": "update", "id": "2", "status": "in_progress"}}]},
         {"content": "Prerequisite remains incomplete."},
     ], mode="resume")
     try:
@@ -445,15 +437,15 @@ async def test_stale_reminder_queues_folds_into_one_turn_and_resets_on_use(
         temp_data_dir, temp_workspace,
         [
             {"tool_calls": [
-                {"id": "create", "name": "task_create",
-                 "args": {"subject": "Draft the plan"}},
+                {"id": "create", "name": "todo",
+                 "args": {"action": "add", "subject": "Draft the plan"}},
             ]},
             {"content": "Plan saved."},
             {"content": "Working without the task tools."},
             {"content": "Still working without the task tools."},
             {"tool_calls": [
-                {"id": "start", "name": "task_update",
-                 "args": {"taskId": "1", "status": "in_progress"}},
+                {"id": "start", "name": "todo",
+                 "args": {"action": "update", "id": "1", "status": "in_progress"}},
             ]},
             {"content": "Back on the plan."},
             {"content": "Done for now."},
@@ -509,8 +501,8 @@ async def test_reminder_counter_and_snapshot_survive_close_and_resume(
         temp_data_dir, temp_workspace,
         [
             {"tool_calls": [
-                {"id": "create", "name": "task_create",
-                 "args": {"subject": "Draft the plan"}},
+                {"id": "create", "name": "todo",
+                 "args": {"action": "add", "subject": "Draft the plan"}},
             ]},
             {"content": "Plan saved."},
             {"content": "Working without the task tools."},
@@ -581,18 +573,18 @@ async def test_compaction_restates_unfinished_tasks_once(
         temp_data_dir, temp_workspace,
         [
             {"tool_calls": [
-                {"id": "create-a", "name": "task_create",
-                 "args": {"subject": "Ship the module"}},
-                {"id": "create-b", "name": "task_create",
-                 "args": {"subject": "Review the module"}},
-                {"id": "complete-a", "name": "task_update",
-                 "args": {"taskId": "1", "status": "completed"}},
+                {"id": "create-a", "name": "todo",
+                 "args": {"action": "add", "subject": "Ship the module"}},
+                {"id": "create-b", "name": "todo",
+                 "args": {"action": "add", "subject": "Review the module"}},
+                {"id": "complete-a", "name": "todo",
+                 "args": {"action": "update", "id": "1", "status": "completed"}},
             ]},
             {"content": "Planned."},
             {"content": "The task list was preserved."},
             {"tool_calls": [
-                {"id": "complete-b", "name": "task_update",
-                 "args": {"taskId": "2", "status": "completed"}},
+                {"id": "complete-b", "name": "todo",
+                 "args": {"action": "update", "id": "2", "status": "completed"}},
             ]},
             {"content": "All done."},
             {"content": "Wrapping up."},
@@ -706,16 +698,16 @@ def test_task_update_parameters_schema_accepts_integer_id_lists():
     import types as _types
 
     tool = _task_tool(
-        _types.MethodType(TaskService.task_update, _FakeService()),
+        _types.MethodType(TaskService.todo, _FakeService()),
         cfg,
     )
     schema = tool.parameters
-    Draft202012Validator(schema).validate({"taskId": "11", "add_blocked_by": [9]})
-    Draft202012Validator(schema).validate({"taskId": "11", "add_blocked_by": [9, 10]})
-    Draft202012Validator(schema).validate({"taskId": "11", "add_blocks": ["2"]})
-    Draft202012Validator(schema).validate({"taskId": "11", "add_blocks": ["2", 3]})
-    Draft202012Validator(schema).validate({"taskId": "11", "add_blocked_by": None})
-    Draft202012Validator(schema).validate({"taskId": "11"})
+    Draft202012Validator(schema).validate({"action": "update", "id": "11", "add_blocked_by": [9]})
+    Draft202012Validator(schema).validate({"action": "update", "id": "11", "add_blocked_by": [9, 10]})
+    Draft202012Validator(schema).validate({"action": "update", "id": "11", "add_blocks": ["2"]})
+    Draft202012Validator(schema).validate({"action": "update", "id": "11", "add_blocks": ["2", 3]})
+    Draft202012Validator(schema).validate({"action": "update", "id": "11", "add_blocked_by": None})
+    Draft202012Validator(schema).validate({"action": "update", "id": "11"})
 
 
 @pytest.mark.asyncio
@@ -734,10 +726,10 @@ async def test_completed_history_is_paged_and_releases_active_quota(
     )
     try:
         service = application.require("todolist")
-        assert (await service.task_create("Anchor")).kind == "succeeded"
+        assert (await service.todo("add", subject="Anchor")).kind == "succeeded"
         for number in range(1, 522):
             assert (
-                await service.task_create(f"Done {number}", description="正文" * 800)
+                await service.todo("add", subject=f"Done {number}", description="正文" * 800)
             ).kind == "succeeded"
             task_id = str(number + 1)
             if number == 1:
@@ -745,14 +737,14 @@ async def test_completed_history_is_paged_and_releases_active_quota(
                 reference = weakref.ref(active.find(task_id))
                 del active
             assert (
-                await service.task_update(task_id, status="completed")
+                await service.todo("update", id=task_id, status="completed")
             ).kind == "succeeded"
         gc.collect()
         assert reference() is None
         snapshot = await service.snapshot()
         assert [task.id for task in snapshot.tasks] == ["1"]
         assert snapshot.completed_count == 521
-        assert "正文" * 800 in _outcome_text(await service.task_get("2"))
+        assert "正文" * 800 in _outcome_text(await service.todo("get", id="2"))
         ids = []
         cursor = 0
         while True:
@@ -766,24 +758,27 @@ async def test_completed_history_is_paged_and_releases_active_quota(
                 break
             cursor = page.next_after
         assert ids == [str(i) for i in range(2, 523)]
-        assert "#2 [x] Done 1" in _outcome_text(
-            await service.task_list(completed=True, limit=1)
-        )
-        assert (await service.task_create("New active")).kind == "succeeded"
+        first = json.loads(_outcome_text(await service.todo("list", completed=True, limit=1)))
+        assert [(task["id"], task["subject"]) for task in first["tasks"]] == [("2", "Done 1")]
+        second = json.loads(_outcome_text(
+            await service.todo("list", completed=True, after=first["next_after"], limit=1)
+        ))
+        assert [task["id"] for task in second["tasks"]] == ["3"]
+        assert (await service.todo("add", subject="New active")).kind == "succeeded"
         assert (
-            await service.task_update("2", status="pending")
+            await service.todo("update", id="2", status="pending")
         ).error.code == "task_limit"
         assert (
-            await service.task_update("1", add_blocked_by=["2"])
+            await service.todo("update", id="1", add_blocked_by=["2"])
         ).kind == "succeeded"
         assert (
-            await service.task_update("1", status="in_progress")
+            await service.todo("update", id="1", status="in_progress")
         ).kind == "succeeded"
-        assert (await service.task_delete("523")).kind == "succeeded"
+        assert (await service.todo("remove", id="523")).kind == "succeeded"
         assert (
-            await service.task_update("2", status="pending")
+            await service.todo("update", id="2", status="pending")
         ).error.code == "blocked"
-        assert (await service.task_create("Active again")).kind == "succeeded"
+        assert (await service.todo("add", subject="Active again")).kind == "succeeded"
         saved = await service.snapshot()
     finally:
         await application.root.close()
@@ -794,13 +789,13 @@ async def test_completed_history_is_paged_and_releases_active_quota(
     try:
         service = resumed.require("todolist")
         assert await service.snapshot() == saved
-        assert (await service.task_create("over quota")).error.code == "task_limit"
+        assert (await service.todo("add", subject="over quota")).error.code == "task_limit"
         assert (
-            await service.task_update("2", status="pending")
+            await service.todo("update", id="2", status="pending")
         ).error.code == "task_limit"
-        assert "正文" * 800 in _outcome_text(await service.task_get("2"))
+        assert "正文" * 800 in _outcome_text(await service.todo("get", id="2"))
         assert (
-            await service.task_update("1", add_blocked_by=["9999"])
+            await service.todo("update", id="1", add_blocked_by=["9999"])
         ).error.code == "task_not_found"
     finally:
         await resumed.root.close()
@@ -825,7 +820,7 @@ async def test_cancelled_after_commit_reloads_the_committed_task(
 
         monkeypatch.setattr(service._storage, "change", cancel_after_commit)
         with pytest.raises(asyncio.CancelledError):
-            await service.task_create("Committed before cancellation")
+            await service.todo("add", subject="Committed before cancellation")
         assert [task.subject for task in (await service.snapshot()).tasks] == [
             "Committed before cancellation"
         ]
@@ -854,10 +849,10 @@ async def test_fork_copies_active_graph_and_completed_history(
     )
     try:
         service = application.require("todolist")
-        await service.task_create("Prerequisite", "Saved evidence")
-        await service.task_create("Dependent")
-        await service.task_update("2", add_blocked_by=["1"])
-        await service.task_update("1", status="completed")
+        await service.todo("add", subject="Prerequisite", description="Saved evidence")
+        await service.todo("add", subject="Dependent")
+        await service.todo("update", id="2", add_blocked_by=["1"])
+        await service.todo("update", id="1", status="completed")
         source = await service.snapshot()
         manager = application.root.require(SESSIONS)
         fork_id = await manager.fork_session("todolist-production")
@@ -872,8 +867,8 @@ async def test_fork_copies_active_graph_and_completed_history(
         assert [(task.id, task.description) for task in page.tasks] == [
             ("1", "Saved evidence")
         ]
-        assert (await fork_service.task_delete("1")).kind == "succeeded"
-        assert "Saved evidence" in _outcome_text(await service.task_get("1"))
+        assert (await fork_service.todo("remove", id="1")).kind == "succeeded"
+        assert "Saved evidence" in _outcome_text(await service.todo("get", id="1"))
     finally:
         await application.root.close()
 
@@ -890,9 +885,9 @@ async def test_incompatible_owner_schema_leaves_the_saved_board_readable(
     application, _ = await _start(temp_data_dir, temp_workspace, [], config=config)
     try:
         service = application.require("todolist")
-        await service.task_create("Old completed", "Original detail")
-        await service.task_update("1", status="completed")
-        await service.task_create("Old active")
+        await service.todo("add", subject="Old completed", description="Original detail")
+        await service.todo("update", id="1", status="completed")
+        await service.todo("add", subject="Old active")
         before = await service.snapshot()
     finally:
         await application.root.close()
