@@ -67,10 +67,10 @@ def register_client_commands(commands: CommandsPort, app) -> None:
             app._cmd_thread,
         ),
         _client_command(
-            "details",
-            "Show or hide tool call payloads",
-            "/details [on|off|toggle]",
-            app._cmd_details,
+            "detail",
+            "Expand or fold streaming thinking",
+            "/detail [on|off|toggle]",
+            app._cmd_detail,
         ),
         _client_command(
             "attach",

@@ -220,6 +220,7 @@ class TranscriptScroll(VerticalScroll):
 
     def cancel_tail_follow(self) -> None:
         """Cancel deferred tail pins before explicit reader navigation."""
+        self.anchor(False)
         self._tail_follow_pending = False
         self._tail_follow_remaining = 0
         self._tail_follow_generation += 1
@@ -274,7 +275,7 @@ class TranscriptView:
         self.limit = limit
         self.expanded_block_lines = expanded_block_lines
         self.assistant_label = assistant_label
-        self.details = True
+        self.live_reasoning = True
         self._widgets: dict[str, Widget] = {}
         self._mounted: tuple[str, ...] = ()
         # The reader's only view of what the client does not hold. It is mounted
@@ -307,16 +308,13 @@ class TranscriptView:
     def widget_count(self) -> int:
         return len(self._widgets)
 
-    def set_details(self, details: bool) -> bool:
-        """Change whether tool details are visible; report whether anything changed.
-
-        Every mounted entry is rendered again, because the preference is not part
-        of an entry's value: it only changes how that value is shown.
-        """
-        if details == self.details:
+    def set_live_reasoning(self, enabled: bool, stream_id: str | None = None) -> bool:
+        """Apply the default disclosure to the active stream and later ones."""
+        if enabled == self.live_reasoning:
             return False
-        self.details = details
-        self._rendered.clear()
+        self.live_reasoning = enabled
+        if stream_id is not None:
+            self._rendered.pop(stream_id, None)
         return True
 
     @property
@@ -347,10 +345,10 @@ class TranscriptView:
         self, state: SessionState, *, thinking: bool | None = None
     ) -> bool:
         identity = (state.session_id, state.thread_id)
-        if self._identity != identity:
-            for widget in self._widgets.values():
-                if widget.parent is not None:
-                    await widget.remove()
+        switching = self._identity != identity
+        retired = ()
+        if switching:
+            retired = tuple(widget for widget in self._widgets.values() if widget.parent is self.container)
             self._widgets.clear()
             self._rendered.clear()
             self._mounted = ()
@@ -361,7 +359,7 @@ class TranscriptView:
             # state window moved past it). Fall back to the tail, because the
             # only alternative is inventing a position.
             self._anchor = None
-        plan = self._reuse_transition_widget(state, self.window(state))
+        plan = self._reuse_transition_widgets(state, self.window(state))
         prepared: dict[str, tuple[Entry, Text | Markdown | None]] = {}
         to_mount = set(plan.mount)
         for entry_id in plan.mounted:
@@ -371,9 +369,9 @@ class TranscriptView:
                 continue
             body = (
                 await prepare_entry_body(
-                    entry, self.container, details=self.details, mounted=self._widgets.get(entry_id),
+                    entry, self.container, mounted=self._widgets.get(entry_id),
                 )
-                if entry_id in to_mount or entry_body_changed(entry, previous, details=self.details)
+                if entry_id in to_mount or entry_body_changed(entry, previous)
                 else None
             )
             prepared[entry_id] = (entry, body)
@@ -381,15 +379,32 @@ class TranscriptView:
         # intent afterwards, but *before* the content grows: once the window is
         # taller than the viewport, "is at the end" is false by definition, and
         # asking afterwards would silently stop following the tail.
-        following = self.reader_at_end
+        if switching:
+            self.container.cancel_tail_follow()
+            self.container.cancel_reader_restore()
+        following = switching or self.reader_at_end
         if not following and (prepared or plan.remove):
             self.container.preserve_reader_position()
+        # Textual places streamed rows at the new scroll offset during layout.
+        # Waiting until after refresh would first draw at the old offset, then
+        # repaint the viewport as it follows the new tail.
+        stream_id = state.stream_entry_id
+        follow_in_layout = (
+            following and bool(prepared) and not plan.remove and self.container.max_scroll_y > 0
+            and stream_id in self._rendered and stream_id in plan.mounted
+        )
         # A page or bounded-tail transition can remove and mount many widgets.
         # Every individual DOM operation is awaited; without one Textual repaint
         # batch the terminal may draw those intermediate, incomplete trees as a
         # visible full-window flash. State and widget identity are already
         # diffed above -- this makes their presentation atomic as well.
         with self.container.app.batch_update():
+            if follow_in_layout:
+                self.container.cancel_tail_follow()
+                self.container.anchor()
+                self.container.call_after_refresh(self.container.anchor, False)
+            if retired:
+                await self.container.remove_children(retired)
             changed = await self._render_older_notice(state)
             changed = await self._apply(plan, prepared) or changed
             changed = await self._refresh_changed(plan, prepared) or changed
@@ -397,8 +412,8 @@ class TranscriptView:
                 stream = state.timeline.get(state.stream_entry_id)
                 if isinstance(stream, AssistantEntry) and stream.reasoning:
                     thinking = False
-            changed = await self._sync_thinking_activity(thinking) or changed
-        if changed and following:
+            changed = await self._sync_thinking_activity(thinking) or changed or bool(retired)
+        if changed and following and not follow_in_layout:
             # The scroll target is only known after the new widgets have been
             # laid out. Recompute from the post-layout range: a block collapse
             # may leave the transcript shorter than its viewport.
@@ -454,7 +469,7 @@ class TranscriptView:
                 body_renderable=body,
                 expanded_block_lines=self.expanded_block_lines,
                 assistant_label=self.assistant_label,
-                details=self.details,
+                live_reasoning=self.live_reasoning,
                 body_reader=self._display_reader(),
                 before_body_layout=self._before_body_layout,
             )
@@ -522,70 +537,32 @@ class TranscriptView:
         await activity.remove()
         return True
 
-    def _reuse_transition_widget(
-        self, state: SessionState, plan: ViewPlan
-    ) -> ViewPlan:
-        """Keep presentation state when a live row adopts its record id.
-
-        Assistant streams and running tools begin with transient ids and finish
-        with durable record ids. That data identity change is not a new visual
-        row; rebuilding it causes a visible flash and loses block state.
-        """
-        if (
-            len(plan.remove) != 1
-            or len(plan.mount) != 1
-            or not self._mounted
-            or not plan.mounted
-        ):
+    def _reuse_transition_widgets(self, state: SessionState, plan: ViewPlan) -> ViewPlan:
+        """Keep mounted rows when a batch gives live entries their record IDs."""
+        adopted = {}
+        for entry_id in plan.mount:
+            if entry_id in self._widgets:
+                continue
+            entry = state.timeline.get(entry_id)
+            if isinstance(entry, AssistantEntry):
+                previous_id = entry.stream_id
+            elif isinstance(entry, ToolEntry):
+                previous_id = entry.call_id
+            else:
+                continue
+            if previous_id not in self._widgets or previous_id in state.timeline:
+                continue
+            previous = self._rendered.get(previous_id)
+            if isinstance(entry, ToolEntry) and not isinstance(previous, ToolEntry):
+                continue
+            self._widgets[entry_id] = self._widgets.pop(previous_id)
+            if previous is not None:
+                self._rendered[entry_id] = self._rendered.pop(previous_id)
+            adopted[previous_id] = entry_id
+        if not adopted:
             return plan
-
-        previous_id = plan.remove[0]
-        current_id = plan.mount[0]
-        if self._mounted.index(previous_id) != plan.mounted.index(current_id):
-            return plan
-
-        previous = self._rendered.get(previous_id)
-        current = state.timeline.get(current_id)
-        widget = self._widgets.get(previous_id)
-        assistant_transition = (
-            isinstance(previous, AssistantEntry)
-            and previous.streaming
-            and isinstance(current, AssistantEntry)
-            and not current.streaming
-        )
-        tool_transition = (
-            isinstance(previous, ToolEntry)
-            and previous.status in {"pending", "running"}
-            and isinstance(current, ToolEntry)
-            and current.status not in {"pending", "running"}
-            and previous.call_id == current.call_id
-        )
-        if assistant_transition and (
-            (current.body_ref and current.body_ref.length > len(current.body_ref.preview))
-            or (current.reasoning_ref and current.reasoning_ref.length > len(current.reasoning_ref.preview))
-        ):
-            return plan
-        if tool_transition and (
-            current.artifacts
-            or (current.args_ref and current.args_ref.length > len(current.args_ref.preview))
-            or (current.result_ref and current.result_ref.length > len(current.result_ref.preview))
-        ):
-            return plan
-        if widget is None or not (assistant_transition or tool_transition):
-            return plan
-
-        self._widgets.pop(previous_id)
-        self._rendered.pop(previous_id)
-        self._widgets[current_id] = widget
-        # Preserve the prior value as the diff baseline. The normal refresh
-        # below applies the canonical record to this same widget in place.
-        self._rendered[current_id] = previous
-        return ViewPlan(
-            mounted=plan.mounted,
-            mount=(),
-            remove=(),
-            at_tail=plan.at_tail,
-        )
+        self._mounted = tuple(adopted.get(entry_id, entry_id) for entry_id in self._mounted)
+        return plan_entries(plan.mounted, self._mounted, at_tail=plan.at_tail)
 
     async def _refresh_changed(
         self, plan: ViewPlan, prepared: dict[str, tuple[Entry, Text | Markdown | None]],
@@ -612,7 +589,7 @@ class TranscriptView:
                 body_renderable=body,
                 expanded_block_lines=self.expanded_block_lines,
                 assistant_label=self.assistant_label,
-                details=self.details,
+                live_reasoning=self.live_reasoning,
                 previous=self._rendered.get(entry_id),
                 body_reader=self._display_reader(),
                 before_body_layout=self._before_body_layout,

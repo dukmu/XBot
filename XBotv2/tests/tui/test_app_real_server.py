@@ -59,6 +59,7 @@ THREAD_ID = "main"
 REPLY = "hello from the real server"
 CAPTION = "A title from the caption plugin"
 RESUMED_REPLY_END = "The end of the archived answer is visible."
+RUNNING_TOOL_COMMAND = "sleep 3; printf shell-complete # " + "x" * 800 + "-INPUT-END"
 _LONG_HISTORY_GATE: asyncio.Event | None = None
 
 
@@ -392,7 +393,7 @@ async def base_url(
                 "tool_calls": [{
                     "id": "slow-shell",
                     "name": "shell",
-                    "args": {"command": "sleep 3; printf shell-complete"},
+                    "args": {"command": RUNNING_TOOL_COMMAND},
                 }],
             },
             {"content": REPLY},
@@ -3900,6 +3901,32 @@ async def test_a_real_regenerate_leaves_one_prompt_and_one_answer(
             for entry in controller.state.timeline
             if getattr(entry, "content", "") == "first question"
         ) == 1, ids
+
+
+@pytest.mark.parametrize("base_url", ["transcript_product"], indirect=True)
+async def test_real_tui_can_open_long_tool_arguments_before_the_result(real_client):
+    from XBotv2.tui.impl.view.blocks import ClampedBlock
+
+    app = tui(real_client)
+    async with app.run_test(size=(100, 30)) as pilot:
+        await wait_for(pilot, lambda: connected_and_idle(app), description="Ready")
+        app.query_one("#composer", Composer).load_text("run the shell tool")
+        await pilot.press("enter")
+        await wait_for(pilot, lambda: "Running sleep 3" in transcript_text(app), description="the running tool")
+        block = app.query_one(".tool-call", ClampedBlock)
+        assert await pilot.click(block.head_widget)
+        await wait_for(pilot, lambda: "-INPUT-END" in block.shown_text, description="the full live input")
+        assert "Running" in block.head_text
+        assert "STDOUT / STDERR" not in block.shown_text
+        assert block.head_widget.tooltip is None
+
+        with pytest.raises(XBotClientError) as missing:
+            await real_client.read_display_body(SESSION_ID, THREAD_ID, "slow-shell", field="args")
+        assert (missing.value.status_code, missing.value.code) == (404, "message_not_found")
+
+        await wait_for(pilot, lambda: "STDOUT / STDERR\nshell-complete" in block.shown_text, description="the output in the open tool block")
+        assert app.query_one(".tool-call", ClampedBlock) is block
+        assert block.expanded
 
 
 @pytest.mark.parametrize("base_url", ["transcript_product"], indirect=True)

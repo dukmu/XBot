@@ -20,7 +20,7 @@ def plan_entries(window: tuple[str, ...], current: tuple[str, ...], *, at_tail: 
         return ViewPlan(mounted=window, mount=(), remove=(), at_tail=at_tail)
     positions = {entry_id: index for index, entry_id in enumerate(window)}
     inside = [positions[entry_id] for entry_id in current if entry_id in positions]
-    if inside and any(index != inside[0] + offset for offset, index in enumerate(inside)):
+    if any(left > right for left, right in zip(inside, inside[1:])):
         return ViewPlan(mounted=window, mount=window, remove=current, at_tail=at_tail)
 
     mounted = set(current)

@@ -299,7 +299,10 @@ class ArchiveService:
         return await self._artifact_body(session_id, thread_id, source, offset, limit)
 
     async def _display_field(self, history, message_id, field):
-        message = await history.message(message_id)
+        try:
+            message = await history.message(message_id)
+        except KeyError as error:
+            raise OperationError("message_not_found", "Message is not available in this thread") from error
         if field.startswith("artifact:"):
             identity = field[len("artifact:") :]
             refs = (

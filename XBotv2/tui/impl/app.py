@@ -1222,16 +1222,16 @@ class TuiApp(App[None]):
         else:
             self._notify("session", f"Switched to {session_id}")
 
-    async def _cmd_details(self, args: str) -> None:
-        if self.view is None:
+    async def _cmd_detail(self, args: str) -> None:
+        if self.view is None or self.controller is None:
             return
         transcript = self.view.transcript
-        value = block_choice(args, current=transcript.details)
+        value = block_choice(args, current=transcript.live_reasoning)
         if value is None:
-            self._notify("details", "Usage: /details [on|off|toggle]")
+            self._notify("detail", "Usage: /detail [on|off|toggle]")
             return
-        transcript.set_details(value)
-        self._notify("details", f"Tool details {'shown' if value else 'hidden'}")
+        transcript.set_live_reasoning(value, self.controller.state.stream_entry_id)
+        self._notify("detail", f"Live thinking {'expanded' if value else 'folded'}")
 
     async def _cmd_attach(self, args: str) -> None:
         """Hold a local image until the next message is sent.

@@ -1563,7 +1563,7 @@ async def test_a_failed_thread_read_is_reported_and_changes_nothing() -> None:
         assert app.controller.state.thread_id == THREAD
 
 
-# --- auto-folded reasoning and optional tool details ----------------------
+# --- live reasoning and tool details --------------------------------------
 
 
 def reasoning_turn(text: str = "deliberating") -> tuple:
@@ -1652,7 +1652,10 @@ async def test_expanding_think_keeps_the_final_reply_at_the_following_tail() -> 
         )
 
 
-async def test_details_off_hides_a_tool_payload() -> None:
+async def test_detail_off_only_shows_the_streaming_think_heading() -> None:
+    from XBotv2.agentloop.api.outputs import AssistantReasoningDelta
+    from XBotv2.tui.impl.view.blocks import ClampedBlock
+
     backend = ScriptedBackend(
         streams=[
             stream(
@@ -1673,12 +1676,30 @@ async def test_details_off_hides_a_tool_payload() -> None:
         await settle(pilot)
         assert "SECRET-OUTPUT" in transcript_text(app)
         composer = app.query_one("#composer", Composer)
-        composer.load_text("/details off")
+        app.controller.dispatch(AssistantReasoningDelta(text="first thought"))
+        await settle(pilot)
+        think = app.query_one(".reasoning", ClampedBlock)
+        assert think.expanded
+
+        composer.load_text("/detail off")
         await pilot.press("enter")
         await settle(pilot)
-        assert "SECRET-OUTPUT" not in transcript_text(app)
-        assert "bash" in transcript_text(app), "the call itself stays visible"
-        assert "details hidden" in transcript_text(app).lower()
+        assert think.head_text == "▸ Think · 1 line streaming"
+        assert think.shown_text == ""
+        assert "SECRET-OUTPUT" in transcript_text(app)
+
+        app.controller.dispatch(AssistantReasoningDelta(text="\nsecond thought"))
+        await settle(pilot)
+        assert think.head_text == "▸ Think · 2 lines streaming"
+        assert think.shown_text == ""
+        assert think.head_widget.tooltip is None
+
+        composer.load_text("/detail on")
+        await pilot.press("enter")
+        await settle(pilot)
+        assert app.query_one(".reasoning", ClampedBlock) is think
+        assert think.expanded
+        assert "second thought" in think.shown_text
 
 
 async def test_a_nonsense_block_argument_reports_usage_and_changes_nothing() -> None:
@@ -1687,10 +1708,10 @@ async def test_a_nonsense_block_argument_reports_usage_and_changes_nothing() -> 
     async with app.run_test(size=(100, 24)) as pilot:
         await settle(pilot)
         composer = app.query_one("#composer", Composer)
-        composer.load_text("/details maybe")
+        composer.load_text("/detail maybe")
         await pilot.press("enter")
         await settle(pilot)
-        assert "Usage: /details [on|off|toggle]" in transcript_text(app)
+        assert "Usage: /detail [on|off|toggle]" in transcript_text(app)
         assert "deliberating" in transcript_text(app), "nothing was hidden"
 
 

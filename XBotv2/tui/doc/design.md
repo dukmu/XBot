@@ -71,9 +71,12 @@ the first body page when a message reaches the viewport and keeps at most one
 8,192-character page per mounted message. Longer messages offer Previous and
 Continue controls. Archived reasoning, tool fields, and text artifacts load on
 expansion and release their pages on collapse. Live assistant text and reasoning
-are retained in full.
+are retained in full. Use `/detail off` for just the streaming Think heading or
+`/detail on` to expand thinking as it arrives. A Think block opened or read by
+the user stays open when the model finishes that step.
 
-One tool disclosure opens its input and output in a single scroll area.
+One tool disclosure opens its input and output in a single scroll area. Input
+is available as soon as the tool starts. Output appears when the result arrives.
 Foreground shell output labels the combined stdout and stderr and reads directly
 from its text artifact when the tool spills output to disk. Other text artifacts
 can be opened separately. Archive fields page by character offset and artifact

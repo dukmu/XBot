@@ -45,7 +45,7 @@ def test_the_builtins_are_declared_in_their_search_order() -> None:
         "debug",
         "session",
         "thread",
-        "details",
+        "detail",
         "attach",
         "export",
         "import",
@@ -74,11 +74,11 @@ def test_automatic_folding_and_interaction_panels_have_no_slash_commands() -> No
     assert set(registry().names()).isdisjoint({"thinking", "approve", "deny", "answer", "setup", "agent-new", "copy"})
 
 
-def test_details_documents_how_it_is_used() -> None:
-    spec = registry().get("details")
+def test_detail_documents_how_it_is_used() -> None:
+    spec = registry().get("detail")
     assert spec is not None
     assert "on|off|toggle" in spec.usage
-    assert "tool" in spec.description
+    assert "streaming thinking" in spec.description
 
 
 def test_thread_documents_how_it_is_used() -> None:

@@ -41,7 +41,6 @@ from XBotv2.tui.impl.view.entries import (
     entry_body_renderable,
     entry_classes,
     entry_header,
-    entry_reasoning,
     entry_widget,
     format_payload,
     looks_like_markdown,
@@ -159,12 +158,6 @@ def test_a_notice_body_includes_its_detail() -> None:
 def test_classes_describe_the_entry_kind() -> None:
     assert entry_classes(user()) == "entry user"
     assert entry_classes(tool()) == "entry tool"
-
-
-def test_reasoning_is_only_rendered_for_an_assistant_entry() -> None:
-    assert entry_reasoning(assistant(reasoning="why")) is not None
-    assert entry_reasoning(user()) is None
-    assert entry_reasoning(assistant()) is None
 
 
 # --- payload formatting ---------------------------------------------------
@@ -338,17 +331,6 @@ async def test_conversation_entries_use_inline_claude_style_markers(
 
 
 # --- what the reader asked to see -----------------------------------------
-
-
-def test_hidden_tool_details_leave_the_header() -> None:
-    entry = tool(args={"cmd": "ls"}, result="ok")
-    assert "cmd" in entry_body(entry)
-    assert entry_body(entry, details=False) == ""
-    assert "bash" in entry_header(entry), "the call itself is still visible"
-
-
-def test_hiding_details_does_not_hide_an_answer() -> None:
-    assert entry_body(assistant("the answer"), details=False) == "the answer"
 
 
 def test_block_choice_reads_on_off_toggle() -> None:

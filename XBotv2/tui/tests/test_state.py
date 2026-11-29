@@ -512,6 +512,12 @@ def test_snapshot_does_not_invent_a_running_turn() -> None:
     assert derive(state.facts) is Status.READY
 
 
+def test_switching_threads_does_not_carry_the_previous_threads_turn() -> None:
+    state = session(connected(), snapshot(), turn_started(), snapshot(thread_id="child"))
+    assert state.facts.server_turn is ServerTurn.UNKNOWN
+    assert not state.facts.turn_open
+
+
 def test_watchdog_idle_settles_a_turn_whose_terminal_frame_was_lost() -> None:
     state = session(
         connected(),
@@ -1388,11 +1394,11 @@ def test_task_notice_counts_completed_history_with_active_tasks() -> None:
     assert notice.text == "Tasks 2/3 completed"
 
 
-def test_large_live_completion_preserves_content_and_tool_arguments_use_previews() -> None:
+def test_large_live_completion_preserves_content_and_tool_arguments_until_result() -> None:
     from XBotv2.agentloop.api.outputs import AssistantReasoningDelta, AssistantTextDelta, StartedToolCall, ToolCallsStarted as StartedPayload
-    from XBotv2.core.api.domain import CompletedStop, ModelTiming
-    from XBotv2.core.api.tools import ToolCall
-    from XBotv2.session.api.records import AssistantRecord
+    from XBotv2.core.api.domain import CompletedStop, ModelTiming, ToolTiming
+    from XBotv2.core.api.tools import ToolCall, ToolCallRef, ToolSucceeded, text_output
+    from XBotv2.session.api.records import AssistantRecord, ToolRecord
     from XBotv2.tui.impl.state import SessionState, reduce
 
     large = "text" * (512 * 1024)
@@ -1411,6 +1417,11 @@ def test_large_live_completion_preserves_content_and_tool_arguments_use_previews
     tool = state.timeline.get("call")
     assert tool.args == {}
     assert len(tool.args_ref.preview) == 512 and tool.args_ref.length > len(large)
+    assert large in tool.live_args
+    reduce(state, ToolRecord(id="result", call=ToolCallRef(id="call", name="edit"), outcome=ToolSucceeded(output=text_output("ok")), timing=ToolTiming(duration_ms=1)))
+    assert state.timeline.get("call") is None
+    assert state.timeline.get("result").live_args is None
+    assert state.timeline.get("result").args_ref == tool.args_ref
 
 
 def test_replayed_tool_completion_merges_with_display_snapshot() -> None:

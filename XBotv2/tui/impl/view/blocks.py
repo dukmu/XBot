@@ -16,7 +16,7 @@ from rich.text import Text
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import VerticalScroll
-from textual.events import Click, MouseScrollDown, MouseScrollUp
+from textual.events import Click, MouseDown, MouseScrollDown, MouseScrollUp
 from textual.widgets import Static
 from XBotv2.tui.impl.config import DEFAULT_EXPANDED_BLOCK_LINES as BLOCK_MAX_LINES
 from XBotv2.tui.impl.view.display import terminal_body, terminal_label
@@ -153,6 +153,7 @@ class ClampedBlock(VerticalScroll):
         renderable: Text | object | None = None,
         expanded: bool = False,
         streaming: bool = False,
+        auto_expand_streaming: bool = True,
         collapse_after_streaming: bool = False,
         always_show_label: bool = False,
         always_collapsible: bool = False,
@@ -168,6 +169,7 @@ class ClampedBlock(VerticalScroll):
         self.label = label
         self.always_show_label = always_show_label
         self.always_collapsible = always_collapsible
+        self.auto_expand_streaming = auto_expand_streaming
         self.collapse_after_streaming = collapse_after_streaming
         self._text = text
         self.max_lines = max_lines
@@ -176,7 +178,7 @@ class ClampedBlock(VerticalScroll):
         self.preview_lines = preview_lines
         self.inline_label = inline_label
         self.collapsed_preview = collapsed_preview
-        self._expanded = expanded or streaming
+        self._expanded = expanded or (streaming and auto_expand_streaming)
         self._manual_expanded: bool | None = True if expanded else None
         self._plan = plan_block(
             text,
@@ -225,7 +227,6 @@ class ClampedBlock(VerticalScroll):
         head = self._head_text()
         if head:
             self.head_widget = Static(self._render_head(head), classes="block-head")
-            self.head_widget.tooltip = "Click to toggle this block" if self.collapsible else None
             yield self.head_widget
         self.body_widget = Static(
             self._renderable
@@ -248,7 +249,7 @@ class ClampedBlock(VerticalScroll):
             return
         self._expanded = not self._expanded
         self._manual_expanded = self._expanded
-        self._replan()
+        self._replan(streaming=self._plan.streaming)
         self._apply()
 
     def show(
@@ -269,7 +270,7 @@ class ClampedBlock(VerticalScroll):
         if marker_style is not None:
             self.marker_style = marker_style
         if streaming and self._manual_expanded is None:
-            self._expanded = True
+            self._expanded = self.auto_expand_streaming
         elif (
             was_streaming
             and not streaming
@@ -286,6 +287,20 @@ class ClampedBlock(VerticalScroll):
         if self.head_widget is not None and self.head_widget.region.contains(event.screen_x, event.screen_y):
             self.focus()
             self.toggle()
+
+    def _keep_open_for_reader(self) -> None:
+        if self.collapse_after_streaming and self._plan.streaming and self._expanded:
+            self._manual_expanded = True
+
+    def on_mouse_down(self, event: MouseDown) -> None:
+        if self.body_widget is not None and self.body_widget.region.contains(event.screen_x, event.screen_y):
+            self._keep_open_for_reader()
+
+    def on_mouse_scroll_down(self) -> None:
+        self._keep_open_for_reader()
+
+    def on_mouse_scroll_up(self) -> None:
+        self._keep_open_for_reader()
 
     def _replan(self, *, streaming: bool = False) -> None:
         self._plan = plan_block(
@@ -318,7 +333,6 @@ class ClampedBlock(VerticalScroll):
             else:
                 if self.head_widget.content != head_text:
                     self.head_widget.update(head_text)
-            self.head_widget.tooltip = "Click to toggle this block" if self.collapsible else None
         elif self.head_widget is not None:
             head = self.head_widget
             self.head_widget = None
@@ -394,13 +408,20 @@ class LazyBodyBlock(ClampedBlock):
             self._loading = False
             self.show(self.preview)
 
-    def _load(self, offset):
+    def update_source(self, preview, *, length, reader, unit, marker_style):
+        """Keep the open page visible while a tool's result becomes available."""
+        self.preview, self.length, self.reader, self.unit = preview, length, reader, unit
+        self.show(self._text if self.expanded else preview, marker_style=marker_style)
+        if self.expanded:
+            self._load(self._offset, reset_scroll=False)
+
+    def _load(self, offset, *, reset_scroll=True):
         self._load_generation += 1
         generation = self._load_generation
         self._loading = True
-        self.run_worker(self._read(offset, generation), exclusive=True, group="body-page")
+        self.run_worker(self._read(offset, generation, reset_scroll), exclusive=True, group="body-page")
 
-    async def _read(self, offset, generation):
+    async def _read(self, offset, generation, reset_scroll):
         try:
             page = await self.reader(offset)
             if page.offset != offset or (page.next_offset is not None and page.next_offset <= offset):
@@ -415,15 +436,15 @@ class LazyBodyBlock(ClampedBlock):
         self._loading = False
         self._offset = offset
         self._next_offset = page.next_offset
-        if offset == 0 and page.next_offset is not None:
-            self._page_span = page.next_offset
+        if offset == 0:
+            self._page_span = page.next_offset or 0
         self.show(page.content)
-        self.scroll_home(animate=False, immediate=True)
-        if self.head_widget is not None and self._page_span:
+        if reset_scroll:
+            self.scroll_home(animate=False, immediate=True)
+        if self.head_widget is not None:
             header = self._render_head(self._head_text())
             if self.head_widget.content != header:
                 self.head_widget.update(header)
-            self.head_widget.tooltip = "Click to fold · Scroll or use Alt+←/→ to change page"
 
     def action_next_body_page(self) -> bool:
         if self.expanded and not self._loading and self._next_offset is not None:

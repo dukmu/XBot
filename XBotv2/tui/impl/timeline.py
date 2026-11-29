@@ -96,6 +96,7 @@ class AssistantEntry(Entry):
     completed: bool = True
     body_ref: DisplayBody | None = None
     reasoning_ref: DisplayBody | None = None
+    stream_id: str | None = None
 
     kind: ClassVar[EntryKind] = EntryKind.ASSISTANT
 
@@ -113,6 +114,7 @@ class ToolEntry(Entry):
     started_at: float = 0.0
     finished_at: float = 0.0
     args_ref: DisplayBody | None = None
+    live_args: str | None = None
     result_ref: DisplayBody | None = None
     artifacts: tuple[ArtifactRef, ...] = ()
     media: tuple[ArtifactRef, ...] = ()

@@ -653,7 +653,9 @@ def _upsert_durable_entry(state: SessionState, entry: Entry, placeholder: str | 
 def _complete_assistant(state: SessionState, record: AssistantRecord) -> None:
     stream_id = state.stream_entry_id
     if stream_id is not None and isinstance(state.timeline.get(stream_id), AssistantEntry):
-        entry = AssistantEntry(id=record.id, content=record.content, reasoning=record.reasoning)
+        entry = AssistantEntry(
+            id=record.id, content=record.content, reasoning=record.reasoning, stream_id=stream_id,
+        )
         _upsert_durable_entry(state, entry, stream_id)
         state.stream_entry_id = None
     else:
@@ -680,13 +682,15 @@ def _finalize_open_tools(state: SessionState, status: ToolStatus, now: float) ->
 def _start_tool_calls(state: SessionState, calls, now: float) -> None:
     for call in calls:
         args_text = json.dumps(call.args, ensure_ascii=False, indent=2)
-        args_ref = DisplayBody(preview=args_text[:512], length=len(args_text))
+        args_ref = _preview(args_text)
+        long_args = args_ref.length > len(args_ref.preview)
         existing = state.timeline.get(call.id)
         if not isinstance(existing, ToolEntry):
             existing = ToolEntry(id=call.id, status="running", started_at=now)
         state.timeline.upsert(replace(
             existing, name=call.name or existing.name, call_id=str(call.id),
-            args=dict(call.args) if len(args_text) <= 512 else {}, args_ref=args_ref,
+            args={} if long_args else dict(call.args), args_ref=args_ref,
+            live_args=args_text if long_args else None,
         ))
 
 
@@ -766,9 +770,7 @@ def _visible_status_slots(slots: Mapping[str, str]) -> dict[str, str]:
 def _adopt_snapshot(state: SessionState, snapshot: OpenSessionResponse) -> None:
     """Adopt a session descriptor as the new baseline.
 
-    The descriptor carries no turn answer, so this deliberately leaves
-    ``server_turn``/``turn_open`` alone: an answerless snapshot is not evidence
-    that nothing is running.
+    A reattach to the same thread retains its turn status until the thread read.
     """
     opened = snapshot.data
     metadata = opened.metadata
@@ -789,6 +791,7 @@ def _adopt_snapshot(state: SessionState, snapshot: OpenSessionResponse) -> None:
 
 def _reset_thread(state: SessionState, session_id: str, thread_id: str) -> None:
     changed = (state.session_id, state.thread_id) != (session_id, thread_id)
+    switched = changed and bool(state.session_id)
     state.session_id = session_id
     state.thread_id = thread_id
     state.pending_submissions.clear()
@@ -805,6 +808,8 @@ def _reset_thread(state: SessionState, session_id: str, thread_id: str) -> None:
             state.facts, compaction=False, interrupt=Interrupt.NONE,
             jobs_running=0, last_error=None,
         )
+    if switched:
+        state.facts = replace(state.facts, server_turn=ServerTurn.UNKNOWN, turn_open=False)
 
 
 def _rebuild_from_items(

@@ -177,13 +177,11 @@ def test_anchors_on_an_empty_or_unmounted_timeline_are_none() -> None:
 # --- the mounted set must stay coherent -----------------------------------
 
 
-def test_a_hole_in_the_mounted_set_is_repaired_by_replacing_it() -> None:
-    """A gap would leave the reader looking at a transcript with a piece
-    missing; the old client simply kept the gap."""
+def test_a_hole_is_filled_without_replacing_its_neighbours() -> None:
     plan = plan_window(ids(6), ("e2", "e4"), limit=4)
     assert plan.mounted == ("e2", "e3", "e4", "e5")
-    assert plan.remove == ("e2", "e4")
-    assert plan.mount == ("e2", "e3", "e4", "e5")
+    assert plan.remove == ()
+    assert plan.mount == ("e3", "e5")
 
 
 def test_entries_the_timeline_no_longer_holds_are_removed() -> None:
@@ -221,7 +219,6 @@ def test_the_plan_never_names_an_entry_it_did_not_receive() -> None:
 
 
 def test_a_stale_neighbour_is_removed_without_touching_the_live_entries() -> None:
-    """Only a genuine hole forces a replacement; a stale neighbour does not."""
     plan = plan_window(ids(6), ("e1", "e3"), limit=4)
     assert plan.mounted == ("e2", "e3", "e4", "e5")
     assert plan.remove == ("e1",)
