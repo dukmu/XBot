@@ -73,7 +73,7 @@ def _write_config(data_dir: Path, provider_url: str, *, compact_recent: int | No
                     "keep_recent_turns": compact_recent,
                 }}] if compact_recent is not None else []),
                 {"id": "caption", "name": "caption", "config": {"auto": False}},
-                {"id": "sandbox", "name": "sandbox", "config": {"enabled": False, "resources": []}},
+                {"id": "sandbox", "name": "sandbox", "config": {"enabled": False}},
             ],
             sort_keys=False,
         ),
