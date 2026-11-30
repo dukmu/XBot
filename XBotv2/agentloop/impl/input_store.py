@@ -18,6 +18,7 @@ from XBotv2.agentloop.api.contracts import (
 )
 from XBotv2.agentloop.api.storage import InputRecord
 from XBotv2.agentloop.impl.artifacts import remember_artifact
+from XBotv2.agentloop.impl.inbox import edited_input
 from XBotv2.core.api.domain import InboxTarget
 from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.file_io import run_file_io
@@ -116,6 +117,11 @@ def _read_item(row) -> InboxItem:
     item = InboxItem.model_validate_json(row["item"])
     target = InboxTarget(row["target"])
     return item if item.target is target else item.model_copy(update={"target": target})
+
+
+def pending_input(tx, input_id: str) -> InboxItem | None:
+    row = tx.get(INPUT, (input_id,))
+    return _read_item(row) if row is not None and row["status"] == "pending" else None
 
 
 def _record(row) -> InputRecord:
@@ -241,19 +247,13 @@ def project_input(transaction, change: InboxMutation) -> bool:
         if row is None or row["status"] != "pending":
             raise KeyError(change.id)
         item = _read_item(row)
-        target = item.target if change.target is None else change.target
-        payload = item.input.model_copy(update={
-            "content": change.content,
-            "artifacts": change.artifacts,
-            "media": item.input.media if change.media is None else change.media,
-        })
+        edited = edited_input(item, change)
         updates = {"digest": change.content_sha256}
-        if target != item.target:
+        if edited.target != item.target:
             updates["ordinal"] = transaction.one(NEXT_ORDINAL, {})["ordinal"]
-            updates["target"] = target.value
-        item = item.model_copy(update={"input": payload, "target": target})
-        transaction.update(INPUT, key, {"item": item.model_dump_json(), **updates})
-        for artifact in (*payload.artifacts, *payload.media):
+            updates["target"] = edited.target.value
+        transaction.update(INPUT, key, {"item": edited.model_dump_json(), **updates})
+        for artifact in (*edited.input.artifacts, *edited.input.media):
             remember_artifact(transaction, artifact)
     else:
         if isinstance(change, Removed):

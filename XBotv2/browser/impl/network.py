@@ -51,6 +51,10 @@ class CheckedUrl:
     tls_server_name: str
 
 
+class DestinationBlocked(ValueError):
+    """DNS or a literal address resolved outside the permitted network."""
+
+
 async def validate_url(url: str, policy: NetworkPolicy) -> CheckedUrl:
     """Validate a URL and pin its connection to the checked DNS answer."""
     request_url = url.strip()
@@ -74,7 +78,7 @@ async def validate_url(url: str, policy: NetworkPolicy) -> CheckedUrl:
     if not policy.private_access and any(
         not address.is_global for address in addresses
     ):
-        raise ValueError("Private, local, or non-routable destinations are blocked")
+        raise DestinationBlocked("Private, local, or non-routable destinations are blocked")
 
     # Resolve once, validate every answer, and connect to one of those exact
     # addresses. The original authority remains on the HTTP/TLS request.
@@ -447,19 +451,22 @@ class WebAccess:
             for item in results or []
             if isinstance(item, dict) and (item.get("href") or item.get("url"))
         ]
-        lines = ["[Untrusted live Web search results]"]
-        for index, item in enumerate(normalized, 1):
+        lines = [f"[Untrusted Web search results for {query!r}]"]
+        seen: set[str] = set()
+        for item in normalized:
+            url = item["url"]
+            if url in seen or not url.startswith(("http://", "https://")):
+                continue
+            seen.add(url)
+            date = f" ({item['date']})" if item.get("date") else ""
             lines.extend([
-                f"{index}. {item['title']}",
-                f"   URL: {item['url']}",
+                f"{len(seen)}. {item['title']}{date}",
+                f"   URL: {url}",
                 f"   {item['snippet']}",
             ])
-        if not normalized:
+        if not seen:
             lines.append("No results.")
-        payload = json.dumps({"query": query, "results": normalized, "untrusted": True}, ensure_ascii=False)
-        return succeeded_text(
-            "\n".join(lines) + "\n\n" + payload,
-        )
+        return succeeded_text("\n".join(lines))
 
     async def fetch(
         self, url: str, *, authorize_redirect: Callable[[str], Awaitable[str | None]] | None = None,
@@ -486,6 +493,15 @@ class WebAccess:
                     "unsupported_content_type",
                     f"Unsupported Web content type: {content_type or 'unknown'}",
                 )
+        except DestinationBlocked as exc:
+            return failed_text(
+                "web_destination_blocked",
+                f"{exc}. Use a public source whose DNS resolves to public addresses. Report this if the site should be public.",
+            )
+        except httpx.HTTPStatusError as exc:
+            return failed_text("web_http_status", f"Web server returned HTTP {exc.response.status_code}.")
+        except httpx.TimeoutException:
+            return failed_text("web_timeout", "The Web server did not respond before the request timeout.")
         except Exception as exc:
             return failed_text("fetch_failed", f"Web fetch failed: {exc}")
         if not content.strip():

@@ -23,7 +23,7 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
-from XBotv2.agentloop.impl.inbox import AgentInbox
+from XBotv2.agentloop.impl.inbox import AgentInbox, message_from_input
 from XBotv2.agentloop.api.rollout import ModelRequestFailed
 from XBotv2.agentloop.impl.request_trace import RequestTrace, describe_request, trace_request
 from XBotv2.agentloop.api.outputs import (
@@ -78,9 +78,7 @@ from XBotv2.agentloop.api.events import (
     TurnStarted,
 )
 from XBotv2.agentloop.api.contracts import (
-    HumanInput,
     InboxItem,
-    RuntimeInput,
     ToolsPort,
 )
 from XBotv2.agentloop.api.state import LoopState, ThreadExecution
@@ -98,11 +96,10 @@ from XBotv2.agentloop.impl.history import ConversationHistory
 from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.messages import (
     AssistantMessage,
-    HumanInputMessage,
-    RuntimeNoticeMessage,
+    ConversationMessage,
     ToolMessage,
 )
-from XBotv2.core.api.parts import MediaPart, ReasoningPart, TextPart
+from XBotv2.core.api.parts import ReasoningPart, TextPart
 from XBotv2.core.api.provider import (
     ModelRequest,
     ProviderMessage,
@@ -1123,25 +1120,7 @@ class Engine:
         else:
             accepted_input = item
 
-        payload = accepted_input.input
-        parts = (TextPart(text=payload.content), *(MediaPart(artifact=ref) for ref in payload.media))
-        if isinstance(payload, HumanInput):
-            message = HumanInputMessage(
-                id=accepted_input.id,
-                parts=parts,
-                artifacts=payload.artifacts,
-                steering=accepted_input.target is InboxTarget.NEXT_STEP,
-            )
-        elif isinstance(payload, RuntimeInput):
-            message = RuntimeNoticeMessage(
-                id=accepted_input.id,
-                source=payload.source,
-                event=payload.event,
-                parts=parts,
-                artifacts=payload.artifacts,
-            )
-        else:  # pragma: no cover - InputPayload is a closed discriminated union
-            raise TypeError(f"Unsupported inbox payload: {payload!r}")
+        message: ConversationMessage = message_from_input(accepted_input)
 
         accepted_event = InputAccepted(accepted_input, message, item)
         accepted_result = await self._events.serial(

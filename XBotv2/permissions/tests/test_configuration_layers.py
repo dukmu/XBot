@@ -3,6 +3,7 @@
 import pytest
 import yaml
 
+from XBotv2.permissions.api.paths import PATH_PERMISSIONS
 from XBotv2.config.api.events import PLUGIN_CONFIG_CHANGED
 from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.paths import RuntimePaths
@@ -202,7 +203,7 @@ async def test_session_policy_updates_each_live_thread_with_its_own_variables(
         assert first.permissions.check("tool_main") == "deny"
 
         await _set_rule(first.settings, "target", "deny")
-        sandbox_settings = first.settings.plugin_config("sandbox")
+        permission_settings = first.settings.plugin_config("permissions")
         overrides = {
             "external_read": "deny",
             "resources": [{"path": "/tmp/$${thread_id}", "access": "readonly"}],
@@ -215,36 +216,36 @@ async def test_session_policy_updates_each_live_thread_with_its_own_variables(
         try:
             with pytest.raises(OperationError) as failure:
                 await first.settings.replace_plugin_config(
-                    "sandbox", sandbox_settings.revision, overrides,
+                    "permissions", permission_settings.revision, {**permission_settings.overrides, "paths": overrides},
                 )
             assert failure.value.code == "configuration_refresh_failed"
             assert failure.value.retryable
-            assert main.sandbox.external_read == "readonly"
-            assert second.sandbox.external_read == "deny"
+            assert main.require(PATH_PERMISSIONS).config.external_read == "readonly"
+            assert second.require(PATH_PERMISSIONS).config.external_read == "deny"
         finally:
             remove_listener()
 
-        saved = first.settings.plugin_config("sandbox")
-        assert saved.overrides == overrides
-        await first.settings.replace_plugin_config("sandbox", saved.revision, overrides)
+        saved = first.settings.plugin_config("permissions")
+        assert saved.overrides["paths"] == overrides
+        await first.settings.replace_plugin_config("permissions", saved.revision, saved.overrides)
         for scope, thread in ((main, "main"), (first, "first"), (second, "second")):
             assert scope.permissions.check("target") == "deny"
             assert (
                 scope.settings.plugin_config("permissions").effective["rules"][1]["tool_pattern"]
                 == f"tool_{thread}"
             )
-            sandbox = scope.sandbox.export_config()
-            assert sandbox["external_read"] == "deny"
-            assert {resource["path"] for resource in sandbox["resources"]} == {f"/tmp/{thread}"}
+            path_config = scope.require(PATH_PERMISSIONS).config
+            assert path_config.external_read == "deny"
+            assert {resource.path for resource in path_config.resources} == {f"/tmp/{thread}"}
         assert first.permissions.check("tool_first") == "deny"
         assert second.permissions.check("tool_second") == "deny"
         assert second.permissions.check("edit") == "deny"
-        assert other.sandbox.external_read == "readonly"
+        assert other.require(PATH_PERMISSIONS).config.external_read == "readonly"
         assert other.permissions.check("target") != "deny"
         later = await child("later")
         assert later.permissions.check("target") == "deny"
         assert later.permissions.check("tool_later") == "deny"
-        assert later.sandbox.external_read == "deny"
-        assert later.sandbox.export_config()["resources"][0]["path"] == "/tmp/later"
+        assert later.require(PATH_PERMISSIONS).config.external_read == "deny"
+        assert later.require(PATH_PERMISSIONS).config.resources[0].path == "/tmp/later"
     finally:
         await root.close()

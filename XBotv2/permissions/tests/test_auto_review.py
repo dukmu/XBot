@@ -91,7 +91,7 @@ async def test_child_uses_main_reviewer_and_spends_only_its_matching_resource(tm
     (workspace / ".agents").mkdir(parents=True)
     (workspace / ".agents" / "reader.md").write_text(
         "---\ndescription: Limited reader\nmode: subagent\nplugin_config:\n"
-        "  sandbox: {workspace_read: deny}\n---\nRead the requested file.\n",
+        "  permissions: {paths: {workspace_read: deny}}\n---\nRead the requested file.\n",
         encoding="utf-8",
     )
     (workspace / "memo.txt").write_text("allowed once", encoding="utf-8")
@@ -107,7 +107,7 @@ async def test_child_uses_main_reviewer_and_spends_only_its_matching_resource(tm
             selected_agent="reader", model_override=worker,
         ))
         assert isinstance(await _execute(child, "read", path="memo.txt"), ToolDenied)
-        assert isinstance(await _execute(child, "request_sandbox_access", path="memo.txt",
+        assert isinstance(await _execute(child, "request_access", path="memo.txt",
                                          reason="Read the designated file."), ToolSucceeded)
         assert model.call_count == 2 and worker.call_count == 0
         selection = main.require(AGENT_RUNTIME).current_selection()
@@ -121,7 +121,7 @@ async def test_child_uses_main_reviewer_and_spends_only_its_matching_resource(tm
         assert "allowed once" in str(outcome.output)
         assert isinstance(await _execute(child, "read", path="memo.txt"), ToolDenied)
         outside = tmp_path / "outside.txt"
-        blocked = await _execute(child, "request_sandbox_access", path=str(outside), access="readwrite",
+        blocked = await _execute(child, "request_access", path=str(outside), access="readwrite",
                                  reason="Write outside the parent sandbox.")
         assert isinstance(blocked, ToolFailed)
         assert model.call_count == 2
@@ -200,7 +200,7 @@ async def test_failed_review_denies_with_a_safe_reason(tmp_path, failure, reason
         await scope.root.close()
 
 
-async def test_named_permission_uses_current_main_route_or_explicit_judge(tmp_path):
+async def test_approval_uses_current_main_route_or_explicit_judge(tmp_path):
     models = {
         "normal": "Ready.",
         "switched": APPROVE,
@@ -229,11 +229,8 @@ async def test_named_permission_uses_current_main_route_or_explicit_judge(tmp_pa
         command = main.require(COMMANDS).get("permission")
         assert (await command.handler("review auto_review")).status == "ok"
         await main.require(AGENT_RUNTIME).select_provider("approval-fixture", "switched")
-        grant = await _execute(main, "request_permission", tool="lookup", params={"name": "report"},
-                               reason="Read the public entry.")
-        assert isinstance(grant, ToolSucceeded), grant
-        assert reviews[-1].status == "approved"
         assert isinstance(await _execute(main, "lookup", name="report"), ToolSucceeded)
+        assert reviews[-1].status == "approved"
 
         settings = main.settings
         snapshot = settings.plugin_config("permissions")
@@ -253,7 +250,7 @@ async def test_idle_main_can_take_over_a_child_review_without_stopping_the_child
     (workspace / ".agents").mkdir(parents=True)
     (workspace / ".agents" / "reader.md").write_text(
         "---\ndescription: Limited reader\nmode: subagent\nplugin_config:\n"
-        "  sandbox: {workspace_read: deny}\n---\nRead the requested file.\n",
+        "  permissions: {paths: {workspace_read: deny}}\n---\nRead the requested file.\n",
         encoding="utf-8",
     )
     (workspace / "report.txt").write_text("Found the report.", encoding="utf-8")
@@ -265,7 +262,7 @@ async def test_idle_main_can_take_over_a_child_review_without_stopping_the_child
         await _run_turn(main, "Let the worker look up the public report.")
         sessions = main.require(SESSIONS)
         worker = MockLLM([
-            {"tool_calls": [{"name": "request_sandbox_access", "args": {
+            {"tool_calls": [{"name": "request_access", "args": {
                 "path": "report.txt", "reason": "Read the requested file.",
             }}]},
             {"tool_calls": [{"name": "read", "args": {"path": "report.txt"}}]},
@@ -302,6 +299,53 @@ async def test_idle_main_can_take_over_a_child_review_without_stopping_the_child
         ]
     finally:
         await main.root.close()
+
+
+async def test_one_directory_request_allows_multiple_edits_without_another_prompt(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    shared = tmp_path / "shared"
+    protected = shared / "protected"
+    protected.mkdir(parents=True)
+    first, second = shared / "first.txt", shared / "second.txt"
+
+    def edit(path):
+        return {"name": "edit", "args": {"path": str(path), "mode": "write", "content": "updated"}}
+
+    model = MockLLM([
+        {"tool_calls": [edit(first)]},
+        {"tool_calls": [{"name": "request_access", "args": {
+            "path": str(shared), "access": "readwrite", "reason": "Edit two authorized files in this directory.",
+        }}]},
+        {"tool_calls": [edit(first), edit(second), edit(protected / "blocked.txt")]},
+        {"content": "Done."},
+    ])
+    scope = await thread_scope(
+        paths=RuntimePaths.from_data_dir(tmp_path / "data"), workspace_root=workspace,
+        session_id="approval", llm_override=model,
+        extra_plugins=[{"id": "permissions", "config": {"paths": {
+            "resources": [
+                {"path": str(shared), "access": "readonly"},
+                {"path": str(protected), "access": "deny"},
+            ],
+        }}}],
+    )
+    try:
+        router = scope.require(CLIENT_EVENTS)
+        async with asyncio.TaskGroup() as group:
+            group.create_task(_run_turn(scope, "Write the two file updates in the shared directory."))
+            async with asyncio.timeout(4):
+                while not router.pending_interactions():
+                    await asyncio.sleep(0.005)
+            [pending] = router.pending_interactions()
+            assert pending.source == "request_access"
+            assert "Use request_access" in str(model.request_history[1].messages[-1])
+            await respond(scope.require(SESSIONS), "approval", "main", pending.interaction_id, Allowed(scope="session"))
+        assert first.read_text() == second.read_text() == "updated"
+        assert not (protected / "blocked.txt").exists()
+        assert "configured boundary forbids a grant" in str(model.request_history[-1].messages[-1])
+    finally:
+        await scope.root.close()
 
 
 async def test_cancelling_inflight_review_never_runs_the_tool(tmp_path):
@@ -390,17 +434,18 @@ async def test_sandbox_off_leaves_tool_rules_in_force(tmp_path, monkeypatch):
     monkeypatch.setenv("SHELL", "/bin/sh")
     scope = await thread_scope(
         paths=RuntimePaths.from_data_dir(tmp_path / "data"), session_id="approval",
-        llm_override=MockLLM(), extra_plugins=[{"id": "sandbox", "config": {
-            "enabled": False, "network": False, "workspace_read": "deny", "resources": [
+        llm_override=MockLLM(), extra_plugins=[
+            {"id": "sandbox", "config": {"enabled": False, "network": False}},
+            {"id": "permissions", "config": {"paths": {"resources": [
                 {"path": "$${workspace}/memo.txt", "access": "deny"},
-            ],
-        }}],
+            ]}}},
+        ],
     )
     try:
         (scope.thread_info.workspace_root / "memo.txt").write_text("normal host file", encoding="utf-8")
-        assert isinstance(await _execute(scope, "read", path="memo.txt"), ToolSucceeded)
-        result = await _execute(scope, "request_sandbox_access", path="memo.txt", reason="Read the file.")
-        assert isinstance(result, ToolFailed) and result.error.code == "sandbox_inactive"
+        assert isinstance(await _execute(scope, "read", path="memo.txt"), ToolDenied)
+        result = await _execute(scope, "request_access", path="memo.txt", reason="Read the file.")
+        assert isinstance(result, ToolFailed) and result.error.code == "access_denied"
         args = {"command": "pwd", "sandbox_permissions": "require_escalated", "justification": "Show cwd."}
         assert isinstance(await _execute(scope, "shell", **args), ToolSucceeded)
         command = scope.require(COMMANDS).get("permission")

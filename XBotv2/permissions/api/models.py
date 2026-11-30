@@ -1,26 +1,22 @@
 """Public service contracts for permission policy and approval."""
 
 from __future__ import annotations
-from collections.abc import Callable
 from dataclasses import dataclass
 
 from typing import Literal, Protocol
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 from XBotv2.core.api.tools import ToolCall
 from XBotv2.core.api.domain import ModelRoute
+from XBotv2.permissions.api.paths import FilesystemPolicy
 
 
 PermissionDecision = Literal["allow", "deny", "ask"]
 ApprovalKind = Literal["permission", "sandbox_escape"]
-PermissionPathResolver = Callable[[], dict[str, str]]
 
 
 class PermissionRule(BaseModel):
     tool_pattern: str
     param_patterns: dict[str, str] = Field(default_factory=dict)
-    # Full-match regex over every resolved filesystem path argument supported
-    # by the named Tool operation. Config variables are expanded before load.
-    path_scope: str | None = None
     decision: PermissionDecision
     approval_kind: ApprovalKind | None = None
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -32,6 +28,11 @@ class PermissionPolicy(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
+class AgentPermissionConfig(PermissionPolicy):
+    # An omitted role key inherits the corresponding session path policy.
+    paths: FilesystemPolicy | None = None
+
+
 class ApprovalReviewConfig(BaseModel):
     mode: Literal["human", "auto_review"] = "human"
     model_route: ModelRoute | None = None
@@ -40,7 +41,8 @@ class ApprovalReviewConfig(BaseModel):
 
 
 class PermissionConfig(PermissionPolicy):
-    agent_policies: dict[str, PermissionPolicy] = Field(default_factory=dict)
+    paths: FilesystemPolicy = Field(default_factory=FilesystemPolicy)
+    agent_policies: dict[str, AgentPermissionConfig] = Field(default_factory=dict)
     review: ApprovalReviewConfig = Field(default_factory=ApprovalReviewConfig)
 
 
@@ -64,7 +66,7 @@ PermissionSubject = ToolPermission | NamedPermission
 class ReviewAction:
     """Owner-prepared evidence for one live approval, never sent to clients."""
 
-    kind: Literal["tool_call", "sandbox_escape", "tool_permission", "sandbox_resource"]
+    kind: Literal["tool_call", "sandbox_escape", "filesystem_access"]
     details: dict[str, JsonValue]
 
 
@@ -112,7 +114,6 @@ class PermissionsPort(Protocol):
         args: dict[str, JsonValue] | None = None,
         *,
         inherited: bool = False,
-        path_resolver: PermissionPathResolver | None = None,
     ) -> Literal["allow", "deny", "ask"]: ...
     def explicit_allow(
         self,
@@ -121,10 +122,9 @@ class PermissionsPort(Protocol):
         *,
         constrain_param: str | None = None,
         inherited: bool = False,
-        path_resolver: PermissionPathResolver | None = None,
     ) -> bool: ...
     def grant_once(
-        self, tool_name: str, param_patterns: dict[str, str], *, path_scope: str | None = None,
+        self, tool_name: str, param_patterns: dict[str, str],
     ) -> None: ...
     def consume_once(self, tool_name: str, args: dict[str, JsonValue]) -> None: ...
 

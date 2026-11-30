@@ -1,21 +1,25 @@
-"""Tests for ``request_sandbox_access`` agent tool."""
+"""Tests for ``request_access`` agent tool."""
 
 from __future__ import annotations
 
-import json
 
 import pytest
 
+from pathlib import Path
+
 from XBotv2.core.api.tools import ToolSucceeded
+from XBotv2.permissions.api.paths import FilesystemPolicy, PathResource
+from XBotv2.permissions.impl.paths import FilesystemPermissions
+from XBotv2.tests.runtime import sandbox_executor
 from XBotv2.permissions.api.models import (
     Allowed,
     Denied,
     NamedPermission,
     PermissionRequest,
 )
-from XBotv2.sandbox.impl.tools import (
+from XBotv2.permissions.impl.tools import (
     AccessLiteral,
-    RequestSandboxAccessTool,
+    RequestAccessTool,
     Source,
 )
 
@@ -44,7 +48,10 @@ class _FakeApproval:
 def _make_tool(approval_response=None):
     approval = _FakeApproval(approval_response)
     apply = _RecordingApply()
-    tool = RequestSandboxAccessTool(approval, apply_decision=apply)
+    tool = RequestAccessTool(
+            approval, apply_decision=apply,
+            policy=FilesystemPermissions(FilesystemPolicy(), data_root=Path("/managed"), workspace_root=Path("/workspace")),
+        )
     return tool, approval, apply
 
 
@@ -59,23 +66,18 @@ def _outcome_text(outcome) -> str:
 
 
 class TestSchema:
-    def test_access_literal_matches_path_access_values(self):
-        assert AccessLiteral.__args__ == ("allow", "readwrite", "readonly", "deny")
-
-    def test_tool_has_request_sandbox_access_name(self):
+    def test_tool_has_request_access_name(self):
         tool, _approval, _apply = _make_tool(approval_response=Allowed(scope="once"))
         from XBotv2.core.api.tools import Tool
         assert isinstance(tool.as_tool(), Tool)
-        assert tool.as_tool().name == "request_sandbox_access"
+        assert tool.as_tool().name == "request_access"
 
     def test_schema_advertises_path_access_reason(self):
         tool, _approval, _apply = _make_tool(approval_response=Allowed(scope="once"))
         schema = tool.as_tool().parameters
         props = schema["properties"]
         assert "path" in props and "access" in props and "reason" in props
-        # ``path`` and ``reason`` are free-form strings; ``access`` is the
-        # four-value enum that lets the runtime reject typos.
-        assert props["access"]["enum"] == ["allow", "readwrite", "readonly", "deny"]
+        assert tuple(props["access"]["enum"]) == AccessLiteral.__args__ == ("readonly", "readwrite")
 
 
 class TestInputValidation:
@@ -93,7 +95,7 @@ class TestInputValidation:
     async def test_invalid_request_rejected_before_approval(self, path, access, reason):
         tool, approval, apply = _make_tool(approval_response=Allowed(scope="once"))
         outcome = await tool.invoke(path=path, access=access, reason=reason)
-        assert outcome.error.code == "invalid_sandbox_request"
+        assert outcome.error.code == "invalid_access_request"
         # Approval must NOT have been consulted for invalid input — saving
         # the human a pointless interaction.
         assert approval.requests == []
@@ -103,19 +105,19 @@ class TestInputValidation:
     async def test_reason_is_stripped_before_check(self):
         tool, approval, _apply = _make_tool(approval_response=Allowed(scope="once"))
         outcome = await tool.invoke(path="/tmp", access="readonly", reason="\t ")
-        assert outcome.error.code == "invalid_sandbox_request"
+        assert outcome.error.code == "invalid_access_request"
 
 
 class TestApprovalPath:
     @pytest.mark.asyncio
-    async def test_human_denial_yields_sandbox_access_denied(self):
+    async def test_human_denial_yields_access_denied(self):
         tool, _approval, apply = _make_tool(
             approval_response=Denied(reason="not needed"),
         )
         outcome = await tool.invoke(
             path="/data", access="readonly", reason="need it",
         )
-        assert outcome.error.code == "sandbox_access_denied"
+        assert outcome.error.code == "access_denied"
         # The tool calls apply unconditionally; the sandbox
         # apply callable is expected to be a no-op pass-through on denial.
         assert len(apply.calls) == 1
@@ -128,9 +130,10 @@ class TestApprovalPath:
         await tool.invoke(path="/data", access="readonly", reason="for foo")
         assert len(approval.requests) == 1
         request = approval.requests[0]
+        assert request.interaction_id
         assert request.source == Source
         assert isinstance(request.subject, NamedPermission)
-        assert request.subject.tool == "sandbox.add_resource"
+        assert request.subject.tool == "request_access"
         assert request.subject.params == {"path": "/data", "access": "readonly"}
         assert request.reason == "for foo"
 
@@ -153,54 +156,33 @@ class TestApprovalPath:
         assert "session" in text
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("existing", [
-        [],
-        [{"path": "/old", "access": "readonly"}, {"path": "/other", "access": "readonly"}],
-        [{"path": "/data", "access": "readonly"}],
-    ])
-    async def test_grant_preserves_inherited_denies_in_session_resources(self, existing):
-        from XBotv2.config.api.contracts import SessionPluginConfig
-        from XBotv2.sandbox.impl.policy import SandboxPolicy
-        from XBotv2.sandbox.impl.tools import build_apply_sandbox_access
+    async def test_session_grant_cannot_remove_a_configured_deny(self, tmp_path):
+        from XBotv2.permissions.impl.tools import build_apply_path_access
 
-        writes = []
-        inherited = {"path": "/inherited", "access": "deny"}
-
-        class Settings:
-            def plugin_config(self, plugin_id):
-                assert plugin_id == "sandbox"
-                return SessionPluginConfig(
-                    effective={"resources": [inherited, *existing]},
-                    overrides={"resources": existing},
-                    revision="sandbox-revision",
-                )
-
-            async def replace_plugin_config(self, plugin_id, revision, overrides):
-                writes.append((plugin_id, revision, overrides))
-
-        tool = RequestSandboxAccessTool(
-            _FakeApproval(Allowed(scope="session")),
-            apply_decision=build_apply_sandbox_access(Settings(), SandboxPolicy()),
+        forbidden = tmp_path / "blocked"
+        permitted = tmp_path / "allowed"
+        config = FilesystemPolicy(
+            workspace_write="deny", resources=(PathResource(path=str(forbidden), access="deny"),),
         )
-        outcome = await tool.invoke(path="/data", access="readwrite", reason="upgrade")
-
-        assert isinstance(outcome, ToolSucceeded)
-        assert writes == [("sandbox", "sandbox-revision", {
-            "resources": [{"path": "/data", "access": "readwrite"}, inherited, *existing],
-        })]
+        paths = FilesystemPermissions(config, data_root=tmp_path / "data", workspace_root=tmp_path)
+        approval = _FakeApproval(Allowed(scope="session"))
+        tool = RequestAccessTool(approval, policy=paths, apply_decision=build_apply_path_access(paths))
+        assert isinstance(await tool.invoke(str(permitted), "readwrite", "upgrade"), ToolSucceeded)
+        assert paths.grants == (PathResource(path=str(permitted), access="readwrite"),)
+        assert (await tool.invoke(str(forbidden), "readonly", "read")).error.code == "access_denied"
+        assert len(approval.requests) == 1
 
     @pytest.mark.asyncio
-    async def test_main_thread_one_use_grant_stays_out_of_session_settings(self, tmp_path):
-        from XBotv2.sandbox.api.models import SandboxConfig
-        from XBotv2.sandbox.impl.policy import SandboxPolicy
-        from XBotv2.sandbox.impl.tools import build_apply_sandbox_access
+    async def test_one_use_grant_applies_to_one_filesystem_operation(self, tmp_path):
+        from XBotv2.permissions.impl.tools import build_apply_path_access
 
-        policy = SandboxPolicy(SandboxConfig(workspace_write="deny"), workspace_root=tmp_path)
+        policy = sandbox_executor(workspace_root=tmp_path, path_config=FilesystemPolicy(workspace_write="deny"))
         if not policy.backend_available:
             pytest.skip("bubblewrap is required to verify the actual shell")
-        tool = RequestSandboxAccessTool(
+        tool = RequestAccessTool(
             _FakeApproval(Allowed(scope="once")),
-            apply_decision=build_apply_sandbox_access(object(), policy),
+            policy=policy.paths,
+            apply_decision=build_apply_path_access(policy.paths),
         )
         (tmp_path / "granted").mkdir()
         assert isinstance(await tool.invoke("granted", "readwrite", "one write"), ToolSucceeded)
@@ -222,7 +204,7 @@ class TestApprovalPath:
         ids = [r.interaction_id for r in approval.requests]
         assert len(ids) == 2
         assert ids[0] != ids[1]
-        assert all(rid.startswith("sandbox-access:") for rid in ids)
+        assert all(rid.startswith("path-access:") for rid in ids)
         assert all(len(rid.split(":", 1)[1]) == 16 for rid in ids)
 
 
@@ -237,6 +219,9 @@ class TestApply:
             return decision
 
         approval = _FakeApproval(Allowed(scope="once"))
-        tool = RequestSandboxAccessTool(approval, apply_decision=apply)
+        tool = RequestAccessTool(
+            approval, apply_decision=apply,
+            policy=FilesystemPermissions(FilesystemPolicy(), data_root=Path("/managed"), workspace_root=Path("/workspace")),
+        )
         await tool.invoke(path="/x", access="readonly", reason="why")
         assert len(seen) == 1

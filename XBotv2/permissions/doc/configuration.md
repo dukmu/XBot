@@ -1,14 +1,14 @@
 # `permissions`
 
-Owns Tool-call authorization, permission policy, and live permission approvals.
-Sandbox policy is a separate execution ceiling. Register Tools through the
+Owns tool authorization, filesystem path policy and live approvals.
+Sandbox enforces these path rules for its subprocesses. Register Tools through the
 standard tool service so the permission guard evaluates them.
 
 - **Import/profile:** `XBotv2.permissions.impl.plugin`, Agent profile.
 - **Source:** `permissions/api/` for contracts and `permissions/impl/` for behavior.
-- **Provides:** `permissions` (`PermissionsPort`) and `approval` (`ApprovalPort`).
-- **Tool:** `request_permission` is registered only in interactive sessions;
-  it requests a rule for future matching calls and never invokes the named Tool.
+- **Provides:** `permissions` (`PermissionsPort`) `approval` (`ApprovalPort`), and `permissions.paths` (`PathPermissionsPort`).
+- **Resource requests:** Interactive Agents use `request_access`.
+  Ordinary Tool and host-shell approvals open when the Agent calls the Tool.
 - **Commands:** `/permission` inspects and updates session policy/grants.
 - **Routes:** Permissions owns
   `POST /sessions/{session_id}/threads/{thread_id}/interactions/permission-response`.
@@ -19,7 +19,6 @@ standard tool service so the permission guard evaluates them.
 class PermissionRule(BaseModel):
     tool_pattern: str
     param_patterns: dict[str, str] = {}
-    path_scope: str | None = None
     decision: Literal["allow", "deny", "ask"]
 
 class PermissionPolicy(BaseModel):
@@ -60,76 +59,46 @@ leaves the regex suffix for the permission matcher. The explicit Markdown
 
 ### Rule matching
 
-`tool_pattern`, every value in `param_patterns`, and `path_scope` are bounded,
-full-match regular expressions. A rule matches only when its tool pattern
-matches, every named parameter exists and matches, and its path scope matches.
-Parameters omitted from `param_patterns` are unrestricted. Structured
-parameter values are serialized as canonical JSON before matching.
+Tool names and named parameter values use bounded, full-match regular
+expressions. Omitted parameters are unrestricted. Structured values are
+serialized as canonical JSON before matching.
 
-`path_scope` is applied only to filesystem path arguments supported by the
-Tool operation. Each such argument is resolved to an absolute path (relative
-paths are based at the runtime workspace and symlinks are resolved), then the
-regex must full-match that resolved path. If an operation has multiple path
-arguments, all of them must match. It is a path regex, not a directory-root
-field: use `'$${workspace}/.*'` to scope all paths under the workspace, or add
-regex constraints for narrower scopes.
+### Filesystem paths
 
 Example plugin configuration:
 
 ```yaml
-- id: permissions
-  name: permissions
-  config:
-    default_decision: ask
-    rules:
-      - tool_pattern: edit
-        param_patterns:
-          mode: '(?:write|replace|patch)'
-        path_scope: '$${workspace}/(?:src|tests)/.*\.py'
-        decision: allow
-      - tool_pattern: shell
-        param_patterns:
-          command: 'git status(?: --short)?'
-        decision: allow
-      - tool_pattern: '.*'
-        param_patterns:
-          command: 'rm -rf /.*'
-        decision: deny
+plugins:
+  - id: permissions
+    config:
+      paths:
+        workspace_read: allow
+        workspace_write: allow
+        external_read: readonly
+        external_write: deny
+        resources:
+          - path: "$${workspace}/private"
+            access: deny
 ```
 
-An environment value is written in the same YAML string form, for example
-`path_scope: '$${env:PROJECT_ROOT}/src/.*'`; it must be set when configuration
-is read. Runtime references such as `$${workspace}` are resolved when the
-active session/thread's plugin tree is assembled. Expansion applies to string
-values in nested plugin configuration, not mapping keys. A reference to an
-unknown runtime variable or an unset environment variable fails loading with
-an error rather than being kept or silently treated as empty.
+Use `allow`, `readwrite`, `readonly` or `deny`. A relative path in the
+configuration is relative to the runtime data directory. Agent tool and human
+command paths resolve relative to the active workspace. Explicit denies cover
+descendants and take precedence over approved grants. Other rules use the most
+specific path, with the first rule winning ties. Child rules intersect with the
+parent's live access. Agents can use `plugin_config.permissions.paths` to
+override defaults and add rules.
 
-The configuration layer expands `$${workspace}` before validation; the
-permission rule then matches the resolved absolute path. Regex metacharacters
-in the inserted value retain their regex meaning by design. Patterns are
-compiled when installed and matching has pattern-size, input-size, time, and
-aggregate-call limits. Invalid patterns or exhausted budgets raise a clear
-error; they are never treated as a non-match that grants access.
+`/permission paths` lists configured rules and indexed thread rules.
+`/permission add readonly /path/to/reference` and `/permission remove 1`
+edit the current thread's saved path rules. Use
+`/permission path external_write deny` for a session default and
+`/permission path external_write reset` to restore its configured value.
 
-### Decision precedence
-
-Within one policy, a matching explicit deny wins. Otherwise a matching allow
-wins over a matching ask; if neither matches, `default_decision` applies.
-Any deny in the thread's policy or an ancestor's policy blocks the call.
-When a policy in that chain says `ask`, one approval can satisfy it for the
-requesting thread. Grants stay with that thread and are never inherited.
-A one-use grant is consumed when its matching call is admitted. A session
-grant is persisted in the thread's `permissions` domain and restored on resume.
-
-`PermissionsPort.check()` is a read-only policy query. The registered
-permission guard owns authorization and consumes a one-shot grant only after
-its final decision is `allow`; Tool handlers must not repeat permission checks.
-Sandbox and other enforcement guards run before the approval guard. An active
-sandbox continues to enforce its paths on ordinary calls. A tool declares host
-execution through its `sandbox_escape` predicate. A general tool allow still
-requires review for this action unless the configured allow constrains the
-escape parameter or the thread has a matching host-execution grant.
+A one-use path approval applies to one matching filesystem operation.
+Session path approvals persist for the requesting thread and can supply mounts
+to later sandboxed shells. Current-session managed data stays read-only.
+The path policy enforces file tools with isolation enabled or disabled.
 
 ## Typed approval interaction
 
@@ -137,7 +106,7 @@ escape parameter or the thread has a matching host-execution grant.
 
 | Kind | When to use |
 | --- | --- |
-| `permission` | Call a tool to trigger its normal `ask`. Use `request_permission` to ask in advance for a matching tool call. Use `request_sandbox_access` to ask for read or write on a specific path while keeping an active sandbox. |
+| `permission` | Call a Tool for its normal `ask` prompt. Use `request_access` for read or write access to a file or directory under the thread’s path rules. |
 | `sandbox_escape` | Use `shell` or `start_shell` with `sandbox_permissions=require_escalated` and a justification when that command needs host execution. A child can submit the same request when its ancestor policies permit review. |
 
 The human can choose `once` or `session` for either kind. A saved escape grant
@@ -150,8 +119,8 @@ The interaction includes `interaction_id`, `source`, `reason`,
 
 - `ToolPermission(kind="tool", tool_call=...)` describes a concrete Tool call
   paused at an `ask` decision.
-- `NamedPermission(kind="named", tool=..., params=...)` requests a rule for
-  future calls, as used by `request_permission`.
+- `NamedPermission(kind="named", tool=..., params=...)` describes the resource
+  and requested access for `request_access`.
 
 The client response contract is:
 
@@ -197,10 +166,9 @@ and effort at the start of the review, even after the main thread switches model
 The selected model's output budget includes reasoning. `review.timeout_seconds`
 defaults to 30.
 
-Only requests that pass the configured permission and sandbox checks qualify.
-The judge can approve the exact action once or deny it with a reason. For
-`request_permission`, automatic review requires literal constraints for the
-whole tool schema. Broad requests, sensitive evidence, invalid responses, busy
+Only requests that pass the configured permission checks qualify.
+The judge can approve the exact action or resource once, or deny it with a
+reason. Broad requests, sensitive evidence, invalid responses, busy
 reviewers, provider failures, and timeouts are denied with an explanation. A
 one-use resource grant applies to a matching filesystem tool in the requesting
 thread. The judge receives recent main-thread user instructions and the
@@ -222,5 +190,4 @@ ordinary tool outcome carries the reason back to the requesting Agent.
 - Use `ApprovalPort` with a typed `PermissionRequest` for a live decision.
 - Keep user-input elicitation separate: it answers a question and does not
   authorize a Tool.
-- Keep permission grants in the owning state namespace. They are not plugin
-  configuration and do not alter the sandbox.
+- Keep permission grants in the owning state namespace. Path grants feed the executor through the Permissions API.

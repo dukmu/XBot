@@ -652,7 +652,8 @@ async def search(
 
 
 class _WorkspacePaths:
-    enabled = False
+    async def filesystem(self, operation, args):
+        return execute(operation, args)
 
     def __init__(self, workspace: Path):
         self.workspace = workspace.resolve()
@@ -748,10 +749,8 @@ async def _operation(
         if previous is not None and operation in _TEXT_MUTATIONS:
             resolved["expected_sha256"] = previous
 
-    if sandbox is not None and sandbox.enabled:
-        result = _parse_result(await sandbox.filesystem(operation, resolved))
-    else:
-        result = execute(operation, resolved)
+    data = execute(operation, resolved) if sandbox is None else await sandbox.filesystem(operation, resolved)
+    result = _parse_result(data) if isinstance(data, str) else data
 
     if (
         versions is None

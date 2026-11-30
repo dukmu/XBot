@@ -4,9 +4,9 @@ from __future__ import annotations
 from XBotv2.agentloop.api.context import ContextCompiler
 from xcore.api.events import EventDispatch
 import asyncio
-import logging
 from contextlib import AsyncExitStack
 from dataclasses import replace
+from uuid import uuid4
 from pydantic import JsonValue
 from XBotv2.agentloop.api.events import RUNTIME_EVENT
 from XBotv2.agentloop.api.events import RuntimeEvent
@@ -16,6 +16,7 @@ from XBotv2.core.api.tokens import (
     estimate_messages_tokens,
 )
 from XBotv2.core.api.messages import ConversationMessage
+from XBotv2.core.api.runtime_logging import DEFAULT_RUNTIME_LOG
 from XBotv2.core.api.domain import (
     ResolvedModelSelection,
     RequestObservation,
@@ -40,7 +41,7 @@ from XBotv2.agentloop.api.state import LoopState, ThreadExecution
 from XBotv2.core.api.artifacts import ArtifactStorePort
 from XBotv2.commands.api.contracts import CommandResult, command_usage
 from XBotv2.llm.api.contracts import (
-    AUXILIARY_USAGE_OBSERVED, AuxiliaryUsageObserved, LlmSelectionError, LlmServicePort, ModelPort,
+    AUXILIARY_USAGE_OBSERVED, AuxiliaryUsageObserved, LlmServicePort, ModelPort,
 )
 from XBotv2.llm.api.invoke import auxiliary_model
 from XBotv2.session.api.contracts import HISTORY_CHANGED, HistoryChanged
@@ -63,7 +64,7 @@ from XBotv2.compact.api.events import (
     BeforeCompact,
 )
 
-logger = logging.getLogger("xbotv2.compact")
+log = DEFAULT_RUNTIME_LOG.bind("compact")
 
 
 class CompactService:
@@ -85,6 +86,7 @@ class CompactService:
         self._providers = providers
         self._model_route = config.model_route
         self.state = state
+        self._log = log.bind(session_id=state.session.session_id, thread_id=state.session.thread_id)
         self._artifacts = artifacts
         self._compiler = compiler
         self._automatic = config.automatic
@@ -125,14 +127,13 @@ class CompactService:
         if raw_args.strip():
             return command_usage("/compact")
         try:
-            await self.state.history.synchronize()
-            messages = list(self.state.messages)
             proposal = await self._compact(
-                messages,
+                None,
                 reason="manual",
                 selection=self.state.metadata.value.runtime_selection.model,
-                context_tokens_before=estimate_messages_tokens(messages),
+                context_tokens_before=None,
                 estimate_source="estimated_history",
+                raise_on_error=True,
             )
         except Exception as error:
             return CommandResult(f"Conversation compaction failed: {error}", status="error")
@@ -142,7 +143,7 @@ class CompactService:
         return CommandResult(
             "Conversation history compacted "
             f"from about {metrics.context_tokens_before} to "
-            f"{metrics.context_tokens_after_estimate} context tokens; "
+            f"{metrics.context_tokens_after_estimate} history tokens. The "
             f"summary model used {metrics.model_usage.input} input and "
             f"{metrics.model_usage.output} output tokens.",
             effects=("history", "thread"),
@@ -240,9 +241,7 @@ class CompactService:
         except asyncio.CancelledError:
             raise
         except Exception:
-            logger.exception(
-                "context-overflow compaction failed; preserving provider error"
-            )
+            self._log.exception("compaction.overflow_recovery_failed")
             return None
         if proposal is not None and self.state.history.ids() != source_ids:
             self._overflow_retries += 1
@@ -263,56 +262,22 @@ class CompactService:
         """Commit one immutable plan at the history ownership boundary."""
         previous_count = len(self.state.messages)
         if proposal.selection.expected_revision != self.state.history.surface_revision:
-            message = "Selected history changed while compacting"
-            await self._record_end(proposal, TransactionFailed(error=message))
-            raise RuntimeError(message)
+            raise RuntimeError("Selected history changed while compacting")
         source_ids = tuple(str(value) for value in proposal.selection.source_ids)
         if self.state.history.ids()[: len(source_ids)] != source_ids:
-            message = "Selected history changed while compacting"
-            await self._record_end(proposal, TransactionFailed(error=message))
-            raise RuntimeError(message)
+            raise RuntimeError("Selected history changed while compacting")
 
         session = self.state.session
         pre = BeforeCompact(plan=proposal, session=session)
-        try:
-            pre_result = await self._events.serial(PRE_COMPACT, pre)
-        except asyncio.CancelledError:
-            message = "Compaction cancelled."
-            await self._record_end(proposal, TransactionAborted(reason="cancelled"))
-            await self._publish_runtime_event(
-                CompactionFailed(
-                    reason=proposal.reason,
-                    message=message,
-                    automatic=is_automatic_compaction(proposal.reason),
-                )
-            )
-            raise
-        except BaseException as exc:
-            await self._record_end(
-                proposal,
-                TransactionFailed(error=_exception_text(exc)),
-            )
-            raise
-
+        pre_result = await self._events.serial(PRE_COMPACT, pre)
         if pre_result is not None:
-            message = "Compaction was rejected before commit."
-            await self._record_end(proposal, TransactionFailed(error=message))
-            await self._publish_runtime_event(
-                CompactionFailed(
-                    reason=proposal.reason,
-                    message=message,
-                    automatic=is_automatic_compaction(proposal.reason),
-                )
-            )
-            raise RuntimeError(message)
+            raise RuntimeError("Compaction was rejected before commit.")
 
         if (
             proposal.selection.expected_revision != self.state.history.surface_revision
             or self.state.history.ids()[: len(source_ids)] != source_ids
         ):
-            message = "Selected history changed while compacting"
-            await self._record_end(proposal, TransactionFailed(error=message))
-            raise RuntimeError(message)
+            raise RuntimeError("Selected history changed while compacting")
         metrics = proposal.metrics
         prefix_end = len(source_ids)
         await self.state.history.replace_range(
@@ -323,7 +288,7 @@ class CompactService:
             preserve_transcript=True,
             complete_transaction=TransactionRef(kind="compaction", id=proposal.id),
         )
-        self._record_committed(proposal.reason, metrics, session)
+        self._record_committed(proposal, session)
         self._compacting = False
         current_messages = tuple(self.state.messages)
         for event, payload in (
@@ -335,7 +300,7 @@ class CompactService:
                 current_message_count=len(current_messages),
             )),
             (HISTORY_CHANGED, HistoryChanged(
-                current_messages, operation=f"compact:{proposal.reason}",
+                current_messages, operation=f"compact:{proposal.reason}", transcript_changed=False,
             )),
             (RUNTIME_EVENT, RuntimeEvent(event=CompactionCompleted(
                 reason=proposal.reason,
@@ -347,14 +312,14 @@ class CompactService:
             try:
                 await self._events.emit(event, payload)
             except Exception:
-                logger.exception("compaction notification failed event=%s", event)
+                self._log.exception("compaction.notification_failed", compaction_id=proposal.id, event_name=str(event))
 
     async def _record_end(
         self,
-        proposal: CompactionPlan,
+        compaction_id: str,
         outcome: TransactionOutcome,
     ) -> None:
-        transaction = TransactionRef(kind="compaction", id=proposal.id)
+        transaction = TransactionRef(kind="compaction", id=compaction_id)
         await self.state.history.record(
             TransactionEnded(transaction=transaction, outcome=outcome),
             durable=True,
@@ -368,40 +333,43 @@ class CompactService:
         for compaction_id in sorted(
             await self.state.history.open_transactions("compaction")
         ):
-            logger.warning(
-                "compaction transaction %s has no end marker; closing it as aborted",
-                compaction_id,
-            )
-            await self.state.history.record(
-                TransactionEnded(
-                    transaction=TransactionRef(kind="compaction", id=compaction_id),
-                    outcome=TransactionAborted(
-                        reason="the failed attempt recorded no end marker"
-                    ),
-                ),
-                durable=True,
+            self._log.warning("compaction.interrupted", compaction_id=compaction_id)
+            await self._record_end(
+                compaction_id, TransactionAborted(reason="the failed attempt recorded no end marker"),
             )
 
     async def _compact(
         self,
-        messages: list[ConversationMessage],
+        messages: list[ConversationMessage] | None,
         *,
         reason: CompactionReason,
         selection: ResolvedModelSelection,
-        context_tokens_before: int,
+        context_tokens_before: int | None,
         estimate_source: str,
         request_estimate: int | None = None,
         context_limit: int | None = None,
         max_context_tokens: int | None = None,
         output_reservation: int | None = None,
+        raise_on_error: bool = False,
     ) -> CompactionPlan | None:
-        await self._close_stale_compactions()
-        source_ids = self.state.history.ids()
+        if self._compacting:
+            raise RuntimeError("Compaction is already in progress.")
+        self._compacting = True
+        compaction_id = uuid4().hex
+        self._log.info("compaction.attempt", compaction_id=compaction_id, reason=reason)
         try:
+            await self._close_stale_compactions()
+            if messages is None:
+                await self.state.history.synchronize()
+                messages = list(self.state.messages)
+            if context_tokens_before is None:
+                context_tokens_before = estimate_messages_tokens(messages)
+            source_ids = self.state.history.ids()
             async with AsyncExitStack() as resources, auxiliary_model(
                 self._providers, self.model, selection, self._model_route,
             ) as (model, summary_selection):
                 proposal = await build_compaction_plan(
+                    compaction_id=compaction_id,
                     model=model,
                     selection=summary_selection,
                     record_usage=self._record_auxiliary_usage,
@@ -426,17 +394,34 @@ class CompactService:
                 )
             if proposal is not None:
                 await self._commit(proposal)
-        except LlmSelectionError as exc:
-            if reason == "manual":
+            else:
+                self._log.debug("compaction.skipped", compaction_id=compaction_id, reason=reason)
+        except asyncio.CancelledError:
+            if self._compacting:
+                await self._report_failure(compaction_id, reason, "Compaction cancelled.", cancelled=True)
+            raise
+        except Exception as exc:
+            await self._report_failure(compaction_id, reason, _exception_text(exc))
+            if raise_on_error:
                 raise
-            logger.warning("Compaction model unavailable: %s", exc)
-            await self._publish_runtime_event(CompactionFailed(
-                reason=reason, message=str(exc), automatic=is_automatic_compaction(reason),
-            ))
             return None
         finally:
             self._compacting = False
         return proposal
+
+    async def _report_failure(
+        self, compaction_id: str, reason: CompactionReason, message: str, *, cancelled: bool = False,
+    ) -> None:
+        self._log.warning("compaction.failed", compaction_id=compaction_id, reason=reason, detail=message)
+        try:
+            if compaction_id in await self.state.history.open_transactions("compaction"):
+                outcome = TransactionAborted(reason="cancelled") if cancelled else TransactionFailed(error=message)
+                await self._record_end(compaction_id, outcome)
+        except Exception:
+            self._log.exception("compaction.failure_record_failed", compaction_id=compaction_id)
+        await self._publish_runtime_event(CompactionFailed(
+            reason=reason, message=message, automatic=is_automatic_compaction(reason),
+        ))
 
     async def _record_auxiliary_usage(
         self,
@@ -454,31 +439,20 @@ class CompactService:
 
     def _record_committed(
         self,
-        reason: CompactionReason,
-        metrics: CompactionMetrics,
+        proposal: CompactionPlan,
         session: ThreadExecution,
     ) -> None:
+        reason, metrics = proposal.reason, proposal.metrics
         self._compactions += 1
         self._last_reason = reason
         self._last_compaction = metrics
         usage = metrics.model_usage
-        logger.info(
-            "compaction completed reason=%s turn=%d messages_before=%d "
-            "messages_after=%d history_chars_before=%d history_chars_after=%d "
-            "context_tokens_before=%d context_tokens_after_estimate=%d "
-            "summary_chars=%d input_tokens=%d output_tokens=%d total_tokens=%d",
-            reason,
-            int(session.turn_count or 0),
-            metrics.messages_before,
-            metrics.messages_after,
-            metrics.history_chars_before,
-            metrics.history_chars_after,
-            metrics.context_tokens_before,
-            metrics.context_tokens_after_estimate,
-            metrics.summary_chars,
-            usage.input,
-            usage.output,
-            usage.input + usage.output,
+        self._log.info(
+            "compaction.completed", compaction_id=proposal.id, reason=reason, turn=int(session.turn_count or 0),
+            messages_before=metrics.messages_before, messages_after=metrics.messages_after,
+            context_tokens_before=metrics.context_tokens_before,
+            context_tokens_after=metrics.context_tokens_after_estimate,
+            summary_chars=metrics.summary_chars, input_tokens=usage.input, output_tokens=usage.output,
         )
 
     def diagnostics(self) -> dict[str, JsonValue]:

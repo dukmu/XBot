@@ -1,6 +1,8 @@
 """Skill discovery and per-turn permission scope stay plugin-owned."""
 
 from XBotv2.agentloop.api.contracts import TOOLS
+from pathlib import Path
+
 import pytest
 from XBotv2.tests.runtime import thread_scope
 from XBotv2.core.api.paths import RuntimePaths
@@ -101,7 +103,8 @@ async def test_shell_injection_requires_explicit_enabled_sandbox(tmp_path):
     )
 
 
-async def test_skill_expansion_works_without_commands_or_sandbox(tmp_path):
+@pytest.mark.parametrize("location", ["workspace", "home"])
+async def test_skill_expansion_works_without_commands_or_sandbox(tmp_path, monkeypatch, location):
     import asyncio
 
     from XBotv2.agentloop.api.contracts import AGENT_LOOP
@@ -111,7 +114,11 @@ async def test_skill_expansion_works_without_commands_or_sandbox(tmp_path):
     from XBotv2.session.api.contracts import THREAD_EVENTS
 
     workspace = tmp_path / "workspace"
-    _write_skill(workspace, body="Review the proposed change. Input: $ARGUMENTS")
+    home = tmp_path / "home"
+    monkeypatch.setattr(Path, "home", lambda: home)
+    workspace.mkdir()
+    _write_skill(home if location == "home" else workspace,
+                 body="Review the proposed change. Input: $ARGUMENTS")
     model = MockLLM([{"content": "Reviewed"}])
     scope = await thread_scope(
         paths=RuntimePaths.from_data_dir(tmp_path / "data"),

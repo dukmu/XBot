@@ -3,8 +3,8 @@
 import pytest
 from XBotv2.config.api.tree import load_plugin_tree
 from XBotv2.core.api.paths import RuntimePaths
-from XBotv2.permissions.api.models import PermissionConfig
-from XBotv2.permissions.impl.system import PermissionSystem
+from XBotv2.permissions.api.paths import FilesystemPolicy
+from XBotv2.permissions.impl.paths import FilesystemPermissions
 from XBotv2.core.api.variables import RuntimeVariables, expand_env_refs
 
 
@@ -120,7 +120,7 @@ def test_bundled_provider_uses_runtime_variables_and_advertises_real_model_capab
     assert model.input_modalities == ["text", "image"]
 
 
-def test_plugin_config_expands_permission_regex_before_permission_loading(tmp_path):
+def test_plugin_config_expands_resource_roots_before_sandbox_loading(tmp_path):
     workspace = tmp_path / "workspace"
     workspace.mkdir(parents=True)
     paths = _tree(
@@ -130,26 +130,18 @@ plugins:
   - id: permissions
     name: permissions
     config:
-      default_decision: ask
-      rules:
-        - tool_pattern: edit
-          path_scope: '$${workspace}/.*\\.md'
-          decision: allow
+      paths:
+        workspace_write: deny
+        resources:
+          - path: '$${workspace}/notes'
+            access: readwrite
 """,
     )
     tree = load_plugin_tree(
         paths, workspace, session_id="scope-test", thread_id="main"
     )
     entry = next(item for item in tree.entries if item.id == "permissions")
-    expanded_scope = entry.config["rules"][0]["path_scope"]
-    assert expanded_scope == f"{workspace}/.*\\.md"
-
-    policy = PermissionConfig.model_validate(entry.config)
-    permissions = PermissionSystem(
-        policy,
-        variables=RuntimeVariables({"workspace": str(workspace)}),
-    )
-
-    assert permissions.check("edit", {"path": "report.md", "mode": "write"}) == "allow"
-    assert permissions.check("edit", {"path": "report.txt", "mode": "write"}) == "ask"
-    assert permissions.check("edit", {"path": "../outside.md", "mode": "write"}) == "ask"
+    assert entry.config["paths"]["resources"][0]["path"] == str(workspace / "notes")
+    policy = FilesystemPermissions(FilesystemPolicy.model_validate(entry.config["paths"]), workspace_root=workspace, data_root=paths.data_dir)
+    assert policy.check_filesystem_access("write", {"path": "notes/report.md"}) == []
+    assert policy.check_filesystem_access("write", {"path": "outside.md"})[0]["decision"] == "deny"

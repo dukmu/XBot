@@ -128,14 +128,16 @@ async def test_model_archive_reference_remains_available_for_background_shell(tm
 async def test_logical_reference_guard_and_actual_read_share_path_intent(tmp_path, permit_cache):
     data = tmp_path / "data"
     workspace = tmp_path / "workspace"
-    allowed = data if permit_cache else workspace
     scope = await thread_scope(
         paths=RuntimePaths.from_data_dir(data), session_id="s", workspace_root=workspace,
         llm_override=MockLLM([]), extra_plugins=[
             {"id": "permissions", "config": {"default_decision": "deny", "rules": [
-                {"tool_pattern": "read", "decision": "allow", "path_scope": re.escape(str(allowed)) + "/.*"},
-            ]}},
-            {"id": "sandbox", "config": {"enabled": True, "external_read": "deny"}},
+                {"tool_pattern": "read", "decision": "allow"},
+            ], "paths": {
+                "external_read": "deny",
+                "resources": [] if permit_cache else [{"path": str(data), "access": "deny"}],
+            }}},
+            {"id": "sandbox", "config": {"enabled": True}},
         ],
     )
     try:

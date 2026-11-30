@@ -619,6 +619,7 @@ def _apply_compaction(state: SessionState, payload: CompactionStarted | Compacti
             id=state.next_local_id("compaction_failed"),
             notice_kind="compaction",
             text=f"Compaction failed: {payload.message}",
+            level="error",
         ))
         return
     if not isinstance(payload, CompactionCompleted):  # pragma: no cover - union

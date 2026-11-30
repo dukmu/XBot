@@ -20,6 +20,7 @@ from XBotv2.compact.impl.summary import compacted_message, normalize_summary, st
 from XBotv2.core.api.artifacts import ArtifactKind, ArtifactRef
 from XBotv2.core.api.domain import (
     InboxTarget,
+    LengthLimitedStop,
     MessageId,
     ProviderError,
     ToolCallId,
@@ -277,13 +278,24 @@ async def test_compact_command_runs_through_application_and_persists_summary(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["provider_error", "incomplete_summary"])
 async def test_compact_command_failure_preserves_live_and_persisted_history(
-    temp_data_dir, temp_workspace
+    temp_data_dir, temp_workspace, caplog, failure,
 ):
-    provider = MockLLM(responses=[
+    class CompactResponseMock(MockLLM):
+        def to_response(self, payload):
+            response = super().to_response(payload)
+            if payload.get("incomplete"):
+                return response.model_copy(update={"stop": LengthLimitedStop(limit_kind="output_tokens")})
+            return response
+
+    responses = [
         {"content": "First answer"},
         {"content": "Second answer"},
-    ])
+    ]
+    if failure == "incomplete_summary":
+        responses.append({"content": "Partial summary", "incomplete": True})
+    provider = CompactResponseMock(responses=responses)
     application = await thread_scope(
         paths=RuntimePaths.from_data_dir(temp_data_dir),
         session_id="compact-failure-e2e",
@@ -308,6 +320,10 @@ async def test_compact_command_failure_preserves_live_and_persisted_history(
         )
 
         assert result.status == "error"
+        assert "compaction.failed" in caplog.text
+        assert "compact-failure-e2e" in caplog.text
+        if failure == "incomplete_summary":
+            assert "length_limited" in result.message
         assert tuple(engine_of(application).messages) == before
         assert await _surface(application) == durable_before
         assert not any(

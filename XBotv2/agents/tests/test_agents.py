@@ -177,10 +177,10 @@ def test_agent_frontmatter_expands_plugin_config_before_owner_validation(tmp_pat
         "description: Reviewer\n"
         "plugin_config:\n"
         "  permissions:\n"
-        "    rules:\n"
-        "      - tool_pattern: read\n"
-        "        path_scope: '$${workspace}/.*\\.md'\n"
-        "        decision: allow\n"
+        "    paths:\n"
+        "      resources:\n"
+        "        - path: '$${workspace}/review'\n"
+        "          access: readonly\n"
         "---\n"
         "```var\n"
         "${tool_results}\n"
@@ -195,8 +195,8 @@ def test_agent_frontmatter_expands_plugin_config_before_owner_validation(tmp_pat
     definition = load_definition(path, variables)
 
     assert definition.prompt == str(tmp_path / "state/artifacts/tool_results")
-    rules = definition.plugin_config["permissions"]["rules"]
-    assert rules[0]["path_scope"] == f"{tmp_path}/workspace/.*\\.md"
+    resources = definition.plugin_config["permissions"]["paths"]["resources"]
+    assert resources[0]["path"] == f"{tmp_path}/workspace/review"
 
 
 def test_sources_share_unexpanded_data_and_invalidate(tmp_path, monkeypatch):

@@ -5,7 +5,7 @@ import xcore
 from XBotv2.agentloop.impl.tool_registry import ToolRegistry
 from XBotv2.permissions.impl.system import PermissionSystem
 from XBotv2.permissions.api.models import PermissionPolicy
-from XBotv2.sandbox.impl.policy import SandboxPolicy
+from XBotv2.tests.runtime import sandbox_executor
 from XBotv2.agentloop.impl.context_builder import ContextBuilder
 from XBotv2.llm.impl.mock import MockLLM
 
@@ -30,8 +30,8 @@ def permission_system():
 
 @pytest.fixture
 def sandbox_policy(temp_workspace):
-    """SandboxPolicy with workspace."""
-    return SandboxPolicy(
+    """SandboxExecutor with workspace."""
+    return sandbox_executor(
         enabled=False,
         workspace_root=str(temp_workspace),
         data_root=str(temp_workspace / "data"),

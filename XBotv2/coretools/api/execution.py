@@ -9,9 +9,7 @@ from xcore.api.events import EventKey
 
 
 class FilesystemExecutor(Protocol):
-    enabled: bool
-
-    async def filesystem(self, operation: str, args: dict[str, JsonValue]) -> str: ...
+    async def filesystem(self, operation: str, args: dict[str, JsonValue]) -> str | dict[str, JsonValue]: ...
     def resolve_filesystem_args(
         self, operation: str, args: dict[str, JsonValue]
     ) -> dict[str, JsonValue]: ...

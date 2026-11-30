@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
 from pathlib import Path
 from pydantic import JsonValue
 from XBotv2.core.api.filesystem import PATH_ACCESS
@@ -11,7 +10,6 @@ from XBotv2.core.api.process import shell_cwd
 from XBotv2.core.api.tools import ToolCall
 from XBotv2.coretools.api.filesystem import resolve_operation
 from XBotv2.permissions.api.models import PermissionDecision, PermissionRule
-from XBotv2.permissions.impl.patterns import compile_pattern
 
 
 def effective_args(
@@ -50,24 +48,6 @@ def resolved_paths(
     return paths
 
 
-def requested_permission_rule(
-    value: Mapping[str, JsonValue],
-    *,
-    decision: PermissionDecision,
-) -> PermissionRule:
-    tool = str(value.get("tool") or "").strip()
-    params = value.get("params") or {}
-    if not tool or not isinstance(params, dict):
-        raise ValueError("Named permission requires a tool and parameter mapping")
-    for pattern in params.values():
-        compile_pattern(str(pattern))
-    return PermissionRule(
-        tool_pattern=re.escape(tool),
-        param_patterns={str(name): str(pattern) for name, pattern in params.items()},
-        path_scope=None,
-        decision=decision,
-    )
-
 def permission_rule_for_tool_call(
     tool_call: ToolCall,
     *,
@@ -98,6 +78,5 @@ def permission_rule_for_tool_call(
     return PermissionRule(
         tool_pattern=re.escape(tool_name),
         param_patterns=params,
-        path_scope=None,
         decision=decision,
     )

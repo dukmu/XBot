@@ -37,9 +37,11 @@ Chromium session on plugin disposal. Page element references
 are temporary and can become stale after a page change.
 
 `BrowserConfig` is validated when the plugin is applied. Defaults are search
-backend `yandex`, region `wt-wt` and safesearch `moderate`. The default network
+backends `brave,duckduckgo,yandex`, region `wt-wt` and safesearch `moderate`. The default network
 timeout is 20 seconds, the response limit is 5,000,000 bytes and private
-addresses are disabled. The browser runs headless with a 30-second timeout.
+addresses are disabled. The browser runs headless with a 30-second timeout. Search can select one
+source and returns each URL once. A destination rejected by DNS policy reports
+`web_destination_blocked`.
 `web_fetch` checks each URL and redirect through the thread's
 `coretools/check-network-access` Hook. Search and Chromium use the same Hook
 for thread-level network permission. Chromium's proxy validates destinations

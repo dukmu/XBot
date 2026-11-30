@@ -1,4 +1,4 @@
-"""Tests for SandboxPolicy with BubblewrapBackend."""
+"""Tests for SandboxExecutor with BubblewrapBackend."""
 
 import json
 import os
@@ -8,27 +8,27 @@ from pathlib import Path
 from uuid import uuid4
 import pytest
 from XBotv2.jobs.impl.shell import run_shell_command
-from XBotv2.sandbox.impl.policy import SandboxPolicy
-from XBotv2.sandbox.api.models import SandboxConfig, SandboxResourceConfig
+from XBotv2.tests.runtime import sandbox_executor
+from XBotv2.permissions.api.paths import FilesystemPolicy, PathResource
 from XBotv2.sandbox.impl.bwrap import _build_args
 from XBotv2.core.api.variables import RuntimeVariables
 from XBotv2.core.api.paths import RuntimePaths
 from XBotv2.runtime import open_runtime
 
-class TestSandboxPolicyBasics:
+class TestSandboxExecutorBasics:
     def test_default_enabled(self, temp_workspace):
-        policy = SandboxPolicy(workspace_root=str(temp_workspace))
+        policy = sandbox_executor(workspace_root=str(temp_workspace))
         assert policy.enabled is True
 
     @pytest.mark.parametrize("enabled", [False, True])
     def test_describe_reports_enabled_state(self, temp_workspace, enabled):
-        policy = SandboxPolicy(enabled=enabled, workspace_root=str(temp_workspace))
+        policy = sandbox_executor(enabled=enabled, workspace_root=str(temp_workspace))
         assert ("enabled" if enabled else "disabled") in policy.describe().lower()
 
     def test_enabled_description_distinguishes_visibility_from_write_access(
         self, temp_workspace,
     ):
-        policy = SandboxPolicy(workspace_root=str(temp_workspace))
+        policy = sandbox_executor(workspace_root=str(temp_workspace))
 
         description = policy.describe()
 
@@ -41,20 +41,20 @@ async def test_delegated_shell_inherits_parent_masks_and_write_ceiling(tmp_path)
     workspace.mkdir()
     hidden = workspace / "private.txt"
     hidden.write_text("fixture", encoding="utf-8")
-    parent = SandboxPolicy(
-        SandboxConfig(workspace_write="readonly", network=False, resources=[
-            SandboxResourceConfig(path=str(hidden), access="deny"),
+    parent = sandbox_executor(
+        network=False, path_config=FilesystemPolicy(workspace_write="readonly", resources=[
+            PathResource(path=str(hidden), access="deny"),
         ]),
         workspace_root=workspace, data_root=tmp_path / "data",
     )
-    child = SandboxPolicy(
-        SandboxConfig(enabled=False, workspace_write="allow", network=True),
+    child = sandbox_executor(
+        enabled=False,
         workspace_root=workspace, data_root=tmp_path / "data", parent=parent,
     )
     assert child.enabled and not child.network
     assert "Workspace access: read=allow, write=readonly" in child.describe()
-    assert not child.grant_resource(str(hidden), "readonly", once=True)
-    assert not child.grant_resource(str(workspace / "other.txt"), "readwrite", once=False)
+    assert not await child.paths.grant_resource(str(hidden), "readonly", once=True)
+    assert not await child.paths.grant_resource(str(workspace / "other.txt"), "readwrite", once=False)
 
     if not child.backend_available:
         pytest.skip("bubblewrap is required to verify the actual shell")
@@ -73,13 +73,13 @@ async def test_explicit_deny_revokes_grant_and_masks_narrower_allows(tmp_path):
     private.mkdir()
     target = private / "file.txt"
     target.write_text("fixture", encoding="utf-8")
-    policy = SandboxPolicy(workspace_root=tmp_path, data_root=tmp_path / "data")
-    assert policy.grant_resource(str(target), "readwrite", once=False)
-    policy.replace_config(SandboxConfig(resources=[
-        SandboxResourceConfig(path=str(private), access="deny"),
-        SandboxResourceConfig(path=str(target), access="readwrite"),
-    ]))
-    assert not policy.can_grant_resource(target, "readonly")
+    policy = sandbox_executor(workspace_root=tmp_path, data_root=tmp_path / "data")
+    assert await policy.paths.grant_resource(str(target), "readwrite", once=False)
+    policy.paths.config = FilesystemPolicy(resources=[
+        PathResource(path=str(private), access="deny"),
+        PathResource(path=str(target), access="readwrite"),
+    ])
+    assert not policy.paths.can_grant_resource(target, "readonly")
     assert policy.check_filesystem_access("read", {"path": str(target)})
     if not policy.backend_available:
         pytest.skip("bubblewrap is required to verify mount masking")
@@ -89,11 +89,11 @@ async def test_explicit_deny_revokes_grant_and_masks_narrower_allows(tmp_path):
 
 class TestResourcePathResolution:
     def test_resolve_resource_path(self, temp_workspace):
-        policy = SandboxPolicy(
+        policy = sandbox_executor(
             workspace_root=str(temp_workspace),
             data_root=str(temp_workspace / "data"),
         )
-        resolved = policy.resolve_resource_path("skills/test.md")
+        resolved = policy.paths.resolve_resource_path("skills/test.md")
         assert Path(resolved) == temp_workspace / "data" / "skills" / "test.md"
 
     def test_resource_path_uses_already_expanded_config(self, tmp_path):
@@ -103,36 +103,34 @@ class TestResourcePathResolution:
             "data_dir": tmp_path / "data",
             "plugin_states": plugin_states,
         })
-        config = SandboxConfig(
+        config = FilesystemPolicy(
             resources=[
-                SandboxResourceConfig(path=str(plugin_states), access="readonly"),
+                PathResource(path=str(plugin_states), access="readonly"),
             ],
         )
-        policy = SandboxPolicy(
-            config=config,
+        policy = sandbox_executor(
+            path_config=config,
             workspace_root=tmp_path / "workspace",
             data_root=tmp_path / "data",
             variables=variables,
         )
 
-        assert len(policy._rules) == 1
-        assert policy._rules[0].path == str(plugin_states.resolve())
-        assert policy._rules[0].access == "readonly"
+        assert policy.paths.resolved_resources() == (PathResource(path=str(plugin_states.resolve())),)
 
     def test_session_read_path_is_limited_to_current_session(self, tmp_path):
         workspace = tmp_path / "workspace"
         session_root = tmp_path / "data" / "sessions" / "s" / "state"
         workspace.mkdir()
-        policy = SandboxPolicy(
+        policy = sandbox_executor(
             workspace_root=workspace,
             data_root=tmp_path / "data",
             session_root=session_root,
         )
 
-        assert policy.resolve_read_path("session/artifacts/tool_results/cached.txt") == (
+        assert policy.paths.resolve_read_path("session/artifacts/tool_results/cached.txt") == (
             workspace / "session" / "artifacts" / "tool_results" / "cached.txt"
         ).resolve()
-        assert policy.resolve_read_path("session/../outside.txt") == (
+        assert policy.paths.resolve_read_path("session/../outside.txt") == (
             workspace / "session" / "../outside.txt"
         ).resolve()
 
@@ -141,10 +139,10 @@ class TestResourcePathResolution:
         session_root = tmp_path / "data" / "sessions" / "s" / "state"
         workspace.mkdir()
         session_root.mkdir(parents=True)
-        policy = SandboxPolicy(
-            config=SandboxConfig(
+        policy = sandbox_executor(
+            path_config=FilesystemPolicy(
                 resources=[
-                    SandboxResourceConfig(path=str(session_root), access="readwrite"),
+                    PathResource(path=str(session_root), access="readwrite"),
                 ],
             ),
             workspace_root=workspace,
@@ -163,10 +161,10 @@ class TestResourcePathResolution:
         session_root.mkdir(parents=True)
         external.write_text("external", encoding="utf-8")
         (session_root / "link.txt").symlink_to(external)
-        policy = SandboxPolicy(
-            config=SandboxConfig(
+        policy = sandbox_executor(
+            path_config=FilesystemPolicy(
                 resources=[
-                    SandboxResourceConfig(path="session", access="readwrite"),
+                    PathResource(path="session", access="readwrite"),
                 ]
             ),
             workspace_root=workspace,
@@ -203,12 +201,12 @@ class TestBubblewrapCapabilities:
         workspace.mkdir()
         marker = f"/tmp/xbot-test-{uuid4().hex}"
         paths = RuntimePaths.from_data_dir(tmp_path / "data")
-        config = SandboxConfig(external_read="deny")
+        config = FilesystemPolicy(external_read="deny")
         runtime = await open_runtime(paths=paths)
         try:
             scratch = runtime.require("sandbox_scratch")
-            first = SandboxPolicy(config, workspace_root=workspace, data_root=paths.data_dir, scratch=scratch)
-            second = SandboxPolicy(config, workspace_root=workspace, data_root=paths.data_dir, scratch=scratch)
+            first = sandbox_executor(path_config=config, workspace_root=workspace, data_root=paths.data_dir, scratch=scratch)
+            second = sandbox_executor(path_config=config, workspace_root=workspace, data_root=paths.data_dir, scratch=scratch)
             if not first.backend_available:
                 pytest.skip("bubblewrap is not installed")
             shell = os.environ["SHELL"]
@@ -228,7 +226,7 @@ class TestBubblewrapCapabilities:
         restarted = await open_runtime(paths=paths)
         try:
             scratch = restarted.require("sandbox_scratch")
-            policy = SandboxPolicy(config, workspace_root=workspace, data_root=paths.data_dir, scratch=scratch)
+            policy = sandbox_executor(path_config=config, workspace_root=workspace, data_root=paths.data_dir, scratch=scratch)
             assert await policy.run_shell(f"test ! -e {marker} && echo fresh", shell=shell) == "fresh\n"
             assert backing_path != scratch.path
         finally:
@@ -245,7 +243,7 @@ class TestBubblewrapCapabilities:
         cached_path = session_root / "artifacts" / "tool_results" / "cached.txt"
         cached_path.parent.mkdir(parents=True)
         cached_path.write_text("cached", encoding="utf-8")
-        policy = SandboxPolicy(
+        policy = sandbox_executor(
             enabled=True,
             workspace_root=workspace,
             data_root=tmp_path / ".data",
@@ -295,10 +293,10 @@ class TestBubblewrapCapabilities:
         ).strip() == str(Path(sys.prefix).resolve())
 
 
-class TestSandboxPolicySerialisation:
+class TestSandboxExecutorSerialisation:
     def test_external_read_default_values(self, temp_workspace):
-        policy = SandboxPolicy(workspace_root=str(temp_workspace))
-        assert policy.external_read == "readonly"
-        assert policy.external_write == "deny"
-        assert policy.workspace_read == "allow"
-        assert policy.workspace_write == "allow"
+        policy = sandbox_executor(workspace_root=str(temp_workspace))
+        assert policy.paths.config.external_read == "readonly"
+        assert policy.paths.config.external_write == "deny"
+        assert policy.paths.config.workspace_read == "allow"
+        assert policy.paths.config.workspace_write == "allow"

@@ -230,7 +230,7 @@ async def base_url(
                 }
             },
         },
-        {"id": "sandbox", "name": "sandbox", "config": {"enabled": False, "resources": []}},
+        {"id": "sandbox", "name": "sandbox", "config": {"enabled": False}},
         {
             "id": "permissions",
             "name": "permissions",
@@ -576,7 +576,7 @@ async def base_url(
             {
                 "content": "summary of the earlier discussion",
                 "chunks": [{"content": "summary of the earlier discussion"}],
-                "chunk_delay_ms": 400,
+                "chunk_delay_ms": 800,
             },
             {"content": "answer after compact resume"},
         ]
@@ -2783,11 +2783,12 @@ async def test_real_reasoning_and_usage_reach_the_tui(real_client: XBotClient) -
 
 @pytest.mark.parametrize("base_url", ["compact"], indirect=True)
 async def test_real_tui_compact_command_renders_event_and_persists_summary_trajectory(
-    real_client: XBotClient,
+    real_client: XBotClient, base_url: str,
 ) -> None:
     """The TUI command, event stream, transcript and durable history agree."""
-    app = tui(real_client)
-    async with app.run_test(size=(120, 30)) as pilot:
+    client = XBotClient(base_url, timeout=0.25)
+    app = tui(client)
+    async with client, app.run_test(size=(120, 30)) as pilot:
         await wait_for(pilot, lambda: connected_and_idle(app), description="Ready")
         await wait_for(
             pilot,
@@ -2812,27 +2813,32 @@ async def test_real_tui_compact_command_renders_event_and_persists_summary_traje
                     f"transcript={transcript_text(app)!r}"
                 ) from exc
 
+        assert app.view is not None
+        entry_id = app.view.transcript.mounted_ids[0]
+        original_entry = app.view.transcript.widget_for(entry_id)
         composer.load_text("/compact")
-        submission = asyncio.create_task(composer.query_one(ComposerInput).submit(delivery="queue"))
-        try:
-            await wait_for(
-                pilot,
-                lambda: app.controller is not None
-                and app.controller.state.facts.compaction
-                and "Compacting" in status_text(app)
-                and "Compacting" in composer.hint_text,
-                description="the server compaction state in status and composer",
-            )
-            assert app.controller is not None
-            assert not composer_can_submit(app.controller.composer_model(), text="another turn")
-        finally:
-            await submission
+        await pilot.press("enter")
+        await wait_for(
+            pilot,
+            lambda: app.controller is not None
+            and app.controller.state.facts.compaction
+            and "Compacting" in status_text(app)
+            and "Compacting" in composer.hint_text,
+            description="the server compaction state in status and composer",
+        )
+        assert app.controller is not None
+        assert not composer_can_submit(app.controller.composer_model(), text="another turn")
+        await pilot.press("x")
+        assert composer.text == "x"
         await wait_for(
             pilot,
             lambda: "Conversation compacted" in transcript_text(app)
             and "summary of the earlier discussion" in transcript_text(app),
             description="the live compaction event and summary in the transcript",
         )
+        assert app.view.transcript.widget_for(entry_id) is original_entry
+        assert not app.controller.state.facts.compaction
+        assert "/compact failed" not in transcript_text(app)
 
         sessions = await real_client.list_sessions()
         assert len(sessions.sessions) == 1

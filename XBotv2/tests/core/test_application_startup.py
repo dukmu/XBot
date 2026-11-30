@@ -616,7 +616,7 @@ class TestApplicationStartupBasics:
         names = set(engine_of(application).tools.names())
         assert "notify_user" in names
         assert "ask_user" not in names
-        assert "request_permission" not in names
+        assert "request_access" not in names
 
     @pytest.mark.asyncio
     async def test_application_startup_rejects_unknown_provider(self, temp_data_dir):
@@ -937,7 +937,7 @@ mount_thread.Config = getattr(NormalClosePlugin, "Config", None)""",
             "path",
             "search",
             "ask_user",
-            "request_permission",
+            "request_access",
             "job",
         } <= tool_names
         assert "ask" not in tool_names
@@ -1007,7 +1007,7 @@ mount_thread.Config = getattr(NormalClosePlugin, "Config", None)""",
             "ask_user",
             "path",
             "job",
-            "request_permission",
+            "request_access",
         } <= set(engine_of(application).tools.names())
         assert (
             engine_of(application).tools.names()

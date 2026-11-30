@@ -8,7 +8,7 @@ Tree `permissions` binds its process grant domain and a required child policy fa
 
 ### Public surfaces and ownership
 
-`PERMISSIONS` checks authorization; `APPROVAL` requests a typed decision. The registered guard consumes one-use grants. `/permission` and the permission resource expose policy controls.
+`PERMISSIONS` checks tool authorization. `PATH_PERMISSIONS` owns path decisions and supplies the Sandbox executor. `APPROVAL` requests a typed decision. The registered guard consumes one-use grants. `/permission` and the permission resource expose policy controls.
 
 ### Events and failure behavior
 
@@ -20,7 +20,7 @@ Approvals and policy status are client facts. Review uses a separate, tool-free 
 
 ### State and lifecycle
 
-The plugin owns persisted human grants scoped by thread. The session overlay stores review settings. One-use decisions and pending waiters are live-only. The shared reviewer admits one active model call per session and denies further automatic reviews while busy. Changes to review settings invalidate in-flight verdicts. Parent policy can forbid or require approval for a child operation. Approved grants stay with the requesting thread. The sandbox owns and applies resource grants.
+The plugin owns persisted human grants scoped by thread. The session overlay stores review settings. One-use decisions and pending waiters are live-only. The shared reviewer admits one active model call per session and denies further automatic reviews while busy. Changes to review settings invalidate in-flight verdicts. Parent policy can forbid or require approval for a child operation. Approved grants stay with the requesting thread. Permissions owns path grants and registers `request_access`. The executor uses the same effective rules when it builds mounts.
 
 ### Verification
 
@@ -36,8 +36,8 @@ It holds transient one-shot grants and persists session grants in the thread's
 The merged plugin configuration is evaluated once; Agent and parent thread
 policies remain separate restrictive boundaries. An explicit deny wins. The guard consumes a
 one-shot grant only on allow. `/permission` inspects and updates session policy
-and grants. `request_permission` is available in interactive sessions and asks
-for authorization of future calls. Approvals never widen sandbox policy.
+and grants. Tool approval cannot widen the path resources owned by Sandbox.
+Use `request_access` to request a resource through that same approval service.
 
 Consumers use `PERMISSIONS` for `check()` or `APPROVAL` for a typed
 `PermissionRequest` and await `request()`. The plugin publishes typed permission
@@ -54,8 +54,4 @@ This query does not consume a grant; the registered tool guard owns authorizatio
 
 Permissions marks its storage owner handled during fork. The new session starts without the source's approved grants.
 
-When evaluating a filesystem `path_scope`, the mounted policy resolves managed
-artifact IDs and cache paths through the common ArtifactStore path contract.
-The original argument patterns and approval payload are unchanged. Sandbox and
-actual read execution use that same physical target; runtime materialization
-pins grant lifetime only, not permission or sandbox escape.
+Permissions resolves logical artifacts through the shared ArtifactStore. Sandbox supplies isolated execution when enabled.

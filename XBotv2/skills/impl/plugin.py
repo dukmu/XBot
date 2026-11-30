@@ -94,6 +94,7 @@ class SkillsPlugin:
         global_dirs = (
             Path(__file__).resolve().parents[2] / ".agents" / "skills",
             self._runtime_paths.data_dir / ".agents" / "skills",
+            Path.home() / ".agents" / "skills",
         )
         self._registry.discover(Path(ws), global_dirs=global_dirs)
         max_context = int(

@@ -9,6 +9,14 @@
 - `read_page(after_offset, through_offset, limit, budget)` 从已知边界读取完整批次。`copy_prefix(output, through_offset)` 流式复制同一稳定前缀。页和单批次都有字节上限。
 - 文件不保存运行时回调、传输帧或凭证。日志内部事件有明确的类型与版本。消息正文按 ID 定义一次；历史编辑及 compact 记录替换范围、来源和替换消息。执行的输入、回合、步骤、请求、结果和中断归属由 AgentLoop 记录。模型实际采用的上下文用稳定引用表示；随请求变化的注入保留其提交时的内容。
 
+普通输入的正文写在 `inbox_updated/inserted`。成为模型历史时，`input_promoted` 记录同一 ID 和是否开启回合。排队期间有编辑时引用编辑后的版本。技能等钩子实际改变了正文时，`messages_committed` 只保存必要的另一份内容。Compact 写入 `history_edited` 和事务结尾，旧 transcript 仍可翻页读取。
+
+`XBotv2.agentloop.impl.rollout_replay.replay_requests` 按原始事件顺序恢复模型请求。它使用当时的 system 和工具定义、历史范围及请求专属注入。它可以在 SQLite 投影和原插件都未加载时运行。包含媒体或外置结果的请求还需要当时的不可变对象，完整导出包包含这些对象。回放的边界是交给 provider 适配器的逻辑请求。原始 HTTP 请求、临时流式增量和辅助模型请求各有自己的生命周期，早期没有写请求事件的 rollout 也无法补回当时的提示词。
+
+Codex 用 session metadata、turn context、response item 和 compaction 等记录恢复会话。精确的 provider 传输请求另由可选的 rollout trace 保存。[Codex 会话重放](https://github.com/openai/codex/blob/main/codex-rs/core/src/session/rollout_reconstruction.rs) · [Codex Rollout Trace](https://github.com/openai/codex/blob/main/codex-rs/rollout-trace/README.md)
+
+DSH 的存储接口直接接收运行时 `SessionEvent`。请求头、上下文和压缩事件可按顺序折叠恢复，JSONL 后端负责追加、同步和损坏尾部处理。[DSH Session](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/subsystems/session.md) · [DSH 持久化](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/subsystems/persistence.md)
+
 ## 提交与恢复
 
 AgentLoop 在未提交的 SQLite 投影事务中验证并应用同一批事件，接着同步 JSONL 并把新位置与投影一同提交。这样业务校验失败不会向日志写入无效事件。日志同步成功后即成为权威事实，投影提交失败时从旧游标重新应用已提交后缀。进程崩溃后，写者持租约处理不完整的最后一行。完整记录出现格式或顺序错误时保留现场并报告错误。可重建索引由 AgentLoop 定义，它的事务与通用插件数据相互独立。

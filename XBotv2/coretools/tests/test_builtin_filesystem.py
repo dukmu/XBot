@@ -9,7 +9,7 @@ import json
 import pytest
 from XBotv2.coretools.impl import filesystem as filesystem_module
 from XBotv2.coretools.impl.filesystem import edit, path as manage_path, read, search
-from XBotv2.sandbox.impl.policy import SandboxPolicy
+from XBotv2.tests.runtime import sandbox_executor
 from XBotv2.core.api import filesystem_worker as filesystem_operations
 from XBotv2.core.api.parts import MediaPart, TextPart
 from XBotv2.core.api.tools import ToolFailed, ToolOutcome, ToolSucceeded
@@ -195,17 +195,10 @@ class TestReadImage:
         path = tmp_path / "image.png"
         path.write_bytes(payload)
 
-        class Sandbox:
-            session_root = tmp_path / "session"
-            enabled = False
-            network = True
-
-            def resolve_filesystem_args(self, _operation, args):
-                return args
-
+        executor = sandbox_executor(workspace_root=tmp_path, enabled=False)
         artifacts = artifact_store
         result = await read(
-            path=str(path), mode="media", sandbox=Sandbox(), artifacts=artifacts
+            path=str(path), mode="media", sandbox=executor, artifacts=artifacts
         )
 
         assert len(_images(result)) == 1
@@ -221,21 +214,17 @@ class TestReadImage:
         )
         encoded = base64.b64encode(payload).decode("ascii")
 
-        class Sandbox:
-            session_root = tmp_path / "session"
-            enabled = False
-            network = True
-
+        executor = sandbox_executor(workspace_root=tmp_path, enabled=False)
         artifacts = artifact_store
         raw = await read(
             path="", mode="media", data=encoded,
-            sandbox=Sandbox(), artifacts=artifacts,
+            sandbox=executor, artifacts=artifacts,
         )
         data_url = await read(
             path="",
             mode="media",
             data=f"data:image/png;base64,{encoded}",
-            sandbox=Sandbox(),
+            sandbox=executor,
             artifacts=artifacts,
         )
 
@@ -289,16 +278,12 @@ class TestReadImage:
 
     @pytest.mark.asyncio
     async def test_read_image_rejects_unsupported_content(self, tmp_path):
-        class Sandbox:
-            session_root = tmp_path / "session"
-            enabled = False
-            network = True
-
+        executor = sandbox_executor(workspace_root=tmp_path, enabled=False)
         result = await read(
             path="",
             mode="media",
             data="bm90IGFuIGltYWdl",
-            sandbox=Sandbox(),
+            sandbox=executor,
         )
 
         assert _failure(result).error.code == "unsupported_content"
@@ -363,14 +348,8 @@ class TestFilesystemRead:
             + b"\x00" * 8
         )
 
-        class Sandbox:
-            session_root = tmp_path / "session"
-            enabled = False
-
-            def resolve_filesystem_args(self, _operation, args):
-                return args
-
-        result = await read_file(str(path), sandbox=Sandbox())
+        executor = sandbox_executor(workspace_root=tmp_path, enabled=False)
+        result = await read_file(str(path), sandbox=executor)
 
         assert _images(result) == ()
 
@@ -484,7 +463,7 @@ class TestFilesystemMutation:
 
         path = tmp_path / "code.py"
         path.write_text("value = 1\n", encoding="utf-8")
-        policy = SandboxPolicy(workspace_root=tmp_path, enabled=False)
+        policy = sandbox_executor(workspace_root=tmp_path, enabled=False)
 
         assert "expected_sha256" not in inspect.signature(edit).parameters
         await read_file("code.py", sandbox=policy)
@@ -595,11 +574,11 @@ class TestFilesystemSandboxContract:
         workspace = tmp_path / "workspace"
         workspace.mkdir()
         (workspace / "sample.txt").write_text("alpha\nbeta\n", encoding="utf-8")
-        policy = SandboxPolicy(workspace_root=workspace)
+        policy = sandbox_executor(workspace_root=workspace)
         if not policy.backend_available:
             pytest.skip("bubblewrap is not installed")
 
-        host = await read_file("sample.txt", sandbox=SandboxPolicy(
+        host = await read_file("sample.txt", sandbox=sandbox_executor(
             enabled=False, workspace_root=workspace
         ))
         isolated = await read_file("sample.txt", sandbox=policy)
@@ -614,7 +593,7 @@ class TestFilesystemSandboxContract:
     async def test_real_bwrap_mutation_lifecycle(self, tmp_path):
         workspace = tmp_path / "workspace"
         workspace.mkdir()
-        policy = SandboxPolicy(workspace_root=workspace)
+        policy = sandbox_executor(workspace_root=workspace)
         if not policy.backend_available:
             pytest.skip("bubblewrap is not installed")
 

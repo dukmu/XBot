@@ -1,147 +1,186 @@
-"""Agent-facing tools owned by the permissions plugin."""
+"""Request a filesystem grant through the standard permission approval flow."""
 
 from __future__ import annotations
 
+import secrets
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from pathlib import Path
-import secrets
-import re
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 from XBotv2.core.api.parts import TextPart
 from XBotv2.core.api.tools import Tool, ToolError, ToolFailed, ToolOutput, ToolSucceeded
-from XBotv2.permissions.api.models import Allowed, Approval, ApprovalPort, NamedPermission, PermissionRequest
-from XBotv2.permissions.api.models import PermissionsPort, ReviewAction
 from XBotv2.permissions.api.approvals import request_decision
-from XBotv2.permissions.impl.patterns import compile_pattern
-from XBotv2.permissions.impl.rules import resolved_paths
+from XBotv2.permissions.api.models import (
+    Allowed,
+    Approval,
+    ApprovalPort,
+    Denied,
+    NamedPermission,
+    PermissionRequest,
+    ReviewAction,
+)
+from XBotv2.permissions.api.paths import PathAccess, PathResource
 
 if TYPE_CHECKING:
-    from XBotv2.agentloop.api.contracts import ToolsPort
+    from XBotv2.permissions.impl.paths import FilesystemPermissions
 
 
-def exact_permission_args(tool: Tool, patterns: dict[str, str]) -> dict[str, str] | None:
-    """A named request is reviewable when every argument has one literal value."""
-    schema = tool.parameters
-    properties = schema.get("properties", {})
-    if schema.get("additionalProperties") is not False or patterns.keys() != properties.keys():
-        return None
-    args = {}
-    for name, pattern in patterns.items():
-        value = re.sub(r"\\(.)", r"\1", pattern)
-        if properties[name].get("type") != "string" or re.escape(value) != pattern:
-            return None
-        args[name] = value
-    if tool.sandbox_escape is not None and tool.sandbox_escape(args) is not None:
-        return None
-    return args
+# Identifier used both as the request source (so the client UI can branch
+# on it) and in tests. Keep it a module-level constant.
+Source = "request_access"
+
+AccessLiteral = Literal["readonly", "readwrite"]
+
+ApplyDecision = Callable[[PermissionRequest, Approval], Awaitable[Approval]]
 
 
-async def request_tool_permission(
-    tool: str,
-    params: dict[str, str],
-    reason: str,
-    *,
-    approval: ApprovalPort,
-    apply_permission_decision: Callable[
-        [PermissionRequest, Approval], Awaitable[Approval]
-    ],
-    review_action: ReviewAction | None = None,
-) -> ToolSucceeded | ToolFailed:
-    """Request approval for a restricted permission rule on one tool."""
-    if not tool.strip():
-        raise ValueError("tool must not be empty")
-    if not reason.strip():
-        raise ValueError("reason must not be empty")
-    for name, pattern in params.items():
-        if not name.strip():
-            raise ValueError("parameter names must not be empty")
-        compile_pattern(pattern)
-    payload = PermissionRequest(
-        interaction_id=f"permission:{secrets.token_hex(8)}",
-        source="request_permission",
-        subject=NamedPermission(tool=tool, params=params),
-        reason=reason,
-        review_action=review_action,
-    )
-    result = await request_decision(approval, payload, apply_permission_decision)
-    if not isinstance(result, Allowed):
-        return ToolFailed(error=ToolError(code="permission_rejected", message=result.reason or f"Permission was not granted for {tool}."), output=ToolOutput())
-    scope = result.scope
-    return ToolSucceeded(output=ToolOutput(parts=(TextPart(text=f"Permission granted for {tool} ({scope})."),)))
-
-
-class RequestPermissionTool:
-    """Agent Tool handler with explicit permission dependencies."""
+class RequestAccessTool:
+    """Agent Tool handler with explicit permission and settings dependencies."""
 
     def __init__(
         self,
         approval: ApprovalPort,
-        apply_permission_decision: Callable[
-            [PermissionRequest, Approval], Awaitable[Approval]
-        ],
         *,
-        tools: ToolsPort | None = None,
-        permissions: PermissionsPort | None = None,
-        workspace: Path | None = None,
-        artifacts=None,
+        apply_decision: ApplyDecision,
+        session_scope_label: str = "",
+        policy: FilesystemPermissions,
     ) -> None:
         self._approval = approval
-        self._apply_permission_decision = apply_permission_decision
-        self._tools = tools
-        self._permissions = permissions
-        self._workspace = workspace
-        self._artifacts = artifacts
+        self._apply_decision = apply_decision
+        self._session_scope_label = session_scope_label
+        self._policy = policy
 
     async def invoke(
         self,
-        tool: str,
-        params: dict[str, str],
-        reason: str,
+        path: str,
+        access: AccessLiteral = "readonly",
+        reason: str = "",
     ) -> ToolSucceeded | ToolFailed:
-        """Request tool permission in advance for a future matching call.
+        """Request read or write access to one file or directory under the thread’s path permissions.
 
-        tool: Exact registered tool name.
-        params: Parameter names mapped to full-match regular expressions.
-            Omitted parameters are unconstrained; constrain every argument
-            that defines the intended authorization scope.
-        reason: Explain why subsequent calls need this scope.
+        path: Absolute or workspace-relative path. Use the smallest authorized
+            directory that covers the task when several descendants are needed.
+        access: Choose readonly for reading and readwrite for edits.
+        reason: Explain why the upcoming tool call needs this access.
 
-        Call a tool directly for its normal approval prompt. This tool grants
-        permission only. Sandbox path limits and explicit denies stay in force.
+        A one-use grant covers one matching filesystem operation. A human can
+        grant session access to the directory and its descendants. If denied,
+        report the blocker instead of requesting each descendant separately.
         """
-        target = self._tools.resolve(tool) if self._tools is not None else None
-        if self._tools is not None and target is None:
+        try:
+            normalized_path, access_value = _normalize_request(path, access)
+        except ValueError as exc:
             return ToolFailed(
-                error=ToolError(code="tool_unavailable", message=f"Tool {tool!r} is unavailable in this thread."),
+                error=ToolError(code="invalid_access_request", message=str(exc)),
                 output=ToolOutput(),
             )
-        args = exact_permission_args(target, params) if target is not None else None
-        review_action = None
-        if args is not None and target is not None:
-            if self._permissions is not None and self._permissions.check(tool, args) == "deny":
-                return ToolFailed(error=ToolError(code="permission_rejected", message="Policy denies the requested tool call."), output=ToolOutput())
-            # A future grant must bind one filesystem target or a fully literal
-            # call that has no shell execution environment to rebind later.
-            try:
-                paths = resolved_paths(tool, dict(args), self._workspace, self._artifacts)
-            except (OSError, RuntimeError, ValueError):
-                paths = None
-            if paths is not None and len(paths) <= 1 and target.kind != "execute":
-                review_action = ReviewAction("tool_permission", {
-                    "tool": tool, "tool_kind": target.kind, "arguments": dict(args),
-                    "resolved_path": next(iter(paths.values()), None),
-                })
-        return await request_tool_permission(
-            tool,
-            params,
-            reason,
-            approval=self._approval,
-            apply_permission_decision=self._apply_permission_decision,
+        if not reason.strip():
+            return ToolFailed(
+                error=ToolError(
+                    code="invalid_access_request",
+                    message="reason must not be empty",
+                ),
+                output=ToolOutput(),
+            )
+
+        requested = self._policy.resolve_read_path(normalized_path)
+        target = requested.resolve()
+        if not self._policy.can_grant_resource(requested, access_value):
+            return ToolFailed(
+                error=ToolError(code="access_denied", message="The path policy forbids this grant."),
+                output=ToolOutput(),
+            )
+        normalized_path = str(target)
+        review_action = (
+            ReviewAction("filesystem_access", {"path": normalized_path, "access": access_value})
+            if target.parent != target else None
+        )
+
+        request = PermissionRequest(
+            interaction_id=f"path-access:{secrets.token_hex(8)}",
+            source=Source,
+            subject=NamedPermission(
+                tool=Source,
+                params={
+                    "path": normalized_path,
+                    "access": access_value,
+                },
+            ),
+            reason=reason,
+            resume_supported=False,
+            session_scope_label=self._session_scope_label,
             review_action=review_action,
+        )
+        decision = await request_decision(self._approval, request, self._apply_decision)
+        if not isinstance(decision, Allowed):
+            return ToolFailed(
+                error=ToolError(
+                    code="access_denied",
+                    message=decision.reason or "Path access request was denied.",
+                ),
+                output=ToolOutput(),
+            )
+        return ToolSucceeded(
+            output=ToolOutput(
+                parts=(
+                    TextPart(
+                        text=(
+                            f"Path access granted for {normalized_path} "
+                            f"({access_value}, scope={decision.scope})."
+                        )
+                    ),
+                ),
+            ),
         )
 
     def as_tool(self) -> Tool:
         return replace(
-            Tool.from_function(self.invoke, name="request_permission"), disclosure_group="access"
+            Tool.from_function(self.invoke, name=Source),
+            disclosure_group="access",
         )
+
+
+def _normalize_request(path: str, access: str) -> tuple[str, PathAccess]:
+    cleaned = path.strip()
+    if not cleaned:
+        raise ValueError("path must not be empty")
+    if access not in ("readonly", "readwrite"):
+        raise ValueError("access must be readonly or readwrite")
+    return cleaned, access
+
+
+def build_apply_path_access(
+    policy: FilesystemPermissions,
+) -> ApplyDecision:
+    async def apply_decision(request: PermissionRequest, decision: Approval) -> Approval:
+        if not isinstance(decision, Allowed):
+            return decision
+        if not isinstance(request.subject, NamedPermission):
+            raise TypeError("Filesystem resource approvals require a named permission.")
+        resource = PathResource.model_validate(request.subject.params)
+        path = policy.resolve_read_path(resource.path)
+        if path.resolve() != path:
+            return Denied(reason="The filesystem resource changed after approval was requested.")
+        if not policy.can_grant_resource(path, resource.access):
+            return Denied(reason="The path policy forbids this grant.")
+        automatic = decision.reviewer == "auto_review"
+        if automatic:
+            action = request.review_action
+            target = action.details.get("path") if action is not None else None
+            if not isinstance(target, str) or path.resolve() != Path(target):
+                return Denied(reason="The filesystem resource changed after review.")
+            path = Path(target)
+        if not await policy.grant_resource(str(path), resource.access, once=decision.scope == "once"):
+            return Denied(reason="The path policy forbids this grant.")
+        return decision
+
+    return apply_decision
+
+
+__all__ = [
+    "AccessLiteral",
+    "ApplyDecision",
+    "RequestAccessTool",
+    "Source",
+    "build_apply_path_access",
+]

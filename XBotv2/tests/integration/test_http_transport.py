@@ -53,6 +53,8 @@ from XBotv2.session.api.storage import THREAD_REPOSITORY
 from XBotv2.core.api.artifacts import ArtifactKind
 from XBotv2.permissions.api.models import PERMISSIONS
 from XBotv2.sandbox.api.models import SANDBOX
+from XBotv2.permissions.api.paths import PATH_PERMISSIONS
+from XBotv2.commands.api.contracts import COMMANDS
 from XBotv2.core.api.tools import (
     Tool,
     ToolCall,
@@ -299,14 +301,14 @@ async def test_session_permission_and_sandbox_settings_are_owned_and_apply_on_re
     async with XBotClient("http://test", transport=ASGITransport(app=http_app)) as sdk:
         await sdk.open_session(session_id=session_id, thread_id="main")
         original = await sdk.list_plugin_config(session_id, "main", scope="session")
-        permissions = {"default_decision": "deny", "rules": []}
+        permissions = {"default_decision": "deny", "rules": [], "paths": {"external_read": "deny"}}
         saved_permissions = await sdk.update_plugin_config(
             session_id,
             "main",
             "permissions",
             PatchPluginConfig(scope="session", revision=original.revision, config=permissions),
         )
-        sandbox = {"enabled": True, "network": False, "external_write": "deny"}
+        sandbox = {"enabled": True, "network": False}
         saved = await sdk.update_plugin_config(
             session_id,
             "main",
@@ -317,11 +319,24 @@ async def test_session_permission_and_sandbox_settings_are_owned_and_apply_on_re
         assert entries["permissions"] == permissions
         assert entries["sandbox"] == sandbox
 
+        active = await http_app.state.manager.locate(session_id, "main")
+        paths = active.require(PATH_PERMISSIONS)
+        assert paths.config.external_read == "deny"
+        command = active.require(COMMANDS).get("permission")
+        assert (await command.handler("add readonly /probe-reference")).status == "ok"
+        assert paths.check_filesystem_access("read", {"path": "/probe-reference"}) == []
+
         await sdk.close_session(session_id)
         await sdk.open_session(session_id=session_id, thread_id="main", mode="resume")
         active = await http_app.state.manager.locate(session_id, "main")
         assert active.require(PERMISSIONS).check("shell") == "deny"
         assert active.require(SANDBOX).network is False
+        paths = active.require(PATH_PERMISSIONS)
+        assert paths.config.external_read == "deny"
+        assert paths.check_filesystem_access("read", {"path": "/probe-reference"}) == []
+        command = active.require(COMMANDS).get("permission")
+        assert (await command.handler("remove 1")).status == "ok"
+        assert paths.check_filesystem_access("read", {"path": "/probe-reference"})
 
         reset = await sdk.update_plugin_config(
             session_id,
@@ -433,7 +448,7 @@ async def http_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             {
                 "id": "sandbox",
                 "name": "sandbox",
-                "config": {"enabled": False, "resources": []},
+                "config": {"enabled": False},
             },
             {
                 "id": "permissions",
@@ -442,7 +457,7 @@ async def http_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
                     "default_decision": "allow",
                     "rules": [
                         {"tool_pattern": "ask_user", "decision": "ask"},
-                        {"tool_pattern": "request_permission", "decision": "ask"},
+                        {"tool_pattern": "request_access", "decision": "ask"},
                         {"tool_pattern": "edit", "decision": "ask"},
                     ],
                 },
@@ -681,13 +696,9 @@ async def test_http_open_session_returns_agent_name(client: httpx.AsyncClient) -
     ask_user = next(item for item in tools if item["name"] == "ask_user")
     assert ask_user["parameters"]["required"] == ["question", "options"]
     assert ask_user["description"]
-    request_permission = next(
-        item for item in tools if item["name"] == "request_permission"
-    )
-    assert request_permission["parameters"]["properties"]["params"] == {
-        "type": "object",
-        "additionalProperties": {"type": "string"},
-    }
+    request_access = next(item for item in tools if item["name"] == "request_access")
+    assert request_access["parameters"]["properties"]["access"]["enum"] == ["readonly", "readwrite"]
+    assert {item["name"] for item in tools}.isdisjoint({"request_permission", "request_sandbox_access"})
 
 
 
@@ -1202,13 +1213,13 @@ async def test_http_builtin_commands_execute_through_command_plane(
     assert "Workspace access:" in sandbox["message"]
     assert "External access:" in sandbox["message"]
 
-    added = await run("/sandbox add readonly /tmp/reference")
+    added = await run("/permission add readonly /tmp/reference")
     assert added["status"] == "ok"
-    resources = await run("/sandbox resources")
-    assert '\"path\": \"/tmp/reference\"' in resources["message"]
-    removed = await run("/sandbox remove 1")
+    resources = await run("/permission paths")
+    assert "readonly /tmp/reference" in resources["message"]
+    removed = await run("/permission remove 1")
     assert removed["status"] == "ok"
-    resources = await run("/sandbox resources")
+    resources = await run("/permission paths")
     assert "/tmp/reference" not in resources["message"]
 
     assert (await run("/sandbox reset enabled"))["status"] == "ok"
@@ -1618,37 +1629,6 @@ async def test_live_interaction_is_pending_before_event_is_published(
 
 
 @pytest.mark.asyncio
-async def test_request_permission_tool_emits_request_id() -> None:
-    """Permission requests carry a typed interaction ID through approval."""
-    from XBotv2.permissions.impl.tools import request_tool_permission
-    from XBotv2.permissions.api.models import Allowed
-
-    captured: dict[str, Any] = {}
-
-    class _Approval:
-        async def request(self, event):
-            captured["event"] = event
-            return Allowed(scope="once")
-
-    async def apply_decision(_event, decision):
-        captured["decision"] = (decision.kind, decision.scope)
-        return decision
-
-    result = await request_tool_permission(
-        "shell",
-        {},
-        "needs approval",
-        approval=_Approval(),
-        apply_permission_decision=apply_decision,
-    )
-    assert isinstance(result, ToolSucceeded)
-    assert captured["decision"] == ("allowed", "once")
-    event = captured["event"]
-    assert event.interaction_id
-    assert event.source == "request_permission"
-
-
-@pytest.mark.asyncio
 async def test_http_permission_response_rejects_always_scope() -> None:
     from XBotv2.permissions.api.protocol import PermissionResponseRequest
 
@@ -1664,7 +1644,7 @@ async def test_http_permission_response_rejects_always_scope() -> None:
 @pytest.mark.parametrize(
     ("plugin_id", "invalid"), [
         ("permissions", {"default_decision": "sometimes"}),
-        ("sandbox", {"external_read": "ask"}),
+        ("permissions", {"paths": {"external_read": "ask"}}),
     ],
 )
 async def test_http_config_edit_validates_the_owning_plugin_schema(http_app, plugin_id, invalid) -> None:
@@ -1726,7 +1706,7 @@ async def test_http_open_session_failure_returns_stable_json_error(tmp_path: Pat
             {
                 "id": "sandbox",
                 "name": "sandbox",
-                "config": {"enabled": False, "resources": []},
+                "config": {"enabled": False},
             },
             {
                 "id": "permissions",
@@ -1735,7 +1715,7 @@ async def test_http_open_session_failure_returns_stable_json_error(tmp_path: Pat
                     "default_decision": "allow",
                     "rules": [
                         {"tool_pattern": "ask_user", "decision": "ask"},
-                        {"tool_pattern": "request_permission", "decision": "ask"},
+                        {"tool_pattern": "request_access", "decision": "ask"},
                         {"tool_pattern": "edit", "decision": "ask"},
                     ],
                 },
@@ -2465,7 +2445,7 @@ async def _real_client(
             "id": "sandbox",
             "name": "sandbox",
             "config": {
-                "enabled": sandbox_enabled, "resources": [],
+                "enabled": sandbox_enabled,
             },
         },
         {
@@ -2479,7 +2459,7 @@ async def _real_client(
                         "param_patterns": {},
                         "decision": "ask",
                     }
-                    for tool in ("read", "ask_user", "request_permission", "edit")
+                    for tool in ("read", "ask_user", "request_access", "edit")
                 ],
             },
         },
@@ -3423,7 +3403,7 @@ async def skills_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             {
                 "id": "sandbox",
                 "name": "sandbox",
-                "config": {"enabled": False, "resources": []},
+                "config": {"enabled": False},
             },
             {
                 "id": "permissions",
@@ -3436,7 +3416,7 @@ async def skills_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
                             "param_patterns": {},
                             "decision": "ask",
                         }
-                        for tool in ("ask_user", "request_permission", "edit")
+                        for tool in ("ask_user", "request_access", "edit")
                     ],
                 },
             },
@@ -4283,7 +4263,6 @@ async def test_http_plugin_config_persists_sandbox_to_yaml(
     base = f"/sessions/{session_id}/threads/t/plugin-config"
     scope = {"scope": "session"}
     sandbox_path = http_app.state.paths.session(session_id).config_file
-    resources = [{"path": "/tmp/approved", "access": "readwrite"}]
 
     async def replace_sandbox(config):
         catalog = (await client.get(base, params=scope)).json()
@@ -4296,16 +4275,15 @@ async def test_http_plugin_config_persists_sandbox_to_yaml(
         entry = next(row for row in document["plugins"] if row["id"] == "sandbox")
         assert entry["config"] == config
 
-    await replace_sandbox({"enabled": True, "resources": resources, "network": False, "external_read": "deny"})
+    await replace_sandbox({"enabled": True, "network": False})
     ctx = await http_app.state.manager.locate(session_id, "t")
     assert ctx.require(SANDBOX).network is False
-    assert ctx.require(SANDBOX).external_read == "deny"
 
     def fail_refresh(_event):
         raise RuntimeError("temporary sandbox refresh failure")
 
     current = (await client.get(base, params=scope)).json()["revision"]
-    payload = {"revision": current, "config": {"resources": resources}}
+    payload = {"revision": current, "config": {"enabled": True}}
     remove = ctx.on(PLUGIN_CONFIG_CHANGED, fail_refresh, prepend=True)
     try:
         incomplete = await client.patch(f"{base}/sandbox", params=scope, json=payload)
@@ -4325,7 +4303,6 @@ async def test_http_plugin_config_persists_sandbox_to_yaml(
     assert refreshed.status_code == 200, refreshed.text
     assert refreshed.json()["revision"] == saved_revision
     assert ctx.require(SANDBOX).network is True
-    assert ctx.require(SANDBOX).external_read == "readonly"
 
     await http_app.state.manager.close_session(session_id)
     resumed = await client.post(

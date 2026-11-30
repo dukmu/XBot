@@ -26,9 +26,12 @@ from XBotv2.agents.api.events import AGENT_CONFIGURED, COLLECT_AGENT_PLUGIN_SETT
 from XBotv2.agents.api.contracts import AgentCatalogPort, AgentDefinition
 from XBotv2.agentloop.api.events import RUNTIME_EVENT, THREAD_INITIALIZED, RuntimeEvent, ThreadInitialized
 from XBotv2.config.api.events import PLUGIN_CONFIG_CHANGED, PluginConfigChanged
-from XBotv2.core.api.tools import ToolCall
+from XBotv2.core.api.tools import GuardDecision, ToolCall
 from XBotv2.core.api.variables import RuntimeVariables
-from XBotv2.coretools.api.execution import SELECT_SHELL_EXECUTOR, SelectShellExecutor
+from XBotv2.coretools.api.execution import (
+    SELECT_FILESYSTEM_EXECUTOR, SELECT_SHELL_EXECUTOR, SelectFilesystemExecutor, SelectShellExecutor,
+)
+from XBotv2.coretools.api.filesystem import resolve_operation
 from XBotv2.interactions.api.contracts import (
     CLIENT_EVENTS,
     INTERACTIONS,
@@ -36,14 +39,14 @@ from XBotv2.interactions.api.contracts import (
     InteractionRegistration,
 )
 from XBotv2.permissions.api.models import (
+    AgentPermissionConfig,
     PermissionDecision,
     PermissionConfig,
     PermissionPolicy,
-    PermissionPathResolver,
     PermissionRule,
     PermissionsPort,
     PermissionRequest,
-    NamedPermission,
+    ToolPermission,
 )
 from XBotv2.permissions.api.models import (
     Allowed,
@@ -52,13 +55,12 @@ from XBotv2.permissions.api.models import (
 )
 from XBotv2.permissions.api.events import PERMISSION_DECIDED, PermissionDecisionRecorded
 from XBotv2.permissions.api.models import APPROVAL, PERMISSIONS
+from XBotv2.permissions.api.paths import PATH_PERMISSIONS
+from XBotv2.permissions.impl.paths import FilesystemPermissions
+from XBotv2.permissions.impl.tools import RequestAccessTool, build_apply_path_access
 from XBotv2.permissions.impl.guard import PermissionGuard
 from XBotv2.permissions.impl.commands import build_permissions_commands
-from XBotv2.permissions.impl.rules import (
-    permission_rule_for_tool_call,
-    requested_permission_rule,
-    resolved_paths,
-)
+from XBotv2.permissions.impl.rules import permission_rule_for_tool_call
 from XBotv2.permissions.impl.system import PermissionSystem
 from XBotv2.permissions.impl.storage import SCHEMA, PermissionGrants
 from XBotv2.permissions.impl.approval import ApprovalService
@@ -97,7 +99,6 @@ class PermissionsService(PermissionsPort):
         store: PermissionGrants,
         parent: PermissionsPort | None = None,
         tools: ToolsPort | None = None,
-        artifacts=None,
     ) -> None:
         self._base_policies = tuple(policies)
         self._agent_policy: PermissionPolicy | None = None
@@ -105,7 +106,7 @@ class PermissionsService(PermissionsPort):
         self._store = store
         self._lock = asyncio.Lock()
         self._tools = tools
-        self._system = PermissionSystem(variables=variables, parent=parent, artifacts=artifacts)
+        self._system = PermissionSystem(variables=variables, parent=parent)
         self._rebuild()
 
     def _rebuild(self) -> None:
@@ -132,9 +133,8 @@ class PermissionsService(PermissionsPort):
         args: dict[str, JsonValue] | None = None,
         *,
         inherited: bool = False,
-        path_resolver: PermissionPathResolver | None = None,
     ) -> PermissionDecision:
-        return self._system.check(tool_name, args, inherited=inherited, path_resolver=path_resolver)
+        return self._system.check(tool_name, args, inherited=inherited)
 
     def explicit_allow(
         self,
@@ -143,24 +143,18 @@ class PermissionsService(PermissionsPort):
         *,
         constrain_param: str | None = None,
         inherited: bool = False,
-        path_resolver: PermissionPathResolver | None = None,
     ) -> bool:
         return self._system.explicit_allow(
             tool_name,
             args,
             constrain_param=constrain_param,
             inherited=inherited,
-            path_resolver=path_resolver,
         )
 
     def grant_once(
-        self, tool_name: str, param_patterns: dict[str, str], *, path_scope: str | None = None,
+        self, tool_name: str, param_patterns: dict[str, str],
     ) -> None:
-        self._system.grant_once(tool_name, param_patterns, path_scope=path_scope)
-
-    def resolved_paths(self, tool: str, args: dict[str, JsonValue]) -> dict[str, str]:
-        system = self._system
-        return resolved_paths(tool, args, system.variables.get("workspace"), system.artifacts)
+        self._system.grant_once(tool_name, param_patterns)
 
     def consume_once(self, tool_name: str, args: dict[str, JsonValue]) -> None:
         self._system.consume_once(tool_name, args)
@@ -233,6 +227,8 @@ class PermissionsService(PermissionsPort):
     inject=(
         THREAD_REPOSITORY,
         'thread_info',
+        'thread_paths',
+        'data_root',
         'interactive',
         SESSIONS,
         TOOLS,
@@ -244,19 +240,20 @@ class PermissionsService(PermissionsPort):
         AGENT_CATALOG,
     ),
     optional=(CLIENT_EVENTS, INTERACTIONS, COMMANDS),
-    provide=(APPROVAL, PERMISSIONS, _REVIEWER),
+    provide=(APPROVAL, PERMISSIONS, PATH_PERMISSIONS, _REVIEWER),
     config=PermissionConfig,
     supports_subagents=True,
     required_in_subagents=True,
 )
 async def mount_thread(ctx: Context, config: PermissionConfig) -> None:
     info = ctx.thread_info
-    parent = None
+    parent = parent_paths = None
     if info.parent_thread_id:
         parent_scope = await ctx.require(SESSIONS).locate(
             info.session_id, info.parent_thread_id
         )
         parent = parent_scope.require(PERMISSIONS)
+        parent_paths = parent_scope.require(PATH_PERMISSIONS)
         reviewer = parent_scope.require(_REVIEWER)
     else:
         reviewer = PermissionReviewer(ctx, config.review)
@@ -303,15 +300,48 @@ async def mount_thread(ctx: Context, config: PermissionConfig) -> None:
         grants,
         parent=parent,
         tools=ctx.require(TOOLS),
-        artifacts=ctx.artifacts,
     )
     ctx.set(PERMISSIONS, permissions)
+    paths = FilesystemPermissions(
+        config.paths,
+        data_root=ctx.data_root,
+        workspace_root=info.workspace_root,
+        session_root=ctx.thread_paths.root,
+        artifacts_root=ctx.thread_paths.artifacts_dir,
+        artifacts=ctx.artifacts,
+        parent=parent_paths,
+        store=grants,
+    )
+    ctx.set(PATH_PERMISSIONS, paths)
+    ctx.on(SELECT_FILESYSTEM_EXECUTOR, lambda _event: paths)
+    tools = ctx.require(TOOLS)
+    request_available = ctx.interactive and client is not None and interactions is not None
+    if request_available:
+        tool = RequestAccessTool(
+            approval,
+            policy=paths,
+            apply_decision=build_apply_path_access(paths),
+            session_scope_label="Allow for this thread" if info.is_subagent else "",
+        )
+        tools.register(tool.as_tool())
+
+    async def check_paths(call: ToolCall, _entry) -> GuardDecision | None:
+        operation = resolve_operation(call.name, call.args)
+        if operation is not None:
+            executor = await ctx.serial(SELECT_FILESYSTEM_EXECUTOR, SelectFilesystemExecutor())
+            if issues := executor.check_filesystem_access(operation, call.args):
+                return GuardDecision(
+                    "deny", paths.denial_message(issues, request_available=request_available), source="permissions",
+                )
+        return None
+
+    tools.guard(check_paths)
     if ctx.has(COMMANDS):
         commands = ctx.require(COMMANDS)
-        for command in build_permissions_commands(settings, permissions):
+        for command in build_permissions_commands(settings, permissions, paths):
             commands.register(command)
     handlers = PermissionHandlers(
-        permissions, ctx.emit, ctx.require(AGENT_CATALOG), settings, config,
+        permissions, paths, ctx.emit, ctx.require(AGENT_CATALOG), settings, config,
         reviewer=reviewer if not info.is_subagent else None,
     )
 
@@ -328,31 +358,18 @@ async def mount_thread(ctx: Context, config: PermissionConfig) -> None:
         artifacts=ctx.artifacts,
         sandbox_enabled=sandbox_enabled,
     )
-    ctx.require(TOOLS).guard(guard.check, approval=True)
+    tools.guard(guard.check, approval=True)
     ctx.on(THREAD_INITIALIZED, handlers.configure_initial, prepend=True)
     ctx.on(COLLECT_AGENT_PLUGIN_SETTINGS,
-           lambda support: support.validators.update(permissions=PermissionPolicy.model_validate))
+           lambda support: support.validators.update(permissions=AgentPermissionConfig.model_validate))
     ctx.on(AGENT_CONFIGURED, handlers.configure_agent, prepend=True)
     ctx.on(PLUGIN_CONFIG_CHANGED, handlers.update_policy)
-
-    if ctx.interactive and client is not None and interactions is not None:
-        from XBotv2.permissions.impl.tools import RequestPermissionTool
-
-        tool = RequestPermissionTool(
-            approval,
-            handlers.apply_decision,
-            tools=ctx.require(TOOLS),
-            permissions=permissions,
-            workspace=info.workspace_root,
-            artifacts=ctx.artifacts,
-        )
-        ctx.require(TOOLS).register(tool.as_tool())
-
 
 class PermissionHandlers:
     def __init__(
         self,
         permissions: PermissionsService,
+        paths: FilesystemPermissions,
         emit: Callable[[str, object], Awaitable[object]],
         agents: AgentCatalogPort,
         settings: SettingsPort,
@@ -361,6 +378,7 @@ class PermissionHandlers:
         reviewer: PermissionReviewer | None = None,
     ) -> None:
         self._permissions = permissions
+        self._paths = paths
         self._emit = emit
         self._agents = agents
         self._settings = settings
@@ -373,53 +391,21 @@ class PermissionHandlers:
         event: PermissionRequest,
         decision: Approval,
     ) -> Approval:
-        data = event.subject
-        path_scope = None
-        if isinstance(data, NamedPermission) and isinstance(decision, Allowed) and decision.reviewer == "auto_review":
-            action = event.review_action
-            args = action.details.get("arguments") if action is not None else None
-            if not isinstance(args, dict) or self._permissions.check(data.tool, args) == "deny":
-                decision = Denied(reason="Policy denies the requested tool call.")
-            else:
-                path = action.details.get("resolved_path")
-                try:
-                    paths = tuple(self._permissions.resolved_paths(data.tool, args).values())
-                except (OSError, RuntimeError, ValueError):
-                    paths = None
-                if paths != ((path,) if path else ()):
-                    decision = Denied(reason="The tool's resource changed after review.")
-                if isinstance(path, str):
-                    path_scope = re.escape(path)
-        if not isinstance(data, NamedPermission):
-            call = data.tool_call
-            if (
-                isinstance(decision, Allowed)
-                and self._permissions.check(call.name, call.args) == "deny"
-            ):
-                decision = Denied(reason="A deny rule overrides the approval")
+        if not isinstance(event.subject, ToolPermission):
+            raise TypeError("The tool permission handler requires a tool call.")
+        call = event.subject.tool_call
+        if isinstance(decision, Allowed) and self._permissions.check(call.name, call.args) == "deny":
+            decision = Denied(reason="A deny rule overrides the approval")
         rule_decision: PermissionDecision = "allow" if isinstance(decision, Allowed) else "deny"
-        rule = (
-            requested_permission_rule(
-                data.model_dump(),
-                decision=rule_decision,
-            )
-            if isinstance(data, NamedPermission)
-            else self._permissions.rule_for_call(
-                data.tool_call,
-                decision=rule_decision,
-            )
-        )
-        if isinstance(decision, Allowed):
-            if decision.scope == "session":
-                if event.approval_kind == "sandbox_escape":
-                    action = event.review_action
-                    cwd = action.details.get("cwd") if action is not None else None
-                    if not isinstance(cwd, str) or rule.param_patterns.get("cwd") != re.escape(cwd):
-                        return Denied(reason="The command's working directory changed during approval.")
-                    rule = rule.model_copy(update={"approval_kind": "sandbox_escape"})
-                await self._permissions.grant_session(rule)
-            elif isinstance(data, NamedPermission):
-                self._permissions.grant_once(data.tool, data.params, path_scope=path_scope)
+        rule = self._permissions.rule_for_call(call, decision=rule_decision)
+        if isinstance(decision, Allowed) and decision.scope == "session":
+            if event.approval_kind == "sandbox_escape":
+                action = event.review_action
+                cwd = action.details.get("cwd") if action is not None else None
+                if not isinstance(cwd, str) or rule.param_patterns.get("cwd") != re.escape(cwd):
+                    return Denied(reason="The command's working directory changed during approval.")
+                rule = rule.model_copy(update={"approval_kind": "sandbox_escape"})
+            await self._permissions.grant_session(rule)
         await self._emit(
             PERMISSION_DECIDED,
             PermissionDecisionRecorded(
@@ -432,23 +418,26 @@ class PermissionHandlers:
 
     async def configure_initial(self, event: ThreadInitialized) -> None:
         await self._permissions.restore()
+        await self._paths.restore()
         self._configure_agent(self._agents.get(event.metadata.runtime_selection.agent_name))
 
     async def configure_agent(self, event: AgentConfigured) -> None:
         self._configure_agent(self._agents.get(event.runtime_selection.agent_name))
 
     def _configure_agent(self, agent: AgentDefinition | None) -> None:
-        if agent is not None:
-            self._agent_name = agent.name
-            configured = agent.plugin_config.get("permissions")
-            policy = (
-                PermissionPolicy.model_validate({"default_decision": "allow", **configured})
-                if configured is not None
-                else self._config.agent_policies.get(
-                    agent.name, PermissionPolicy(default_decision="allow")
-                )
-            )
-            self._permissions.configure_agent(policy)
+        self._agent_name = agent.name if agent is not None else ""
+        configured = agent.plugin_config.get("permissions") if agent is not None else None
+        if configured is not None:
+            policy = AgentPermissionConfig.model_validate({"default_decision": "allow", **configured})
+        else:
+            policy = self._config.agent_policies.get(self._agent_name, AgentPermissionConfig(default_decision="allow"))
+        self._permissions.configure_agent(policy)
+        if policy.paths is None:
+            self._paths.config = self._config.paths
+        else:
+            patch = policy.paths.model_dump(exclude_unset=True)
+            patch["resources"] = (*policy.paths.resources, *self._config.paths.resources)
+            self._paths.config = self._config.paths.model_copy(update=patch)
 
     async def update_policy(self, event: PluginConfigChanged) -> None:
         if event.plugin_id == "permissions":

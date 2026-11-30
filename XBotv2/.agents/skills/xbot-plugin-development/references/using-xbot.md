@@ -78,8 +78,7 @@ thread and keeps the grant scoped to that thread. [Subagents](../../../../subage
 | Need | Tool or argument |
 | --- | --- |
 | Normal tool approval | Call the tool directly. Its `ask` opens approval. |
-| Permission in advance for a matching tool call | `request_permission` |
-| Read or write a blocked path inside the sandbox | `request_sandbox_access`. A one-use grant matches one file operation and stays within the parent sandbox. |
+| Read or write a blocked file or directory inside the sandbox | `request_access`. Ask for the smallest authorized directory once when working on multiple descendants. A one-use grant matches one operation, and the parent sandbox stays in force. |
 | Run one shell command on the host with an active sandbox | `shell` or `start_shell` with `sandbox_permissions=require_escalated` and a reason. |
 
 An automatic approval is one-use. A human session grant for host execution

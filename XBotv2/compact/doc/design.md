@@ -14,6 +14,12 @@ The `compact` Tool schedules compaction at a build boundary. `/compact` runs the
 
 `BEFORE_CONTEXT_BUILD` and `MODEL_REQUEST_READY` handle scheduled and threshold work. `PRE_COMPACT` can intercept; `POST_COMPACT` and `HISTORY_CHANGED` follow commit. One provider-classified overflow retry is allowed.
 
+Runtime logs correlate attempts, model starts, and terminal outcomes by
+`compaction_id`, session, and thread. The history transaction commits the
+replacement and its terminal marker together. Provider, selection, and
+commit failures close the attempt and clear the client status. A compaction
+changes the working set while the TUI keeps the current transcript viewport.
+
 ### Model context and cache
 
 Compaction intentionally replaces old working-set content with an attributed summary and keeps recent linked turns. The old request prefix changes. Post-compact requests stabilize on the new working set. The summary call has separate usage.

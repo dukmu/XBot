@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pydantic import JsonValue
 
 
@@ -32,11 +33,15 @@ class FilesystemError(Exception):
         self.data = data
 
 
-def execute(operation: str, args: dict[str, JsonValue]) -> dict[str, JsonValue]:
+def execute(
+    operation: str, args: dict[str, JsonValue], *, read_entry: Callable[[Path], bool] | None = None,
+) -> dict[str, JsonValue]:
     handler = _OPERATIONS.get(operation)
     if handler is None:
         return _error("invalid_operation", f"Unknown filesystem operation: {operation}")
     try:
+        if read_entry is not None and operation in {"read", "list", "search", "find"}:
+            return {"ok": True, **handler(**args, read_entry=read_entry)}
         return {"ok": True, **handler(**args)}
     except FilesystemError as exc:
         return _error(exc.code, str(exc), **exc.data)
@@ -62,9 +67,10 @@ def _read(
     max_chars: int = 12000,
     directory_options: dict[str, JsonValue] | None = None,
     capture_version: bool = False,
+    read_entry: Callable[[Path], bool] | None = None,
 ) -> dict[str, JsonValue]:
     if directory_options is not None and Path(path).is_dir():
-        return _list(path, **directory_options)
+        return _list(path, **directory_options, read_entry=read_entry)
     target = _file(path)
     if offset < 0 or char_offset < 0 or limit < 1 or max_chars < 1:
         raise FilesystemError(
@@ -208,13 +214,14 @@ def _list(
     recursive: bool = False,
     max_entries: int = 500,
     include_hidden: bool = True,
+    read_entry: Callable[[Path], bool] | None = None,
 ) -> dict[str, JsonValue]:
     root = _directory(path)
     if max_entries < 1:
         raise FilesystemError("invalid_limit", "max_entries must be >= 1", path=path)
     entries: list[dict[str, JsonValue]] = []
     truncated = False
-    for candidate in _walk_entries(root, recursive=recursive, include_hidden=include_hidden):
+    for candidate in _walk_entries(root, recursive=recursive, include_hidden=include_hidden, read_entry=read_entry):
         if len(entries) >= max_entries:
             truncated = True
             break
@@ -240,6 +247,7 @@ def _search(
     include_hidden: bool = False,
     exclude: list[str] | None = None,
     max_line_chars: int = 1000,
+    read_entry: Callable[[Path], bool] | None = None,
 ) -> dict[str, JsonValue]:
     target = _path(path)
     if not pattern:
@@ -249,7 +257,7 @@ def _search(
     if target.is_dir():
         candidates = (
             (candidate, candidate.relative_to(target).as_posix())
-            for candidate in _walk_files(target, include_hidden, exclude)
+            for candidate in _walk_files(target, include_hidden, exclude, read_entry)
         )
         kind = "directory"
     elif target.is_file():
@@ -303,6 +311,7 @@ def _find(
     kind: str = "file",
     include_hidden: bool = False,
     exclude: list[str] | None = None,
+    read_entry: Callable[[Path], bool] | None = None,
 ) -> dict[str, JsonValue]:
     root = _directory(path)
     if max_results < 1 or kind not in {"file", "directory", "any"}:
@@ -317,6 +326,7 @@ def _find(
         recursive=True,
         include_hidden=include_hidden,
         exclude=exclude,
+        read_entry=read_entry,
     ):
         candidate_kind = "directory" if candidate.is_dir() else "file"
         if kind != "any" and candidate_kind != kind:
@@ -423,7 +433,7 @@ def _copy(source: str, destination: str, overwrite: bool = False) -> dict[str, J
     _prepare_destination(dst, overwrite)
     dst.parent.mkdir(parents=True, exist_ok=True)
     if src.is_dir() and not src.is_symlink():
-        shutil.copytree(src, dst)
+        shutil.copytree(src, dst, symlinks=True)
     else:
         shutil.copy2(src, dst, follow_symlinks=False)
     return {"source": str(src), "destination": str(dst), "copied": True}
@@ -604,29 +614,34 @@ def _walk_entries(
     recursive: bool,
     include_hidden: bool,
     exclude: list[str] | None = None,
+    read_entry: Callable[[Path], bool] | None = None,
 ):
     excluded = set(DEFAULT_EXCLUDES if exclude is None else exclude)
+
+    def visible(parent: Path, name: str) -> bool:
+        return (
+            name not in excluded and _visible(name, include_hidden)
+            and (read_entry is None or read_entry(parent / name))
+        )
+
     if not recursive:
-        for child in sorted(root.iterdir(), key=lambda item: (not item.is_dir(), item.name)):
-            if _visible(child.name, include_hidden) and child.name not in excluded:
-                yield child
+        children = (child for child in root.iterdir() if visible(root, child.name))
+        yield from sorted(children, key=lambda item: (not item.is_dir(), item.name))
         return
     for current, directories, files in os.walk(root, followlinks=False):
-        directories[:] = sorted(
-            name for name in directories
-            if _visible(name, include_hidden) and name not in excluded
-        )
-        for name in directories + sorted(files):
-            if _visible(name, include_hidden) and name not in excluded:
-                yield Path(current) / name
+        parent = Path(current)
+        directories[:] = sorted(name for name in directories if visible(parent, name))
+        yield from (parent / name for name in directories)
+        yield from (parent / name for name in sorted(files) if visible(parent, name))
 
 
-def _walk_files(root: Path, include_hidden: bool, exclude: list[str] | None):
+def _walk_files(root: Path, include_hidden: bool, exclude: list[str] | None, read_entry):
     for path in _walk_entries(
         root,
         recursive=True,
         include_hidden=include_hidden,
         exclude=exclude,
+        read_entry=read_entry,
     ):
         if path.is_file() and not path.is_symlink():
             yield path

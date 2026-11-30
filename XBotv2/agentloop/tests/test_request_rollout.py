@@ -1,19 +1,17 @@
 import asyncio
 from uuid import uuid4
 
-from XBotv2.agentloop.api.context import BuiltContext, HistoryComponent
 from XBotv2.agentloop.api.contracts import AGENT_LOOP
 from XBotv2.agentloop.api.events import Events, ReplaceRequest
 from XBotv2.agentloop.api.rollout import (
-    HistoryEdited, HistorySpan, MessagesCommitted, RequestHeaderChanged, RequestStarted,
-    RolloutBatch, SystemPromptChanged,
+    HistorySpan, InputPromoted, RequestStarted, RolloutBatch,
 )
 from XBotv2.agentloop.api.state import LOOP_STATE
-from XBotv2.agentloop.impl.context_builder import ContextBuilder
+from XBotv2.agentloop.impl.rollout_replay import replay_requests
 from XBotv2.core.api.messages import CompactionSummaryMessage
 from XBotv2.core.api.parts import TextPart
 from XBotv2.core.api.paths import RuntimePaths
-from XBotv2.core.api.provider import ModelRequest, ProviderSystem, ProviderUser
+from XBotv2.core.api.provider import ProviderSystem, ProviderUser
 from XBotv2.llm.impl.mock import MockLLM
 from XBotv2.tests.runtime import thread_scope
 
@@ -24,36 +22,6 @@ async def send(scope, text):
     async with asyncio.timeout(8):
         while loop.busy:
             await asyncio.sleep(0.005)
-
-
-def replay(events):
-    history = []
-    system = ()
-    header = None
-    for event in events:
-        match event:
-            case MessagesCommitted():
-                history.extend(event.messages)
-            case HistoryEdited():
-                first = next(i for i, message in enumerate(history) if message.id == event.source_ids[0])
-                stop = first + len(event.source_ids)
-                assert tuple(message.id for message in history[first:stop]) == event.source_ids
-                history[first:stop] = event.messages
-            case RequestHeaderChanged():
-                header = event
-            case SystemPromptChanged(message=message):
-                system = (message,) if message is not None else ()
-            case RequestStarted():
-                assert header is not None
-                messages = list(system)
-                for component in event.context:
-                    if isinstance(component, HistorySpan):
-                        messages.extend(ContextBuilder.messages_from_components(BuiltContext([
-                            HistoryComponent(message) for message in history[component.start:component.stop]
-                        ])))
-                    else:
-                        messages.append(component.message)
-                yield ModelRequest(messages=tuple(messages), tools=header.tools, selection=header.selection)
 
 
 async def test_request_rollout_records_changes_and_replays_actual_requests(tmp_path):
@@ -89,6 +57,8 @@ async def test_request_rollout_records_changes_and_replays_actual_requests(tmp_p
         prefix = log.read_bytes()
         assert prefix.count(b'"kind":"request_header_changed"') == 1
         assert prefix.count(b'"kind":"system_prompt_changed"') == 1
+        assert prefix.count(b"stable message 0") == 1
+        assert prefix.count(b'"kind":"input_promoted"') == 4
         assert b"stable message 0" not in b"\n".join(
             line for line in prefix.splitlines() if b'"kind":"request_started"' in line
         )
@@ -139,7 +109,8 @@ async def test_request_rollout_records_changes_and_replays_actual_requests(tmp_p
     assert b'"kind":"model_requested"' not in recorded
     events = [event for line in recorded.splitlines() for event in RolloutBatch.model_validate_json(line).events]
     assert len(model.request_history) == 10
-    assert tuple(replay(events)) == model.request_history
+    assert any(isinstance(event, InputPromoted) for event in events)
+    assert tuple(request for _, request in replay_requests(events)) == model.request_history
     changed = [event for event in events if isinstance(event, RequestStarted)][6]
     literals = [component.message for component in changed.context if not isinstance(component, HistorySpan)]
     assert literals == [ProviderUser(parts=(TextPart(text="One request note"),))]

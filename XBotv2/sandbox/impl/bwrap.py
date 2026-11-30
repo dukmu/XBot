@@ -1,6 +1,6 @@
 """Bubblewrap execution backend for XBotv2 sandboxing.
 
-The backend receives mount specs from SandboxPolicy and enforces
+The backend receives mount specs from SandboxExecutor and enforces
 them via bubblewrap process isolation. It does not inspect tool
 arguments or make access decisions.
 """

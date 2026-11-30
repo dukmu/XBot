@@ -4,10 +4,7 @@ from __future__ import annotations
 from contextlib import AsyncExitStack
 from XBotv2.agentloop.api.context import BuiltContext, HistoryComponent
 from XBotv2.agentloop.api.context import ContextCompiler
-import asyncio
-import logging
 from collections.abc import Awaitable, Callable, Sequence
-from uuid import uuid4
 from XBotv2.core.api.tokens import (
     estimate_messages_tokens,
     estimate_model_request_tokens,
@@ -19,7 +16,6 @@ from XBotv2.core.api.domain import (
     RequestObservation,
     ResolvedModelSelection,
     TransactionAborted,
-    TransactionFailed,
     TransactionEnded,
     TransactionRef,
     TransactionStarted,
@@ -29,6 +25,7 @@ from XBotv2.core.api.domain import (
 )
 from XBotv2.core.api.parts import TextPart
 from XBotv2.core.api.provider import ModelRequest, ProviderMessage
+from XBotv2.core.api.runtime_logging import DEFAULT_RUNTIME_LOG
 from XBotv2.core.api.tools import ToolCall
 from XBotv2.llm.api.contracts import ModelPort, ProviderUse
 from XBotv2.agentloop.api.state import ThreadExecution
@@ -52,7 +49,7 @@ from XBotv2.compact.impl.summary import (
 )
 from XBotv2.llm.api.invoke import invoke_llm
 
-logger = logging.getLogger("xbotv2.compact")
+log = DEFAULT_RUNTIME_LOG.bind("compact")
 
 RuntimePublisher = Callable[[object], Awaitable[None]]
 UsageRecorder = Callable[[RequestObservation, UsageDelta], Awaitable[None]]
@@ -97,6 +94,7 @@ def _fit_summary_prefix(
 async def build_compaction_plan(
     *,
     compiler: ContextCompiler,
+    compaction_id: str,
     model: ModelPort | ProviderUse,
     selection: ResolvedModelSelection,
     record_usage: UsageRecorder,
@@ -128,29 +126,22 @@ async def build_compaction_plan(
     )
     if split == 0:
         return None
-    try:
-        await compiler.pin_components(
-            BuiltContext([HistoryComponent(message) for message in messages[:split]]),
-            resources, artifacts=artifacts,
-        )
-        candidate = summary_request(
-            messages[:split], summary_max_chars, artifacts=artifacts, compiler=compiler,
-        )
-        split = _fit_summary_prefix(
-            messages,
-            candidate,
-            max_context_tokens=selection.context_window,
-            output_reservation=selection.generation.max_output_tokens,
-        )
-    except RuntimeError:
-        if reason == "manual":
-            raise
-        logger.warning("automatic compaction auxiliary request cannot fit context")
-        return None
+    await compiler.pin_components(
+        BuiltContext([HistoryComponent(message) for message in messages[:split]]),
+        resources, artifacts=artifacts,
+    )
+    candidate = summary_request(
+        messages[:split], summary_max_chars, artifacts=artifacts, compiler=compiler,
+    )
+    split = _fit_summary_prefix(
+        messages,
+        candidate,
+        max_context_tokens=selection.context_window,
+        output_reservation=selection.generation.max_output_tokens,
+    )
     if split == 0:
-        return None
+        raise RuntimeError("The summary model cannot fit a complete history segment in its context window")
 
-    compaction_id = uuid4().hex
     transaction = TransactionRef(kind="compaction", id=compaction_id)
 
     prefix_messages = messages[:split]
@@ -169,16 +160,12 @@ async def build_compaction_plan(
 
     turn = int(session.turn_count or 0)
     chars_before = history_chars(messages)
-    logger.info(
-        "compaction started reason=%s turn=%d messages=%d history_chars=%d "
-        "context_tokens=%d context_limit=%s estimate_source=%s",
-        reason,
-        turn,
-        len(messages),
-        chars_before,
-        context_tokens_before,
-        context_limit,
-        estimate_source,
+    log.info(
+        "compaction.started", compaction_id=compaction_id, reason=reason, turn=turn,
+        session_id=session.session_id, thread_id=session.thread_id,
+        messages=len(messages), history_chars=chars_before, context_tokens=context_tokens_before,
+        context_limit=context_limit, estimate_source=estimate_source,
+        provider=selection.route.provider, model=selection.route.model,
     )
     await publish_runtime_event(
         CompactionStarted(
@@ -192,67 +179,26 @@ async def build_compaction_plan(
     if record_trajectory is not None:
         await record_trajectory(TransactionStarted(transaction=transaction))
 
-    try:
-        model_request = ModelRequest(
-            messages=(*candidate[:split + 1], candidate[-1]),
-            tools=(),
+    model_request = ModelRequest(
+        messages=(*candidate[:split + 1], candidate[-1]), tools=(), selection=selection,
+    )
+    response = await invoke_llm(model, model_request)
+    await record_usage(
+        RequestObservation(
             selection=selection,
-        )
-        response = await invoke_llm(model, model_request)
-        await record_usage(
-            RequestObservation(
-                selection=selection,
-                purpose=AuxiliaryRequest(
-                    owner="compact",
-                    operation_id=compaction_id,
-                ),
-                estimated_input_tokens=estimate_model_request_tokens(model_request),
-                observed_context=response.observed_context,
-            ),
-            response.usage,
-        )
-        if any(isinstance(part, ToolCall) for part in response.parts):
-            raise RuntimeError("Compaction model must not call tools")
-        summary = normalize_summary(
-            "".join(part.text for part in response.parts if isinstance(part, TextPart)),
-        )
-    except asyncio.CancelledError:
-        if record_trajectory is not None:
-            await record_trajectory(
-                TransactionEnded(
-                    transaction=transaction,
-                    outcome=TransactionAborted(reason="cancelled"),
-                )
-            )
-        await publish_runtime_event(
-            CompactionFailed(
-                reason=reason,
-                message="Compaction cancelled.",
-                automatic=is_automatic_compaction(reason),
-            )
-        )
-        raise
-    except Exception as exc:
-        if record_trajectory is not None:
-            await record_trajectory(
-                TransactionEnded(
-                    transaction=transaction,
-                    outcome=TransactionFailed(error=str(exc) or type(exc).__name__),
-                )
-            )
-        await publish_runtime_event(
-            CompactionFailed(
-                reason=reason,
-                message=str(exc) or type(exc).__name__,
-                automatic=is_automatic_compaction(reason),
-            )
-        )
-        if reason == "manual":
-            raise
-        logger.exception(
-            "automatic compaction failed; continuing with original history"
-        )
-        return None
+            purpose=AuxiliaryRequest(owner="compact", operation_id=compaction_id),
+            estimated_input_tokens=estimate_model_request_tokens(model_request),
+            observed_context=response.observed_context,
+        ),
+        response.usage,
+    )
+    if any(isinstance(part, ToolCall) for part in response.parts):
+        raise RuntimeError("Compaction model must not call tools")
+    if response.stop.kind != "completed":
+        raise RuntimeError(f"Compaction model did not complete its summary ({response.stop.kind})")
+    summary = normalize_summary(
+        "".join(part.text for part in response.parts if isinstance(part, TextPart)),
+    )
 
     compacted = compacted_message(summary, reason=reason)
     compacted_messages = [compacted, *messages[split:]]
@@ -266,7 +212,7 @@ async def build_compaction_plan(
             "Automatic compaction would not reduce the estimated context; "
             "the generated summary is not smaller than the removable prefix."
         )
-        logger.warning(message)
+        log.warning("compaction.unchanged", compaction_id=compaction_id, reason=message)
         await publish_runtime_event(
             CompactionFailed(
                 reason=reason,

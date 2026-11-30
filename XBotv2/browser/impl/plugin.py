@@ -10,9 +10,8 @@ from typing import Literal
 from pydantic import JsonValue
 from XBotv2.core.api.artifacts import ArtifactStorePort
 from XBotv2.core.api.tools import Tool, ToolOutcome
-from XBotv2.coretools.api.execution import (
-    SELECT_FILESYSTEM_EXECUTOR, SelectFilesystemExecutor, check_network_access,
-)
+from XBotv2.coretools.api.execution import check_network_access
+from XBotv2.permissions.api.paths import PATH_PERMISSIONS
 from xcore.api.context import Context
 from .browser import BrowserSession
 from XBotv2.browser.api.models import BrowserConfig
@@ -59,16 +58,17 @@ class BrowserPlugin:
         query: str,
         max_results: int = 5,
         freshness: Literal["day", "week", "month", "year"] | None = None,
+        source: Literal["brave", "duckduckgo", "google", "yandex"] | None = None,
     ) -> ToolOutcome:
         """Search the live public Web and return concise source results.
 
-        The configured search backend returns structured titles, URLs,
-        snippets, and optional dates.
+        Returns titles, URLs, snippets, and optional dates once per result.
 
         Args:
             query: Focused search query, including site: filters when useful.
             max_results: Number of results from 1 to 10; defaults to 5.
             freshness: Optional day, week, month, or year recency filter.
+            source: Optional search source when the default sources miss the topic.
         """
         if denial := await self._network_denial(None):
             return network_disabled(denial)
@@ -76,7 +76,7 @@ class BrowserPlugin:
             query,
             max_results=max_results,
             freshness=freshness,
-            backend=self._config.search.backend,
+            backend=source or self._config.search.backend,
             region=self._config.search.region,
             safesearch=self._config.search.safesearch,
         )
@@ -171,15 +171,14 @@ class BrowserPlugin:
         return await check_network_access(self._context, url)
 
     async def _resolve_file(self, raw: str) -> Path:
-        executor = await self._context.serial(SELECT_FILESYSTEM_EXECUTOR, SelectFilesystemExecutor())
-        if executor is None:
+        paths = self._context.get(PATH_PERMISSIONS, strict=False)
+        if paths is None:
             raise ValueError("File URL is outside the approved filesystem scope")
-        args = executor.resolve_filesystem_args("read_bytes", {"path": raw})
-        if any(
-            issue.get("decision") != "allow"
-            for issue in executor.check_filesystem_access("read_bytes", args)
-        ):
-            raise ValueError("File URL is outside the approved filesystem scope")
+        args = paths.resolve_filesystem_args("read_bytes", {"path": raw})
+        try:
+            paths.authorize_filesystem("read_bytes", args)
+        except PermissionError as error:
+            raise ValueError(str(error)) from error
         return Path(str(args["path"]))
 
     def _browser_session(self) -> BrowserSession:

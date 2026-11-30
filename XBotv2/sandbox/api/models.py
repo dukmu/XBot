@@ -3,20 +3,10 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Literal, Protocol
+from typing import Protocol
 
-from pydantic import BaseModel, ConfigDict, Field
-from pydantic import JsonValue
-
-
-PathAccess = Literal["allow", "readwrite", "readonly", "deny"]
-
-
-class SandboxResourceConfig(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    path: str
-    access: PathAccess = "readonly"
+from pydantic import BaseModel, ConfigDict, JsonValue
+from xcore.api.services import ServiceKey
 
 
 class SandboxConfig(BaseModel):
@@ -24,11 +14,6 @@ class SandboxConfig(BaseModel):
 
     enabled: bool = True
     network: bool = True
-    external_read: PathAccess = "readonly"
-    external_write: PathAccess = "deny"
-    workspace_read: PathAccess = "allow"
-    workspace_write: PathAccess = "allow"
-    resources: list[SandboxResourceConfig] = Field(default_factory=list)
 
 
 class SandboxPort(Protocol):
@@ -56,7 +41,7 @@ class SandboxPort(Protocol):
         self,
         operation: str,
         args: dict[str, JsonValue],
-    ) -> str: ...
+    ) -> str | dict[str, JsonValue]: ...
 
     def resolve_filesystem_args(
         self,
@@ -64,23 +49,11 @@ class SandboxPort(Protocol):
         args: dict[str, JsonValue],
     ) -> dict[str, JsonValue]: ...
 
-    def resolve_read_path(self, path: str) -> Path: ...
-
     def check_filesystem_access(
         self,
         operation: str,
         args: dict[str, JsonValue],
     ) -> list[dict[str, JsonValue]]: ...
 
-
-__all__ = [
-    "PathAccess",
-    "SandboxConfig",
-    "SandboxPort",
-    "SandboxResourceConfig",
-]
-
-
-from xcore.api.services import ServiceKey
 
 SANDBOX = ServiceKey[SandboxPort]("sandbox")

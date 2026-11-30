@@ -19,11 +19,11 @@ async def test_sandbox_backend_has_no_implicit_deadline(tmp_path, monkeypatch):
 async def test_shell_deadline_cancels_sandbox_process_group(tmp_path, monkeypatch, artifact_store):
     from XBotv2.jobs.impl.shell import run_shell_command, ShellTimeoutError
     from XBotv2.sandbox.impl.bwrap import BubblewrapBackend
-    from XBotv2.sandbox.impl.policy import SandboxPolicy
+    from XBotv2.tests.runtime import sandbox_executor
 
     command = [sys.executable, "-c", f"import time; from pathlib import Path; time.sleep(0.4); Path({str(tmp_path / 'late')!r}).touch()"]
     monkeypatch.setattr(BubblewrapBackend, "process_args", lambda *args: command)
-    policy = SandboxPolicy(workspace_root=tmp_path)
+    policy = sandbox_executor(workspace_root=tmp_path)
     with pytest.raises(ShellTimeoutError):
         await run_shell_command("ignored by test backend", sandbox=policy, timeout_seconds=0.05, artifacts=artifact_store)
     await asyncio.sleep(0.45)

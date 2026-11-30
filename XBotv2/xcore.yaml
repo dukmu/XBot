@@ -280,16 +280,17 @@
   config:
     enabled: true
     network: true
-    external_read: readonly
-    external_write: deny
-    workspace_read: allow
-    workspace_write: allow
-    resources: []
 
 - id: permissions
   name: permissions
   config:
     default_decision: ask
+    paths:
+      external_read: readonly
+      external_write: deny
+      workspace_read: allow
+      workspace_write: allow
+      resources: []
     review:
       mode: human
       model_route: null
@@ -304,7 +305,7 @@
       - {tool_pattern: compact, decision: allow}
       - {tool_pattern: 'job', decision: allow}
       - {tool_pattern: '(?:subagent|interact)', decision: allow}
-      - {tool_pattern: '(?:notify_user|ask_user|request_permission|request_sandbox_access)', decision: allow}
+      - {tool_pattern: '(?:notify_user|ask_user|request_access)', decision: allow}
       - {tool_pattern: '(?:search|discover_tools|list_models)', decision: allow}
       - {tool_pattern: '(?:web_search|web_fetch|browser_open|browser_snapshot|browser_screenshot|browser_close)', decision: allow}
       - tool_pattern: todo
@@ -312,20 +313,15 @@
         decision: allow
       - {tool_pattern: read, decision: allow}
       - {tool_pattern: recover_tools, decision: allow}
-      - tool_pattern: edit
-        path_scope: '$${workspace}/.*'
-        decision: allow
+      - {tool_pattern: edit, decision: allow}
       - tool_pattern: path
         param_patterns: {operation: mkdir}
-        path_scope: '$${workspace}/.*'
         decision: allow
       - tool_pattern: path
         param_patterns: {operation: copy, overwrite: '(?:false|False)'}
-        path_scope: '$${workspace}/.*'
         decision: allow
       - {tool_pattern: '(?:shell|start_shell)', decision: allow}
       - {tool_pattern: '(?:browser_click|browser_fill|browser_press|browser_select)', decision: allow}
-      - {tool_pattern: edit, decision: ask}
       - {tool_pattern: path, decision: ask}
       - tool_pattern: .*
         param_patterns:
@@ -407,7 +403,7 @@
   name: browser
   config:
     search:
-      backend: yandex
+      backend: brave,duckduckgo,yandex
       region: wt-wt
       safesearch: moderate
     network:

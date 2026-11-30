@@ -10,9 +10,10 @@ from functools import lru_cache
 from pydantic import TypeAdapter
 
 from XBotv2.agentloop.impl.artifacts import ARTIFACT_REFS, remember_artifact
-from XBotv2.agentloop.impl.input_store import INPUT
+from XBotv2.agentloop.impl.inbox import message_from_input
+from XBotv2.agentloop.impl.input_store import INPUT, pending_input
 from XBotv2.agentloop.api.rollout import (
-    HistoryContext, HistoryEdited, HistorySpan, MessagesCommitted, ModelRequested, RequestStarted,
+    HistoryContext, HistoryEdited, HistorySpan, InputPromoted, MessagesCommitted, ModelRequested, RequestStarted,
     TransactionRecorded,
 )
 from XBotv2.agentloop.impl.journal import ThreadJournal
@@ -606,6 +607,11 @@ def _record_transaction(tx, session_id, event, timestamp):
 
 def project_history(tx: WriteTx, session_id: str, event):
     match event:
+        case InputPromoted(input_id=input_id, starts_turn=starts_turn):
+            item = pending_input(tx, input_id)
+            if item is None:
+                raise ValueError(f"Rollout promotion has no pending input: {input_id}")
+            return _append_messages(tx, session_id, (message_from_input(item),), starts_turn)
         case MessagesCommitted():
             return _append_messages(tx, session_id, event.messages, event.starts_turn)
         case HistoryEdited():
@@ -748,8 +754,19 @@ class HistoryRepository:
             return await run_file_io(
                 self._data.read, lambda tx: (_head(tx)[_VERSION], _head(tx)[_TURNS])
             )
+        committed = MessagesCommitted(messages=tuple(messages), starts_turn=starts_turn)
+
+        def prepare(tx: WriteTx) -> InputPromoted | MessagesCommitted:
+            if len(committed.messages) == 1 and isinstance(
+                message := committed.messages[0], (HumanInputMessage, RuntimeNoticeMessage),
+            ):
+                item = pending_input(tx, message.id)
+                if item is not None and message_from_input(item) == message:
+                    return InputPromoted(input_id=message.id, starts_turn=starts_turn)
+            return committed
+
         return await self._journal.commit(
-            MessagesCommitted(messages=tuple(messages), starts_turn=starts_turn),
+            prepare,
             validate=lambda tx: _check_version(_head(tx), expected_version),
         )
 

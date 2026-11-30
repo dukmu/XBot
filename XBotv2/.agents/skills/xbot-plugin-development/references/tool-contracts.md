@@ -65,7 +65,7 @@ transactional and removed when the owning runtime is disposed.
 - Keep persisted values JSON-compatible and use the ArtifactStore for large or
   binary outputs. Persist logical artifact IDs, not temporary model paths.
 - Use an owning typed interaction contract when a Tool needs a user answer.
-  `ask_user` and `request_permission` are distinct built-in Tools with distinct
+  `ask_user` and `request_access` are distinct built-in Tools with distinct
   outcomes and should not be recreated by plugins.
 
 ## Related interfaces

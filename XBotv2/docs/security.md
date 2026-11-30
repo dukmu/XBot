@@ -6,23 +6,18 @@ approval payloads, regex examples, and test patterns are in the skill's
 and [sandbox](../sandbox/doc/design.md)
 references.
 
-## Two independent controls
+## Permissions and execution isolation
 
-An active sandbox enforces mounts, network, workspace access, and runtime data
-visibility. The tool permission guard authorizes a requested host execution.
-The permission system is a Tool-call policy: it matches Tool names, parameter
-values, and supported resolved filesystem paths using bounded full-match
-regular expressions.
-
-Tool permission and Sandbox access are separate decisions. An effective
-Sandbox rejection blocks the operation. Child Tool policies, filesystem
-mounts and network access compose with the live parent chain.
+Permissions owns tool rules, filesystem rules and approvals. Tool rules use
+bounded full-match regular expressions. Filesystem rules check the resolved path
+against the workspace, explicit resource rules and the parent thread's access.
+Sandbox builds subprocess mounts from those rules and enforces isolation and
+network settings.
 
 ## Approvals
 
-There are two approval kinds. A permission request covers an ordinary `ask`,
-an advance tool permission via `request_permission`, or a path grant via
-`request_sandbox_access`. A sandbox escape covers a shell command that needs
+There are two approval kinds. A permission request covers an ordinary `ask`
+or a path grant via `request_access`. A sandbox escape covers a shell command that needs
 host execution. An ancestor `ask` can be satisfied by approving the requesting
 child's operation. Any applicable ancestor `deny` blocks it.
 
@@ -52,9 +47,9 @@ grant matches the same tool, command, resolved cwd, and escape mode. A blanket
 tool allow still prompts for host execution. When every sandbox layer is off,
 ordinary calls use the host executor under tool permission rules.
 
-`request_sandbox_access` keeps isolation active. It grants a path within the
-parent's sandbox and respects explicit denies. A one-use path grant is consumed
-only by a matching file tool operation. `/sandbox` edits human-owned policy.
+`request_access` asks for a path grant within the parent thread’s access.
+An explicit deny still applies. A one-use grant covers a single matching file
+operation. `/permission` edits path policy and `/sandbox` edits isolation.
 
 ## Paths
 
@@ -62,12 +57,8 @@ only by a matching file tool operation. `/sandbox` edits human-owned policy.
 absolute model-facing paths. Artifact IDs remain logical and persisted. A
 relative Tool path resolves inside the workspace; `session/...` is an ordinary
 workspace path, not a virtual storage prefix.
-Permission `path_scope` is a bounded full-match regex over every resolved path
-argument supported by the Tool operation. Config variables use `$${NAME}` and
-are expanded by the shared configuration loader before plugin validation;
-`${...}` remains literal. Variable values are inserted verbatim, including
-regex metacharacters. See the [permission configuration guide](../permissions/doc/configuration.md#yaml-configuration-and-variable-expansion)
-for rule fields, matching, examples, and precedence.
+Configure filesystem resource roots in `permissions.paths.resources`. The same resource policy serves
+preflight checks, approvals and the execution sandbox. Tool rules govern action approval.
 
 ## Limits
 

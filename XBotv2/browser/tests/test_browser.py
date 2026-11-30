@@ -460,6 +460,7 @@ async def test_web_search_normalizes_ddgs_results(monkeypatch):
                     "date": "2026-07-29",
                 },
                 {"title": "No URL", "body": "skipped"},
+                {"title": "Repeated result", "href": "https://example.com/xbot"},
             ]
 
     fake = FakeDDGS(timeout=20)
@@ -478,14 +479,10 @@ async def test_web_search_normalizes_ddgs_results(monkeypatch):
         await access.close()
 
     assert isinstance(result, ToolSucceeded)
-    # The data is now embedded in content as JSON
-    payload = json.loads(_text(result).split("\n\n")[1])
-    assert payload["results"] == [{
-        "title": "XBot project",
-        "url": "https://example.com/xbot",
-        "snippet": "Readable Agent runtime",
-        "date": "2026-07-29",
-    }]
+    assert "1. XBot project (2026-07-29)" in _text(result)
+    assert _text(result).count("https://example.com/xbot") == 1
+    assert _text(result).count("Readable Agent runtime") == 1
+    assert "Repeated result" not in _text(result)
     assert fake.kwargs["query"] == "xbot"
     assert fake.kwargs["max_results"] == 5
     assert fake.kwargs["timelimit"] == "w"
@@ -784,7 +781,7 @@ async def test_web_fetch_rejects_redirect_to_private_destination(monkeypatch):
         await access.close()
 
     assert isinstance(result, ToolFailed)
-    assert result.error.code == "fetch_failed"
+    assert result.error.code == "web_destination_blocked"
     assert "Private, local, or non-routable" in result.error.message
     assert requests == [(
         "https://93.184.216.34/redirect",

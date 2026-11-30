@@ -194,6 +194,7 @@ class HistoryChanged:
     messages: tuple[ConversationMessage, ...]
     operation: str
     turns: int = 0
+    transcript_changed: bool = True
 
 
 @dataclass(frozen=True, slots=True)

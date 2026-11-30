@@ -25,6 +25,12 @@ class MessagesCommitted(_Event):
     starts_turn: bool = False
 
 
+class InputPromoted(_Event):
+    kind: Literal["input_promoted"] = "input_promoted"
+    input_id: str = Field(min_length=1)
+    starts_turn: bool = False
+
+
 class HistoryEdited(_Event):
     kind: Literal["history_edited"] = "history_edited"
     source_ids: tuple[str, ...] = Field(min_length=1)
@@ -128,6 +134,7 @@ class ModelRequestFailed(_Event):
 
 RolloutEvent: TypeAlias = Annotated[
     MessagesCommitted
+    | InputPromoted
     | HistoryEdited
     | TransactionRecorded
     | InboxUpdated

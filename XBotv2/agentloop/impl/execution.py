@@ -263,6 +263,8 @@ class AgentLoop:
 
     async def _on_history_changed(self, event: HistoryChanged) -> None:
         """Project history replacement (``/clear``, ``/undo``) as an event."""
+        if not event.transcript_changed:
+            return
         page = await self._context.require(ARCHIVE).message_page(
             self.session_id, self.thread_id, limit=160
         )

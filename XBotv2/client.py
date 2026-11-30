@@ -490,6 +490,7 @@ class XBotClient:
             f"{thread_path(session_id, thread_id)}/commands",
             CommandResponse,
             CommandRequest(raw=raw),
+            timeout=httpx.Timeout(self._timeout, read=None),
         )
 
     async def list_agents(
@@ -788,6 +789,7 @@ class XBotClient:
         payload: WireModel | None = None,
         *,
         params: Mapping[str, JsonValue] | None = None,
+        timeout: httpx.Timeout | None = None,
     ) -> ResponseModel:
         if params is not None:
             params = {key: value for key, value in params.items() if value is not None}
@@ -796,6 +798,7 @@ class XBotClient:
             path,
             json=payload.model_dump() if payload is not None else None,
             params=params,
+            timeout=timeout if timeout is not None else httpx.USE_CLIENT_DEFAULT,
         )
         await _raise_for_status(response)
         return TypeAdapter(response_model).validate_python(response.json())

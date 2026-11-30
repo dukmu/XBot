@@ -21,12 +21,33 @@ from XBotv2.agentloop.api.contracts import (
     Inserted,
     Removed,
     Retargeted,
+    RuntimeInput,
 )
 from xcore.api.events import EventDispatch
 from XBotv2.agentloop.api.events import Events, ObserveInbox, PrepareInput
 from XBotv2.core.api.domain import InboxTarget
 from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.messages import ConversationMessage, HumanInputMessage, RuntimeNoticeMessage
+from XBotv2.core.api.parts import MediaPart, TextPart
+
+
+def message_from_input(item: InboxItem) -> HumanInputMessage | RuntimeNoticeMessage:
+    payload = item.input
+    parts = (TextPart(text=payload.content), *(MediaPart(artifact=ref) for ref in payload.media))
+    if isinstance(payload, RuntimeInput):
+        return RuntimeNoticeMessage(id=item.id, source=payload.source, event=payload.event,
+                                    parts=parts, artifacts=payload.artifacts)
+    return HumanInputMessage(id=item.id, parts=parts, artifacts=payload.artifacts,
+                             steering=item.target is InboxTarget.NEXT_STEP)
+
+
+def edited_input(item: InboxItem, change: Edited) -> InboxItem:
+    payload = item.input.model_copy(update={
+        "content": change.content,
+        "artifacts": change.artifacts,
+        "media": item.input.media if change.media is None else change.media,
+    })
+    return item.model_copy(update={"input": payload, "target": change.target or item.target})
 
 
 class AgentInbox:

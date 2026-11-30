@@ -131,8 +131,11 @@ class ThreadJournal:
     async def recover(self) -> None:
         await run_file_io(self._recover)
 
-    async def commit(self, event: RolloutEvent, *, validate=None):
-        return (await self.commit_batch((event,), validate=validate))[0]
+    async def commit(self, event: RolloutEvent | Callable[[WriteTx], RolloutEvent], *, validate=None):
+        def prepare(tx: WriteTx, _offset: int) -> tuple[RolloutEvent, ...]:
+            return (event(tx) if callable(event) else event,)
+
+        return (await self._commit_batch(prepare, validate=validate))[0]
 
     async def record_step(self, trace: RequestTrace | ModelRequestFailed) -> None:
         if isinstance(trace, ModelRequestFailed):

@@ -576,21 +576,32 @@ class TuiApp(App[None]):
         if kind == "prompt":
             assert self.controller is not None
             return await self.controller.submit(parsed.raw, delivery=delivery)
-        await self._run_server_command(parsed)
-
-    async def _run_server_command(self, parsed) -> None:
         assert self.controller is not None
+        state = self.controller.state
+        self.run_worker(
+            self._run_server_command(parsed, (state.session_id, state.thread_id)),
+            name="tui-server-command",
+        )
+
+    async def _run_server_command(self, parsed: ParsedCommand, identity: tuple[str, str]) -> None:
+        assert self.controller is not None
+        state = self.controller.state
+        if identity != (state.session_id, state.thread_id):
+            return
         try:
             result = await self.controller.transport.run_command(f"/{parsed.name} {parsed.args}".strip())
         except Exception as exc:  # noqa: BLE001 — a failed command must be visible
-            self._notify(parsed.name, f"/{parsed.name} failed: {exc}", level="error")
+            if identity == (state.session_id, state.thread_id):
+                self._notify(parsed.name, f"/{parsed.name} failed: {exc}", level="error")
             return
-        if result.status == "ok" and {"commands", "thread", "agents"} & set(result.effects):
-            await self._adopt_commands()
+        if identity != (state.session_id, state.thread_id):
+            return
         message = result.message.strip()
         if not message:
             message = f"/{parsed.name}: no output"
         self._notify(parsed.name, message, level="error" if result.status == "error" else "info")
+        if result.status == "ok" and {"commands", "thread", "agents"} & set(result.effects):
+            await self._adopt_commands()
 
     def _notify(self, kind: str, text: str, *, level: str = "info") -> None:
         if self.controller is not None:

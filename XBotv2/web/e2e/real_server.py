@@ -81,7 +81,7 @@ async def main() -> None:
                     {
                         "id": "sandbox",
                         "name": "sandbox",
-                        "config": {"enabled": False, "resources": []},
+                        "config": {"enabled": False},
                     },
                 ],
                 sort_keys=False,
