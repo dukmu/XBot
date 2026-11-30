@@ -44,6 +44,7 @@ from XBotv2.tui.impl.status import ServerTurn, Status, derive
 from XBotv2.tui.impl.timeline import (
     OPEN_TOOL_STATUSES, AssistantEntry, Delivery, ToolEntry, UserEntry, estimate_text_bytes,
 )
+from XBotv2.tui.impl.transport import WorkspaceChoice
 from XBotv2.tui.impl.transport import TransportConfig, TransportSession
 from XBotv2.tui.impl.view.composer import ComposerModel
 from XBotv2.tui.impl.view.status_bar import StatusLine, status_line_for
@@ -257,10 +258,10 @@ class TuiController:
 
     # --- actions ------------------------------------------------------
 
-    async def connect(self) -> None:
+    async def connect(self, choose_workspace: WorkspaceChoice | None = None) -> None:
         """Attach, then show what was adopted."""
         try:
-            await self.transport.connect()
+            await self.transport.connect(choose_workspace)
         finally:
             await self.flush()
 
@@ -309,10 +310,12 @@ class TuiController:
         *,
         mode: str = "resume",
         workspace_root: str | None = None,
+        choose_workspace: WorkspaceChoice | None = None,
     ) -> None:
         """Attach to another session and redraw from its baseline."""
         await self.transport.switch(
-            session_id=session_id, thread_id=thread_id, mode=mode, workspace_root=workspace_root
+            session_id=session_id, thread_id=thread_id, mode=mode, workspace_root=workspace_root,
+            choose_workspace=choose_workspace,
         )
         await self.flush()
 

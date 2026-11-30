@@ -4109,3 +4109,60 @@ async def test_real_cli_fullscreen_transcript_stream_and_tool_progress(base_url,
                 _tmux("kill-session", "-t", name)
             except AssertionError:
                 pass
+
+
+async def test_resume_workspace_picker_and_cd_keep_the_same_live_session(real_client, tmp_path):
+    from XBotv2.tui.api.service import LocalSessionNavigation
+    from XBotv2.tui.impl.view.selection import SelectionPanel
+
+    old = tmp_path / "original"
+    launch = tmp_path / "launch"
+    new = launch / "next directory"
+    old.mkdir()
+    new.mkdir(parents=True)
+    opened = await real_client.open_session(session_id=SESSION_ID, workspace_root=str(old))
+    await real_client.send_message(SESSION_ID, THREAD_ID, "remember this turn", request_id="workspace-turn")
+    async with aclosing(real_client.stream_events(SESSION_ID, THREAD_ID, after=opened.data.event_cursor)) as events:
+        async for frame in events:
+            if frame.kind == "turn_ended":
+                break
+
+    def resume():
+        return tui_app(
+            real_client,
+            config=TransportConfig(session_id=SESSION_ID, thread_id=THREAD_ID, mode="resume"),
+            local_navigation=LocalSessionNavigation(launch_workspace=launch),
+        )
+
+    app = resume()
+    async with app.run_test(size=(105, 27)) as pilot:
+        await wait_for(pilot, lambda: bool(app.query(SelectionPanel)), description="workspace choice")
+        await pilot.press("escape")
+        await wait_for(pilot, lambda: connected_and_idle(app), description="saved workspace")
+        assert app.workspace == str(old)
+
+    app = resume()
+    async with app.run_test(size=(105, 27)) as pilot:
+        await wait_for(pilot, lambda: bool(app.query(SelectionPanel)), description="workspace choice")
+        await pilot.press("down", "enter")
+        await wait_for(pilot, lambda: app.workspace == str(launch), description="current directory")
+        await wait_for(pilot, lambda: connected_and_idle(app), description="ready in current directory")
+        assert "remember this turn" in transcript_text(app)
+        composer = app.query_one("#composer", Composer)
+        composer.load_text('/cd "next directory"')
+        await pilot.press("enter")
+        try:
+            await wait_for(pilot, lambda: app.workspace == str(new), description="relative directory changed")
+        except AssertionError as error:
+            raise AssertionError(transcript_text(app)) from error
+        assert app.controller.state.session_id == SESSION_ID
+        assert "remember this turn" in transcript_text(app)
+
+        composer.load_text("/pwd")
+        await pilot.press("enter")
+        await wait_for(pilot, lambda: str(new) in transcript_text(app), description="workspace printed")
+        composer.load_text("continue in the new workspace")
+        await pilot.press("enter")
+        await wait_for(pilot, lambda: transcript_text(app).count(REPLY) == 2, description="second reply")
+
+    assert (await real_client.get_thread(SESSION_ID, THREAD_ID)).workspace_root == str(new)

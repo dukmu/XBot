@@ -32,7 +32,7 @@ from XBotv2.protocol.api.models import ErrorResponse, HealthResponse, HelloReque
 from XBotv2.protocol.api.models import OperationRequest, OperationThreadScope
 from XBotv2.agentloop.api.models import AttachmentInput, HistoryMutation, MediaInput
 from XBotv2.session.api.contracts import SessionMode, SessionSummary, ThreadSummary
-from XBotv2.session.api.protocol import ScopeFound, ScopeInfo
+from XBotv2.session.api.protocol import ScopeFound, ScopeInfo, SessionWorkspaceRequest
 from XBotv2.session.api.protocol import CloseResponse, DeleteSessionResponse, ForkResponse, InterruptResponse, MessageRequest, OpenSessionRequest, OpenSessionResponse, OpenThreadRequest, PendingInputListResponse, PendingInputUpdateRequest, RegenerateRequest, SessionListResponse, ThreadListResponse, UndoRequest
 from XBotv2.commands.api.protocol import CommandListResponse, CommandRequest, CommandResponse
 from XBotv2.workspaces.api.protocol import WorkspaceListResponse, WorkspaceSessionPageResponse
@@ -189,6 +189,14 @@ class XBotClient:
         return await self._request(
             "GET", "/sessions", SessionListResponse,
             params={"limit": limit, "cursor": cursor, "workspace_root": workspace_root},
+        )
+
+    async def change_workspace(
+        self, session_id: str, directory: str, *, expected_workspace: str,
+    ) -> SessionSummary:
+        return await self._request(
+            "PATCH", f"/sessions/{_segment(session_id)}/workspace", SessionSummary,
+            SessionWorkspaceRequest(directory=directory, expected_workspace=expected_workspace),
         )
 
     async def list_workspaces(

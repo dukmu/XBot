@@ -56,6 +56,7 @@ logger = logging.getLogger("xbotv2.api")
 
 
 from XBotv2.session.api.protocol import (
+    SessionWorkspaceRequest,
     OpenSessionRequest,
     ThreadListResponse,
     SessionListResponse,
@@ -310,6 +311,14 @@ def build_session_router(
             raise HttpServerError(
                 "invalid_session_title", str(exc), status=400
             ) from exc
+
+    @router.patch("/sessions/{session_id}/workspace", operation_id="change_session_workspace")
+    async def change_workspace_endpoint(
+        session_id: str, payload: SessionWorkspaceRequest,
+    ) -> SessionSummary:
+        return await sessions.change_workspace(
+            session_id, payload.directory, expected_workspace=payload.expected_workspace,
+        )
 
     @router.post(
         "/sessions/{session_id}/fork",

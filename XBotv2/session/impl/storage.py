@@ -408,6 +408,20 @@ class SessionRepository:
 
         await run_file_io(data.write, write)
 
+    async def change_workspace(self, session_id: str, previous: str, target: Path) -> None:
+        self._require_catalog_lease(session_id)
+        data = self.domain(session_id)
+
+        def write(tx):
+            row = tx.get(SESSION, (session_id,))
+            if row is None or row["workspace"] != previous:
+                raise OperationError("workspace_conflict", "The session workspace changed. Reopen the session.")
+            tx.update(SESSION, (session_id,), {
+                "workspace": str(target), "updated_at": datetime.now(timezone.utc).isoformat(),
+            })
+
+        await run_file_io(data.write, write)
+
     async def rename(self, session_id, title):
         lease = self.lease(session_id)
         temporary = lease is None

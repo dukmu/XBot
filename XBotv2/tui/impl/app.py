@@ -27,6 +27,7 @@ from textual.containers import Horizontal, Vertical
 from textual import on
 from textual.widgets import Button, Collapsible, Input, Static, TextArea
 from XBotv2.client import XBotClientError
+from XBotv2.session.api.contracts import ThreadSummary
 
 from XBotv2.jobs.api.contracts import JobView
 from XBotv2.interactions.api.models import UserInputRequest
@@ -395,7 +396,10 @@ class TuiApp(App[None]):
             await self.controller.flush()
             return
         try:
-            await self.controller.connect()
+            navigation = self.local_session_navigation
+            launch = navigation.launch_workspace if navigation is not None else None
+            choose = partial(self._choose_resume_workspace, launch) if launch is not None else None
+            await self.controller.connect(choose)
         except Exception:  # noqa: BLE001 — the reason must be readable, not a traceback
             # ``connect`` has already reported the failure as a visible error and
             # a DISCONNECTED state (the controller flushes in a ``finally``). A
@@ -933,6 +937,75 @@ class TuiApp(App[None]):
             resource="sessions", notice_kind="sessions",
         )
 
+    async def _choose_resume_workspace(self, current: Path, summary: ThreadSummary) -> str:
+        saved = summary.workspace_root
+        if not saved or Path(saved) == current:
+            return saved
+        choice = asyncio.get_running_loop().create_future()
+        await self._show_panel(
+            self._selection_screen(
+                "Choose the session workspace",
+                (Option("saved", "Keep the saved workspace", saved),
+                 Option("current", "Use the current directory", str(current))),
+                searchable=False, compact=True, initial_value="saved", cancel_value="saved",
+                show_selected_detail=True,
+            ),
+            callback=choice.set_result,
+            inline=True,
+        )
+        if await choice != "current":
+            return saved
+        changed = await self._backend.change_workspace(
+            summary.session_id, str(current), expected_workspace=saved,
+        )
+        return changed.workspace_root
+
+    async def _cmd_pwd(self, args: str) -> None:
+        if args.strip():
+            self._notify("workspace", "Usage: /pwd", level="warning")
+        elif self.workspace:
+            self._notify("workspace", self.workspace)
+        else:
+            self._notify("workspace", "No session workspace is available.", level="warning")
+
+    async def _cmd_cd(self, args: str) -> None:
+        try:
+            parts = split_command_args(args)
+        except ValueError as error:
+            self._notify("workspace", str(error), level="warning")
+            return
+        if len(parts) != 1 or not parts[0]:
+            self._notify("workspace", "Usage: /cd <directory>", level="warning")
+            return
+        assert self.controller is not None
+        state = self.controller.state
+        if state.thread is None or state.facts.connection is not Connection.CONNECTED:
+            self._notify("workspace", "Connect to a session before changing its directory.", level="warning")
+            return
+        if state.read_only:
+            self._notify("workspace", "Return to the main thread before changing its directory.", level="warning")
+            return
+        if self._local_handoff_draft("changing the session workspace") is None:
+            return
+
+        async def change(summary: ThreadSummary) -> str:
+            changed = await self._backend.change_workspace(
+                summary.session_id, parts[0], expected_workspace=summary.workspace_root,
+            )
+            return changed.workspace_root
+
+        try:
+            await self.controller.switch_session(
+                state.session_id, state.thread_id, choose_workspace=change,
+            )
+        except (OSError, ValueError, RuntimeError, XBotClientError) as error:
+            self._notify("workspace", f"Could not change workspace: {error}", level="warning")
+            return
+        self._input_history = None
+        await self._adopt_commands()
+        self._start_connection_tasks()
+        self._notify("workspace", self.workspace)
+
     async def _cmd_new(self, args: str) -> None:
         try:
             parts = split_command_args(args)
@@ -1197,7 +1270,12 @@ class TuiApp(App[None]):
                 return
         try:
             if workspace is None:
-                await self.controller.switch_session(session_id, "")
+                current = self.workspace
+                choose = (
+                    partial(self._choose_resume_workspace, Path(current))
+                    if current and self.local_session_navigation is not None else None
+                )
+                await self.controller.switch_session(session_id, "", choose_workspace=choose)
             else:
                 await self.controller.switch_session(
                     "", "main", mode="new", workspace_root=str(workspace)

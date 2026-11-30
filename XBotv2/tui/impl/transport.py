@@ -40,7 +40,7 @@ from XBotv2.protocol.api.models import ServerEvent, HelloResponse
 from XBotv2.agentloop.api.models import AttachmentInput, MediaInput
 from XBotv2.agentloop.api.protocol import ImportedConversation
 from pathlib import Path
-from XBotv2.session.api.contracts import SessionMode, ThreadSummary
+from XBotv2.session.api.contracts import SessionMode, SessionSummary, ThreadSummary
 from XBotv2.session.api.protocol import (
     OpenSessionResponse,
     SessionListResponse,
@@ -76,6 +76,9 @@ if TYPE_CHECKING:
     from XBotv2.session.api.protocol import ScopeInfo
 
 CURSOR_EXPIRED = "session_event_cursor_expired"
+
+
+WorkspaceChoice = Callable[[ThreadSummary], Awaitable[str | None]]
 
 
 class SessionBackend(Protocol):
@@ -150,6 +153,10 @@ class SessionBackend(Protocol):
         overlay_only: bool = False,
     ) -> ConfigurationDocument: ...
 
+
+    async def change_workspace(
+        self, session_id: str, directory: str, *, expected_workspace: str,
+    ) -> SessionSummary: ...
 
     async def list_sessions(self, *, limit: int = 100, cursor: str | None = None, workspace_root: str | None = None) -> SessionListResponse: ...
 
@@ -341,7 +348,7 @@ class TransportSession:
                 attempt += 1
         raise asyncio.CancelledError
 
-    async def connect(self) -> OpenSessionResponse | ThreadSummary:
+    async def connect(self, choose_workspace: WorkspaceChoice | None = None) -> OpenSessionResponse | ThreadSummary:
         """Handshake and adopt the session baseline.
 
         Raises whatever the server raised, after reporting it: the caller decides
@@ -355,6 +362,7 @@ class TransportSession:
                 session_id=self._session_id or None,
                 thread_id=self._thread_id,
                 workspace_root=self._config.workspace_root,
+                choose_workspace=choose_workspace,
             )
         except asyncio.CancelledError:
             raise
@@ -386,8 +394,7 @@ class TransportSession:
                 )
             )
             raise
-        # The descriptor carries no turn answer, so the thread read is what
-        # settles whether a turn is already running on attach.
+        # The descriptor does not include the current turn status.
         if not self.archived:
             await self.watchdog_once()
         self._emit(ConnectionChanged(Connection.CONNECTED))
@@ -429,12 +436,17 @@ class TransportSession:
         session_id: str | None,
         thread_id: str,
         workspace_root: str | None,
+        choose_workspace: WorkspaceChoice | None = None,
     ) -> OpenSessionResponse | ThreadSummary:
         summary = (
             await self._backend.get_thread(session_id, thread_id)
             if mode == "resume" and session_id
             else None
         )
+        if summary is not None and choose_workspace is not None:
+            workspace_root = await choose_workspace(summary) or summary.workspace_root
+            if workspace_root != summary.workspace_root:
+                summary = await self._backend.get_thread(summary.session_id, summary.thread_id)
         if summary is not None and summary.kind == "subagent" and summary.status == "inactive":
             page = await self._backend.list_display_messages(
                 summary.session_id,
@@ -465,6 +477,7 @@ class TransportSession:
         thread_id: str,
         mode: SessionMode = "resume",
         workspace_root: str | None = None,
+        choose_workspace: WorkspaceChoice | None = None,
     ) -> None:
         """Attach to another session without tearing the client down.
 
@@ -479,6 +492,7 @@ class TransportSession:
                 session_id=session_id or None,
                 thread_id=thread_id,
                 workspace_root=workspace_root,
+                choose_workspace=choose_workspace,
             )
             self._baseline_rebuilds = 0
             self._restart.set()
@@ -549,6 +563,7 @@ class TransportSession:
         attempt = 0
         disconnected = False
         while not self._stopped:
+            attachment = self._translator
             try:
                 applied = await self._consume_once()
             except asyncio.CancelledError:
@@ -557,7 +572,7 @@ class TransportSession:
                 if self._stopped:
                     return
                 try:
-                    rebuilt = await self._rebuild_baseline(exc)
+                    rebuilt = await self._rebuild_baseline(exc, attachment)
                 except Exception as recovery_error:
                     exc = recovery_error
                     rebuilt = False
@@ -675,19 +690,21 @@ class TransportSession:
             self._cursor = sequence
         return True
 
-    async def _rebuild_baseline(self, exc: BaseException) -> bool:
-        """Re-open the session for a fresh cursor and history."""
-        if not (
-            isinstance(exc, _EventSequenceGap)
-            or isinstance(exc, XBotClientError) and exc.code in {
-                CURSOR_EXPIRED, "thread_not_active", "invalid_session_event_cursor",
-            }
-        ):
-            return False
-        if self._baseline_rebuilds >= self._config.baseline_rebuilds:
-            return False
-        self._baseline_rebuilds += 1
+    async def _rebuild_baseline(self, exc: BaseException, attachment: FrameTranslator) -> bool:
         async with self._switch_lock:
+            if attachment is not self._translator:
+                # The switch already installed a baseline after this stream failed.
+                return True
+            if not (
+                isinstance(exc, _EventSequenceGap)
+                or isinstance(exc, XBotClientError) and exc.code in {
+                    CURSOR_EXPIRED, "thread_not_active", "invalid_session_event_cursor",
+                }
+            ):
+                return False
+            if self._baseline_rebuilds >= self._config.baseline_rebuilds:
+                return False
+            self._baseline_rebuilds += 1
             await self._open_view(
                 mode="resume", session_id=self._session_id or None,
                 thread_id=self._thread_id, workspace_root=None,

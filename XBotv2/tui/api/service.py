@@ -32,6 +32,7 @@ class LocalSessionNavigation:
     reload: Callable[[str, str, str, TerminalDraft, bool], None] | None = None
     preserve_unactivated: bool = False
     open_unactivated: bool = False
+    launch_workspace: Path | None = None
 
 
 LOCAL_SESSION_NAVIGATION = ServiceKey[LocalSessionNavigation]("local_session_navigation")

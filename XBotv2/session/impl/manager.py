@@ -1024,6 +1024,59 @@ class SessionManager(SessionsPort):
         active = await self._active_by_session((session_id,))
         return await _build_session_summary(self, session_id, active[session_id])
 
+    async def change_workspace(
+        self, session_id: str, directory: str, *, expected_workspace: str,
+    ) -> SessionSummary:
+        async with self._session_operation(session_id):
+            repository = self._repository
+            live = await self.scopes(session_id)
+            row = await repository.row(session_id)
+            if row is not None and row["published"]:
+                previous = row["workspace"]
+            elif live:
+                previous = str(live[0].require(THREAD_INFO).workspace_root)
+            else:
+                raise SessionNotFound(session_id)
+            if previous != expected_workspace:
+                raise OperationError("workspace_conflict", "The session workspace changed. Reopen the session.")
+            try:
+                target = (Path(previous) / Path(directory).expanduser()).resolve()
+                exists = target.is_dir()
+            except (OSError, RuntimeError, ValueError) as error:
+                raise OperationError("invalid_workspace", str(error)) from error
+            if not exists:
+                raise OperationError("workspace_not_found", f"Workspace does not exist: {target}")
+            if target == Path(previous):
+                return await self.session_summary(session_id)
+
+            async with AsyncExitStack() as locks:
+                for scope in live:
+                    loop = scope.require(AGENT_LOOP)
+                    await locks.enter_async_context(loop.idle("change the session workspace"))
+                    if loop.pending_inputs() or await scope.bail(
+                        DEFER_IDLE_UNLOAD, scope.require(LOOP_STATE).session.key,
+                    ):
+                        raise OperationError(
+                            "session_busy", "Finish queued input and background work before changing the workspace.",
+                            retryable=True,
+                        )
+                if row is None or not row["published"]:
+                    main = next(scope for scope in live if not scope.require(THREAD_INFO).is_subagent)
+                    await main.require(THREAD_REPOSITORY).ensure()
+                for scope in live:
+                    scope.require(AGENT_LOOP).stop_accepting_input()
+
+            # Draining acquires the input lock, so release the idle guards first.
+            await self.close_session(session_id, reason="workspace_changed")
+
+            lease = repository.claim(session_id)
+            try:
+                await repository.change_workspace(session_id, previous, target)
+            finally:
+                repository.release(session_id, lease)
+        await self._publish_session_change(session_id)
+        return await self.session_summary(session_id)
+
     async def rename_session(
         self,
         session_id: str,

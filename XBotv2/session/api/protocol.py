@@ -54,6 +54,11 @@ class SessionUpdateRequest(WireModel):
     title: str = Field(min_length=1, max_length=200)
 
 
+class SessionWorkspaceRequest(WireModel):
+    directory: str = Field(min_length=1)
+    expected_workspace: str = Field(min_length=1)
+
+
 OpenSessionResponse: TypeAlias = ResourceResponse[OpenedThread]
 
 

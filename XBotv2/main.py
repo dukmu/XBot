@@ -220,7 +220,7 @@ def main(argv: list[str] | None = None) -> int:
             transport_enabled=args.command not in {"once", "session"},
         ))
         if (
-            args.command in {"tui", "once"}
+            args.command == "once"
             and args.session
             and not getattr(args, "server", None)
         ):
@@ -350,7 +350,8 @@ async def _run_tui(args) -> None:
         pending = None
         navigation = (
             LocalSessionNavigation(reload=reload, draft=draft, preserve_unactivated=True,
-                                   open_unactivated=open_unactivated)
+                                   open_unactivated=open_unactivated,
+                                   launch_workspace=None if reloading else _workspace_root(args))
             if not args.server else None
         )
         try:

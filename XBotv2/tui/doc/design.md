@@ -177,3 +177,16 @@ a sibling, or `d` to remove the selected key and its value. Use the YAML source
 editor for anchors, aliases, and multiline collection layouts.
 
 If an overlay parse error stops local startup, Textual opens that file in the YAML repair editor and shows its location. On a server that has already started, a thread's malformed overlay appears as `warning(config)` and `/settings` remains available. After saving that correction, close Settings and use `/reload` in the local terminal.
+
+### Session working directory
+
+`/pwd` prints the active session directory. `/cd <directory>` changes it for
+the same session and keeps the transcript. Relative paths start at the
+session's current directory. Quote paths containing spaces.
+
+When a local resume starts from a different directory, the TUI offers the saved
+directory and the current directory. Enter or Escape keeps the saved directory
+by default. Choosing the current directory changes the session's saved
+workspace. Active turns, queued inputs, and running jobs must finish first.
+The runtime reloads the session's configuration, path permissions and tools
+against the chosen directory when it reattaches.

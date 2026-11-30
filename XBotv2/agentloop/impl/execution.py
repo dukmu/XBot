@@ -669,9 +669,12 @@ class AgentLoop:
         if ready is not None:
             await ready.wait()
 
+    def stop_accepting_input(self) -> None:
+        self._context.require(LOOP_STATE).session.status = "closing"
+
     async def drain(self) -> None:
         async with self._submission_lock:
-            self._context.require(LOOP_STATE).session.status = "closing"
+            self.stop_accepting_input()
             self._wake_inputs.clear()
         task = self._turn_task
         if task is not None and not task.done() and task is not asyncio.current_task():

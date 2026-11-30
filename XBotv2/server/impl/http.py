@@ -213,6 +213,7 @@ def create_app(
             "session_busy",
             "task_not_background",
             "thread_busy",
+            "workspace_conflict",
         }:
             status = 409
         elif exc.code == "configuration_refresh_failed":
