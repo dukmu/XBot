@@ -50,8 +50,6 @@ def register_client_commands(commands: CommandsPort, app) -> None:
             "/help [command]",
             app._cmd_help,
         ),
-        _client_command("pwd", "Show the session workspace", "/pwd", app._cmd_pwd),
-        _client_command("cd", "Change the session workspace", "/cd <directory>", app._cmd_cd),
         _client_command("settings", "Open this TUI's settings", "/settings", app._cmd_settings),
         _client_command("status", "Inspect the current session, usage and speed", "/status", app._cmd_status),
         _client_command("statusline", "Choose and arrange status line items", "/statusline", app._cmd_statusline),
@@ -89,6 +87,8 @@ def register_client_commands(commands: CommandsPort, app) -> None:
         _client_command(
             "clear-screen", "Clear the visible transcript", "/clear-screen", app._cmd_clear_screen
         ),
+        _client_command("pwd", "Show the session workspace", "/pwd", app._cmd_pwd),
+        _client_command("cd", "Change the session workspace", "/cd <directory>", app._cmd_cd),
         _client_command(
             "recover", "Recall a queued input after an interruption", "/recover", app._cmd_recover
         ),

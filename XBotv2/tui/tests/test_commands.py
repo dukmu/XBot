@@ -50,6 +50,8 @@ def test_the_builtins_are_declared_in_their_search_order() -> None:
         "export",
         "import",
         "clear-screen",
+        "pwd",
+        "cd",
         "recover",
         "exit",
     )
