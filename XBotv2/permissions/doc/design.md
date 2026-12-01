@@ -55,3 +55,5 @@ This query does not consume a grant; the registered tool guard owns authorizatio
 Permissions marks its storage owner handled during fork. The new session starts without the source's approved grants.
 
 Permissions resolves logical artifacts through the shared ArtifactStore. Sandbox supplies isolated execution when enabled.
+
+See the [complete configuration and examples](configuration.md#complete-configuration-example).

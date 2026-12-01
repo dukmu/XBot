@@ -44,3 +44,16 @@ Publishing commits the message before attempting delivery. `notify` accepts `non
 The `teams` capability version 1 publishes `teams.manage`, `teams.list`, `teams.publish`, and `teams.read` through `/operations`. `teams.list` takes the thread scope directly. The other requests carry it in `actor`. The HTTP read selection accepts `{"total":true}`, `{"latest":5}`, `{"ids":["message-id"]}`, or `{"after":"message-id","count":5}`. Error bodies carry `status`, `code`, and `message`, with the same status on the HTTP response.
 
 The plugin persists membership, board messages, and operation receipts in its own Session-scoped ORM models. A fork copies the board and starts fresh operation receipts. Notifications use the AgentLoop's durable input ID to recognize earlier delivery.
+
+## Complete configuration example
+
+Paste this overlay into the applicable [configuration file](../../loader/doc/design.md#configuration-files).
+
+Create and manage teams through its tools. This plugin exposes no config
+keys. The declaration ID is `teams` and the module name is `team`.
+
+```yaml
+plugins:
+- id: teams
+  disabled: false
+```

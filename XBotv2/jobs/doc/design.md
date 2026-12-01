@@ -86,3 +86,19 @@ They can inspect the same data while a turn is running.
 After interruption, the last saved transition shows whether a job was queued
 or running. A running job without a saved terminal state has an unknown
 outcome. Check workspace evidence before retrying the command.
+
+## Complete configuration example
+
+Paste this overlay into the applicable [configuration file](../../loader/doc/design.md#configuration-files).
+
+`completed_limit` caps the number of retained completed jobs and
+`completed_bytes` caps their retained bytes. Running jobs retain their own
+execution state. Configure the shell's maximum timeout under `coretools`.
+
+```yaml
+plugins:
+- id: jobs
+  config:
+    completed_limit: 100
+    completed_bytes: 8388608
+```

@@ -80,3 +80,34 @@ child threads. A limit counts all open children in a session, including idle and
 nested children. Reopening a child consumes a slot again. Zero disables new child
 activation. `timeout_seconds` defaults to 600. Spawn can override the deadline,
 and zero disables it. An `interact` wait timeout limits the wait itself.
+
+## Complete configuration example
+
+Paste this overlay into the applicable [configuration file](../../loader/doc/design.md#configuration-files).
+
+`timeout_seconds` controls the default child-run deadline, with zero
+disabling that deadline. `max_live_threads` caps live child threads, with
+null leaving it uncapped and zero disabling new live children.
+`allowed_model_routes` is a list of `{provider, model}` mappings for
+explicit child overrides. An empty list permits the parent's route.
+
+```yaml
+plugins:
+- id: subagents
+  config:
+    timeout_seconds: 600
+    max_live_threads: null
+    allowed_model_routes: []
+```
+
+### Use an explicit catalog route
+
+
+```yaml
+plugins:
+- id: subagents
+  config:
+    allowed_model_routes:
+    - provider: opencode-go
+      model: deepseek-v4.1-flash
+```

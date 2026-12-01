@@ -68,3 +68,39 @@ checks Tool identity before removing a name. Session
 close disconnects servers and removes registrations. The plugin has no slash
 commands or persisted conversation state. Public config models and the plugin
 identifier are in `api/models.py`; client, callbacks and handlers are in `impl/`.
+
+## Complete configuration example
+
+Paste this overlay into the applicable [configuration file](../../loader/doc/design.md#configuration-files).
+
+`servers` maps a local name to a connection declaration. The complete
+default example opens no connections. The local and streamable HTTP
+examples below declare usable transports. `enabled` and `required` control
+connection and failure behavior independently.
+
+```yaml
+plugins:
+- id: mcp_plugin
+  config:
+    servers: {}
+```
+
+### Connect a Streamable HTTP server
+
+Use a Streamable HTTP endpoint you operate. Set the bearer token in the XBot server environment.
+
+
+```yaml
+plugins:
+- id: mcp_plugin
+  config:
+    servers:
+      docs:
+        type: remote
+        url: http://127.0.0.1:8765/mcp
+        enabled: true
+        required: false
+        headers:
+          Authorization: Bearer $${env:XBOT_MCP_DOCS_TOKEN}
+        terminate_on_close: true
+```

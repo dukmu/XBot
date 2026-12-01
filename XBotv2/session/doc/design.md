@@ -102,3 +102,22 @@ by a thread override. The byte charge measures retained serialized event
 frames; concurrent serialization, encoding, and transport buffers are
 additional memory, so this is not a process RSS ceiling. The default is an
 initial value to evaluate under real workloads.
+
+## Complete configuration example
+
+Paste this overlay into the applicable [configuration file](../../loader/doc/design.md#configuration-files).
+
+`workspace_root` and `provider_name` are defaults for new sessions. A saved
+session uses its stored workspace. `no_plugins` disables optional Agent
+capabilities for that launcher. `replay_process_bytes` is the shared process
+budget for live event replay. Set it globally before server startup.
+
+```yaml
+plugins:
+- id: session
+  config:
+    workspace_root: .
+    provider_name: null
+    no_plugins: false
+    replay_process_bytes: 33554432
+```

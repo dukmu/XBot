@@ -43,3 +43,24 @@ Config contributes schema-backed settings, the raw overlay, and the read-only Ru
 
 Programmatic runtime overrides apply after file and per-launch overlays. The
 process, session, and thread share these overrides through the scope loader.
+
+## Complete configuration example
+
+Paste this overlay into the applicable [configuration file](../../loader/doc/design.md#configuration-files).
+
+Use `instructions` for standing instructions sent in the system context. An empty
+string adds no instructions. `user` supplies the four identity fields used by
+clients and thread startup. Keep a stable `user_id` when changing the visible
+`user_name`.
+
+```yaml
+plugins:
+- id: config
+  config:
+    instructions: ''
+    user:
+      user_id: default-user
+      user_name: User
+      platform: terminal
+      session_type: interactive
+```

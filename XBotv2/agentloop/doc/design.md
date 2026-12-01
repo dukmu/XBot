@@ -104,3 +104,17 @@ input. The live event window is a separate bounded projection.
 See [Persistence](../../docs/persistence.md), [HTTP and SSE](../../docs/http-api.md),
 and the [extension patterns](../../.agents/skills/xbot-plugin-development/references/extension-patterns.md)
 for integrations.
+
+## Complete configuration example
+
+Paste this overlay into the applicable [configuration file](../../loader/doc/design.md#configuration-files).
+
+The Agent loop receives model, tool, and role settings through their
+owning plugins. Use the `llm` catalog for generation budgets, `coretools` for
+tool deadlines, and Agent definitions for role-specific execution limits.
+
+```yaml
+plugins:
+- id: agentloop
+  disabled: false
+```

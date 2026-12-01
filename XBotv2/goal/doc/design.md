@@ -41,3 +41,17 @@ The model uses `goal` to start, inspect, checkpoint, pause, block, or complete a
 Goal owns its schema through the thread-scoped storage API. Scheduling
 authority and dispatch reservations belong to the running instance. Opening
 the thread restores status and waits for an explicit `/goal resume`.
+
+## Complete configuration example
+
+Paste this overlay into the applicable [configuration file](../../loader/doc/design.md#configuration-files).
+
+Goal state is managed through the `goal` tool and human command. This
+plugin exposes no config keys. The declaration below controls whether it
+loads.
+
+```yaml
+plugins:
+- id: goal
+  disabled: false
+```

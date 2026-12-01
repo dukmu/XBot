@@ -54,3 +54,38 @@ For example, `/compact` starts manual compaction while idle, and the following p
 ```
 
 `CompactionSelection` records the expected history revision and source IDs; the commit checks them before replacing history. `CompactionPlan` and lifecycle events are public contracts in `api`; selection, summarization and execution live in `impl`.
+
+## Complete configuration example
+
+Paste this overlay into the applicable [configuration file](../../loader/doc/design.md#configuration-files).
+
+`automatic` controls automatic compaction. `trigger_ratio` applies to the
+context budget after reserving output. A null `output_reservation` uses the
+selected model's output budget. `keep_recent_turns` keeps that suffix and
+`summary_max_chars` bounds the resulting summary. A null `model_route`
+uses the active thread's model. Set `model_route` to a configured
+`{provider, model}` pair to pin the compaction request.
+
+```yaml
+plugins:
+- id: compact
+  config:
+    automatic: true
+    model_route: null
+    output_reservation: null
+    trigger_ratio: 0.8
+    keep_recent_turns: 4
+    summary_max_chars: 8000
+```
+
+### Use an explicit catalog route
+
+
+```yaml
+plugins:
+- id: compact
+  config:
+    model_route:
+      provider: opencode-go
+      model: deepseek-v4.1-flash
+```

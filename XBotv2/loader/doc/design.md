@@ -52,3 +52,37 @@ business plugin names. Child delegation policy belongs to subagents.
 Use the lifecycle acceptance tests under `loader/tests` for shared roots,
 concurrent openings, cancellation shielding, isolation, rollback, ownership,
 closing retry, worker drain and external facet discovery.
+
+## Configuration files
+
+XBot starts with the bundled `xcore.yaml`. Place overrides in
+`<data-dir>/config/plugins.yaml` for all workspaces, in
+`<workspace>/.xbot/plugins.yaml` for a project, or in
+`<data-dir>/sessions/<session-id>/config.yaml` for one saved session.
+Later layers win. Mappings merge recursively and scalars and lists replace
+the earlier value. Supply only the changed keys when overriding a built-in
+entry. For new plugins supply both `id` and `name`. A layer can disable an
+optional declaration with `disabled: true`.
+
+Use this complete workspace overlay to set a write boundary:
+
+```yaml
+plugins:
+  - id: permissions
+    config:
+      paths:
+        resources:
+          - path: "$${workspace}/fixtures"
+            access: readonly
+  - id: sandbox
+    config:
+      enabled: true
+      network: false
+```
+
+Each plugin's design or configuration page contains a standalone overlay.
+Merge entries by `id` when copying examples into an existing file. The
+loader expands `$${env:NAME}` from the runtime environment and resolves
+variables such as `$${workspace}` and `$${session_id}` for the active
+scope. Use `/settings` to choose the global, workspace or session layer
+and inspect the schema. Process-only changes take effect at restart.

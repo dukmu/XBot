@@ -40,3 +40,17 @@ ctx.require(COMMANDS).register(Command(name="greet", description="Greet someone"
 ```
 
 Server commands use this execution path; prompt expansions go through message submission and client commands run locally. Agent tools remain separate.
+
+## Complete configuration example
+
+Paste this overlay into the applicable [configuration file](../../loader/doc/design.md#configuration-files).
+
+The runtime publishes commands through the command catalog. List available
+commands with `/help`. Command implementations and permissions are supplied
+by the plugins that own them.
+
+```yaml
+plugins:
+- id: commands
+  disabled: false
+```

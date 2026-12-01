@@ -36,3 +36,17 @@ from XBotv2.workspaces.api.contracts import WORKSPACES
 workspaces = ctx.require(WORKSPACES)
 listing = await workspaces.list()
 ```
+
+## Complete configuration example
+
+Paste this overlay into the applicable [configuration file](../../loader/doc/design.md#configuration-files).
+
+Manage registered workspaces through the workspace catalog. This plugin
+exposes no YAML config keys. A session's directory can be changed with the
+TUI's `/cd`; it belongs to that saved session.
+
+```yaml
+plugins:
+- id: workspaces
+  disabled: false
+```

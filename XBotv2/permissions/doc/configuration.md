@@ -191,3 +191,116 @@ ordinary tool outcome carries the reason back to the requesting Agent.
 - Keep user-input elicitation separate: it answers a question and does not
   authorize a Tool.
 - Keep permission grants in the owning state namespace. Path grants feed the executor through the Permissions API.
+
+## Complete configuration example
+
+Paste this overlay into the applicable [configuration file](../../loader/doc/design.md#configuration-files).
+
+`default_decision` is the fallback for tool calls. `rules` match tool names
+and optional parameter regexes. `paths` controls the workspace, external
+paths and explicit resources. `agent_policies` applies role-specific rules
+and optional path overrides. See the fixed-route and inherited-route
+approval examples in the next section.
+
+```yaml
+plugins:
+- id: permissions
+  config:
+    default_decision: ask
+    paths:
+      external_read: readonly
+      external_write: deny
+      workspace_read: allow
+      workspace_write: allow
+      resources: []
+    review:
+      mode: human
+      model_route: null
+      timeout_seconds: 30
+    agent_policies:
+      Explorer:
+        default_decision: allow
+        rules:
+        - tool_pattern: (?:edit|path|shell|start_shell|.*subagent.*)
+          decision: deny
+    rules:
+    - tool_pattern: goal
+      decision: allow
+    - tool_pattern: compact
+      decision: allow
+    - tool_pattern: job
+      decision: allow
+    - tool_pattern: (?:subagent|interact)
+      decision: allow
+    - tool_pattern: (?:notify_user|ask_user|request_access)
+      decision: allow
+    - tool_pattern: (?:search|discover_tools|list_models)
+      decision: allow
+    - tool_pattern: (?:web_search|web_fetch|browser_open|browser_snapshot|browser_screenshot|browser_close)
+      decision: allow
+    - tool_pattern: todo
+      param_patterns:
+        action: (?:add|get|update|list|depends|stats)
+      decision: allow
+    - tool_pattern: read
+      decision: allow
+    - tool_pattern: recover_tools
+      decision: allow
+    - tool_pattern: edit
+      decision: allow
+    - tool_pattern: path
+      param_patterns:
+        operation: mkdir
+      decision: allow
+    - tool_pattern: path
+      param_patterns:
+        operation: copy
+        overwrite: (?:false|False)
+      decision: allow
+    - tool_pattern: (?:shell|start_shell)
+      decision: allow
+    - tool_pattern: (?:browser_click|browser_fill|browser_press|browser_select)
+      decision: allow
+    - tool_pattern: path
+      decision: ask
+    - tool_pattern: .*
+      param_patterns:
+        command: rm -rf /.*
+      decision: deny
+```
+
+### Route automatic approval to a configured model
+
+Inherit the main thread's active model and reasoning effort:
+
+
+```yaml
+plugins:
+- id: permissions
+  config:
+    review:
+      mode: auto_review
+      model_route: null
+      timeout_seconds: 30
+```
+
+Pin an explicit model in the LLM catalog:
+
+
+```yaml
+plugins:
+- id: permissions
+  config:
+    review:
+      mode: auto_review
+      model_route:
+        provider: opencode-go
+        model: deepseek-v4.1-flash
+      timeout_seconds: 45
+```
+
+These overlays change the reviewer without modifying the tool rules or path
+grants. The pinned provider must be configured and have credentials available
+to the server. The timer covers the review request. Set `mode: human` to use
+the interactive prompt for subsequent requests. The review setting can also
+be changed for the current session with `/permission review auto_review`.

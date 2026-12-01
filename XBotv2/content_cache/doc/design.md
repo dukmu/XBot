@@ -63,3 +63,21 @@ record fails explicitly. Core has no implicit externalization policy.
 Image, attachment and externalized text publications are retained when inbox
 acceptance commits or is uncertain. A failure before acceptance removes only
 objects created by that input; existing objects are preserved.
+
+## Complete configuration example
+
+Paste this overlay into the applicable [configuration file](../../loader/doc/design.md#configuration-files).
+
+All three limits are character counts. `threshold_chars` controls when
+large content leaves the inline history. `preview_chars` and `tail_chars`
+control the retained excerpts. The full object remains available through
+the artifact tools.
+
+```yaml
+plugins:
+- id: content_cache
+  config:
+    threshold_chars: 48000
+    preview_chars: 12000
+    tail_chars: 2000
+```

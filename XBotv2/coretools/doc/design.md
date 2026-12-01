@@ -129,3 +129,27 @@ spec/result and completion notifications contain no resource leases.
 Immutable managed reads do not populate the workspace edit-version observation
 map. Their identity and read-only roots own integrity/lifetime, so evicted cache
 paths do not accumulate as stale optimistic-edit metadata.
+
+## Complete configuration example
+
+Paste this overlay into the applicable [configuration file](../../loader/doc/design.md#configuration-files).
+
+`shell_max_timeout_seconds` caps the requested foreground shell deadline.
+`tool_timeout_seconds` provides the normal tool deadline and `tool_timeouts`
+overrides it by tool name. These configuration values are positive seconds.
+`enabled_tools` selects the core tool set. `hooks` and `workspace_tools`
+declare workspace code explicitly. See the workspace extension contract in
+this document before pointing either list at a Python module.
+
+```yaml
+plugins:
+- id: coretools
+  config:
+    shell_max_timeout_seconds: 120
+    tool_timeout_seconds: 60
+    tool_timeouts: {}
+    hooks: []
+    enabled_tools:
+      kind: all
+    workspace_tools: []
+```

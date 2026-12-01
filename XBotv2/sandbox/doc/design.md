@@ -39,3 +39,5 @@ libraries and DNS/TLS files needed to run tools.
 Use `sandbox/tests/test_sandbox.py` with bubblewrap or abwrap for shell mounts,
 parent ceilings and temporary directory lifetime. Approval and replay of stored
 grants belong to the Permissions tests.
+
+See the [complete configuration and examples](configuration.md#complete-configuration-example).

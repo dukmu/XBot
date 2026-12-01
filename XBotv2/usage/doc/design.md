@@ -29,3 +29,17 @@ Run `usage/tests/test_usage.py` for aggregation and `test_todo_and_usage_survive
 Records model usage per thread, publishes `UsageUpdated`, and exposes `UsagePort` via the `USAGE` service key. The live service needs its archive, thread identity, writer lease and thread repository. It has no plugin-specific configuration. The bounded snapshot stores cumulative counters and the latest turn observation together. Consumers call `snapshot()` or await `record(observation, usage)`. It contributes no tools, commands, or prompt text.
 
 Usage acknowledges its storage domain during session fork and starts the fork's usage at zero.
+
+## Complete configuration example
+
+Paste this overlay into the applicable [configuration file](../../loader/doc/design.md#configuration-files).
+
+Usage comes from provider observations and the saved conversation. Select
+thinking effort and token budgets in the LLM catalog. The usage plugin has no
+sampling, token-limit, or cache settings.
+
+```yaml
+plugins:
+- id: usage
+  disabled: false
+```

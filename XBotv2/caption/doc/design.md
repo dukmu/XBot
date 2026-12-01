@@ -34,3 +34,38 @@ to borrow a specific route for title generation. The title output budget is
 capped by that model's configured output limit.
 
 The default enables `auto` and `allow_access`, uses a 60-character title, and reserves 96 output tokens when model captions are enabled. Set `auto: false` to keep only manual captioning. The `caption` tool accepts `action: "get"` or `"set"` when access is enabled on the main Agent. Retry bookkeeping is runtime-local.
+
+## Complete configuration example
+
+Paste this overlay into the applicable [configuration file](../../loader/doc/design.md#configuration-files).
+
+`auto` enables titles for new conversations. `model_caption` enables
+model-generated titles. With `model_route: null` the caption uses the
+thread model; a configured pair pins a separate model. `allow_access`
+controls caption tool registration. `max_chars` bounds display length and
+`output_tokens` caps the auxiliary model request.
+
+```yaml
+plugins:
+- id: caption
+  config:
+    auto: true
+    model_caption: false
+    model_route: null
+    allow_access: true
+    max_chars: 60
+    output_tokens: 96
+```
+
+### Use an explicit catalog route
+
+
+```yaml
+plugins:
+- id: caption
+  config:
+    model_route:
+      provider: opencode-go
+      model: deepseek-v4.1-flash
+    model_caption: true
+```

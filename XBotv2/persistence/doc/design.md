@@ -29,8 +29,26 @@ The store is model-agnostic. Reading, writing, backup and paging contribute no p
 
 SQLite stores owner-scoped rows and indexed cursors. Scope writes use the session lease. JSONL indexed paging is bounded by the committed prefix. The process closes the store after dependent scopes release leases.
 
+An owner can advance its schema by one version to add tables. The store
+checks the existing table definitions and creates the new tables in one
+transaction. Existing rows and rollout files stay in place.
+
 ### Verification
 
 In `persistence/tests/test_storage.py`, exercise rollback, cursor paging, owner isolation, reopen, and a retry against an exact JSONL prefix. Use the public interfaces from an application.
 
 See [storage design and API](../../docs/persistence.md) for transaction, log and migration boundaries.
+
+## Complete configuration example
+
+Paste this overlay into the applicable [configuration file](../../loader/doc/design.md#configuration-files).
+
+The process owns the SQLite store under its runtime data directory. Use
+`xbot serve --data-dir /path/to/data` to select that directory. All clients that
+should see the same sessions must connect to the server using that directory.
+
+```yaml
+plugins:
+- id: persistence
+  disabled: false
+```

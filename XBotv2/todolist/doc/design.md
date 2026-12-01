@@ -43,3 +43,23 @@ Each mutation checks the expected board revision inside the same database
 transaction that updates tasks and counters. Create and update read only the
 fields and rows they need before writing. The owner publishes the active
 board after persistence succeeds.
+
+## Complete configuration example
+
+Paste this overlay into the applicable [configuration file](../../loader/doc/design.md#configuration-files).
+
+`max_tasks` limits tasks. The three character limits apply to subjects,
+descriptions, and active forms. `reminder_after_turns` sets reminder
+cadence and `verification_nudge` enables the verification prompt.
+
+```yaml
+plugins:
+- id: todolist
+  config:
+    max_tasks: 50
+    max_subject_chars: 500
+    max_description_chars: 2000
+    max_active_form_chars: 200
+    reminder_after_turns: 3
+    verification_nudge: true
+```

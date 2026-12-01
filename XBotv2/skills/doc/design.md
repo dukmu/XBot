@@ -118,3 +118,17 @@ Skill invocation Tools remain callable while skill scopes are active; the guard 
 - Skill scope is not a substitute for the permissions plugin or sandbox.
 - Do not claim the command catalog marks skill entries specially; prompt
   commands are ordinary `kind="prompt"` entries.
+
+## Complete configuration example
+
+Paste this overlay into the applicable [configuration file](../../loader/doc/design.md#configuration-files).
+
+Skills are loaded from skill directories and configured in each
+`SKILL.md` frontmatter. This plugin exposes no YAML config keys. See the
+discovery order and a complete skill declaration in this document.
+
+```yaml
+plugins:
+- id: skills
+  disabled: false
+```

@@ -50,9 +50,9 @@ The local shared-store picker opens with the most recently updated session first
 
 The command palette and completion consume the server's published command
 catalog. Business commands, aliases, and prompt commands dispatch through the
-generic client contract; adding a server command requires no TUI handler. The
-TUI registers only its local view and terminal actions. Model, provider and
-Agent selection use commands published by their respective owners.
+generic client contract. With no arguments, `/provider` and `/model` open
+the shared chooser using the server's current provider catalog. Argument
+forms continue through the server command.
 
 Open `/session` to resume a saved conversation. Filter by title, ID, or workspace.
 The highlighted row shows its full identity and workspace below the list.
@@ -110,7 +110,9 @@ Each turn ends with its wall time and the provider-reported input and output
 across the turn's model requests. Cached input is included in the total. The
 summary also shows how many requests contributed, how much input missed the
 cache, and the hit rate. The server carries the turn totals in its final event,
-so missing individual step events does not alter the totals. The thread totals
+so missing individual step events does not alter the totals. The archive
+stores that event and restores the same summary when the session reopens.
+Older turns without a saved event have no timing summary. The thread totals
 in `/status` include auxiliary model usage. Input rate uses time to first delta
 and output rate uses decode time. Missing timing samples are labeled accordingly.
 
@@ -190,3 +192,38 @@ by default. Choosing the current directory changes the session's saved
 workspace. Active turns, queued inputs, and running jobs must finish first.
 The runtime reloads the session's configuration, path permissions and tools
 against the chosen directory when it reattaches.
+
+## Complete configuration example
+
+Paste this overlay into the applicable [configuration file](../../loader/doc/design.md#configuration-files).
+
+`render_interval` is the minimum interval between streamed text updates.
+`transcript_limit` controls the rendered tail and `history_window` and
+`history_retention` control fetched and retained history. `expanded_block_lines`
+includes the heading. `fullscreen` selects the fullscreen terminal renderer.
+`status_line` is an ordered list of fields and can be edited with `/statusline`.
+`workspace`, `session_id`, `thread_id` and `agent` are attach defaults, normally
+supplied by the launcher. `startup_notice` and `model_warning` are launcher
+notices. Leave them empty in a normal configuration.
+
+```yaml
+plugins:
+- id: textual-tui
+  config:
+    render_interval: 0.25
+    transcript_limit: 100
+    expanded_block_lines: 12
+    history_window: 50
+    history_retention: 2000
+    fullscreen: true
+    status_line:
+    - model-with-reasoning
+    - workspace
+    - context-remaining
+    workspace: null
+    session_id: ''
+    thread_id: main
+    agent: null
+    startup_notice: ''
+    model_warning: ''
+```

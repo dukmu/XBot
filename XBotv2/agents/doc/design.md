@@ -59,3 +59,19 @@ selection = await ctx.require(AGENT_RUNTIME).select("default")
 ```
 
 Agent Markdown parsing is shared by a process-owned cache; each thread expands runtime variables separately and keeps its own definitions. The cache has a fixed 4 MiB accounting budget and uses least-recently-used eviction. Its per-source charge is 64 times the source file's UTF-8 byte size plus the shallow Python sizes of the path, parsed result, metadata mapping and prompt. This conservative accounting is an estimate, not a measurement of the full Python heap. Files larger than the available budget are parsed without retention. A changed `(mtime_ns, size)` replaces the prior entry; a directory reload removes entries for deleted Markdown files, and process close clears the cache. Standalone loader calls without an explicitly supplied `AgentSources` do not cache. Focused tests exercise 100-byte, 7,000-byte and 100,000-byte budgets.
+
+## Complete configuration example
+
+Paste this overlay into the applicable [configuration file](../../loader/doc/design.md#configuration-files).
+
+`workspace_instructions` controls automatic workspace instructions. Put role
+definitions in `.agents/<name>.md` and select them with `--agent <name>` or the
+session's agent command. Role frontmatter may include validated
+`plugin_config.permissions` and `plugin_config.sandbox` sections.
+
+```yaml
+plugins:
+- id: agents
+  config:
+    workspace_instructions: true
+```

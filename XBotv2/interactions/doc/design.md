@@ -50,3 +50,17 @@ requests and up to 50 recent outcomes. The common record contains the interactio
 ID, subject tool and state. The live interaction owners retain the payloads and
 enforce permissions. After a crash, reopening closes unanswered requests as
 interrupted, and the user can issue fresh instructions from the transcript.
+
+## Complete configuration example
+
+Paste this overlay into the applicable [configuration file](../../loader/doc/design.md#configuration-files).
+
+The runtime opens typed interaction requests through the interaction service.
+Clients answer through the owning request's route. Approval mode and model
+route are configured in `permissions.review`.
+
+```yaml
+plugins:
+- id: interactions
+  disabled: false
+```

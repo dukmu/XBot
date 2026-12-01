@@ -26,3 +26,19 @@ enforce Permissions path rules and shell calls use the ordinary tool policy.
 A missing isolation backend fails closed. Sandboxed subprocesses share a
 private `/tmp` for the lifetime of the runtime. Runtime data and workspace
 configuration remain read-only, and explicitly denied paths are masked.
+
+## Complete configuration example
+
+Paste this overlay into the applicable [configuration file](../../loader/doc/design.md#configuration-files).
+
+`enabled` controls OS isolation for new tool subprocesses. `network` controls
+network sharing when that isolation is active. File path rules and grants
+are configured in `permissions.paths`.
+
+```yaml
+plugins:
+- id: sandbox
+  config:
+    enabled: true
+    network: true
+```

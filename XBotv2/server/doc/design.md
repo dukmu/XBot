@@ -29,3 +29,17 @@ Use `tests/core/test_server_plugin.py` for listener and route lifecycle and `tes
 The server owns the FastAPI application and its contributed routes. `api/contracts.py` declares `RouteContribution`, `REGISTER_ROUTE`, `QUERY_STATUS` and `contribute_router`. A plugin calls `await contribute_router(ctx, owner="example.http", router=router)` to mount routes for its XCore fiber; disposal removes the contribution. `QUERY_STATUS` obtains the session owner's health projection.
 
 The carrier depends on XCore events and FastAPI, and does not own session or Agent state. It retains the application, route registrations and process start time; registering routes mutates the application and installs disposable exception handlers. It has no plugin-specific configuration. The implementation rejects duplicate routes or handlers and provides `/health` and `/hello`.
+
+## Complete configuration example
+
+Paste this overlay into the applicable [configuration file](../../loader/doc/design.md#configuration-files).
+
+Set the bind address, port or Unix socket on the launcher, for example
+`xbot serve --bind 127.0.0.1 --port 8000`. The server plugin exposes no YAML
+config keys.
+
+```yaml
+plugins:
+- id: server
+  disabled: false
+```
