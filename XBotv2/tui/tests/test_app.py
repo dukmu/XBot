@@ -1989,6 +1989,7 @@ async def test_queued_prompts_are_visible_above_the_composer_and_jobs_stay_compa
         assert queue.region.bottom <= composer.region.y
 
         tasks = app.query_one("#job-panel")
+        assert queue.region.bottom <= tasks.region.y
         assert tasks.title == "1 background task · running"
         assert tasks.collapsed is True
 
@@ -2260,6 +2261,22 @@ async def test_the_session_picker_goes_through_the_shared_chooser() -> None:
 
 
 
+
+
+@pytest.mark.parametrize(("command_name", "model"), [("provider", None), ("model", "m1")])
+async def test_provider_and_model_commands_open_the_shared_picker(command_name, model) -> None:
+    backend = ScriptedBackend(commands=(command(command_name),))
+    app = app_for(backend)
+    async with app.run_test(size=(100, 24)) as pilot:
+        await settle(pilot)
+        app.query_one("#composer", Composer).load_text(f"/{command_name}")
+        await pilot.press("enter")
+        await settle(pilot)
+        assert app.query(SelectionPanel)
+        await pilot.press("enter")
+        await settle(pilot)
+        assert backend.selections == [{"kind": "provider", "name": "p1", "model": model}]
+        assert backend.command_calls == []
 
 
 async def test_arguments_still_go_to_the_server_command() -> None:

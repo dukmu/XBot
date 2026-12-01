@@ -310,12 +310,12 @@ class TuiApp(App[None]):
             yield jump
         yield Vertical(id="inline-panel")
         yield Vertical(id="overlay-panel")
+        yield QueuePanel(id="queue")
         with Horizontal(id="panels"):
             yield Collapsible(
                 JobPanel(id="jobs"), title="Background tasks", id="job-panel",
                 collapsed=True, collapsed_symbol="▸", expanded_symbol="▾",
             )
-        yield QueuePanel(id="queue")
         yield CompletionPopup(id="completion", registry=self.commands)
         yield Composer(
             id="composer", on_submit=self._submit, completion=self.completion,
@@ -582,9 +582,59 @@ class TuiApp(App[None]):
             return await self.controller.submit(parsed.raw, delivery=delivery)
         assert self.controller is not None
         state = self.controller.state
+        if not parsed.args and parsed.name in {"provider", "model"}:
+            await self._choose_model_route(parsed.name == "provider")
+            return
         self.run_worker(
             self._run_server_command(parsed, (state.session_id, state.thread_id)),
             name="tui-server-command",
+        )
+
+    async def _choose_model_route(self, providers: bool) -> None:
+        assert self.controller is not None
+        state = self.controller.state
+        identity = state.session_id, state.thread_id
+        kind = "provider" if providers else "model"
+        try:
+            catalog = await self._backend.list_providers()
+        except Exception as error:
+            self._notify(kind, str(error), level="error")
+            return
+        routes = {}
+        options = []
+        for provider in catalog.providers:
+            for model in (None,) if providers else provider.models:
+                key = provider.name if model is None else f"{provider.name}/{model.model}"
+                routes[key] = (provider.name, model.model if model is not None else None)
+                detail = (
+                    f"Default model · {provider.default_model}" if model is None else
+                    f"{model.max_context_tokens:,} context tokens"
+                )
+                options.append(Option(key, key, detail))
+        if not options:
+            self._notify(kind, "No configured options. Use /settings to add a provider.", level="warning")
+            return
+        if identity != (state.session_id, state.thread_id):
+            return
+
+        async def select(key: str) -> None:
+            if identity != (state.session_id, state.thread_id):
+                return
+            try:
+                selected = await self._backend.select_provider(*identity, *routes[key])
+            except Exception as error:
+                self._notify(kind, str(error), level="error")
+                return
+            if identity == (state.session_id, state.thread_id):
+                self._notify(kind, f"Using {selected.provider}/{selected.model}")
+
+        await self._show_panel(
+            self._selection_screen(
+                f"Choose a {kind}", options,
+                initial_value=state.provider if providers else f"{state.provider}/{state.model}",
+                show_selected_detail=True,
+            ),
+            callback=lambda key: self._chosen(key, select),
         )
 
     async def _run_server_command(self, parsed: ParsedCommand, identity: tuple[str, str]) -> None:

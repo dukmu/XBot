@@ -35,7 +35,8 @@ from XBotv2.core.api.domain import Cursor
 from XBotv2.core.api.history import HistoryPage
 from XBotv2.interactions.api.protocol import InteractionResponse, PendingSessionInteractions
 from XBotv2.jobs.api.protocol import JobListResponse
-from XBotv2.llm.api.contracts import MODEL_SELECTION_ERROR_CODES
+from XBotv2.llm.api.contracts import MODEL_SELECTION_ERROR_CODES, ProviderCatalog
+from XBotv2.llm.api.protocol import ProviderSelectionResponse
 from XBotv2.protocol.api.models import ServerEvent, HelloResponse
 from XBotv2.agentloop.api.models import AttachmentInput, MediaInput
 from XBotv2.agentloop.api.protocol import ImportedConversation
@@ -87,6 +88,11 @@ class SessionBackend(Protocol):
     ``XBotClient`` satisfies this structurally, so production passes it directly
     and a test can script the server without re-implementing the client.
     """
+
+    async def list_providers(self) -> ProviderCatalog: ...
+    async def select_provider(
+        self, session_id: str, thread_id: str, name: str, model: str | None = None,
+    ) -> ProviderSelectionResponse: ...
 
     async def list_recovery_drafts(self, session_id: str, thread_id: str) -> RecoveryDraftList: ...
 
