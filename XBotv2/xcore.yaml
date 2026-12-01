@@ -403,7 +403,7 @@
   name: browser
   config:
     search:
-      backend: brave,duckduckgo,yandex
+      backend: bing,brave,duckduckgo,yandex
       region: wt-wt
       safesearch: moderate
     network:

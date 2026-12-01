@@ -561,12 +561,14 @@ async def test_agent_web_search_uses_registered_tool_and_active_sandbox(
     tmp_path, monkeypatch
 ):
     class FakeDDGS:
-        def __init__(self, timeout):
+        def __init__(self, timeout, proxy=None):
             self.timeout = timeout
 
         def text(self, query, **kwargs):
             assert query == "XBot runtime"
             assert kwargs["max_results"] == 5
+            assert kwargs["backend"] == "yandex"
+            assert kwargs["region"] == "us-en"
             return [{
                 "title": "XBot runtime",
                 "href": "https://example.invalid/xbot",
@@ -579,7 +581,7 @@ async def test_agent_web_search_uses_registered_tool_and_active_sandbox(
         {"tool_calls": [{
             "id": "search-xbot",
             "name": "web_search",
-            "args": {"query": "XBot runtime"},
+            "args": {"query": "XBot runtime", "source": "yandex", "region": "us-en"},
         }]},
         {"content": "I found a result for XBot runtime."},
     ])

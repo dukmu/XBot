@@ -446,7 +446,7 @@ async def test_browser_actions_reject_invalid_and_stale_refs(
 @pytest.mark.asyncio
 async def test_web_search_normalizes_ddgs_results(monkeypatch):
     class FakeDDGS:
-        def __init__(self, timeout):
+        def __init__(self, timeout, proxy=None):
             self.timeout = timeout
             self.kwargs = {}
 
@@ -464,7 +464,7 @@ async def test_web_search_normalizes_ddgs_results(monkeypatch):
             ]
 
     fake = FakeDDGS(timeout=20)
-    monkeypatch.setattr("ddgs.DDGS", lambda timeout: fake)
+    monkeypatch.setattr("ddgs.DDGS", lambda timeout, proxy=None: fake)
     access = WebAccess(NetworkPolicy())
     try:
         result = await access.search(
@@ -491,7 +491,7 @@ async def test_web_search_normalizes_ddgs_results(monkeypatch):
 @pytest.mark.asyncio
 async def test_web_search_reports_ddgs_failure(monkeypatch):
     class FailingDDGS:
-        def __init__(self, timeout):
+        def __init__(self, timeout, proxy=None):
             del timeout
 
         def text(self, query, **kwargs):
@@ -513,6 +513,44 @@ async def test_web_search_reports_ddgs_failure(monkeypatch):
 
     assert isinstance(result, ToolFailed)
     assert result.error.code == "search_failed"
+
+
+async def test_web_search_fallback_override_and_safe_logs(monkeypatch, caplog):
+    from ddgs.exceptions import DDGSException
+
+    calls = []
+    monkeypatch.setenv("socks_proxy", "socks://user:private-password@proxy.test:1080")
+    monkeypatch.setenv("NO_PROXY", "search.yahoo.com")
+    monkeypatch.delenv("DDGS_PROXY", raising=False)
+    caplog.set_level("INFO", logger="xbotv2.browser")
+
+    class Search:
+        def __init__(self, timeout, proxy=None):
+            self.proxy = proxy
+
+        def text(self, query, *, backend, region, **kwargs):
+            calls.append((backend, region, self.proxy))
+            if backend == "yahoo":
+                raise DDGSException("sensitive error detail")
+            return [{"title": "Result", "href": "https://example.com/path?secret=value"}]
+
+    monkeypatch.setattr("ddgs.DDGS", Search)
+    access = WebAccess(NetworkPolicy())
+    options = {"max_results": 3, "freshness": None, "safesearch": "moderate"}
+    try:
+        fallback = await access.search("private query", backend="bing,brave", region="wt-wt", **options)
+        override = await access.search("private query", backend="duckduckgo", region="cn-zh", **options)
+    finally:
+        await access.close()
+
+    proxy = "socks5://user:private-password@proxy.test:1080"
+    assert calls == [("yahoo", "wt-wt", None), ("brave", "wt-wt", proxy), ("duckduckgo", "cn-zh", proxy)]
+    assert "via brave" in _text(fallback)
+    assert "via duckduckgo" in _text(override)
+    assert 'source="yahoo"' in caplog.text and "proxy_configured=false" in caplog.text
+    assert 'source="duckduckgo"' in caplog.text and "proxy_configured=true" in caplog.text
+    for private in ("private query", "private-password", "sensitive error detail", "secret=value"):
+        assert private not in caplog.text
 
 
 @pytest.mark.asyncio
@@ -766,7 +804,7 @@ async def test_web_fetch_rejects_redirect_to_private_destination(monkeypatch):
     )
 
     def client(**kwargs):
-        assert kwargs.pop("proxy") == "socks5://proxy.test:1080"
+        assert kwargs.pop("proxy") in {None, "socks5://proxy.test:1080"}
         assert kwargs["trust_env"] is False
         return real_async_client(transport=httpx.MockTransport(respond), **kwargs)
 
@@ -788,6 +826,52 @@ async def test_web_fetch_rejects_redirect_to_private_destination(monkeypatch):
         "public.example",
         "public.example",
     )]
+
+
+async def test_web_fetch_inherits_http_proxy_and_pins_the_destination(monkeypatch, caplog):
+    import ipaddress
+
+    proxy_requests = []
+
+    async def relay(reader, writer):
+        try:
+            proxy_requests.append(await reader.readuntil(b"\r\n\r\n"))
+            writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            await writer.drain()
+            proxy_requests.append(await reader.readuntil(b"\r\n\r\n"))
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+                b"Content-Length: 6\r\nConnection: close\r\n\r\npublic",
+            )
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    proxy = await asyncio.start_server(relay, "127.0.0.1", 0)
+    port = proxy.sockets[0].getsockname()[1]
+    monkeypatch.setattr(
+        "XBotv2.browser.impl.network.getproxies", lambda: {"http": f"http://127.0.0.1:{port}"},
+    )
+    monkeypatch.setattr(
+        "XBotv2.browser.impl.network._resolve_addresses",
+        lambda _: {ipaddress.ip_address("93.184.216.34")},
+    )
+    caplog.set_level("INFO", logger="xbotv2.browser")
+    access = WebAccess(NetworkPolicy())
+    try:
+        outcome = await access.fetch("http://public.example/path?secret=value")
+    finally:
+        await access.close()
+        proxy.close()
+        await proxy.wait_closed()
+
+    assert isinstance(outcome, ToolSucceeded)
+    assert "public" in _text(outcome)
+    assert proxy_requests[0].startswith(b"CONNECT 93.184.216.34:80 HTTP/1.1")
+    assert b"Host: public.example\r\n" in proxy_requests[1]
+    assert 'status=200' in caplog.text and 'route="http_proxy"' in caplog.text
+    assert "secret=value" not in caplog.text
 
 
 @pytest.mark.asyncio

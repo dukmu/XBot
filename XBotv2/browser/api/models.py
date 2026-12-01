@@ -6,7 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field
 class SearchPolicy(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    backend: str = "brave,duckduckgo,yandex"
+    backend: str = "bing,brave,duckduckgo,yandex"
     region: str = "wt-wt"
     safesearch: str = "moderate"
 

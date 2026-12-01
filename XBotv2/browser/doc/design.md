@@ -37,7 +37,7 @@ Chromium session on plugin disposal. Page element references
 are temporary and can become stale after a page change.
 
 `BrowserConfig` is validated when the plugin is applied. Defaults are search
-backends `brave,duckduckgo,yandex`, region `wt-wt` and safesearch `moderate`. The default network
+backends `bing,brave,duckduckgo,yandex`, region `wt-wt` and safesearch `moderate`. The default network
 timeout is 20 seconds, the response limit is 5,000,000 bytes and private
 addresses are disabled. The browser runs headless with a 30-second timeout. Search can select one
 source and returns each URL once. A destination rejected by DNS policy reports
@@ -53,3 +53,50 @@ through the normal registry and guards; use `browser_open` and subsequent
 browser Tools when rendering or interaction is needed. The public configuration
 models are in `api/models.py`; browser, HTTP and proxy implementation is in
 `impl/`. There are no plugin-owned commands or persisted browser sessions.
+
+## Complete configuration example
+
+Paste this overlay into the applicable [configuration file](../../loader/doc/design.md#configuration-files).
+
+`search.backend` accepts DDGS backend names or a comma-separated list.
+Sources are tried in order until one returns results. The bundled list
+starts with `bing`, which uses the Bing-powered Yahoo backend in DDGS.
+`wt-wt` is the worldwide default. An Agent can choose a source for one query
+with `source`. For example, `web_search({"query":"Python pathlib 文档","source":"duckduckgo","region":"cn-zh"})`.
+A regional query or
+strict SafeSearch skips the Yahoo backend because that adapter ignores
+those controls. Other backends receive the locale and SafeSearch values.
+`network.timeout` is in seconds, `max_bytes` bounds decoded fetch bytes,
+and `private_access` controls whether private or local destinations are
+allowed. Search and fetch inherit proxy environment variables from the XBot
+process. They honor `NO_PROXY` for the shared proxy variables and then check
+`SOCKS_PROXY`, the scheme's `HTTPS_PROXY` or `HTTP_PROXY`, and `ALL_PROXY`
+in that order. DDGS can use its own inherited `DDGS_PROXY` when no proxy
+is passed to it. Fetch connects to the checked address and verifies HTTPS
+using the destination hostname.
+
+The runtime log's `browser` category records the search backend, region,
+proxy selection and result count. Fetch records the destination hostname,
+route, HTTP status and duration. Failed fetches also record the stage and
+reason. These events exclude search text, URL paths and query parameters,
+response bodies, and proxy credentials. Set the `browser` category to DEBUG
+to trace redirects and individual connections.
+`session.headless` and `session.timeout` control Chromium. The runtime's
+network authorization still applies to both static and interactive Web tools.
+
+```yaml
+plugins:
+- id: browser
+  config:
+    search:
+      backend: bing,brave,duckduckgo,yandex
+      region: wt-wt
+      safesearch: moderate
+    network:
+      timeout: 20
+      max_bytes: 5000000
+      private_access: false
+    session:
+      headless: true
+      timeout: 30
+```

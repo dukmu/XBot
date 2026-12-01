@@ -15,7 +15,7 @@ from XBotv2.permissions.api.paths import PATH_PERMISSIONS
 from xcore.api.context import Context
 from .browser import BrowserSession
 from XBotv2.browser.api.models import BrowserConfig
-from .network import WebAccess, network_disabled
+from .network import WebAccess, log, network_disabled
 from XBotv2.loader.api.facets import facet
 
 
@@ -58,7 +58,8 @@ class BrowserPlugin:
         query: str,
         max_results: int = 5,
         freshness: Literal["day", "week", "month", "year"] | None = None,
-        source: Literal["brave", "duckduckgo", "google", "yandex"] | None = None,
+        source: Literal["bing", "yahoo", "brave", "duckduckgo", "google", "yandex"] | None = None,
+        region: str | None = None,
     ) -> ToolOutcome:
         """Search the live public Web and return concise source results.
 
@@ -68,16 +69,18 @@ class BrowserPlugin:
             query: Focused search query, including site: filters when useful.
             max_results: Number of results from 1 to 10; defaults to 5.
             freshness: Optional day, week, month, or year recency filter.
-            source: Optional search source when the default sources miss the topic.
+            source: Select a source for this query. bing uses Yahoo's Bing-powered results and does not apply a locale.
+            region: Optional DDGS locale code, such as cn-zh or us-en.
         """
         if denial := await self._network_denial(None):
+            log.info("web.access.denied", tool="web_search")
             return network_disabled(denial)
         return await self._web_access().search(
             query,
             max_results=max_results,
             freshness=freshness,
             backend=source or self._config.search.backend,
-            region=self._config.search.region,
+            region=region or self._config.search.region,
             safesearch=self._config.search.safesearch,
         )
 
@@ -92,6 +95,7 @@ class BrowserPlugin:
             url: Absolute public http or https URL without embedded credentials.
         """
         if denial := await self._network_denial(url):
+            log.info("web.access.denied", tool="web_fetch")
             return network_disabled(denial)
         return await self._web_access().fetch(url, authorize_redirect=self._network_denial)
 
