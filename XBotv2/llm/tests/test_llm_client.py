@@ -213,6 +213,108 @@ async def test_openai_stream_completes_with_a_typed_terminal_event():
 
 
 @pytest.mark.asyncio
+async def test_responses_sse_round_trip_with_image_tool_and_reasoning(tmp_path):
+    import json
+    import httpx
+    from openai import AsyncOpenAI
+    from XBotv2.core.api.artifacts import ArtifactRef
+    from XBotv2.core.api.provider import ResolvedMediaPart
+    from XBotv2.core.api.stream import TextDelta, ToolCallDelta
+    from XBotv2.llm.impl.responses import OpenAIResponsesProvider
+
+    image = tmp_path / "image.png"
+    image.write_bytes(b"image-fixture")
+    media = ResolvedMediaPart(
+        artifact=ArtifactRef(id="image", media_type="image/png"), absolute_path=str(image),
+    )
+    reasoning = {
+        "type": "reasoning", "id": "rs_test", "encrypted_content": "opaque",
+        "summary": [{"type": "summary_text", "text": "Inspecting the image."}],
+    }
+    call = {
+        "type": "function_call", "id": "fc_test", "call_id": "call_test", "name": "describe",
+        "status": "completed", "arguments": '{"label":"tree"}',
+    }
+    reply = {
+        "type": "message", "id": "msg_test", "role": "assistant", "status": "completed",
+        "content": [{"type": "output_text", "text": "A tree.", "annotations": []}],
+    }
+    request_bodies = []
+
+    def transport(request):
+        assert request.method == "POST" and request.url.path == "/v1/responses"
+        body = json.loads(request.content)
+        request_bodies.append(body)
+        events = (
+            [
+                {"type": "response.reasoning_summary_text.delta", "delta": "Inspecting"},
+                {"type": "response.output_item.added", "output_index": 1, "item": {**call, "arguments": ""}},
+                {"type": "response.function_call_arguments.delta", "output_index": 1, "delta": call["arguments"]},
+            ] if len(request_bodies) == 1 else [{"type": "response.output_text.delta", "delta": "A tree."}]
+        )
+        events.append({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_test", "status": "completed", "model": "test-model",
+                "output": [reasoning, call] if len(request_bodies) == 1 else [reply],
+                "usage": {
+                    "input_tokens": 100, "input_tokens_details": {"cached_tokens": 65},
+                    "output_tokens": 12, "output_tokens_details": {"reasoning_tokens": 5}, "total_tokens": 112,
+                },
+            },
+        })
+        frames = "".join(f"data: {json.dumps(event)}\n\n" for event in events)
+        return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, text=frames)
+
+    provider = OpenAIResponsesProvider(
+        api_key="test", base_url="https://api.example/v1", input_modalities=["text", "image"],
+    )
+    await provider.client.close()
+    provider.client = AsyncOpenAI(
+        api_key="test", base_url="https://api.example/v1",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(transport)),
+    )
+    request = ModelRequest(
+        messages=(ProviderSystem(parts=(TextPart(text="System"),)), ProviderUser(parts=(media,))),
+        tools=(ToolSchema(name="describe", description="Describe image", parameters={"type": "object"}),),
+        selection=ResolvedModelSelection(
+            route=ModelRoute(provider="test", model="test-model"),
+            generation=GenerationSettings(mode=ReasoningGenerationMode(effort="medium"), max_output_tokens=128),
+            context_window=4096,
+        ),
+    )
+    try:
+        events = [event async for event in provider.astream(request)]
+        assert isinstance(events[0], ReasoningDelta)
+        assert isinstance(events[1], ToolCallDelta)
+        assert isinstance(events[-1], ModelCompleted), events[-1]
+        first = events[-1].response
+        assert first.usage.counters.input == 35 and first.usage.counters.cache_read == 65
+        assert first.observed_context == ProviderMeasured(tokens=100)
+        assert first.parts[-1] == ToolCall(id="call_test", name="describe", args={"label": "tree"})
+        follow_up = request.model_copy(update={"messages": (
+            *request.messages, ProviderAssistant(parts=first.parts),
+            ProviderTool(call_id="call_test", parts=(TextPart(text="A tree."),)),
+        )})
+        events = [event async for event in provider.astream(follow_up)]
+        assert isinstance(events[0], TextDelta)
+        assert isinstance(events[-1], ModelCompleted)
+    finally:
+        await provider.close()
+
+    first_request, second_request = request_bodies
+    assert first_request["store"] is False and first_request["include"] == ["reasoning.encrypted_content"]
+    assert first_request["input"][0] == {"role": "developer", "content": "System"}
+    assert first_request["input"][1]["content"][-1]["image_url"].startswith("data:image/png;base64,")
+    assert first_request["tools"][0]["name"] == "describe"
+    assert second_request["input"][-3]["encrypted_content"] == "opaque"
+    assert second_request["input"][-2]["call_id"] == "call_test"
+    assert second_request["input"][-1] == {
+        "type": "function_call_output", "call_id": "call_test", "output": "A tree.",
+    }
+
+
+@pytest.mark.asyncio
 async def test_openai_tool_call_fragments_are_assembled_from_sdk_chunk_types():
     def chunk(tool_call, *, finish_reason=None):
         return ChatCompletionChunk.model_validate({

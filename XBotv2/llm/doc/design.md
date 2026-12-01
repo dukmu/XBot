@@ -50,10 +50,344 @@ response = await invoke_llm(ctx.require(MODEL), request)
 
 Here `request` is a `ModelRequest`; the helper returns the completed auxiliary response.
 
-OpenAI-compatible models can set `output_token_parameter` to `max_tokens` (the default) or `max_completion_tokens`. The selected generation output budget is sent under that field; this is independent of the model name. Use `max_completion_tokens` for the configured OpenAI GPT-5.6 models and `max_tokens` for DeepSeek. Configure `max_context_tokens`, `max_output_tokens`, `input_modalities`, and supported `effort` values for the actual endpoint and model. For LM Studio these depend on the locally loaded model and its server settings.
+Chat Completions adapters send the output budget using `output_token_parameter`.
+Use `max_tokens` for DeepSeek. The Responses adapter sends its budget as
+`max_output_tokens`. Configure context size, output budget, input modalities,
+and effort tiers for the endpoint and model. For LM Studio these depend on
+the locally loaded model and server settings.
 
 The bundled tree selects OpenCode Go with `deepseek-v4.1-flash`, text and image input, and `high` effort. It reads `OPENCODEGO_API_KEY` on selection. The `x-opencode-session` header uses the same `$${session_id}` expansion as other configuration values. The direct provider entries read `MINIMAX_API_TOKEN`, `DEEPSEEK_API_KEY`, `OPENAI_API_KEY`, and `ANTHROPIC_API_KEY` when selected. Explicit `$${env:NAME}` references still require that variable at configuration load.
 
-MiniMax uses the China endpoint. The bundled MiniMax presets enable adaptive thinking. MiniMax M3.1 Flash and Claude Sonnet 5.5 expose `low` through `max` effort using the Messages API's `output_config.effort`. The OpenCode Go and MiniMax presets use a 32,768-token request budget that includes reasoning and answer tokens. OpenCode Go and native DeepSeek use `reasoning_effort`, with `none` disabling thinking. OpenAI reasoning models omit sampling parameters and use `max_completion_tokens`.
+MiniMax uses the China endpoint. The bundled MiniMax presets enable adaptive thinking. MiniMax M3.1 Flash and Claude Sonnet 5.5 expose `low` through `max` effort using the Messages API's `output_config.effort`. The OpenCode Go and MiniMax presets use a 32,768-token request budget that includes reasoning and answer tokens. OpenCode Go and native DeepSeek use `reasoning_effort`, with `none` disabling thinking. The bundled OpenAI models leave temperature unset and set reasoning effort through `reasoning.effort`.
 
-The example model metadata was checked on 2026-10-28 against the official [OpenAI GPT-5.6 model pages](https://developers.openai.com/api/docs/models/gpt-5.6-sol), [OpenAI Chat Completions reference](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create), [DeepSeek model catalog](https://api-docs.deepseek.com/api/list-models/) and [Chat Completions reference](https://api-docs.deepseek.com/api/create-chat-completion/), [MiniMax Anthropic API](https://platform.minimax.cn/docs/api-reference/text-anthropic-api), and [Claude Sonnet 5.5](https://platform.claude.com/docs/en/models/sonnet-5-5/overview). Provider availability and limits can change.
+The OpenAI routes follow the [GPT-6.2 Sol](https://developers.openai.com/api/docs/models/gpt-6.2-sol), [GPT-6.2 Astra](https://developers.openai.com/api/docs/models/gpt-6.2-astra), and [GPT-6.1 Terra](https://developers.openai.com/api/docs/models/gpt-6.1-terra) specifications. Earlier model metadata was checked against, [OpenAI Chat Completions reference](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create), [DeepSeek model catalog](https://api-docs.deepseek.com/api/list-models/) and [Chat Completions reference](https://api-docs.deepseek.com/api/create-chat-completion/), [MiniMax Anthropic API](https://platform.minimax.cn/docs/api-reference/text-anthropic-api), and [Claude Sonnet 5.5](https://platform.claude.com/docs/en/models/sonnet-5-5/overview). Provider availability and limits can change.
+
+## Complete configuration example
+
+Paste this overlay into the applicable [configuration file](../../loader/doc/design.md#configuration-files).
+
+`default_provider` selects the route for new sessions. A provider entry names
+its `protocol`, `base_url`, credential source, transport inactivity timeout,
+request headers, default model and model catalog. `api_key_env` names an
+environment variable; keep the key itself out of YAML. Runtime variables can
+appear in headers, for example `"$${session_id}"`.
+
+Each model declares its context capacity, per-response output budget,
+supported input modalities, and optional generation controls. `effort` lists
+selectable tiers and `reasoning_effort` selects the default tier. `temperature`
+and `thinking` are adapter-specific and can be left null. `output_token_parameter`
+chooses the Chat Completions parameter; Responses always sends
+`max_output_tokens`. `extra_body` passes protocol-specific fields.
+`mock_responses` is used by the local `mock` adapter.
+
+`openai` is the Chat Completions protocol, `openai-responses` is Responses, and
+`anthropic` uses Messages. The bundled OpenCode Go endpoint remains the
+runtime default. The provider named `openai` uses Responses and GPT-6.2 Sol
+by default. In the TUI, `/provider` and `/model` open the live catalog.
+
+```yaml
+plugins:
+- id: llm
+  config:
+    default_provider: opencode-go
+    providers:
+      minimax:
+        protocol: anthropic
+        base_url: https://api.minimax.cn/anthropic
+        api_key: null
+        api_key_env: MINIMAX_API_TOKEN
+        request_timeout_seconds: 60
+        headers: {}
+        default_model: MiniMax-M3
+        models:
+        - model: MiniMax-M3
+          temperature: null
+          max_context_tokens: 1000000
+          max_output_tokens: 32768
+          output_token_parameter: max_tokens
+          reasoning_effort: null
+          effort: null
+          thinking: adaptive
+          input_modalities:
+          - text
+          - image
+          extra_body: {}
+          mock_responses: []
+        - model: MiniMax-M3.1-Flash
+          temperature: null
+          max_context_tokens: 1000000
+          max_output_tokens: 32768
+          output_token_parameter: max_tokens
+          thinking: adaptive
+          reasoning_effort: high
+          effort:
+          - low
+          - medium
+          - high
+          - xhigh
+          - max
+          input_modalities:
+          - text
+          - image
+          extra_body: {}
+          mock_responses: []
+      deepseek:
+        protocol: openai
+        base_url: https://api.deepseek.com
+        api_key: null
+        api_key_env: DEEPSEEK_API_KEY
+        request_timeout_seconds: 60
+        headers: {}
+        default_model: deepseek-flash
+        models:
+        - model: deepseek-flash
+          temperature: null
+          max_context_tokens: 1048576
+          max_output_tokens: 393216
+          output_token_parameter: max_tokens
+          reasoning_effort: high
+          effort:
+          - none
+          - low
+          - high
+          - max
+          thinking: null
+          input_modalities:
+          - text
+          - image
+          extra_body: {}
+          mock_responses: []
+        - model: deepseek-v4-pro
+          temperature: null
+          max_context_tokens: 1048576
+          max_output_tokens: 393216
+          output_token_parameter: max_tokens
+          reasoning_effort: high
+          effort:
+          - none
+          - low
+          - high
+          - max
+          thinking: null
+          input_modalities:
+          - text
+          extra_body: {}
+          mock_responses: []
+      opencode-go:
+        protocol: openai
+        base_url: https://opencode.ai/inference/go/openai/v1
+        api_key: null
+        api_key_env: OPENCODEGO_API_KEY
+        request_timeout_seconds: 60
+        headers:
+          x-opencode-session: $${session_id}
+        default_model: deepseek-v4.1-flash
+        models:
+        - model: deepseek-v4.1-flash
+          temperature: null
+          max_context_tokens: 1000000
+          max_output_tokens: 32768
+          output_token_parameter: max_tokens
+          reasoning_effort: high
+          effort:
+          - none
+          - low
+          - high
+          - max
+          thinking: null
+          input_modalities:
+          - text
+          - image
+          extra_body: {}
+          mock_responses: []
+      openai:
+        protocol: openai-responses
+        base_url: https://api.openai.com/v1
+        api_key: null
+        api_key_env: OPENAI_API_KEY
+        request_timeout_seconds: 60
+        headers: {}
+        default_model: gpt-6.2-sol
+        models:
+        - model: gpt-6.2-sol
+          temperature: null
+          max_context_tokens: 1050000
+          max_output_tokens: 128000
+          output_token_parameter: max_completion_tokens
+          reasoning_effort: medium
+          effort:
+          - low
+          - medium
+          - high
+          - xhigh
+          - max
+          thinking: null
+          input_modalities:
+          - text
+          - image
+          extra_body: {}
+          mock_responses: []
+        - model: gpt-6.2-astra
+          temperature: null
+          max_context_tokens: 1050000
+          max_output_tokens: 128000
+          output_token_parameter: max_completion_tokens
+          reasoning_effort: medium
+          effort:
+          - low
+          - medium
+          - high
+          - xhigh
+          - max
+          thinking: null
+          input_modalities:
+          - text
+          - image
+          extra_body: {}
+          mock_responses: []
+        - model: gpt-6.1-terra
+          temperature: null
+          max_context_tokens: 1050000
+          max_output_tokens: 128000
+          output_token_parameter: max_completion_tokens
+          reasoning_effort: medium
+          effort:
+          - none
+          - low
+          - medium
+          - high
+          - xhigh
+          - max
+          thinking: null
+          input_modalities:
+          - text
+          - image
+          extra_body: {}
+          mock_responses: []
+        - model: gpt-5.6-luna
+          temperature: null
+          max_context_tokens: 1050000
+          max_output_tokens: 128000
+          output_token_parameter: max_completion_tokens
+          reasoning_effort: high
+          effort:
+          - none
+          - low
+          - medium
+          - high
+          - xhigh
+          - max
+          thinking: null
+          input_modalities:
+          - text
+          - image
+          extra_body: {}
+          mock_responses: []
+        - model: gpt-5.6-sol
+          temperature: null
+          max_context_tokens: 1050000
+          max_output_tokens: 128000
+          output_token_parameter: max_completion_tokens
+          reasoning_effort: high
+          effort:
+          - none
+          - low
+          - medium
+          - high
+          - xhigh
+          - max
+          thinking: null
+          input_modalities:
+          - text
+          - image
+          extra_body: {}
+          mock_responses: []
+        - model: gpt-5.6-terra
+          temperature: null
+          max_context_tokens: 1050000
+          max_output_tokens: 128000
+          output_token_parameter: max_completion_tokens
+          reasoning_effort: high
+          effort:
+          - none
+          - low
+          - medium
+          - high
+          - xhigh
+          - max
+          thinking: null
+          input_modalities:
+          - text
+          - image
+          extra_body: {}
+          mock_responses: []
+      anthropic:
+        protocol: anthropic
+        base_url: https://api.anthropic.com
+        api_key: null
+        api_key_env: ANTHROPIC_API_KEY
+        request_timeout_seconds: 60
+        headers: {}
+        default_model: claude-sonnet-5-5
+        models:
+        - model: claude-sonnet-5-5
+          temperature: null
+          max_context_tokens: 1000000
+          max_output_tokens: 128000
+          output_token_parameter: max_tokens
+          reasoning_effort: high
+          effort:
+          - low
+          - medium
+          - high
+          - xhigh
+          - max
+          thinking: null
+          input_modalities:
+          - text
+          - image
+          extra_body: {}
+          mock_responses: []
+      lmstudio:
+        protocol: openai
+        base_url: http://localhost:1234/v1
+        api_key: lm-studio
+        api_key_env: null
+        request_timeout_seconds: 60
+        headers: {}
+        default_model: qwen/qwen3-1.7b
+        models:
+        - model: qwen/qwen3-1.7b
+          temperature: null
+          max_context_tokens: 32768
+          max_output_tokens: 4096
+          output_token_parameter: max_tokens
+          reasoning_effort: null
+          effort: null
+          thinking: null
+          input_modalities:
+          - text
+          extra_body: {}
+          mock_responses: []
+      mock:
+        protocol: mock
+        base_url: null
+        api_key: null
+        api_key_env: null
+        request_timeout_seconds: 60
+        headers: {}
+        default_model: mock
+        models:
+        - model: mock
+          temperature: null
+          max_context_tokens: 32000
+          max_output_tokens: 4096
+          output_token_parameter: max_tokens
+          reasoning_effort: null
+          effort: null
+          thinking: null
+          input_modalities:
+          - text
+          extra_body: {}
+          mock_responses: []
+```

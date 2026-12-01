@@ -168,14 +168,47 @@
             extra_body: {}
             mock_responses: []
       openai:
-        protocol: openai
+        protocol: openai-responses
         base_url: https://api.openai.com/v1
         api_key: null
         api_key_env: OPENAI_API_KEY
         request_timeout_seconds: 60
         headers: {}
-        default_model: gpt-5.6-luna
+        default_model: gpt-6.2-sol
         models:
+          - model: gpt-6.2-sol
+            temperature: null
+            max_context_tokens: 1050000
+            max_output_tokens: 128000
+            output_token_parameter: max_completion_tokens
+            reasoning_effort: medium
+            effort: [low, medium, high, xhigh, max]
+            thinking: null
+            input_modalities: [text, image]
+            extra_body: {}
+            mock_responses: []
+          - model: gpt-6.2-astra
+            temperature: null
+            max_context_tokens: 1050000
+            max_output_tokens: 128000
+            output_token_parameter: max_completion_tokens
+            reasoning_effort: medium
+            effort: [low, medium, high, xhigh, max]
+            thinking: null
+            input_modalities: [text, image]
+            extra_body: {}
+            mock_responses: []
+          - model: gpt-6.1-terra
+            temperature: null
+            max_context_tokens: 1050000
+            max_output_tokens: 128000
+            output_token_parameter: max_completion_tokens
+            reasoning_effort: medium
+            effort: [none, low, medium, high, xhigh, max]
+            thinking: null
+            input_modalities: [text, image]
+            extra_body: {}
+            mock_responses: []
           - model: gpt-5.6-luna
             temperature: null
             max_context_tokens: 1050000

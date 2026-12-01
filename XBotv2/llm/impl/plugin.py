@@ -45,6 +45,12 @@ def _create_openai(provider_config, model_config):
     return create_openai_provider(provider_config, model_config)
 
 
+def _create_responses(provider_config, model_config):
+    from XBotv2.llm.impl.responses import create_responses_provider
+
+    return create_responses_provider(provider_config, model_config)
+
+
 def _create_anthropic(provider_config, model_config):
     from XBotv2.llm.impl.anthropic import create_anthropic_provider
 
@@ -59,6 +65,7 @@ class ProviderDirectories:
         self._factories = {
             "mock": create_mock_provider,
             "openai": _create_openai,
+            "openai-responses": _create_responses,
             "anthropic": _create_anthropic,
         }
         self._pool = ProviderPool()
