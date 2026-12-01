@@ -52,6 +52,7 @@ from XBotv2.session.api.events import (
     QueueReplacedEvent,
 )
 from XBotv2.interactions.api.models import ClientNotice, UserInputRecorded, UserInputRequest
+from XBotv2.agentloop.api.turns import LoopTurnEnded
 from XBotv2.core.api.domain import (
     Cursor,
     ReasoningGenerationMode,
@@ -285,6 +286,9 @@ def reduce(state: SessionState, event: UiEvent, *, now: float | None = None) -> 
 
     elif isinstance(event, DisplayHistoryLoaded):
         state.timeline = display_timeline(event.payload.items)
+        saved = next((item.turn_end for item in reversed(event.payload.items) if item.turn_end and item.turn_end.duration_ms is not None), None)
+        if saved is not None:
+            state.last_turn_metrics = _restored_turn_metrics(saved)
         state.stream_entry_id = None
         state.older = _older_from_cursor(event.payload.older_cursor)
 
@@ -464,15 +468,8 @@ def reduce(state: SessionState, event: UiEvent, *, now: float | None = None) -> 
             )
             state.last_turn_metrics = metrics
             outcome = event.payload.outcome
-            verb = "Turn interrupted after" if isinstance(event, TurnCancelled) else "Worked for"
-            text = metrics.summary(verb=verb)
-            if isinstance(outcome, CancelledOutcome):
-                text = f"{text} · {outcome.reason}"
-            state.timeline.upsert(NoticeEntry(
-                id=f"local:turn-summary:{state.turn}",
-                notice_kind="turn_summary",
-                text=text,
-            ))
+            interrupted = outcome.reason if isinstance(outcome, CancelledOutcome) else None
+            state.timeline.upsert(_turn_summary_entry(metrics, interrupted))
         elif isinstance(event, TurnCancelled):
             outcome = event.payload.outcome
             state.timeline.upsert(NoticeEntry(
@@ -841,6 +838,25 @@ def _rebuild_from_items(
         state.timeline.upsert(_entry_from_history_item(item, tool_args))
 
 
+def _restored_turn_metrics(end: LoopTurnEnded) -> TurnMetrics:
+    metrics = TurnMetrics(turn=end.turn, started_at=0.0)
+    metrics.finish(end.duration_ms / 1000, end.usage.counters if end.usage else None, end.model_requests)
+    return metrics
+
+
+def _turn_summary_entry(metrics: TurnMetrics, interrupted: str | None) -> NoticeEntry:
+    return NoticeEntry(
+        id=f"local:turn-summary:{metrics.turn}", notice_kind="turn_summary",
+        text=_turn_summary_text(metrics, interrupted),
+    )
+
+
+def _turn_summary_text(metrics: TurnMetrics, interrupted: str | None) -> str:
+    if interrupted is not None:
+        return f"{metrics.summary(verb='Turn interrupted after')} · {interrupted}"
+    return metrics.summary()
+
+
 def display_timeline(items: Sequence[DisplayRecord]) -> Timeline:
     timeline = Timeline()
     for item in items:
@@ -866,6 +882,10 @@ def display_timeline(items: Sequence[DisplayRecord]) -> Timeline:
             )
         else:
             entry = NoticeEntry(id=item.id, notice_kind="compaction", text=fields["summary"].preview, body_ref=fields["summary"], body_field="summary")
+        end = item.turn_end
+        if end is not None and end.duration_ms is not None:
+            reason = end.outcome.reason if isinstance(end.outcome, CancelledOutcome) else None
+            entry = replace(entry, turn_footer=_turn_summary_text(_restored_turn_metrics(end), reason))
         timeline.upsert(entry)
     return timeline
 

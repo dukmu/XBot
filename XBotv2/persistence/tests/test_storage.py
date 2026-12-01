@@ -96,6 +96,33 @@ def test_transactions_scopes_and_reopen(tmp_path: Path):
     store.close()
 
 
+def test_owner_can_add_a_model_atomically_without_rewriting_existing_rows(tmp_path):
+    with Store.open(tmp_path) as store:
+        domain = store.bind(OWNER)
+        lease = store.acquire(SessionScope("one"))
+        try:
+            domain.at(SessionScope("one"), lease).write(
+                lambda tx: tx.insert(MODEL, {"id": 1, "text": "original"}),
+            )
+        finally:
+            lease.release()
+
+    extra = Model("extra", "session", (ID,), ("id",))
+    upgraded = OwnerSchema("owner", 2, (MODEL, extra), (QUERY,), (DELETE,))
+    with Store.open(tmp_path) as store:
+        incompatible = OwnerSchema("owner", 2, (extra,))
+        with pytest.raises(OperationError) as error:
+            store.bind(incompatible)
+        assert error.value.code == "schema_conflict"
+        domain = store.bind(upgraded)
+        scoped = domain.at(SessionScope("one"))
+        assert scoped.read(lambda tx: tx.get(MODEL, (1,))) == {"id": 1, "text": "original"}
+        assert scoped.read(lambda tx: tx.get(extra, (1,))) is None
+        assert store.check().issues == ()
+    with Store.open(tmp_path, "read_only") as store:
+        store.bind(upgraded)
+
+
 def test_page_and_owner_isolation(tmp_path):
     store = Store.open(tmp_path)
     domain = store.bind(OWNER)

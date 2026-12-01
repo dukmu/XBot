@@ -804,7 +804,7 @@ async def _execute_turn(
                 record = ExecutionRecord(turn_id=router._turn_id, input_ids=router.input_ids,
                     status=status, final_message_id=router.final_message_id if status == "completed" else None)
                 try:
-                    await executions.write(record)
+                    await executions.write(record, end=terminal)
                     await runtime._context.emit(Events.EXECUTION_STORED, record)
                 except Exception as exc:
                     status = "failed"

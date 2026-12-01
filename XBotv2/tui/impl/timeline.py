@@ -72,6 +72,7 @@ class Entry:
     """
 
     id: str
+    turn_footer: str = field(default="", kw_only=True)
 
     kind: ClassVar[EntryKind]
 

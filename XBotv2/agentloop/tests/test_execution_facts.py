@@ -4,7 +4,7 @@ import pytest
 
 from XBotv2.agentloop.api.contracts import AGENT_LOOP, HumanInput, InboxItem
 from XBotv2.agentloop.api.events import Events
-from XBotv2.agentloop.api.outputs import ExecutionEnded, LoopTurnStarted
+from XBotv2.agentloop.api.outputs import ExecutionEnded, LoopTurnEnded, LoopTurnStarted
 from XBotv2.agentloop.api.storage import ARCHIVE, ExecutionRecord
 from XBotv2.core.api.domain import InboxTarget
 from XBotv2.core.api.paths import RuntimePaths
@@ -77,8 +77,13 @@ async def test_execution_events_and_cold_archive(tmp_path):
         assert failure.final_message_id is None
         observed = []
         async with asyncio.timeout(5):
-            while not any(isinstance(frame.event, ExecutionEnded) and frame.event.execution.turn_id == failure.turn_id for frame in observed):
-                observed.append(await anext(events))
+            while True:
+                frame = await anext(events)
+                observed.append(frame)
+                if isinstance(frame.event, ExecutionEnded) and frame.event.execution.turn_id == failure.turn_id:
+                    break
+        ended = next(frame.event for frame in observed if isinstance(frame.event, LoopTurnEnded))
+        assert ended.duration_ms is not None and ended.model_requests == 1
         failed_frames = [frame for frame in observed if getattr(frame.scope, "turn_id", None) == failure.turn_id]
         assert not any(isinstance(frame.event, LoopTurnStarted) for frame in failed_frames)
         assert failed_frames[-1].event.execution == failure
@@ -91,6 +96,10 @@ async def test_execution_events_and_cold_archive(tmp_path):
         archive = root.require(ARCHIVE)
         assert await archive.latest_execution("s", "main") == failure
         assert (await archive.message("s", "main", result.final_message_id)).kind == "assistant"
+        page = await archive.display_page("s", "main")
+        assert [(item.id, item.turn_end) for item in page.items if item.turn_end] == [
+            (result.final_message_id, ended),
+        ]
     finally:
         await root.close()
     root = await open_runtime(paths=paths)

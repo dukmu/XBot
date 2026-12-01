@@ -6,8 +6,9 @@ import json
 
 from xcore.api.services import ServiceKey
 from XBotv2.agentloop.api.contracts import InboxItem
+from XBotv2.agentloop.api.turns import LoopTurnEnded
 from XBotv2.agentloop.api.storage import ExecutionRecord, InputProgress
-from XBotv2.agentloop.api.rollout import ExecutionInterrupted, ExecutionUpdated, ForkProjected, InboxUpdated, ModelRequestFailed
+from XBotv2.agentloop.api.rollout import ExecutionInterrupted, ExecutionUpdated, ForkProjected, InboxUpdated, ModelRequestFailed, TurnEndedRecorded
 from XBotv2.agentloop.impl.journal import CHECKPOINT, ThreadJournal
 from XBotv2.agentloop.impl.history_store import HISTORY_MODELS, HISTORY_QUERIES, HistoryRepository, project_history
 from XBotv2.agentloop.impl.input_store import INPUT, INPUT_QUERIES, PENDING_IDS, InputRepository, project_input
@@ -129,7 +130,7 @@ _MODELS = (INPUT, *HISTORY_MODELS, _EXECUTION, _EXECUTION_INPUT, CHECKPOINT)
 FORK_RECORDS = tuple((model, select_records(model)) for model in _MODELS)
 SCHEMA = OwnerSchema(
     "agentloop",
-    1,
+    2,
     _MODELS,
     (
         *INPUT_QUERIES,
@@ -197,8 +198,12 @@ class ExecutionRepository:
     async def _query(self, query, params) -> ExecutionRecord | None:
         return _record(await run_file_io(self._data.read, lambda tx: tx.one(query, params)))
 
-    async def write(self, record: ExecutionRecord) -> None:
-        await self._journal.commit(ExecutionUpdated(execution=record))
+    async def write(self, record: ExecutionRecord, *, end: LoopTurnEnded | None = None) -> None:
+        updated = ExecutionUpdated(execution=record)
+        if end is None:
+            await self._journal.commit(updated)
+        else:
+            await self._journal.commit_batch((updated, TurnEndedRecorded(event=end)))
 
 
 def project_execution(tx: WriteTx, record: ExecutionRecord) -> bool:

@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from XBotv2.agentloop.api.contracts import InboxMutation
 from XBotv2.agentloop.api.storage import ExecutionRecord
 from XBotv2.core.api.domain import ResolvedModelSelection
+from XBotv2.agentloop.api.turns import LoopTurnEnded
 from XBotv2.core.api.history import DurableEvent
 from XBotv2.core.api.messages import ConversationMessage
 from XBotv2.core.api.provider import ProviderMessage, ProviderSystem, ToolSchema
@@ -53,6 +54,11 @@ class InboxUpdated(_Event):
 class ExecutionUpdated(_Event):
     kind: Literal["execution_updated"] = "execution_updated"
     execution: ExecutionRecord
+
+
+class TurnEndedRecorded(_Event):
+    kind: Literal["turn_ended_recorded"] = "turn_ended_recorded"
+    event: LoopTurnEnded
 
 
 class ExecutionInterrupted(_Event):
@@ -139,6 +145,7 @@ RolloutEvent: TypeAlias = Annotated[
     | TransactionRecorded
     | InboxUpdated
     | ExecutionUpdated
+    | TurnEndedRecorded
     | ExecutionInterrupted
     | ForkProjected
     | ModelRequested

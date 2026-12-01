@@ -3735,7 +3735,7 @@ async def test_status_transcript_reports_the_attached_thread_over_http(real_clie
 
 @pytest.mark.parametrize("base_url", ["turn_metrics"], indirect=True)
 async def test_real_cli_reports_turn_usage_and_rates_at_narrow_width(
-    base_url: str, tmp_path: Path,
+    base_url: str, tmp_path: Path, real_client: XBotClient,
 ) -> None:
     if shutil.which("tmux") is None:
         pytest.skip("tmux is required for the real TTY interaction smoke")
@@ -3788,7 +3788,18 @@ async def test_real_cli_reports_turn_usage_and_rates_at_narrow_width(
         )
         assert "Model with reasoning" in picker and "Workspace" in picker
         (tmp_path / "statusline-picker.txt").write_text(picker, encoding="utf-8")
+        session_id = (await real_client.list_sessions()).sessions[0].session_id
         _tmux("send-keys", "-t", name, "Escape")
+        await _stop_tmux_tui(name)
+        resume = f"{run} --session {shlex.quote(session_id)}"
+        _tmux("new-session", "-d", "-s", name, "-x", "64", "-y", "26", resume)
+        _resize_tmux_window(name, 64, 26)
+        archived = await _wait_for_tmux_screen(
+            name, lambda screen: "103 in / 6 out" in screen and "93% cache hit" in screen,
+            description="the second turn's summary after opening a fresh TUI",
+        )
+        assert "A second measured answer" in archived
+        assert "203 in / 30 out" not in archived
         await _stop_tmux_tui(name)
     finally:
         try:

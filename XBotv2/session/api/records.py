@@ -8,7 +8,8 @@ construction continue to use :mod:`XBotv2.core.messages`.
 from __future__ import annotations
 
 from typing import Literal, TypeAlias
-from pydantic import BaseModel, ConfigDict, RootModel
+from pydantic import BaseModel, ConfigDict, Field, RootModel
+from XBotv2.agentloop.api.turns import LoopTurnEnded
 from XBotv2.core.api.artifacts import ArtifactRef
 from XBotv2.core.api.messages import (
     AssistantMessage,
@@ -156,6 +157,7 @@ class DisplayRecord(BaseModel):
     call_id: str = ""
     outcome: str = ""
     duration_ms: float = 0
+    turn_end: LoopTurnEnded | None = Field(default=None, exclude_if=lambda end: end is None)
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 

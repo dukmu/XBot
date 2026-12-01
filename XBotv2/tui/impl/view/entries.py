@@ -77,6 +77,7 @@ EntryWidget > .attachments {
     height: auto;
     color: $text-muted;
 }
+EntryWidget > .turn-footer { height: auto; }
 EntryWidget > .body, EntryWidget > .reasoning {
     height: auto;
     width: 1fr;
@@ -589,29 +590,25 @@ def entry_widget(
             entry, body_reader=body_reader, expanded_block_lines=expanded_block_lines,
         ))
         children.extend(_tool_artifact_blocks(entry, expanded_block_lines, body_reader))
-        if attachments := _attachments(entry):
-            children.append(attachments)
-        return EntryWidget(*children, name=entry.id, classes=entry_classes(entry))
-    if isinstance(entry, NoticeEntry) and entry.notice_kind == "context":
+    elif isinstance(entry, NoticeEntry) and entry.notice_kind == "context":
         children.append(_body_block(
             entry, entry.detail, renderable=body_renderable,
             max_lines=expanded_block_lines, body_reader=body_reader,
         ))
-        if attachments := _attachments(entry):
-            children.append(attachments)
-        return EntryWidget(*children, name=entry.id, classes=entry_classes(entry))
-    if not isinstance(entry, (UserEntry, AssistantEntry)):
-        children.append(Static(_header(entry, assistant_label), classes="meta"))
-    if isinstance(entry, AssistantEntry) and entry.reasoning:
-        children.append(_reasoning_block(entry, live_reasoning, expanded_block_lines, body_reader))
-    body = entry_body(entry)
-    if body:
-        children.append(_body_block(
-            entry, body, renderable=body_renderable, max_lines=expanded_block_lines,
-            body_reader=body_reader, before_body_layout=before_body_layout,
-        ))
+    else:
+        if not isinstance(entry, (UserEntry, AssistantEntry)):
+            children.append(Static(_header(entry, assistant_label), classes="meta"))
+        if isinstance(entry, AssistantEntry) and entry.reasoning:
+            children.append(_reasoning_block(entry, live_reasoning, expanded_block_lines, body_reader))
+        if body := entry_body(entry):
+            children.append(_body_block(
+                entry, body, renderable=body_renderable, max_lines=expanded_block_lines,
+                body_reader=body_reader, before_body_layout=before_body_layout,
+            ))
     if attachments := _attachments(entry):
         children.append(attachments)
+    if entry.turn_footer:
+        children.append(Static(_turn_summary(entry.turn_footer), classes="turn-footer"))
     return EntryWidget(*children, name=entry.id, classes=entry_classes(entry))
 
 
@@ -705,15 +702,26 @@ async def update_entry_widget(
     """
     if not widget.is_mounted:
         return False
+    footer = _child(widget, ".turn-footer") if entry.turn_footer or (previous and previous.turn_footer) else None
     attachment_text, artifact_ids = _attachment_text(entry)
     attachments = _child(widget, ".attachments")
     if attachment_text and attachments is None:
-        await widget.mount(_attachment_widget(attachment_text, artifact_ids))
+        await widget.mount(_attachment_widget(attachment_text, artifact_ids), before=footer)
     elif attachment_text and attachments is not None:
         attachments.update(Text(attachment_text))
         attachments.tooltip = Text(artifact_ids) if artifact_ids else None
     elif attachments is not None:
         await attachments.remove()
+    if previous is None or entry.turn_footer != previous.turn_footer:
+        if entry.turn_footer:
+            summary = _turn_summary(entry.turn_footer)
+            if footer is None:
+                footer = Static(summary, classes="turn-footer")
+                await widget.mount(footer)
+            else:
+                footer.update(summary)
+        elif footer is not None:
+            await footer.remove()
     if isinstance(entry, ToolEntry):
         await _sync_tool_block(widget, entry, expanded_block_lines=expanded_block_lines, body_reader=body_reader)
         if not isinstance(previous, ToolEntry) or previous.artifacts != entry.artifacts:
@@ -721,7 +729,7 @@ async def update_entry_widget(
             await artifacts.remove()
             blocks = _tool_artifact_blocks(entry, expanded_block_lines, body_reader)
             if blocks:
-                await widget.mount(*blocks, before=_child(widget, ".attachments"))
+                await widget.mount(*blocks, before=_child(widget, ".attachments") or _child(widget, ".turn-footer"))
         return True
     meta = _child(widget, ".meta")
     if meta is not None:
@@ -832,7 +840,7 @@ async def _sync_body(
             entry, body, renderable=renderable, max_lines=max_lines,
             body_reader=body_reader, before_body_layout=before_body_layout,
         ),
-        before=attachments,
+        before=attachments or _child(widget, ".turn-footer"),
     )
 
 
@@ -851,10 +859,14 @@ def looks_like_markdown(text: str) -> bool:
     return False
 
 
+def _turn_summary(text: str) -> Text:
+    return Text(f"─ {terminal_label(text)}", style="dim not bold")
+
+
 def _header(entry: Entry, assistant_label: str) -> Text:
     label = entry_header(entry, assistant_label=assistant_label)
     if isinstance(entry, NoticeEntry) and entry.notice_kind == "turn_summary":
-        return Text(f"─ {terminal_label(entry.text)}", style="dim not bold")
+        return _turn_summary(entry.text)
     if isinstance(entry, NoticeEntry) and entry.notice_kind == "completion_notice":
         return Text(f"• {terminal_label(entry.text)}", style="dim not bold")
     if isinstance(entry, ErrorEntry):

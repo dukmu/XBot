@@ -201,7 +201,7 @@ async def test_display_page_counts_projected_message_bodies_in_both_directions(t
         await history.append(messages, starts_turn=True)
         monkeypatch.setattr(history_store, "_PAGE_BYTES", 1500)
 
-        def identity(message, _args):
+        def identity(message, _args, _end):
             return message.id
 
         last = await history.display_page(identity, limit=10)

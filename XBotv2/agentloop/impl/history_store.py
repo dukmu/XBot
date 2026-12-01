@@ -14,9 +14,10 @@ from XBotv2.agentloop.impl.inbox import message_from_input
 from XBotv2.agentloop.impl.input_store import INPUT, pending_input
 from XBotv2.agentloop.api.rollout import (
     HistoryContext, HistoryEdited, HistorySpan, InputPromoted, MessagesCommitted, ModelRequested, RequestStarted,
-    TransactionRecorded,
+    TransactionRecorded, TurnEndedRecorded,
 )
 from XBotv2.agentloop.impl.journal import ThreadJournal
+from XBotv2.agentloop.api.turns import LoopTurnEnded
 from XBotv2.core.api.domain import (
     HistoryRevision, TransactionCommitted, TransactionEnded, TransactionRef, TransactionStarted,
 )
@@ -106,6 +107,7 @@ _SURFACE = Model(
 _TRANSCRIPT = Model(
     "transcript", "thread", (_ID, _POSITION), ("id",), indexes=(Index(("position",), unique=True),)
 )
+_TURN_END = Model("turn_ends", "thread", (_ID, _BODY), ("id",))
 _LINEAGE = Model(
     "lineage", "thread",
     (_ID, Field("first_message", ValueType.TEXT), Field("last_message", ValueType.TEXT)),
@@ -126,6 +128,7 @@ HISTORY_MODELS = (
     _MESSAGES,
     _SURFACE,
     _TRANSCRIPT,
+    _TURN_END,
     _LINEAGE,
     _TRAJECTORY_ROWS,
     _TRANSACTION,
@@ -152,8 +155,8 @@ def _order_queries(model: Model) -> tuple[Query, ...]:
         Query(
             f"{name}_last",
             "thread",
-            f"SELECT position FROM {name} ORDER BY position DESC LIMIT 1",
-            (_POSITION,),
+            f"SELECT id, position FROM {name} ORDER BY position DESC LIMIT 1",
+            (_ID, _POSITION),
         ),
         Query(
             f"{name}_older",
@@ -618,6 +621,15 @@ def project_history(tx: WriteTx, session_id: str, event):
             return _edit_history(
                 tx, session_id, event.source_ids, event.messages, event.operation, event.preserve_transcript,
             )
+        case TurnEndedRecorded(event=end):
+            last = tx.one(_ORDER[_TRANSCRIPT][1], {})
+            if last is not None:
+                identity = last["id"]
+                entry = {"body": end.model_dump_json().encode()}
+                if tx.get(_TURN_END, (identity,)) is None:
+                    tx.insert(_TURN_END, {"id": identity, **entry})
+                else:
+                    tx.update(_TURN_END, (identity,), entry)
         case TransactionRecorded():
             _record_transaction(tx, session_id, event.event, event.timestamp)
         case ModelRequested() | RequestStarted():
@@ -867,7 +879,8 @@ class HistoryRepository:
                     return _MESSAGE.validate_json(row["body"])
                 message = _read_message(tx, row["id"])
                 args = _tool_arguments(tx, message, read_arguments) if isinstance(message, ToolMessage) else None
-                return project(message, args)
+                end = tx.get(_TURN_END, (row["id"],))
+                return project(message, args, LoopTurnEnded.model_validate_json(end["body"]) if end else None)
 
             items = tuple(render(row) for row in rows)
             left, right = rows[0]["position"], rows[-1]["position"]

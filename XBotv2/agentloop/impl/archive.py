@@ -440,7 +440,7 @@ def _body_window(chunks: Iterable[str], offset: int, limit: int) -> tuple[str, i
     return "".join(content), total
 
 
-def _display_record(message, args=None):
+def _display_record(message, args=None, turn_end=None):
     tool = message if isinstance(message, ToolMessage) else None
     notice = message if isinstance(message, RuntimeNoticeMessage) else None
     body = message if isinstance(message, (HumanInputMessage, RuntimeNoticeMessage)) else None
@@ -459,7 +459,7 @@ def _display_record(message, args=None):
         preview, length = _body_window(_body_chunks(message, field, args), 0, 512)
         previews[field] = DisplayBody(preview=preview, length=length)
     return DisplayRecord(
-        kind=message.kind, id=str(message.id), fields=previews,
+        kind=message.kind, id=str(message.id), fields=previews, turn_end=turn_end,
         source=notice.source if notice is not None else "",
         event=notice.event if notice is not None else "",
         media=tuple(
