@@ -178,7 +178,7 @@
         models:
           - model: gpt-6.2-sol
             temperature: null
-            max_context_tokens: 1050000
+            max_context_tokens: 480000
             max_output_tokens: 128000
             output_token_parameter: max_completion_tokens
             reasoning_effort: medium
@@ -189,7 +189,7 @@
             mock_responses: []
           - model: gpt-6.2-astra
             temperature: null
-            max_context_tokens: 1050000
+            max_context_tokens: 480000
             max_output_tokens: 128000
             output_token_parameter: max_completion_tokens
             reasoning_effort: medium
@@ -326,7 +326,9 @@
       resources: []
     review:
       mode: human
-      model_route: null
+      model_route:
+        provider: opencode-go
+        model: deepseek-v4.1-flash
       timeout_seconds: 30
     agent_policies:
       Explorer:
@@ -429,7 +431,7 @@
     output_reservation: null
     trigger_ratio: 0.8
     keep_recent_turns: 4
-    summary_max_chars: 8000
+    summary_max_chars: 12000
 
 - id: browser
   optional: true
@@ -473,7 +475,9 @@
   config:
     auto: true
     model_caption: false
-    model_route: null
+    model_route:
+      provider: opencode-go
+      model: deepseek-v4.1-flash
     allow_access: true
     max_chars: 60
-    output_tokens: 96
+    output_tokens: 4096
