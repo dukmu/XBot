@@ -600,7 +600,8 @@ class ScriptedBackend:
         thread_id: str,
         *,
         request_id: str,
-        answer: str,
+        answer: str | None = None,
+        skip: bool = False,
     ) -> InteractionResponse:
         self.interaction_responses.append({
             "kind": "user_input",
@@ -608,6 +609,7 @@ class ScriptedBackend:
             "thread_id": thread_id,
             "request_id": request_id,
             "answer": answer,
+            **({"skip": True} if skip else {}),
         })
         return InteractionResponse(request_id=request_id)
 

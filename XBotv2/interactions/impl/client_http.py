@@ -3,7 +3,7 @@
 from fastapi import APIRouter
 
 from XBotv2.interactions.api.contracts import CLIENT_EVENTS, InteractionNotPending
-from XBotv2.interactions.api.models import Answered
+from XBotv2.interactions.api.models import Answered, InputCancelled
 from XBotv2.interactions.api.protocol import (
     InteractionResponse,
     PendingSessionInteractions,
@@ -41,9 +41,13 @@ def build_router(*, sessions: SessionsPort) -> APIRouter:
         thread_id: str,
         payload: UserInputResponseRequest,
     ) -> InteractionResponse:
+        resolution = (
+            InputCancelled(reason="User skipped the question")
+            if payload.skip else Answered(answer=payload.answer)
+        )
         try:
             receipt = await respond(
-                sessions, session_id, thread_id, payload.request_id, Answered(answer=payload.answer)
+                sessions, session_id, thread_id, payload.request_id, resolution
             )
         except InteractionNotPending as exc:
             raise HttpServerError("interaction_no_longer_pending", str(exc), status=410) from exc

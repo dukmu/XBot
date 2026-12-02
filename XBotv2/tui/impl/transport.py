@@ -235,7 +235,8 @@ class SessionBackend(Protocol):
         thread_id: str,
         *,
         request_id: str,
-        answer: str,
+        answer: str | None = None,
+        skip: bool = False,
     ) -> InteractionResponse: ...
 
     def stream_events(
@@ -546,12 +547,13 @@ class TransportSession:
             scope=scope,
         )
 
-    async def respond_user_input(self, request_id: str, answer: str) -> None:
+    async def respond_user_input(self, request_id: str, answer: str | None) -> None:
         await self._backend.respond_user_input(
             self._session_id,
             self._thread_id,
             request_id=request_id,
             answer=answer,
+            skip=answer is None,
         )
 
     async def list_threads(self, *, cursor: str | None = None) -> ThreadListResponse:

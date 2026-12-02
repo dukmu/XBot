@@ -10,6 +10,7 @@ from XBotv2.protocol.api.models import WireModel
 class UserInputResponseRequest(WireModel):
     request_id: str = Field(min_length=1)
     answer: JsonValue = None
+    skip: bool = False
 
 
 class InteractionResponse(WireModel):

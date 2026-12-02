@@ -390,12 +390,6 @@ async def test_open_ended_user_input_uses_a_focused_typed_response_screen() -> N
         await pilot.pause()
 
         assert bool(app.query(InteractionInputPanel))
-        await pilot.press("escape")
-        await settle(pilot)
-        assert not app.query(InteractionInputPanel)
-        await pilot.click("#status", offset=(2, 0))
-        await settle(pilot)
-        assert app.query_one(InteractionInputPanel)
         await pilot.press("s", "h", "i", "p", "enter")
         await settle(pilot)
 

@@ -691,13 +691,14 @@ class XBotClient:
         thread_id: str,
         *,
         request_id: str,
-        answer: JsonValue,
+        answer: JsonValue = None,
+        skip: bool = False,
     ) -> InteractionResponse:
         return await self._request(
             "POST",
             f"{thread_path(session_id, thread_id)}/interactions/user-input",
             InteractionResponse,
-            UserInputResponseRequest(request_id=request_id, answer=answer),
+            UserInputResponseRequest(request_id=request_id, answer=answer, skip=skip),
         )
 
     async def list_pending_inputs(

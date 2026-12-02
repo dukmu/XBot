@@ -10,9 +10,8 @@ from XBotv2.agentloop.impl.tool_registry import ToolRegistry
 from XBotv2.agentloop.impl.tools import execute_tools
 from XBotv2.interactions.api.models import Answered, UserInputOption
 from XBotv2.interactions.api.contracts import InteractionNotPending
-from XBotv2.interactions.api.models import UserInputRequest
 from XBotv2.interactions.impl.interactions import InteractionWaiter
-from XBotv2.interactions.impl.tools import ask_user_for_input, build_ask_user_tool
+from XBotv2.interactions.impl.tools import build_ask_user_tool
 
 
 class _InteractionRecorder:
@@ -73,20 +72,17 @@ async def test_ask_user_rejects_malformed_options_at_plugin_boundary() -> None:
 
 
 @pytest.mark.asyncio
-async def test_generic_user_input_does_not_apply_ask_user_option_policy() -> None:
-    request = UserInputRequest(
-        interaction_id="generic-1",
-        source="custom_plugin",
-        question="Continue?",
+async def test_ask_user_can_request_free_text_without_suggested_options() -> None:
+    interactions = _InteractionRecorder()
+    tool = build_ask_user_tool(interactions)  # type: ignore[arg-type]
+    result = await invoke_tool_function(
+        tool,
+        {"question": "Continue?"},
+        tool_call=ToolCall(id="call-1", name="ask_user"),
     )
-    assert request.options == ()
 
-    with pytest.raises(ValueError, match="at least two options"):
-        await ask_user_for_input(
-            "Continue?",
-            (UserInputOption(label="yes", description="Continue"),),
-            interactions=_InteractionRecorder(),  # type: ignore[arg-type]
-        )
+    assert isinstance(result, ToolSucceeded)
+    assert interactions.options == ()
 
 
 @pytest.mark.asyncio

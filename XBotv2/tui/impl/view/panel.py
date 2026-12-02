@@ -49,11 +49,12 @@ class Panel(Widget, Generic[Result]):
 
 
 def panel_heading(
-    title: str, *, title_id: str | None = None, close_id: str | None = None, close: bool = True,
+    title: str, *, title_id: str | None = None, close_id: str | None = None,
+    close: bool = True, close_label: str = "Close",
 ) -> Horizontal:
     label = Static(terminal_label(title), id=title_id, classes="panel-title", markup=False)
     if not close:
         return Horizontal(label, classes="panel-heading")
-    button = Button("Close", id=close_id, classes="panel-close", compact=True)
+    button = Button(close_label, id=close_id, classes="panel-close", compact=True)
     button.can_focus = False
     return Horizontal(label, button, classes="panel-heading")

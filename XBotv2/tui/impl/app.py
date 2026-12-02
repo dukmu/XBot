@@ -755,14 +755,9 @@ class TuiApp(App[None]):
         )
 
     async def _present_interaction(
-        self, request: InteractionRequest | None
+        self, request: InteractionRequest | None, *, custom_answer: bool = False,
     ) -> None:
-        """Focus the first new blocking request in a typed chooser.
-
-        The request already belongs to the reducer's pending-interaction state;
-        this method adds no lifecycle or response semantics. A dismissed
-        question can be reopened through the pending status.
-        """
+        """Focus the first blocking request or open its answer editor."""
         if request is None:
             self._presented_interaction_id = None
             active = self._active_interaction_screen
@@ -770,14 +765,25 @@ class TuiApp(App[None]):
             if active is not None and self._active_panel is active:
                 await self._close_panel(active)
             return
-        if request.interaction_id == self._presented_interaction_id:
-            return
-        screen = self._interaction_screen(request)
-        if screen is None:
-            return
+        if custom_answer:
+            if (
+                not isinstance(request, UserInputRequest)
+                or self.controller is None
+                or self.controller.pending_interaction() != request
+            ):
+                return
+            screen = InteractionInputPanel(request.question, source=request.source)
+        else:
+            if request.interaction_id == self._presented_interaction_id:
+                return
+            screen = self._interaction_screen(request)
+            if screen is None:
+                return
         self._presented_interaction_id = request.interaction_id
         self._active_interaction_screen = screen
-        await self._show_panel(screen, lambda value: self._interaction_chosen(request, value), inline=True)
+        await self._show_panel(
+            screen, lambda value: self._interaction_chosen(request, screen, value), inline=True,
+        )
 
     async def action_pending_interaction(self) -> None:
         if self.controller is None or self._active_interaction_screen is not None:
@@ -788,11 +794,17 @@ class TuiApp(App[None]):
             await self._present_interaction(request)
 
     def _interaction_chosen(
-        self, request: InteractionRequest, value: str | None
+        self, request: InteractionRequest, panel: SelectionPanel | InteractionInputPanel, value: str | None,
     ) -> None:
         self._active_interaction_screen = None
-        self.call_after_refresh(self.query_one("#composer", Composer).focus)
-        if value is not None:
+        if isinstance(request, UserInputRequest) and isinstance(panel, SelectionPanel) and value is not None:
+            if value == "custom":
+                self.run_worker(
+                    self._present_interaction(request, custom_answer=True), name="tui-custom-answer",
+                )
+                return
+            value = value.removeprefix("choice:")
+        if value is not None or isinstance(request, UserInputRequest):
             self.run_worker(
                 self._resolve_interaction(request, value),
                 exclusive=False,
@@ -800,7 +812,7 @@ class TuiApp(App[None]):
             )
 
     async def _resolve_interaction(
-        self, request: InteractionRequest, value: str
+        self, request: InteractionRequest, value: str | None,
     ) -> None:
         if self.controller is None:
             return
@@ -810,7 +822,7 @@ class TuiApp(App[None]):
                     await self.controller.respond_permission(
                         request.interaction_id, "deny"
                     )
-                else:
+                elif value is not None:
                     await self.controller.respond_permission(
                         request.interaction_id, "allow", value
                     )
@@ -841,20 +853,20 @@ class TuiApp(App[None]):
         if isinstance(request, PermissionRequest):
             return self._permission_screen(request)
         if isinstance(request, UserInputRequest) and request.options:
-            return self._selection_screen(
+            return SelectionPanel(
                 "Question",
                 tuple(
-                    Option(option.label, option.label, option.description)
+                    Option(f"choice:{option.label}", option.label, option.description)
                     for option in request.options
-                ),
-                searchable=False,
+                ) + (Option("custom", "Write your own answer"),),
                 description=(
                     f"{request.question}\nRequested by {request.source}"
                     if request.source
                     else request.question
                 ),
-                hint="↑↓ choose · Enter confirm · Esc dismiss",
+                hint="↑↓ choose · Enter confirm · Esc skip",
                 compact=True,
+                close_label="Skip",
             )
         if isinstance(request, UserInputRequest):
             return InteractionInputPanel(request.question, source=request.source)
@@ -1462,6 +1474,9 @@ class TuiApp(App[None]):
             await self.action_quit()
 
     async def action_escape(self) -> None:
+        if self._active_panel is not None and self._active_panel is self._active_interaction_screen:
+            self._active_panel.request_close()
+            return
         if self._queue_edit is not None and self.view is not None:
             self.view.composer.load_text(self._queue_edit[3])
             self._queue_edit = None

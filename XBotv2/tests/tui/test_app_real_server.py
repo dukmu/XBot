@@ -1075,11 +1075,12 @@ async def test_real_cli_tui_pty_completes_permission_and_user_input_round_trip(
             and "Tuesday" in screen
             and "Thursday" in screen
             and "Requested by ask_user" in screen
-            and "Enter confirm · Esc dismiss" in screen,
+            and "Enter confirm · Esc skip" in screen,
             description="the user-input request after permission approval",
         )
         assert "Requested by ask_user" in question_screen
-        assert "Enter confirm · Esc dismiss" in question_screen
+        assert "Enter confirm · Esc skip" in question_screen
+        assert "Write your own answer" in question_screen
         (captures / "question.txt").write_text(question_screen, encoding="utf-8")
 
         await socket_cut_proxy[1].cut_and_wait_for_reconnect()
@@ -1088,7 +1089,7 @@ async def test_real_cli_tui_pty_completes_permission_and_user_input_round_trip(
             lambda screen: (
                 "Which deployment window?" in screen
                 and "▸ Tuesday" in screen
-                and "Enter confirm · Esc dismiss" in screen
+                and "Enter confirm · Esc skip" in screen
             ),
             description="the selected question after a real socket reconnect",
         )
@@ -1105,7 +1106,7 @@ async def test_real_cli_tui_pty_completes_permission_and_user_input_round_trip(
                 and "Which deployment window?" in screen
                 and "Requested by ask_user" in screen
                 and "Thursday" in screen
-                and "Enter confirm · Esc dismiss" in screen
+                and "Enter confirm · Esc skip" in screen
             ),
             description="the question card after an 80x24 resize",
         )
@@ -2687,9 +2688,17 @@ async def test_real_permission_request_can_be_denied_from_the_tui(
 
 
 @pytest.mark.parametrize("base_url", ["interaction"], indirect=True)
+@pytest.mark.parametrize(
+    ("answer", "custom"),
+    [("Thursday", False), ("After 22:00", True), ("", True), (None, False), (None, True)],
+    ids=["suggestion", "custom", "empty", "skip", "skip-custom"],
+)
 async def test_real_user_input_request_can_be_answered_from_the_tui(
-    real_client: XBotClient,
+    real_client: XBotClient, answer: str | None, custom: bool,
 ) -> None:
+    from textual.widgets import Input
+    from XBotv2.tui.impl.view.interaction import InteractionInputPanel
+
     app = tui(real_client)
     async with app.run_test(size=(120, 40)) as pilot:
         await wait_for(pilot, lambda: connected_and_idle(app), description="Ready")
@@ -2735,9 +2744,23 @@ async def test_real_user_input_request_can_be_answered_from_the_tui(
         )
         assert "Which deployment window?" in app.query_one(SelectionPanel).description_text
         assert any(child.has_class("user") for child in app.view.transcript.container.children), "prompt before question resize"
+        session_id, thread_id = app.controller.state.session_id, app.controller.state.thread_id
+        before = await real_client.open_session(session_id=session_id, thread_id=thread_id, mode="resume")
         await pilot.resize_terminal(80, 24)
         await pilot.resize_terminal(120, 40)
-        await pilot.press("down", "enter")
+        if custom:
+            await pilot.press("up", "enter")
+            await wait_for(
+                pilot, lambda: bool(app.query(InteractionInputPanel)),
+                description="the custom answer editor",
+            )
+            editor = app.query_one("#interaction-input", Input)
+            assert app.screen.focused is editor
+            if answer is not None:
+                editor.value = answer
+        elif answer is not None:
+            await pilot.press("down")
+        await pilot.press("escape" if answer is None else "enter")
         await wait_for(
             pilot,
             lambda: REPLY in transcript_text(app),
@@ -2745,6 +2768,18 @@ async def test_real_user_input_request_can_be_answered_from_the_tui(
         )
         assert not app.controller.state.pending_interactions
         assert app.screen.focused is composer.input
+        assert not (await real_client.list_pending_interactions(session_id)).items
+        async with asyncio.timeout(5), aclosing(real_client.stream_events(
+            session_id, thread_id, after=before.data.event_cursor,
+        )) as stream:
+            async for event in stream:
+                if event.kind == "user_input_recorded":
+                    resolution = event.payload["resolution"]
+                    if answer is None:
+                        assert resolution["kind"] == "cancelled"
+                    else:
+                        assert resolution == {"kind": "answered", "answer": answer}
+                    break
         await pilot.pause()
         scroll = app.query_one("#transcript", TranscriptScroll)
         prompts = list(app.query("EntryWidget.user"))

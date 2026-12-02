@@ -43,7 +43,7 @@ InteractionInputPanel Input {
 
 
 class InteractionInputPanel(Panel[str]):
-    """Collect one non-empty answer without turning it into a chat message."""
+    """Collect an answer addressed to the pending question."""
 
     DEFAULT_CSS = INTERACTION_INPUT_CSS
 
@@ -54,20 +54,19 @@ class InteractionInputPanel(Panel[str]):
 
     def compose(self) -> ComposeResult:
         with VerticalScroll(id="interaction-input-card"):
-            yield panel_heading("Question", title_id="interaction-input-title")
+            yield panel_heading("Question", title_id="interaction-input-title", close_label="Skip")
             yield Static(Text(terminal_body(self.question)), id="interaction-input-question")
             if self.source:
                 yield Static(Text(f"Requested by {terminal_label(self.source)}"), id="interaction-input-source")
             yield Input(placeholder="Type an answer", id="interaction-input")
-            yield Static("Enter submit · Esc dismiss", id="interaction-input-hint")
+            yield Static("Enter send, even if empty · Esc skip", id="interaction-input-hint")
 
     def on_mount(self) -> None:
         self.query_one("#interaction-input", Input).focus()
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
-        answer = event.value.strip()
-        if answer:
-            self._finish(answer)
+        event.stop()
+        self._finish(event.value)
 
 
 __all__ = ["INTERACTION_INPUT_CSS", "InteractionInputPanel"]

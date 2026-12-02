@@ -356,12 +356,10 @@ class TuiController:
                 value for key, value in self.state.delegated_approvals.items() if key != request_id
             )))
 
-    async def respond_user_input(self, request_id: str, answer: str) -> None:
+    async def respond_user_input(self, request_id: str, answer: str | None) -> None:
         request = self.state.pending_interactions.get(request_id)
         if not isinstance(request, UserInputRequest):
             raise ValueError(f"No pending user-input request {request_id!r}")
-        if not answer.strip():
-            raise ValueError("User-input answer must be non-empty")
         await self.transport.respond_user_input(request_id, answer)
 
     async def _show_history_page(self, *, cursor=None, before_id=None, after_id=None, newer=False) -> bool:

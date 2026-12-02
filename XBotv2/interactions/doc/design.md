@@ -28,7 +28,9 @@ Use `interactions/tests/test_runtime_events.py` and the real TUI questions and a
 
 Interactions owns live user-input requests, typed resolutions, and client notices. The thread-scoped service holds pending Futures and cancels them on session close; pending requests are runtime state, not persisted answers. It depends on the tool registry and session launch context, supplies `interactions` and `client_events`, and registers the user-input route with the client event router. It has no plugin configuration or slash commands.
 
-The `notify_user` tool returns a non-blocking progress message in its tool output; it is not the final assistant response. `ask_user` is registered only in interactive sessions and requires at least two options. Permission approval has its own owner. Requests and recorded results are published through the client event path; a timeout resolves the Future, and a request without a live sink and without a timeout returns an unsupported cancellation rather than waiting indefinitely.
+The `notify_user` tool returns a non-blocking progress message in its tool output; it is not the final assistant response. `ask_user` is registered in interactive sessions. Omit `options` for an open-ended question, or provide suggestions. In the TUI the user can select a suggestion, write their own answer, submit an empty answer, or skip with Esc. An empty answer is recorded as `answered` with `answer: ""`. Skipping is recorded as `cancelled` and releases the waiting tool so the turn can continue. HTTP clients skip through the existing user-input endpoint with `skip: true`.
+
+Permission approval has its own owner. Requests and recorded results are published through the client event path; a timeout resolves the Future, and a request without a live sink and without a timeout returns an unsupported cancellation rather than waiting indefinitely.
 
 ```python
 from XBotv2.interactions.api.contracts import INTERACTIONS

@@ -162,6 +162,7 @@ class SelectionPanel(Panel[str]):
         hint: str = "",
         compact: bool = False,
         cancel_value: str | None = None,
+        close_label: str = "Close",
         initial_value: str | None = None,
         show_selected_detail: bool = False,
     ) -> None:
@@ -184,6 +185,7 @@ class SelectionPanel(Panel[str]):
         self.hint_text = hint
         self.compact = compact
         self.cancel_value = cancel_value
+        self.close_label = close_label
         self.show_selected_detail = show_selected_detail
         self._rows: list[Static] = []
         self._window_start = 0
@@ -191,7 +193,10 @@ class SelectionPanel(Panel[str]):
 
     def compose(self) -> ComposeResult:
         with VerticalScroll(id="selection", classes="compact" if self.compact else ""):
-            yield panel_heading(self.title_text, title_id="selection-title", close=self.cancel_value is None)
+            yield panel_heading(
+                self.title_text, title_id="selection-title",
+                close=self.cancel_value is None, close_label=self.close_label,
+            )
             if self.compact and (self.description_text or self.details is not None):
                 with VerticalScroll(id="selection-context", can_focus=False):
                     yield from self._context_widgets()
