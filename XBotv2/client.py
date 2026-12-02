@@ -41,7 +41,7 @@ from XBotv2.protocol.api.version import PROTOCOL_VERSION
 from XBotv2.core.api.domain import Cursor
 from XBotv2.core.api.history import HistoryPage, TrajectoryRead
 from XBotv2.core.api.file_io import publish_new_file, run_file_io
-from XBotv2.session.api.records import ConversationRecord, DisplayRecord, DisplayBodyPage
+from XBotv2.session.api.records import ConversationRecord, DisplayBodyPage, DisplayHistoryPage
 
 ResponseModel = TypeVar("ResponseModel")
 
@@ -566,9 +566,9 @@ class XBotClient:
             params={"cursor": cursor, "limit": limit, "before_id": before_id, "after_id": after_id},
         )
 
-    async def list_display_messages(self, session_id: str, thread_id: str, *, cursor: Cursor | None = None, limit: int = 50, before_id: str | None = None, after_id: str | None = None) -> HistoryPage[DisplayRecord]:
+    async def list_display_messages(self, session_id: str, thread_id: str, *, cursor: Cursor | None = None, limit: int = 50, before_id: str | None = None, after_id: str | None = None) -> DisplayHistoryPage:
         return await self._request(
-            "GET", f"{thread_path(session_id, thread_id)}/display-messages", HistoryPage[DisplayRecord],
+            "GET", f"{thread_path(session_id, thread_id)}/display-messages", DisplayHistoryPage,
             params={"cursor": cursor, "limit": limit, "before_id": before_id, "after_id": after_id},
         )
 

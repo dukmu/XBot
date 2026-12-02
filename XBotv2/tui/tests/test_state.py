@@ -1175,6 +1175,9 @@ def test_context_tokens_track_the_reported_context_size() -> None:
 
 
 def test_compaction_makes_the_status_visible_then_returns_a_summary() -> None:
+    from XBotv2.session.api.records import DisplayBody, DisplayHistoryPage, DisplayRecord
+    from XBotv2.tui.impl.events import DisplayHistoryLoaded
+
     state = session(connected(), compaction_started())
     assert derive(state.facts) is Status.COMPACTING
     assert len(state.timeline) == 0
@@ -1183,6 +1186,14 @@ def test_compaction_makes_the_status_visible_then_returns_a_summary() -> None:
     entry = next(iter(state.timeline))
     assert isinstance(entry, NoticeEntry)
     assert entry.detail == "kept the gist"
+
+    summary = DisplayRecord(
+        id=entry.id, kind="compaction_summary",
+        fields={"summary": DisplayBody(preview="kept the gist", length=13)},
+    )
+    reduce(state, DisplayHistoryLoaded(DisplayHistoryPage(items=(), active_compaction=summary)))
+    reduce(state, compaction_completed(summary="kept the gist"))
+    assert state.timeline.ids() == (summary.id,)
 
 
 def test_failed_compaction_is_visible() -> None:
@@ -1461,16 +1472,15 @@ def test_large_live_completion_preserves_content_and_tool_arguments_until_result
 
 def test_replayed_tool_completion_merges_with_display_snapshot() -> None:
     from XBotv2.agentloop.api.outputs import StartedToolCall, ToolCallsStarted as StartedPayload
-    from XBotv2.core.api.history import HistoryPage
     from XBotv2.core.api.tools import ToolCall, ToolCallRef, ToolSucceeded, text_output
     from XBotv2.core.api.domain import ToolTiming
-    from XBotv2.session.api.records import DisplayBody, DisplayRecord, ToolRecord
+    from XBotv2.session.api.records import DisplayBody, DisplayHistoryPage, DisplayRecord, ToolRecord
     from XBotv2.tui.impl.events import DisplayHistoryLoaded
     from XBotv2.tui.impl.state import SessionState, reduce
 
     state = SessionState()
     display = DisplayRecord(kind="tool", id="tool-result", tool_name="read", call_id="call", outcome="succeeded", fields={"args": DisplayBody(preview="{}", length=2), "result": DisplayBody(preview="ok", length=2)})
-    reduce(state, DisplayHistoryLoaded(HistoryPage((display,), None)))
+    reduce(state, DisplayHistoryLoaded(DisplayHistoryPage(items=(display,))))
     reduce(state, StartedPayload(calls=(StartedToolCall(call=ToolCall(id="call", name="read"), category="tool"),)))
     reduce(state, ToolRecord(id="tool-result", call=ToolCallRef(id="call", name="read"), outcome=ToolSucceeded(output=text_output("ok")), timing=ToolTiming(duration_ms=1)))
     assert state.timeline.ids() == ("tool-result",)
@@ -1479,14 +1489,13 @@ def test_replayed_tool_completion_merges_with_display_snapshot() -> None:
 def test_replayed_assistant_completion_merges_with_display_snapshot() -> None:
     from XBotv2.agentloop.api.outputs import AssistantTextDelta
     from XBotv2.core.api.domain import CompletedStop, ModelTiming
-    from XBotv2.core.api.history import HistoryPage
-    from XBotv2.session.api.records import AssistantRecord, DisplayBody, DisplayRecord
+    from XBotv2.session.api.records import AssistantRecord, DisplayBody, DisplayHistoryPage, DisplayRecord
     from XBotv2.tui.impl.events import DisplayHistoryLoaded
     from XBotv2.tui.impl.state import SessionState, reduce
 
     state = SessionState()
     item = DisplayRecord(kind="assistant", id="answer", fields={"content": DisplayBody(preview="reply", length=5), "reasoning": DisplayBody(preview="", length=0)})
-    reduce(state, DisplayHistoryLoaded(HistoryPage((item,), None)))
+    reduce(state, DisplayHistoryLoaded(DisplayHistoryPage(items=(item,))))
     reduce(state, AssistantTextDelta(text="reply"))
     reduce(state, AssistantRecord(id="answer", content="reply", timing=ModelTiming(total_ms=0), stop=CompletedStop()))
     assert state.timeline.ids() == ("answer",)

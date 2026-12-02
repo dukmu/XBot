@@ -4,6 +4,7 @@ import pytest
 from pydantic import ValidationError
 
 from XBotv2.agentloop.api.contracts import HumanInput, InboxItem, Inserted
+from XBotv2.agentloop.impl.archive import _display_record
 from XBotv2.agentloop.impl.history_store import session_has_messages
 from XBotv2.agentloop.impl.storage import SCHEMA, ConversationStore
 from XBotv2.core.api.domain import InboxTarget, TransactionRef, TransactionStarted
@@ -79,6 +80,13 @@ async def test_compact_reopen_and_read_transcript_by_key(tmp_path):
         history, inbox = repositories.history, repositories.inbox
         assert await history.load_surface() == (summary, last)
         assert await history.size(transcript=True) == 2
+        display = await history.display_page(_display_record, limit=1)
+        assert [item.id for item in display.items] == [last.id]
+        assert display.active_compaction.id == summary.id
+        assert display.active_compaction.fields["summary"].preview == summary.summary
+        prior_display = await history.display_page(_display_record, limit=1, cursor=display.older_cursor)
+        assert [item.id for item in prior_display.items] == [first.id]
+        assert prior_display.active_compaction is None
         older = await history.page_transcript(limit=1, cursor=latest.older_cursor)
         assert older.items == (first,)
         assert (await history.page_transcript(limit=1, cursor=older.newer_cursor)).items == (last,)
@@ -100,6 +108,7 @@ async def test_compact_reopen_and_read_transcript_by_key(tmp_path):
         assert await history.size(transcript=True) == 0
         assert not await session_has_messages(store.bind(SCHEMA), scope.session_id)
         assert not (await history.page_transcript(limit=10)).items
+        assert (await history.display_page(_display_record, limit=1)).active_compaction is None
         with pytest.raises(HistoryCursorInvalid):
             await history.page_transcript(limit=1, cursor=latest.older_cursor)
         assert (await history.page_trajectory(limit=10)).page.items[0].message == first
@@ -201,15 +210,12 @@ async def test_display_page_counts_projected_message_bodies_in_both_directions(t
         await history.append(messages, starts_turn=True)
         monkeypatch.setattr(history_store, "_PAGE_BYTES", 1500)
 
-        def identity(message, _args, _end):
-            return message.id
-
-        last = await history.display_page(identity, limit=10)
-        assert last.items == ("third",)
-        middle = await history.display_page(identity, limit=10, cursor=last.older_cursor)
-        assert middle.items == ("second",)
-        forward = await history.display_page(identity, limit=10, cursor=middle.newer_cursor)
-        assert forward.items == ("third",)
+        last = await history.display_page(_display_record, limit=10)
+        assert [item.id for item in last.items] == ["third"]
+        middle = await history.display_page(_display_record, limit=10, cursor=last.older_cursor)
+        assert [item.id for item in middle.items] == ["second"]
+        forward = await history.display_page(_display_record, limit=10, cursor=middle.newer_cursor)
+        assert [item.id for item in forward.items] == ["third"]
 
         recent = (await history.page_trajectory(limit=10)).page
         assert [entry.position for entry in recent.items] == [3]
@@ -218,10 +224,10 @@ async def test_display_page_counts_projected_message_bodies_in_both_directions(t
         assert [entry.position async for entry in history.records(through=3)] == [1, 2, 3]
 
         monkeypatch.setattr(history_store, "_PAGE_BYTES", 500)
-        oversized = await history.display_page(identity, limit=10)
-        assert oversized.items == ("third",)
-        older = await history.display_page(identity, limit=10, cursor=oversized.older_cursor)
-        assert older.items == ("second",)
+        oversized = await history.display_page(_display_record, limit=10)
+        assert [item.id for item in oversized.items] == ["third"]
+        older = await history.display_page(_display_record, limit=10, cursor=oversized.older_cursor)
+        assert [item.id for item in older.items] == ["second"]
         sessions.release(scope.session_id, lease)
 
 

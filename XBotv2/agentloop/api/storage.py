@@ -13,6 +13,7 @@ from XBotv2.core.api.history import HistoryPage, TrajectoryRead
 from XBotv2.core.api.messages import ConversationMessage
 from XBotv2.core.api.timing import SessionStats
 from XBotv2.core.api.artifacts import ArtifactPayload, ArtifactRef
+from XBotv2.session.api.records import DisplayHistoryPage
 
 
 ExecutionStatus = Literal["running", "completed", "failed", "cancelled", "interrupted"]
@@ -106,7 +107,7 @@ class ConversationArchive(Protocol):
         limit: int = 160,
         before_id: str | None = None,
         after_id: str | None = None,
-    ): ...
+    ) -> DisplayHistoryPage: ...
     async def display_body(
         self,
         session_id: str,

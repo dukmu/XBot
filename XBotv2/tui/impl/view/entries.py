@@ -337,6 +337,8 @@ def entry_header(entry: Entry, *, assistant_label: str = "Assistant") -> str:
     if isinstance(entry, ToolEntry):
         return _tool_call_label(entry)
     if isinstance(entry, NoticeEntry):
+        if entry.body_field == "summary":
+            return entry.text
         if entry.notice_kind == "status" and not _inline_notice(entry):
             return "/status"
         if entry.notice_kind in _NOTICE_HEADERS:
@@ -365,7 +367,7 @@ def entry_body(entry: Entry) -> str:
             parts.append(f"result: {format_payload(entry.result)}")
         return "\n".join(parts)
     if isinstance(entry, NoticeEntry):
-        if entry.notice_kind in {"context", "permission_review"}:
+        if entry.notice_kind in {"context", "permission_review"} or entry.body_field == "summary":
             return entry.detail
         if entry.notice_kind in _NOTICE_HEADERS or _inline_notice(entry):
             return ""

@@ -2966,9 +2966,15 @@ async def test_real_cli_compaction_survives_process_resume_and_continues(
         live.add(resumed_name)
         resumed = await _wait_for_tmux_screen(
             resumed_name,
-            lambda screen: "question 4" in screen and pty_connected(screen),
-            description="the preserved transcript and a connected composer after resume",
+            lambda screen: (
+                "question 4" in screen
+                and "Conversation compacted" in screen
+                and "summary of the earlier discussion" in screen
+                and pty_connected(screen)
+            ),
+            description="the preserved transcript and compaction summary after resume",
         )
+        assert resumed.count("Conversation compacted") == 1
         (captures / "resumed.txt").write_text(resumed, encoding="utf-8")
 
         _tmux("send-keys", "-t", resumed_name, "-l", "continue after compact")

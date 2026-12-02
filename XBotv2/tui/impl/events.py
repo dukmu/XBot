@@ -18,9 +18,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Union
-from XBotv2.core.api.history import HistoryPage
 from XBotv2.session.api.records import (
-    DisplayRecord,
+    DisplayHistoryPage,
     AssistantRecord,
     HumanInputRecord,
     RuntimeNoticeRecord,
@@ -68,7 +67,7 @@ class ConnectionChanged:
 
 @dataclass(frozen=True)
 class DisplayHistoryLoaded:
-    payload: HistoryPage[DisplayRecord]
+    payload: DisplayHistoryPage
 
 
 @dataclass(frozen=True)

@@ -286,6 +286,8 @@ def reduce(state: SessionState, event: UiEvent, *, now: float | None = None) -> 
 
     elif isinstance(event, DisplayHistoryLoaded):
         state.timeline = display_timeline(event.payload.items)
+        if compaction := event.payload.active_compaction:
+            state.timeline.upsert(_compaction_notice(compaction.id, compaction.fields["summary"]))
         saved = next((item.turn_end for item in reversed(event.payload.items) if item.turn_end and item.turn_end.duration_ms is not None), None)
         if saved is not None:
             state.last_turn_metrics = _restored_turn_metrics(saved)
@@ -621,12 +623,18 @@ def _apply_compaction(state: SessionState, payload: CompactionStarted | Compacti
         return
     if not isinstance(payload, CompactionCompleted):  # pragma: no cover - union
         raise TypeError(f"Unsupported compaction payload: {payload!r}")
-    state.timeline.upsert(NoticeEntry(
-        id=state.next_local_id("compaction"),
+    state.timeline.upsert(_compaction_notice(payload.summary.id, _preview(payload.summary.summary)))
+
+
+def _compaction_notice(identity: str, body: DisplayBody) -> NoticeEntry:
+    return NoticeEntry(
+        id=identity,
         notice_kind="compaction",
         text="Conversation compacted",
-        detail=payload.summary.summary,
-    ))
+        detail=body.preview,
+        body_ref=body,
+        body_field="summary",
+    )
 
 
 # --- timeline mutation ----------------------------------------------------
@@ -881,7 +889,7 @@ def display_timeline(items: Sequence[DisplayRecord]) -> Timeline:
                 artifacts=item.artifacts,
             )
         else:
-            entry = NoticeEntry(id=item.id, notice_kind="compaction", text=fields["summary"].preview, body_ref=fields["summary"], body_field="summary")
+            entry = _compaction_notice(item.id, fields["summary"])
         end = item.turn_end
         if end is not None and end.duration_ms is not None:
             reason = end.outcome.reason if isinstance(end.outcome, CancelledOutcome) else None
@@ -921,10 +929,7 @@ def _entry_from_history_item(item: ConversationRecord, tool_args: Mapping[str, M
     if isinstance(item, AssistantRecord):
         return _assistant_entry(item)
     if isinstance(item, CompactionSummaryRecord):
-        body = _preview(item.summary)
-        return NoticeEntry(
-            id=item.id, notice_kind="compaction", text=body.preview, body_ref=body, body_field="summary",
-        )
+        return _compaction_notice(item.id, _preview(item.summary))
     if isinstance(item, ToolRecord):
         args = tool_args.get(str(item.call.id))
         ref = DisplayBody(preview="", length=1) if args is None else _preview(

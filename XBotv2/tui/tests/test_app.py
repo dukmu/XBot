@@ -2535,8 +2535,7 @@ async def test_thread_picker_navigates_pages_and_opens_read_only_subagent() -> N
         assert app.controller.state.read_only
 
 async def test_display_history_reads_normal_chat_and_pages_very_long_messages() -> None:
-    from XBotv2.core.api.history import HistoryPage
-    from XBotv2.session.api.records import DisplayBody, DisplayBodyPage, DisplayRecord
+    from XBotv2.session.api.records import DisplayBody, DisplayBodyPage, DisplayHistoryPage, DisplayRecord
     from XBotv2.tui.impl.view.blocks import LazyBodyBlock
     from XBotv2.tui.impl.view.entries import ArchivedMessageBody, TranscriptBody
 
@@ -2545,7 +2544,7 @@ async def test_display_history_reads_normal_chat_and_pages_very_long_messages() 
     calls = []
 
     async def display_page(session_id, thread_id, **kwargs):
-        return HistoryPage((DisplayRecord(kind="assistant", id="answer", fields={"content": DisplayBody(preview=text[:64], length=len(text)), "reasoning": DisplayBody(preview="", length=0)}),), None)
+        return DisplayHistoryPage(items=(DisplayRecord(kind="assistant", id="answer", fields={"content": DisplayBody(preview=text[:64], length=len(text)), "reasoning": DisplayBody(preview="", length=0)}),))
 
     async def body_page(session_id, thread_id, message_id, *, field, offset=0, limit=4096):
         calls.append((session_id, thread_id, message_id, field, offset))
@@ -2569,8 +2568,7 @@ async def test_display_history_reads_normal_chat_and_pages_very_long_messages() 
 
 async def test_shell_stdout_artifact_pages_inside_one_disclosure() -> None:
     from XBotv2.core.api.artifacts import ArtifactKind, ArtifactRef
-    from XBotv2.core.api.history import HistoryPage
-    from XBotv2.session.api.records import DisplayBody, DisplayBodyPage, DisplayRecord
+    from XBotv2.session.api.records import DisplayBody, DisplayBodyPage, DisplayHistoryPage, DisplayRecord
     from XBotv2.tui.impl.view.blocks import LazyBodyBlock
 
     ref = ArtifactRef(id="tool_results/output", kind=ArtifactKind.TOOL_RESULT, name="shell-output.txt", media_type="text/plain; charset=utf-8", size=8192)
@@ -2579,7 +2577,7 @@ async def test_shell_stdout_artifact_pages_inside_one_disclosure() -> None:
 
     async def display_page(session_id, thread_id, **kwargs):
         record = DisplayRecord(kind="tool", id="tool-output", tool_name="shell", call_id="call", outcome="succeeded", artifacts=(ref,), fields={"args": DisplayBody(preview="{}", length=2), "result": DisplayBody(preview="preview", length=7)})
-        return HistoryPage((record,), None)
+        return DisplayHistoryPage(items=(record,))
 
     async def body_page(session_id, thread_id, message_id, *, field, offset=0, limit=4096):
         calls.append((message_id, field, offset))
@@ -2607,17 +2605,16 @@ async def test_shell_stdout_artifact_pages_inside_one_disclosure() -> None:
 
 async def test_media_only_history_and_nontext_tool_artifacts_are_visible() -> None:
     from XBotv2.core.api.artifacts import ArtifactKind, ArtifactRef
-    from XBotv2.core.api.history import HistoryPage
-    from XBotv2.session.api.records import DisplayBody, DisplayRecord
+    from XBotv2.session.api.records import DisplayBody, DisplayHistoryPage, DisplayRecord
 
     image = ArtifactRef(id="media/image", kind=ArtifactKind.MEDIA, name="photo.png", media_type="image/png", size=3)
     binary = ArtifactRef(id="tool_results/data", kind=ArtifactKind.TOOL_RESULT, name="data.bin", media_type="application/octet-stream", size=4)
     backend = ScriptedBackend()
     async def display_page(session_id, thread_id, **kwargs):
-        return HistoryPage((
+        return DisplayHistoryPage(items=(
             DisplayRecord(kind="human_input", id="image-only", media=(image,), fields={"content": DisplayBody(preview="", length=0)}),
             DisplayRecord(kind="tool", id="tool", tool_name="shell", call_id="call", outcome="succeeded", artifacts=(binary,), fields={"args": DisplayBody(preview="{}", length=2), "result": DisplayBody(preview="", length=0)}),
-        ), None)
+        ))
     backend.list_display_messages = display_page
     app = app_for(backend)
     async with app.run_test(size=(80, 24)) as pilot:

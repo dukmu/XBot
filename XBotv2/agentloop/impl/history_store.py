@@ -36,6 +36,7 @@ from XBotv2.core.api.history import (
 )
 from XBotv2.core.api.messages import (
     AssistantMessage,
+    CompactionSummaryMessage,
     ConversationMessage,
     HumanInputMessage,
     RuntimeNoticeMessage,
@@ -60,6 +61,7 @@ from XBotv2.persistence.api.contracts import (
     ValueType,
     WriteTx,
 )
+from XBotv2.session.api.records import DisplayHistoryPage
 
 _MESSAGE = TypeAdapter(ConversationMessage)
 _POSITION = Field("position", ValueType.INT)
@@ -149,8 +151,8 @@ def _order_queries(model: Model) -> tuple[Query, ...]:
         Query(
             f"{name}_first",
             "thread",
-            f"SELECT position FROM {name} ORDER BY position LIMIT 1",
-            (_POSITION,),
+            f"SELECT id, position FROM {name} ORDER BY position LIMIT 1",
+            (_ID, _POSITION),
         ),
         Query(
             f"{name}_last",
@@ -448,6 +450,14 @@ def _message_body(tx: ReadTx, identity: str) -> bytes:
 
 def _read_message(tx: ReadTx, identity: str) -> ConversationMessage:
     return _MESSAGE.validate_json(_message_body(tx, identity))
+
+
+def _active_compaction(tx: ReadTx) -> CompactionSummaryMessage | None:
+    head = tx.one(_ORDER[_SURFACE][0], {})
+    if head is None or tx.get(_LINEAGE, (head["id"],)) is None:
+        return None
+    message = _read_message(tx, head["id"])
+    return message if isinstance(message, CompactionSummaryMessage) else None
 
 
 def _assistant_arguments(tx: ReadTx, identity: str) -> dict:
@@ -835,6 +845,18 @@ class HistoryRepository:
             raise HistoryCursorInvalid("Pass only one history cursor or record anchor")
 
         def read(tx):
+            active = None
+            if project is not None and cursor is None and before_id is None and after_id is None:
+                if summary := _active_compaction(tx):
+                    active = project(summary, None, None)
+
+            def page_result(items=(), older=None, newer=None):
+                if project is not None:
+                    return DisplayHistoryPage(
+                        items=items, older_cursor=older, newer_cursor=newer, active_compaction=active,
+                    )
+                return HistoryPage(items, older, newer)
+
             revision = self._revision("transcript", _head(tx)[_TRANSCRIPT_VERSION])
             first = _edge(tx, _TRANSCRIPT, last=False)
             last = _edge(tx, _TRANSCRIPT, last=True)
@@ -853,7 +875,7 @@ class HistoryRepository:
             else:
                 boundary = last + 1
             if not last:
-                return HistoryPage((), None)
+                return page_result()
             forwards = oldest or boundary < 0
             query = (_TRANSCRIPT_MESSAGES if project is None else _DISPLAY_MESSAGES)[forwards]
             page = tx.page(query, {"bound": abs(boundary)}, PageRequest(limit, _PAGE_BYTES))
@@ -868,7 +890,7 @@ class HistoryRepository:
             if not forwards:
                 rows = rows[::-1]
             if not rows:
-                return HistoryPage((), None)
+                return page_result()
 
             @lru_cache(maxsize=1)
             def read_arguments(identity):
@@ -884,7 +906,7 @@ class HistoryRepository:
 
             items = tuple(render(row) for row in rows)
             left, right = rows[0]["position"], rows[-1]["position"]
-            return HistoryPage(
+            return page_result(
                 items,
                 encode_history_cursor(revision, left) if left > first else None,
                 encode_history_cursor(revision, -right) if right < last else None,

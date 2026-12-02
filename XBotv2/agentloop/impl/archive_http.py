@@ -14,7 +14,7 @@ from XBotv2.core.api.file_io import run_file_io
 from XBotv2.core.api.domain import Cursor
 from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.history import HistoryPage, TrajectoryRead
-from XBotv2.session.api.records import ConversationRecord, DisplayBodyPage, DisplayRecord
+from XBotv2.session.api.records import ConversationRecord, DisplayBodyPage, DisplayHistoryPage
 
 
 class ArtifactResponse(StreamingResponse):
@@ -105,7 +105,7 @@ def build_router(*, sessions, archive):
         session_id: str, thread_id: str, cursor: str | None = None,
         limit: int = Query(default=50, ge=1, le=500),
         before_id: str | None = None, after_id: str | None = None,
-    ) -> HistoryPage[DisplayRecord]:
+    ) -> DisplayHistoryPage:
         await sessions.require_thread(session_id, thread_id)
         return await archive.display_page(session_id, thread_id, cursor=cursor, limit=limit, before_id=before_id, after_id=after_id)
 

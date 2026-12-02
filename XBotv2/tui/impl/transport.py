@@ -48,7 +48,7 @@ from XBotv2.session.api.protocol import (
     ThreadListResponse,
     InterruptResponse,
 )
-from XBotv2.session.api.records import ConversationRecord, DisplayRecord, DisplayBodyPage
+from XBotv2.session.api.records import ConversationRecord, DisplayBodyPage, DisplayHistoryPage
 from XBotv2.tui.impl.events import (
     ArchivedThreadOpened,
     ConnectionChanged,
@@ -190,7 +190,7 @@ class SessionBackend(Protocol):
         after_id: str | None = None,
     ) -> HistoryPage[ConversationRecord]: ...
 
-    async def list_display_messages(self, session_id: str, thread_id: str, *, cursor: Cursor | None = None, limit: int = 50, before_id: str | None = None, after_id: str | None = None) -> HistoryPage[DisplayRecord]: ...
+    async def list_display_messages(self, session_id: str, thread_id: str, *, cursor: Cursor | None = None, limit: int = 50, before_id: str | None = None, after_id: str | None = None) -> DisplayHistoryPage: ...
     async def read_display_body(self, session_id: str, thread_id: str, message_id: str, *, field: str, offset: int = 0, limit: int = 4096) -> DisplayBodyPage: ...
 
     async def read_artifact(self, session_id: str, thread_id: str, artifact_id: str) -> bytes: ...
@@ -759,7 +759,7 @@ class TransportSession:
             include_history=False,
         )
 
-    async def history_page(self, *, cursor: Cursor | None = None, before_id: str | None = None, after_id: str | None = None) -> HistoryPage[DisplayRecord]:
+    async def history_page(self, *, cursor: Cursor | None = None, before_id: str | None = None, after_id: str | None = None) -> DisplayHistoryPage:
         return await self._backend.list_display_messages(
             self._session_id, self._thread_id, cursor=cursor,
             before_id=before_id, after_id=after_id, limit=min(self._config.history_window, self._config.history_retention),

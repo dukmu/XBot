@@ -19,7 +19,7 @@ from XBotv2.core.api.messages import (
     RuntimeNoticeMessage,
     ToolMessage,
 )
-from XBotv2.core.api.domain import ModelStop, ModelTiming, ToolTiming
+from XBotv2.core.api.domain import Cursor, ModelStop, ModelTiming, ToolTiming
 from XBotv2.core.api.parts import MediaPart, ReasoningPart, TextPart
 from XBotv2.core.api.tools import ToolCall, ToolCallRef, ToolOutcome
 
@@ -158,6 +158,16 @@ class DisplayRecord(BaseModel):
     outcome: str = ""
     duration_ms: float = 0
     turn_end: LoopTurnEnded | None = Field(default=None, exclude_if=lambda end: end is None)
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class DisplayHistoryPage(BaseModel):
+    """A page of transcript records with the active summary on the tail view."""
+
+    items: tuple[DisplayRecord, ...]
+    older_cursor: Cursor | None = None
+    newer_cursor: Cursor | None = None
+    active_compaction: DisplayRecord | None = Field(default=None, exclude_if=lambda summary: summary is None)
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 

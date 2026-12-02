@@ -484,7 +484,7 @@ class ScriptedBackend:
         return HistoryPage(items=(), older_cursor=None)
 
     async def list_display_messages(self, session_id: str, thread_id: str, *, cursor=None, limit=50, before_id=None, after_id=None):
-        from XBotv2.session.api.records import DisplayBody, DisplayRecord, AssistantRecord, HumanInputRecord, RuntimeNoticeRecord, ToolRecord, CompactionSummaryRecord
+        from XBotv2.session.api.records import DisplayBody, DisplayHistoryPage, DisplayRecord, AssistantRecord, HumanInputRecord, RuntimeNoticeRecord, ToolRecord, CompactionSummaryRecord
         import json
         if cursor is not None or before_id is not None or after_id is not None:
             page = await self.list_messages(session_id, thread_id, cursor=cursor, limit=limit, before_id=before_id, after_id=after_id)
@@ -506,7 +506,7 @@ class ScriptedBackend:
                 outcome = item.outcome
                 text = "".join(part.text for part in outcome.output.parts if hasattr(part, "text")) if hasattr(outcome, "output") else ""
                 records.append(DisplayRecord(kind=item.kind, id=item.id, fields={"args": preview(json.dumps({})), "result": preview(text)}, tool_name=item.call.name, call_id=item.call.id, outcome=outcome.kind, artifacts=outcome.output.artifacts if hasattr(outcome, "output") else ()))
-        return HistoryPage(tuple(records), page.older_cursor, page.newer_cursor)
+        return DisplayHistoryPage(items=tuple(records), older_cursor=page.older_cursor, newer_cursor=page.newer_cursor)
 
     # --- reads --------------------------------------------------------
     async def list_threads(self, session_id: str, *, limit: int = 100, cursor: str | None = None, parent_thread_id: str | None = None, kind: str | None = None) -> Any:
