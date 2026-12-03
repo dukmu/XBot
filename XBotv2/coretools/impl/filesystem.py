@@ -37,7 +37,7 @@ from XBotv2.core.api.tools import (
     ToolSucceeded,
 )
 from XBotv2.core.api.filesystem import resolve_operation_paths
-from XBotv2.core.api.filesystem_worker import execute
+from XBotv2.core.api.filesystem_worker import ABSENT_FILE_VERSION, execute
 from XBotv2.coretools.api.execution import FilesystemExecutor as SandboxPort
 
 _FILE_VERSIONS: WeakKeyDictionary[SandboxPort, dict[str, str]] = WeakKeyDictionary()
@@ -137,11 +137,6 @@ async def read(
             if result.get("kind") == "directory":
                 return _success(json.dumps(result, ensure_ascii=False, sort_keys=True))
             content = str(result.pop("content", ""))
-            if result.get("changed_since_last_observation"):
-                content = (
-                    "File changed since the previous read. The content and metadata "
-                    f"below are current.\n{content}"
-                )
             if not result.get("is_text", True):
                 image = result.get("image") or {}
                 dimensions = (
@@ -154,6 +149,11 @@ async def read(
                 )
             if line_numbers:
                 content = _with_line_numbers(content, offset + 1)
+            if result.get("changed_since_last_observation"):
+                content = (
+                    "File changed since the previous read. The content below is current.\n"
+                    f"{content}"
+                )
             if result.get("truncated_after"):
                 content += (
                     f"\n[read truncated; continue with offset={result['next_offset']} "
@@ -456,11 +456,9 @@ async def edit(
       ``replace_all`` is set.
     - ``patch``: apply a validated single-file unified diff in ``patch``.
 
-    A file observed earlier by ``read`` in utf8 or stat mode is protected
-    against external changes by its last content hash. External modification
-    returns ``content_changed``; either read mode refreshes the hash. Replace
-    always matches ``old_text`` against the file's current content, not against
-    a stored copy.
+    A whole-file write returns ``content_changed`` if the file changed after
+    its last read. Read the current file before retrying. Replace and patch
+    match their expected text against the current file.
 
     Args:
         path: Existing text file to edit.
@@ -752,6 +750,21 @@ async def _operation(
     data = execute(operation, resolved) if sandbox is None else await sandbox.filesystem(operation, resolved)
     result = _parse_result(data) if isinstance(data, str) else data
 
+    if sandbox is not None and result.get("ok") and operation in {"delete", "move"}:
+        if removal_versions := _FILE_VERSIONS.get(sandbox):
+            removed = Path(resolved["source"] if operation == "move" else resolved["path"])
+            if str(removed) in removal_versions:
+                removal_versions[str(removed)] = ABSENT_FILE_VERSION
+            if result.get("kind") == "directory":
+                for observed in removal_versions:
+                    if Path(observed).is_relative_to(removed):
+                        removal_versions[observed] = ABSENT_FILE_VERSION
+
+    if versions is not None and previous is not None and operation in {"read", "stat"} and not result.get("ok"):
+        error = result.get("error") or {}
+        if error.get("code") in {"file_not_found", "path_not_found"}:
+            versions[path] = ABSENT_FILE_VERSION
+
     if (
         versions is None
         or not result.get("ok")
@@ -764,6 +777,10 @@ async def _operation(
         result["changed_since_last_observation"] = True
     if isinstance(current, str):
         versions[path] = current
+    elif operation == "patch" and result.get("deleted"):
+        versions[path] = ABSENT_FILE_VERSION
+    elif operation in {"edit", "patch"}:
+        result["changed_since_last_observation"] = True
     else:
         versions.pop(path, None)
     return result

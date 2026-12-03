@@ -58,10 +58,18 @@ contribute its network decision through this Hook.
 `path` supports `move`, `copy`, `delete`, and `mkdir`. `search` supports
 content and filename search.
 
-`edit` uses the version observed by the thread to detect external changes.
-That version stays inside the filesystem executor. The edit result reports
-the file and operation outcome. For
-`replace`, the old text must match; ambiguous replacement fails unless
+`edit` in `write` mode checks the content version last observed by the thread.
+If another writer changed the file, the whole-file write returns
+`content_changed`. Read the current file and revise the edit before retrying.
+Replace and patch validate their expected text against the current file.
+The warning on a fresh `read`
+appears above the returned text and its line numbers. A successful deletion
+or move records that an observed source path is absent. A read that confirms
+an observed file is missing also records its absence, so the next write can
+recreate it and detect a concurrent creation. The worker checks the file
+again immediately before publishing any changed text.
+
+With `replace`, the old text must match. Ambiguous replacement fails unless
 `replace_all=True`. Filesystem access remains subject to the sandbox.
 
 The `shell` Tool runs a foreground command in the workspace. Its timeout is

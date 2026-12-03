@@ -473,13 +473,85 @@ class TestFilesystemMutation:
             "code.py", "value = agent\n", sandbox=policy
         )
         assert _failure(rejected).error.code == "content_changed"
-        reread = await read_file("code.py", sandbox=policy)
+        reread = await read_file("code.py", sandbox=policy, line_numbers=True)
         updated = await write_file(
             "code.py", "value = agent\n", sandbox=policy
         )
         assert _text(reread).startswith("File changed since the previous read.")
+        assert _text(reread).splitlines()[1:] == ["1: value = external"]
         assert not any("sha256" in key for key in json.loads(_text(updated)))
         assert path.read_text(encoding="utf-8") == "value = agent\n"
+
+    @pytest.mark.parametrize("method", ["replace", "patch"])
+    async def test_local_edits_preserve_unrelated_changes_after_a_read(self, tmp_path, method):
+        target = tmp_path / "notes.txt"
+        target.write_text("old\nother\n")
+        policy = sandbox_executor(workspace_root=tmp_path, enabled=False)
+        _success(await read_file("notes.txt", sandbox=policy))
+        target.write_text("old\nexternal change\n")
+
+        if method == "replace":
+            result = await edit_file("notes.txt", "old", "new", sandbox=policy)
+        else:
+            result = await patch_file(
+                "notes.txt", "--- a/notes.txt\n+++ b/notes.txt\n@@ -1 +1 @@\n-old\n+new\n",
+                sandbox=policy,
+            )
+
+        assert json.loads(_text(result))["changed_since_last_observation"] is True
+        assert target.read_text() == "new\nexternal change\n"
+        rejected = await write_file("notes.txt", "stale overwrite\n", sandbox=policy)
+        assert _failure(rejected).error.code == "content_changed"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("operation", ["delete", "move"])
+    async def test_can_write_after_its_own_removal_of_the_observed_path(self, tmp_path, operation):
+        target = tmp_path / "code.py"
+        target.write_text("original\n")
+        policy = sandbox_executor(workspace_root=tmp_path, enabled=False)
+        _success(await read_file("code.py", sandbox=policy))
+
+        if operation == "move":
+            _success(await move_path("code.py", "backup.py", sandbox=policy))
+        else:
+            _success(await delete_path("code.py", sandbox=policy))
+
+        _success(await write_file("code.py", "new file\n", sandbox=policy))
+        assert target.read_text() == "new file\n"
+
+    def test_edit_does_not_publish_over_a_change_during_temp_file_write(self, tmp_path, monkeypatch):
+        target = tmp_path / "code.py"
+        target.write_text("original")
+        fsync = filesystem_operations.os.fsync
+
+        def modify_before_publish(fd):
+            fsync(fd)
+            target.write_text("concurrent edit")
+
+        monkeypatch.setattr(filesystem_operations.os, "fsync", modify_before_publish)
+        result = filesystem_operations.execute(
+            "edit", {"path": str(target), "old_text": "original", "new_text": "agent edit"},
+        )
+        assert result["error"]["code"] == "content_changed"
+        assert target.read_text() == "concurrent edit"
+        assert list(tmp_path.iterdir()) == [target]
+
+    async def test_missing_file_observation_allows_recreation_and_guards_a_new_file(self, tmp_path):
+        target = tmp_path / "code.py"
+        target.write_text("old file")
+        policy = sandbox_executor(workspace_root=tmp_path, enabled=False)
+        _success(await read_file("code.py", sandbox=policy))
+        target.unlink()
+        assert _failure(await read_file("code.py", sandbox=policy)).error.code == "file_not_found"
+
+        target.write_text("concurrent creation")
+        result = await write_file("code.py", "agent file", sandbox=policy)
+        assert _failure(result).error.code == "content_changed"
+        assert target.read_text() == "concurrent creation"
+
+        target.unlink()
+        _success(await write_file("code.py", "recreated", sandbox=policy))
+        assert target.read_text() == "recreated"
 
     @pytest.mark.asyncio
     async def test_exact_edit_rejects_ambiguous_match(self, tmp_path):
