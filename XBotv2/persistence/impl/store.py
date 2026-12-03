@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 import fcntl
-import json
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -197,7 +196,7 @@ class Store:
 
         with self._transaction() as connection:
             registered = stored(connection)
-        if not self._read_only and registered != (owner.version, definition):
+        if not self._read_only and registered is None:
             with self._transaction(write=True) as connection:
                 registered = stored(connection)
                 if registered is None:
@@ -205,23 +204,7 @@ class Store:
                         "INSERT INTO storage_domains VALUES (?, ?, ?)",
                         (owner.owner, owner.version, definition),
                     )
-                    additions = models
-                elif registered[0] + 1 == owner.version:
-                    previous = {item["name"]: item for item in json.loads(registered[1])}
-                    current = {item["name"]: item for item in json.loads(definition)}
-                    if not current.keys() - previous.keys() or any(
-                        current.get(name) != value for name, value in previous.items()
-                    ):
-                        raise OperationError("schema_conflict", f"Storage schema changed for {owner.owner!r}.")
-                    additions = {name: model for name, model in models.items() if name not in previous}
-                    connection.execute(
-                        "UPDATE storage_domains SET version=?, models=? WHERE owner=?",
-                        (owner.version, definition, owner.owner),
-                    )
-                else:
-                    additions = None
-                if additions is not None:
-                    for model in additions.values():
+                    for model in models.values():
                         for statement in schema.create_model(owner.owner, model, models):
                             connection.execute(statement)
                     registered = (owner.version, definition)

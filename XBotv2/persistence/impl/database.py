@@ -34,21 +34,30 @@ def connect(path: Path, mode: str, *, shared_thread: bool = False) -> sqlite3.Co
         raise
 
 
-def verify_format(connection: sqlite3.Connection) -> None:
+def format_version(connection: sqlite3.Connection) -> int:
     application = connection.execute("PRAGMA application_id").fetchone()[0]
-    version = connection.execute("PRAGMA user_version").fetchone()[0]
-    if (application, version) != (APPLICATION_ID, FORMAT_VERSION):
+    if application != APPLICATION_ID:
         raise OperationError("unsupported_format", "Unsupported storage database format.")
+    return connection.execute("PRAGMA user_version").fetchone()[0]
 
 
-def initialize(root: Path, path: Path) -> None:
+def verify_format(connection: sqlite3.Connection) -> None:
+    version = format_version(connection)
+    if version != FORMAT_VERSION:
+        raise OperationError(
+            "unsupported_format",
+            f"Storage format {version} cannot be opened directly by format {FORMAT_VERSION}.",
+        )
+
+
+def initialize(root: Path, path: Path, *, version: int = FORMAT_VERSION) -> None:
     with lock_file(path.with_name(f".{path.name}.lock")):
         if path.exists() or path.is_symlink():
             return
-        _initialize(root, path)
+        _initialize(root, path, version)
 
 
-def _initialize(root: Path, path: Path) -> None:
+def _initialize(root: Path, path: Path, version: int) -> None:
     sessions = root / "sessions"
     if any((root / entry).exists() for entry in ("store.json", "plugin-state.sqlite3")) or (
         sessions.is_dir()
@@ -66,7 +75,7 @@ def _initialize(root: Path, path: Path) -> None:
             connection.executescript(
                 "BEGIN IMMEDIATE;\n"
                 f"PRAGMA application_id = {APPLICATION_ID};\n"
-                f"PRAGMA user_version = {FORMAT_VERSION};\n"
+                f"PRAGMA user_version = {version};\n"
                 + CATALOG
                 + "COMMIT;\n"
             )

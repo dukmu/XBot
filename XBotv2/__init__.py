@@ -8,4 +8,4 @@ or an application (``main`` / ``client`` / ``web_server`` / ``protocol`` /
 (cordis.yaml-style, loaded by ``loader``) plus user overlays.
 """
 
-__version__ = "0.2.0"
+__version__ = "0.0.1"

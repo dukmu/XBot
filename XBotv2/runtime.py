@@ -8,11 +8,14 @@ from time import perf_counter
 from xcore.api.context import Context
 from xcore.api.services import ServiceKey
 
+from XBotv2 import __version__
+from XBotv2.core.api.file_io import run_file_io
 from XBotv2.core.api.paths import RuntimePaths
 from XBotv2.core.api.runtime_logging import DEFAULT_RUNTIME_LOG
 from XBotv2.loader.api.contracts import PluginOverlay
 from XBotv2.loader.api.service import LOADER, create_loader
 from XBotv2.loader.api.tree import load_process_tree
+from XBotv2.migrations.runner import migrate_startup
 
 
 CORE_PLUGINS = {
@@ -45,7 +48,17 @@ async def open_runtime(
     plugin_dirs = tuple(plugin_dirs)
     started = perf_counter()
     boot_log = DEFAULT_RUNTIME_LOG.bind("boot")
+    ctx = Context(data_dir=paths.data_dir)
+    ctx.set("version", __version__)
+    ctx.set("runtime_paths", paths)
     try:
+        if profile != "client":
+            workspace = next((
+                patch.config.get("workspace_root")
+                for patch in (overrides.patches if overrides is not None else ())
+                if patch.id == "session" and isinstance(patch.config, dict)
+            ), None)
+            await run_file_io(migrate_startup, paths, ctx.version, workspace)
         tree = load_process_tree(
             paths=paths, profile=profile, overrides=overrides, plugin_dirs=plugin_dirs,
         )
@@ -61,8 +74,6 @@ async def open_runtime(
         declarations=len(tree.entries),
         duration_ms=round((perf_counter() - started) * 1000, 1),
     )
-    ctx = Context(data_dir=paths.data_dir)
-    ctx.set("runtime_paths", paths)
     ctx.set("runtime_log", DEFAULT_RUNTIME_LOG)
     ctx.set("core_only", core_only)
     ctx.set("plugin_dirs", plugin_dirs)

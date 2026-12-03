@@ -15,7 +15,7 @@ from threading import Thread
 from time import monotonic
 from traceback import format_exception_only
 
-__version__ = "0.2.0"
+from XBotv2 import __version__
 
 
 _COMMANDS = {"serve", "tui", "web", "once", "acp", "session"}
@@ -219,23 +219,15 @@ def main(argv: list[str] | None = None) -> int:
             log_file=args.log_file,
             transport_enabled=args.command not in {"once", "session"},
         ))
-        if (
-            args.command == "once"
-            and args.session
-            and not getattr(args, "server", None)
-        ):
-            _bind_native_workspace(args, data_root)
         match args.command:
             case "serve":
                 _run_server(args)
-            case "tui":
-                asyncio.run(_run_tui(args), loop_factory=_single_io_loop)
-            case "web":
-                asyncio.run(_run_web(args), loop_factory=_single_io_loop)
+            case "tui" | "web" | "acp":
+                run = {"tui": _run_tui, "web": _run_web, "acp": _run_acp}[args.command]
+                with asyncio.Runner(loop_factory=_single_io_loop) as runner:
+                    runner.run(run(args))
             case "once":
                 return asyncio.run(_run_once(args))
-            case "acp":
-                asyncio.run(_run_acp(args), loop_factory=_single_io_loop)
             case "session":
                 return asyncio.run(_run_session_exchange(args))
             case _:
@@ -686,6 +678,8 @@ async def _run_once(args) -> int:
         ),
     )
     try:
+        if args.session and not getattr(args, "server", None):
+            _bind_native_workspace(args, host.runtime_paths.data_dir)
         return await _run_once_input(host, args, workspace)
     finally:
         await host.close()
