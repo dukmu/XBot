@@ -305,7 +305,6 @@ class TransportSession:
         # Switching sessions moves the read loop onto another subscription. The
         # old one is idle, so it cannot be waited on for a frame to notice.
         self._restart = asyncio.Event()
-        self._restarting = False
 
     @property
     def cursor(self) -> int:
@@ -609,9 +608,7 @@ class TransportSession:
                 continue
             if self._stopped:
                 return
-            if self._restarting:
-                # A deliberate move to another session, not a broken stream.
-                self._restarting = False
+            if applied is None:
                 attempt = 0
                 disconnected = False
                 continue
@@ -625,17 +622,16 @@ class TransportSession:
             await self._sleep(self._retry_delay(attempt))
             attempt += 1
 
-    async def _consume_once(self) -> int:
+    async def _consume_once(self) -> int | None:
         """Read one subscription until it ends, fails, or is restarted.
 
-        The frame read races the restart signal, because a switch must take
-        effect while the current subscription is simply idle.
+        The frame read races the restart signal, so a switch can interrupt an
+        idle subscription. A restart returns None.
         """
         if self.archived:
             await self._restart.wait()
             self._restart.clear()
-            self._restarting = True
-            return 0
+            return None
         applied = 0
         iterator = self._backend.stream_events(
             self._session_id, self._thread_id, after=self._cursor
@@ -663,9 +659,8 @@ class TransportSession:
             done, _ = await asyncio.wait({read, restart}, return_when=asyncio.FIRST_COMPLETED)
             if restart in done or self._restart.is_set():
                 self._restart.clear()
-                self._restarting = True
-            else:
-                read.result()
+                return None
+            read.result()
             return applied
         finally:
             for task in (read, restart):

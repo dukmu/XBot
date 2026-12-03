@@ -1047,6 +1047,17 @@ async def test_pageup_reveals_loaded_history_when_both_pages_fit_the_window() ->
     app = app_for(backend, transcript_limit=100)
     async with app.run_test(size=(80, 24)) as pilot:
         await settle(pilot)
+        transcript = app.view.transcript
+        boundary_rows = []
+
+        def observe_layout(_screen):
+            boundary = transcript.widget_for("tail-0")
+            if transcript.widget_for("old-24") is not None and boundary is not None:
+                boundary_rows.append(boundary.region.y - transcript.container.region.y)
+
+        app.screen.screen_layout_refresh_signal.subscribe(
+            transcript.container, observe_layout, immediate=True,
+        )
 
         for _ in range(10):
             await pilot.press("pageup")
@@ -1055,6 +1066,7 @@ async def test_pageup_reveals_loaded_history_when_both_pages_fit_the_window() ->
                 break
 
         assert backend.page_reads[-1]["before_id"] == "tail-0"
+        assert boundary_rows and all(abs(row) <= 1 for row in boundary_rows)
         old = app.view.transcript.widget_for("old-24")
         viewport = app.view.transcript.container.region
         assert old is not None

@@ -1760,23 +1760,30 @@ class TuiApp(App[None]):
         if not blocks:
             return
         transcript = self.view.transcript if self.view is not None else None
-        following = transcript.reader_at_end if transcript is not None else False
+        container = transcript.container if transcript is not None else None
+        following = transcript is not None and transcript.reader_at_end
         opening = not any(item.expanded for item in blocks)
         tool = None
-        if opening and following and transcript is not None:
-            viewport = transcript.container.scrollable_content_region
-            tool = next((block for block in reversed(blocks)
-                         if block.has_class("tool-call") and block.region.overlaps(viewport)), None)
-        for item in blocks:
-            if item.expanded != opening:
-                item.toggle()
-        if following and transcript is not None:
-            container = transcript.container
+        if container is not None:
+            if not following:
+                container.preserve_reader_position()
+            elif opening:
+                viewport = container.scrollable_content_region
+                tool = next(
+                    (block for block in reversed(blocks)
+                     if block.has_class("tool-call") and block.region.overlaps(viewport)),
+                    None,
+                )
+        with self.batch_update():
+            for item in blocks:
+                if item.expanded != opening:
+                    item.toggle()
+        if following and container is not None:
             if tool is None:
                 self.call_after_refresh(container.scroll_to_tail)
             else:
                 container.cancel_tail_follow()
-                self.call_after_refresh(lambda: container.scroll_to_widget(tool, top=True, animate=False))
+                self.call_after_refresh(container.scroll_to_widget, tool, top=True, animate=False)
 
     async def action_palette(self) -> None:
         await self._show_panel(CommandPalette(self.commands), callback=self._command_chosen)

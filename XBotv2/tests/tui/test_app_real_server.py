@@ -1910,6 +1910,9 @@ async def test_real_cli_pages_long_history_without_tail_stream_or_resize_jumps(
         "--thread",
         THREAD_ID,
     ])
+    def at_earlier_turn(screen: str) -> bool:
+        return re.search(r"history turn 1\b", screen) is not None
+
     captures = tmp_path / "long-history-pty-captures"
     captures.mkdir()
     try:
@@ -1925,31 +1928,36 @@ async def test_real_cli_pages_long_history_without_tail_stream_or_resize_jumps(
         )
         (captures / "tail.txt").write_text(tail, encoding="utf-8")
 
-        for _ in range(4):
+        for _ in range(12):
             _tmux("send-keys", "-t", session_name, "-H", *map("{:02x}".format, b"\x1b[<64;25;9M"))
             await asyncio.sleep(0.035)
+            if "history turn 29" not in _capture_tmux_screen(session_name):
+                break
         await _wait_for_tmux_screen(
             session_name,
             lambda screen: "history turn" in screen and "history turn 29" not in screen,
             description="wheel scrolling away from the live tail",
         )
 
-        for _ in range(10):
+        for _ in range(16):
             _tmux("send-keys", "-t", session_name, "PageUp")
             await asyncio.sleep(0.12)
-            if "history turn 1" in _capture_tmux_screen(session_name):
+            if at_earlier_turn(_capture_tmux_screen(session_name)):
                 break
         older = await _wait_for_tmux_screen(
             session_name,
-            lambda screen: "history turn 1" in screen and "Jump to bottom" in screen,
+            lambda screen: at_earlier_turn(screen) and "Jump to bottom" in screen,
             description="PageUp to the earlier history window",
         )
         (captures / "older-page.txt").write_text(older, encoding="utf-8")
+        reader_prompt = re.search(r"❯ history turn \d+\b", older)
+        assert reader_prompt is not None
+        anchor = re.compile(re.escape(reader_prompt.group()) + r"\b")
 
         _tmux("send-keys", "-t", session_name, "C-o")
         expanded = await _wait_for_tmux_screen(
             session_name,
-            lambda screen: "history turn 1" in screen and "▾" in screen,
+            lambda screen: anchor.search(screen) is not None and "▾" in screen,
             description="folded blocks to expand without losing the older page",
         )
         (captures / "older-expanded.txt").write_text(expanded, encoding="utf-8")
@@ -1965,7 +1973,7 @@ async def test_real_cli_pages_long_history_without_tail_stream_or_resize_jumps(
         streaming = await _wait_for_tmux_screen(
             session_name,
             lambda screen: (
-                "history turn 1" in screen
+                anchor.search(screen) is not None
                 and "stream while reading history" not in screen
                 and "Checking the long conversation" not in screen
             ),
@@ -1979,7 +1987,7 @@ async def test_real_cli_pages_long_history_without_tail_stream_or_resize_jumps(
         resized = await _wait_for_tmux_screen(
             session_name,
             lambda screen: (
-                "history turn 1" in screen
+                anchor.search(screen) is not None
                 and "stream while reading history" not in screen
                 and max(map(cell_len, screen.splitlines()), default=0) == 100
             ),
@@ -2001,7 +2009,7 @@ async def test_real_cli_pages_long_history_without_tail_stream_or_resize_jumps(
 
         completed_anchored = await _wait_for_tmux_screen(
             session_name,
-            lambda screen: "history turn 1" in screen,
+            lambda screen: anchor.search(screen) is not None,
             description="the older reader anchor after streaming completes",
             seconds=12,
         )
@@ -2821,7 +2829,7 @@ async def test_real_tui_compact_command_renders_event_and_persists_summary_traje
     real_client: XBotClient, base_url: str,
 ) -> None:
     """The TUI command, event stream, transcript and durable history agree."""
-    client = XBotClient(base_url, timeout=0.25)
+    client = XBotClient(base_url)
     app = tui(client)
     async with client, app.run_test(size=(120, 30)) as pilot:
         await wait_for(pilot, lambda: connected_and_idle(app), description="Ready")
@@ -2851,6 +2859,9 @@ async def test_real_tui_compact_command_renders_event_and_persists_summary_traje
         assert app.view is not None
         entry_id = app.view.transcript.mounted_ids[0]
         original_entry = app.view.transcript.widget_for(entry_id)
+        # Apply the short ordinary request deadline only for the command check.
+        # Building a session can take longer on a busy runner.
+        client._http.timeout = 0.25
         composer.load_text("/compact")
         await pilot.press("enter")
         await wait_for(

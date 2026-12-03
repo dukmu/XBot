@@ -1,7 +1,7 @@
 """The controller: the one place that wires transport, reducer, and views.
 
-It owns the session state, feeds every incoming event through the reducer, and
-tells the views to redraw. Two properties it is responsible for:
+It owns the session state, applies the incoming event stream, and tells the
+views to redraw. Two properties it is responsible for:
 
 * **rendering is coalesced** -- dispatching an event never renders, and a burst of
   events costs one render, so render work cannot pile up behind the stream;
@@ -37,6 +37,7 @@ from XBotv2.tui.impl.state import (
     HistoryKnown,
     HistoryWindow,
     SessionState,
+    _append_delta,
     display_timeline,
     reduce,
     _older_from_cursor,
@@ -113,6 +114,8 @@ class TuiController:
         self._immediate = asyncio.Event()
         self._invalidate()
         self._stopped = False
+        self._text_deltas: list[str] = []
+        self._reasoning_deltas: list[str] = []
         # Images waiting for the next message. Composing the next input is the
         # client's business, so they live here rather than in session state.
         self._attachments: list[MediaInput] = []
@@ -140,22 +143,32 @@ class TuiController:
             self._immediate.set()
 
     def dispatch(self, event: UiEvent) -> None:
-        """Apply one event and mark the views stale. Never renders."""
+        """Apply events in order and combine continued text at render time."""
         if isinstance(event, DelegatedApprovals) and not (event.items or self.state.delegated_approvals):
             return
-        if isinstance(event, (OpenSessionResponse, ArchivedThreadOpened, HistoryUpdatedEvent, TranscriptCleared)):
-            self._history_generation += 1
-            self._history_state = None
-            self._live_trimmed = False
-        continued = False
         if isinstance(event, (AssistantTextDelta, AssistantReasoningDelta)):
             if not event.text:
                 return
             entry = self.state.timeline.get(self.state.stream_entry_id)
-            if isinstance(entry, AssistantEntry):
-                continued = bool(entry.content if isinstance(event, AssistantTextDelta) else entry.reasoning)
+            reasoning = isinstance(event, AssistantReasoningDelta)
+            if isinstance(entry, AssistantEntry) and (entry.reasoning if reasoning else entry.content):
+                fragments = self._reasoning_deltas if reasoning else self._text_deltas
+                fragments.append(event.text)
+                self._invalidate(immediate=False)
+                return
+        self._apply_deltas()
+        if isinstance(event, (OpenSessionResponse, ArchivedThreadOpened, HistoryUpdatedEvent, TranscriptCleared)):
+            self._history_generation += 1
+            self._history_state = None
+            self._live_trimmed = False
         reduce(self.state, event, now=self._clock())
-        self._invalidate(immediate=not continued)
+        self._invalidate()
+
+    def _apply_deltas(self) -> None:
+        if self._text_deltas or self._reasoning_deltas:
+            _append_delta(self.state, "".join(self._text_deltas), "".join(self._reasoning_deltas))
+            self._text_deltas.clear()
+            self._reasoning_deltas.clear()
 
     def stop(self) -> None:
         self._stopped = True
@@ -168,6 +181,7 @@ class TuiController:
         """Redraw the views if anything changed since the last flush."""
         if not self.dirty:
             return False
+        self._apply_deltas()
         self._trim_live_timeline()
         full = self._immediate.is_set()
         self._changed.clear()
