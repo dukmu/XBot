@@ -43,7 +43,7 @@ async def _open(tmp_path, model, *, workspace=None, timeout=2):
         paths=RuntimePaths.from_data_dir(tmp_path / "data"),
         workspace_root=workspace, session_id="approval", llm_override=model,
         extra_plugins=[{"id": "permissions", "config": {
-            "review": {"mode": "auto_review", "timeout_seconds": timeout},
+            "review": {"mode": "auto_review", "timeout_seconds": timeout, "model_route": None},
         }}],
     )
 
@@ -158,7 +158,7 @@ async def test_timeout_denies_with_a_reason_and_keeps_the_turn_running(tmp_path,
 async def test_failed_review_denies_with_a_safe_reason(tmp_path, failure, reason):
     class FailingReview(MockLLM):
         async def _astream_once(self, request):
-            if "Review one pending XBot action" in request.messages[0].parts[0].text:
+            if not request.tools and '"request_explanation":' in request.messages[-1].parts[0].text:
                 if failure == "http_error":
                     yield ModelFailed(error=ProviderError(
                         code="http_503", message="Raw upstream diagnostic may contain credentials",
@@ -208,7 +208,7 @@ async def test_approval_uses_current_main_route_or_explicit_judge(tmp_path):
     }
     main = await thread_scope(
         session_id="approval", paths=RuntimePaths.from_data_dir(tmp_path / "data"),
-        extra_plugins=[{"id": "llm", "config": {
+        extra_plugins=[{"id": "permissions", "config": {"review": {"model_route": None}}}, {"id": "llm", "config": {
             "default_provider": "approval-fixture", "providers": {"approval-fixture": {
                 "protocol": "mock", "default_model": "normal", "models": [
                     {"model": name, "max_output_tokens": 256, "mock_responses": [{"content": reply}]}

@@ -694,7 +694,7 @@ async def test_http_open_session_returns_agent_name(client: httpx.AsyncClient) -
         await client.get("/sessions/s1/threads/t1/tools")
     ).json()["tools"]
     ask_user = next(item for item in tools if item["name"] == "ask_user")
-    assert ask_user["parameters"]["required"] == ["question", "options"]
+    assert ask_user["parameters"]["required"] == ["question"]
     assert ask_user["description"]
     request_access = next(item for item in tools if item["name"] == "request_access")
     assert request_access["parameters"]["properties"]["access"]["enum"] == ["readonly", "readwrite"]

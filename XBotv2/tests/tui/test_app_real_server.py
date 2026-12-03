@@ -236,7 +236,7 @@ async def base_url(
             "name": "permissions",
             "config": {
                 "default_decision": "allow",
-                "review": {"mode": "auto_review" if auto_review else "human"},
+                "review": {"mode": "auto_review" if auto_review else "human", "model_route": None},
                 "rules": [
                     {"tool_pattern": "ask_user", "decision": "ask"},
                     {"tool_pattern": "edit", "decision": "ask"},
@@ -358,7 +358,7 @@ async def base_url(
         if auto_review:
             class ReviewModel(MockLLM):
                 async def _astream_once(self, request):
-                    if "Review one pending XBot action" in request.messages[0].parts[0].text:
+                    if not request.tools and '"request_explanation":' in request.messages[-1].parts[0].text:
                         if scenario == "permission_review_takeover":
                             await asyncio.Event().wait()
                         yield ModelFailed(error=ProviderError(

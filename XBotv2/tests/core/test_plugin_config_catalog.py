@@ -116,7 +116,7 @@ def test_update_uses_scope_revision_and_validates_against_lower_layer(tmp_path):
     )
     compact = next(item for item in updated_global.plugins if item.plugin_id == "compact")
     assert compact.scope_config == {"automatic": False}
-    assert compact.effective_config == CompactConfig(automatic=False).model_dump()
+    assert compact.effective_config == CompactConfig(automatic=False, summary_max_chars=12000).model_dump()
 
     workspace_catalog = plugin_config_catalog(paths, workspace, "workspace")
     updated_workspace = write_fixture_config(
@@ -131,7 +131,9 @@ def test_update_uses_scope_revision_and_validates_against_lower_layer(tmp_path):
     )
     compact = next(item for item in updated_workspace.plugins if item.plugin_id == "compact")
     assert compact.scope_config == {"keep_recent_turns": 2}
-    assert compact.effective_config == CompactConfig(automatic=False, keep_recent_turns=2).model_dump()
+    assert compact.effective_config == CompactConfig(
+        automatic=False, keep_recent_turns=2, summary_max_chars=12000,
+    ).model_dump()
 
     with pytest.raises(PluginConfigConflict):
         write_fixture_config(
@@ -178,7 +180,9 @@ def test_session_scope_uses_workspace_as_its_lower_layer(tmp_path):
     )
     compact = next(item for item in updated.plugins if item.plugin_id == "compact")
     assert compact.scope_config == {"keep_recent_turns": 2}
-    assert compact.effective_config == CompactConfig(automatic=False, keep_recent_turns=2).model_dump()
+    assert compact.effective_config == CompactConfig(
+        automatic=False, keep_recent_turns=2, summary_max_chars=12000,
+    ).model_dump()
 
 
 def test_catalog_discovers_external_plugin_from_workspace_overlay(tmp_path, monkeypatch):

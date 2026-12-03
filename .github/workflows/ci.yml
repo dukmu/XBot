@@ -1,0 +1,179 @@
+name: Verify XBot
+
+on:
+  pull_request:
+  push:
+    branches: [main, dev-prod]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: xbot-ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+jobs:
+  web:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: XBotv2/web
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: XBotv2/web/package-lock.json
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: XBotv2/web_dist/
+          if-no-files-found: error
+
+  browser:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: XBotv2/web/package-lock.json
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          python-version: "3.13"
+          version: "0.11.7"
+          enable-cache: true
+      - run: uv sync --locked
+      - working-directory: XBotv2/web
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+          npm run e2e:real -- --workers=1
+          npm run e2e -- --workers=2
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: browser-failure-traces
+          path: XBotv2/web/test-results/
+          if-no-files-found: ignore
+
+  python:
+    needs: web
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: XBotv2/web_dist
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          python-version: ${{ matrix.python }}
+          version: "0.11.7"
+          enable-cache: true
+      - run: sudo apt-get update && sudo apt-get install -y bubblewrap tmux zsh
+      - run: uv sync --locked --extra browser
+      - run: uv run --locked --extra browser python -m playwright install --with-deps chromium
+      - run: bwrap --ro-bind / / /bin/true
+      - run: uv run --locked --extra browser pytest -q --junitxml="$RUNNER_TEMP/xbot-pytest.xml"
+        env:
+          SHELL: /bin/zsh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pytest-${{ matrix.python }}
+          path: ${{ runner.temp }}/xbot-pytest.xml
+          if-no-files-found: ignore
+
+  distribution:
+    needs: [web, python]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: XBotv2/web_dist
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          python-version: "3.13"
+          version: "0.11.7"
+          enable-cache: true
+      - run: sudo apt-get update && sudo apt-get install -y bubblewrap
+      - name: Build and verify the installed wheel
+        env:
+          SHELL: /bin/bash
+        run: |
+          uv build --no-sources
+          verify="$RUNNER_TEMP/xbot-wheel"
+          uv venv "$verify/env"
+          uv export --locked --no-dev --no-emit-project --format requirements-txt --output-file "$verify/dependencies.txt"
+          uv pip sync --python "$verify/env/bin/python" "$verify/dependencies.txt"
+          uv pip install --python "$verify/env/bin/python" --no-deps dist/xbotv2-*.whl
+          uv pip check --python "$verify/env/bin/python"
+          (
+            cd "$verify"
+            unset PYTHONPATH
+            "$verify/env/bin/python" - <<'PY'
+          import importlib.metadata
+          import os
+          from pathlib import Path
+          import XBotv2
+          import xcore
+
+          version = importlib.metadata.version("xbotv2")
+          assert version == XBotv2.__version__
+          if os.environ["GITHUB_REF_TYPE"] == "tag":
+              assert os.environ["GITHUB_REF_NAME"] == f"v{version}"
+          package = Path(XBotv2.__file__).parent
+          for relative in ("xcore.yaml", "web_dist/index.html", "migrations/runner.py"):
+              assert (package / relative).is_file(), relative
+          PY
+            "$verify/env/bin/xbot" --version
+          )
+          "$verify/env/bin/python" -m scripts.accept_runtime --root "$verify/acceptance" --xbot "$verify/env/bin/xbot"
+          "$verify/env/bin/python" -m scripts.verify_upgrade "$verify/upgrade"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: distributions
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    needs: [distribution, browser]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Verify the release commit belongs to main
+        run: git merge-base --is-ancestor HEAD origin/main
+      - uses: actions/download-artifact@v4
+        with:
+          name: distributions
+          path: dist
+      - name: Draft the verified GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --draft --generate-notes
