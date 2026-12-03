@@ -224,8 +224,7 @@ def main(argv: list[str] | None = None) -> int:
                 _run_server(args)
             case "tui" | "web" | "acp":
                 run = {"tui": _run_tui, "web": _run_web, "acp": _run_acp}[args.command]
-                with asyncio.Runner(loop_factory=_single_io_loop) as runner:
-                    runner.run(run(args))
+                _run_with_io_loop(run(args))
             case "once":
                 return asyncio.run(_run_once(args))
             case "session":
@@ -236,7 +235,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "tui" and sys.stdin.isatty() and sys.stdout.isatty():
             from XBotv2.tui.impl.terminal import repair_overlay_file
 
-            return 0 if asyncio.run(repair_overlay_file(exc), loop_factory=_single_io_loop) else 2
+            return 0 if _run_with_io_loop(repair_overlay_file(exc)) else 2
         parser.exit(2, f"Error: {exc}\n")
     except (ValueError, LoadError) as exc:
         parser.exit(2, f"Error: {exc}\n")
@@ -254,6 +253,11 @@ def _single_io_loop() -> asyncio.AbstractEventLoop:
     loop = asyncio.new_event_loop()
     loop.set_default_executor(ThreadPoolExecutor(max_workers=1, thread_name_prefix="xbot-io"))
     return loop
+
+
+def _run_with_io_loop(coroutine):
+    with asyncio.Runner(loop_factory=_single_io_loop) as runner:
+        return runner.run(coroutine)
 
 
 def _run_server(args) -> None:
@@ -278,7 +282,7 @@ def _run_server(args) -> None:
         print(f"Error: uvicorn not installed: {exc}", file=sys.stderr)
         sys.exit(2)
 
-    asyncio.run(_serve(args), loop_factory=_single_io_loop)
+    _run_with_io_loop(_serve(args))
 
 
 async def _serve(args) -> None:
