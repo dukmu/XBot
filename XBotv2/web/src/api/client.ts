@@ -11,6 +11,8 @@ import {
   type JsonObject,
   type MessageRequest,
   type PendingInput,
+  type PendingInputAction,
+  type InputDelivery,
   type PluginConfigCatalog,
   type PluginConfigScope,
   type ProviderInfo,
@@ -379,7 +381,7 @@ export class XBotApi {
     sessionId: string,
     threadId: string,
     messageId: string,
-    action: { action: "edit"; content: string } | { action: "remove" | "steer" },
+    action: PendingInputAction,
   ) {
     return this.request<{ items: PendingInput[] }>(
       "PATCH",
@@ -396,7 +398,7 @@ export class XBotApi {
     attachments: AttachmentInput[],
     signal?: AbortSignal,
     requestId = crypto.randomUUID(),
-    delivery: "queue" | "steer" = "steer",
+    delivery?: InputDelivery,
   ): Promise<void> {
     const payload: MessageRequest = {
       content,

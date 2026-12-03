@@ -20,7 +20,7 @@ from XBotv2.agentloop.api.context import (
     PromptStage,
     RequestNote,
 )
-from XBotv2.core.api.domain import ResolvedRuntimeSelection
+from XBotv2.core.api.domain import InterruptedStop, ResolvedRuntimeSelection
 from XBotv2.core.api.messages import (
     AssistantMessage,
     CompactionSummaryMessage,
@@ -327,6 +327,9 @@ def _compile_message(
             attributes={"source": "compaction"},
         )),))
     if isinstance(message, AssistantMessage):
+        if isinstance(message.exchange.stop, InterruptedStop):
+            visible = tuple(part for part in message.parts if isinstance(part, TextPart))
+            return ProviderAssistant(parts=(*visible, TextPart(text="[Generation interrupted.]")))
         return ProviderAssistant(parts=message.parts)
     if isinstance(message, ToolMessage):
         parts = list(_resolve_parts(tool_outcome_parts(message.outcome), artifacts))

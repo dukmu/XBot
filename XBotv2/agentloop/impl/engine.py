@@ -23,6 +23,7 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from io import StringIO
 from XBotv2.agentloop.impl.inbox import AgentInbox, message_from_input
 from XBotv2.agentloop.api.rollout import ModelRequestFailed
 from XBotv2.agentloop.impl.request_trace import RequestTrace, describe_request, trace_request
@@ -84,12 +85,16 @@ from XBotv2.agentloop.api.contracts import (
 from XBotv2.agentloop.api.state import LoopState, ThreadExecution
 from XBotv2.core.api.domain import (
     InboxTarget,
+    InterruptedStop,
+    MeasurementUnavailable,
     MessageId,
     ModelExchange,
     ModelTiming,
+    ProviderExtensions,
     RequestObservation,
     TurnRequest,
     ToolTiming,
+    TokenCounters,
     UsageDelta,
 )
 from XBotv2.agentloop.impl.history import ConversationHistory
@@ -151,6 +156,7 @@ class _Unchanged:
 
 
 _UNCHANGED = _Unchanged()
+_STEER_MODEL = object()
 
 
 @dataclass(frozen=True, slots=True)
@@ -215,6 +221,7 @@ class Engine:
         self.max_tool_calls = max_tool_calls
         self._log = runtime_log.bind("agent_loop")
         self.inbox = inbox
+        self._model_reader: asyncio.Task | None = None
         self._record_step = record_step
         self.latest_context: RequestContext | None = None
         self._request_token_costs: dict[int, tuple[object, int]] = {}
@@ -611,31 +618,31 @@ class Engine:
                 if timed_out:
                     raise asyncio.TimeoutError("LLM call timed out") from None
                 raise
-            response_result = await self._events.serial(
-                Events.AFTER_MODEL_RESPONSE,
-                AfterModelResponse(model_request, response)
-            )
-            if isinstance(response_result, ReplaceResponse):
-                response = response_result.response
-            elif isinstance(response_result, HookCompleteTurn):
-                if not is_loop_event(response_result.result):
-                    raise TypeError("CompleteTurn result must be a LoopEvent")
-                yield response_result.result
-                break
-            elif response_result is not None and not isinstance(
-                response_result, KeepResponse
-            ):
-                raise TypeError(
-                    "AfterModelResponse must return KeepResponse, "
-                    "ReplaceResponse, CompleteTurn, or None"
+            interrupted = isinstance(response.stop, InterruptedStop)
+            if not interrupted:
+                response_result = await self._events.serial(
+                    Events.AFTER_MODEL_RESPONSE,
+                    AfterModelResponse(model_request, response)
                 )
+                if isinstance(response_result, ReplaceResponse):
+                    response = response_result.response
+                elif isinstance(response_result, HookCompleteTurn):
+                    if not is_loop_event(response_result.result):
+                        raise TypeError("CompleteTurn result must be a LoopEvent")
+                    yield response_result.result
+                    break
+                elif response_result is not None and not isinstance(response_result, KeepResponse):
+                    raise TypeError(
+                        "AfterModelResponse must return KeepResponse, "
+                        "ReplaceResponse, CompleteTurn, or None"
+                    )
             tool_calls = [part for part in response.parts if isinstance(part, ToolCall)]
             if finalizing and tool_calls:
                 names = ", ".join(call.name for call in tool_calls)
                 raise RuntimeError(
                     f"LLM requested tools after the execution budget was exhausted: {names}"
                 )
-            if not tool_calls and not any(
+            if not interrupted and not tool_calls and not any(
                 isinstance(part, TextPart) and part.text.strip() for part in response.parts
             ):
                 reasoning_chars = sum(len(part.text) for part in response.parts if isinstance(part, ReasoningPart))
@@ -697,7 +704,7 @@ class Engine:
                     remaining_calls = max(0, remaining_calls - len(tool_calls))
 
             await resources.aclose()
-            if finalizing:
+            if finalizing and not (interrupted or self.inbox.has_steer):
                 break
 
             # Both response paths share the same input boundary. A hook may
@@ -713,6 +720,9 @@ class Engine:
             else:
                 if items:
                     await self.inbox.commit([item.id for item in items])
+                    retrying_iteration = interrupted or finalizing
+                elif interrupted:
+                    retrying_iteration = True
                 elif not tool_calls:
                     turn_complete = True
 
@@ -967,6 +977,31 @@ class Engine:
             "status, clearly identify unfinished work, and state the next required action."
         )
 
+    def interrupt_model_step(self) -> None:
+        reader = self._model_reader
+        if reader is not None and not reader.cancelling():
+            reader.cancel(_STEER_MODEL)
+
+    async def _model_chunks(self, request: ModelRequest):
+        async with aclosing(self.model_client.astream(request)) as chunks:
+            while not self.inbox.has_steer:
+                reader = asyncio.current_task()
+                self._model_reader = reader
+                try:
+                    chunk = await anext(chunks)
+                except StopAsyncIteration:
+                    return
+                except asyncio.CancelledError as error:
+                    # Esc and shutdown must retain ownership of turn cancellation.
+                    if error.args != (_STEER_MODEL,) or reader.cancelling() != 1:
+                        raise
+                    reader.uncancel()
+                    break
+                finally:
+                    self._model_reader = None
+                yield chunk
+        yield _STEER_MODEL
+
     async def _stream_model_response(
         self,
         request: ModelRequest,
@@ -978,40 +1013,63 @@ class Engine:
         first_delta_at: float | None = None
         chunk_count = 0
         terminal_seen = False
+        interrupted = False
         text_offset = reasoning_offset = 0
-        async for chunk in self.model_client.astream(request):
-            chunk_count += 1
-            if terminal_seen:
-                raise RuntimeError("Model stream produced an event after its terminal event")
-            if isinstance(chunk, (TextDelta, ReasoningDelta, ToolCallDelta)):
-                if first_delta_at is None:
-                    first_delta_at = time.perf_counter()
-                if isinstance(chunk, TextDelta):
-                    yield AssistantTextDelta(
-                        text=chunk.text, message_id=message_id, offset=text_offset
-                    )
-                    text_offset += len(chunk.text.encode())
-                elif isinstance(chunk, ReasoningDelta):
-                    yield AssistantReasoningDelta(
-                        text=chunk.text, message_id=message_id, offset=reasoning_offset
-                    )
-                    reasoning_offset += len(chunk.text.encode())
-                else:
-                    yield ToolCallArgumentsDelta(
-                        call_id=chunk.call_id,
-                        name_delta=chunk.name_delta or "",
-                        arguments_delta=chunk.arguments_delta,
-                    )
-                continue
-            if isinstance(chunk, ModelCompleted):
-                aggregate = chunk.response
-                terminal_seen = True
-                continue
-            if isinstance(chunk, ModelFailed):
-                raise ProviderFailure(chunk.error)
-            if isinstance(chunk, ModelCancelled):
-                raise asyncio.CancelledError(chunk.reason)
-            raise TypeError(f"Unsupported model stream event: {type(chunk).__name__}")
+        text, reasoning = StringIO(), StringIO()
+        async with aclosing(self._model_chunks(request)) as chunks:
+            async for chunk in chunks:
+                if chunk is _STEER_MODEL:
+                    interrupted = True
+                    break
+                chunk_count += 1
+                if terminal_seen:
+                    raise RuntimeError("Model stream produced an event after its terminal event")
+                if isinstance(chunk, (TextDelta, ReasoningDelta, ToolCallDelta)):
+                    if first_delta_at is None:
+                        first_delta_at = time.perf_counter()
+                    if isinstance(chunk, TextDelta):
+                        text.write(chunk.text)
+                        yield AssistantTextDelta(
+                            text=chunk.text, message_id=message_id, offset=text_offset
+                        )
+                        text_offset += len(chunk.text.encode())
+                    elif isinstance(chunk, ReasoningDelta):
+                        reasoning.write(chunk.text)
+                        yield AssistantReasoningDelta(
+                            text=chunk.text, message_id=message_id, offset=reasoning_offset
+                        )
+                        reasoning_offset += len(chunk.text.encode())
+                    else:
+                        yield ToolCallArgumentsDelta(
+                            call_id=chunk.call_id,
+                            name_delta=chunk.name_delta or "",
+                            arguments_delta=chunk.arguments_delta,
+                        )
+                    continue
+                if isinstance(chunk, ModelCompleted):
+                    aggregate = chunk.response
+                    terminal_seen = True
+                    continue
+                if isinstance(chunk, ModelFailed):
+                    raise ProviderFailure(chunk.error)
+                if isinstance(chunk, ModelCancelled):
+                    raise asyncio.CancelledError(chunk.reason)
+                raise TypeError(f"Unsupported model stream event: {type(chunk).__name__}")
+        if interrupted:
+            parts = tuple(
+                part for part in (ReasoningPart(text=reasoning.getvalue()), TextPart(text=text.getvalue()))
+                if part.text
+            )
+            if aggregate is not None:
+                aggregate = aggregate.model_copy(update={"parts": parts, "stop": InterruptedStop()})
+            else:
+                aggregate = ModelResponse(
+                    parts=parts,
+                    stop=InterruptedStop(),
+                    usage=UsageDelta(counters=TokenCounters()),
+                    observed_context=MeasurementUnavailable(reason="interrupted"),
+                    provider_extensions=ProviderExtensions(provider=request.selection.route.provider),
+                )
         if aggregate is None:
             raise RuntimeError("Model stream ended without a terminal event")
         finished = time.perf_counter()

@@ -54,9 +54,18 @@ class UserContext(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+InputDelivery: TypeAlias = Literal["queue", "next-step", "steer"]
+
+
 class InboxTarget(str, Enum):
     NEXT_TURN = "next-turn"
     NEXT_STEP = "next-step"
+    STEER = "steer"
+
+    @classmethod
+    def for_delivery(cls, delivery: InputDelivery, *, busy: bool) -> "InboxTarget":
+        target = cls.NEXT_TURN if delivery == "queue" else cls(delivery)
+        return target if busy else cls.NEXT_TURN
 
 
 @dataclass(frozen=True, slots=True)
@@ -265,7 +274,12 @@ class ToolCallsRequestedStop(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
-ModelStop: TypeAlias = CompletedStop | LengthLimitedStop | ToolCallsRequestedStop
+class InterruptedStop(BaseModel):
+    kind: Literal["interrupted"] = "interrupted"
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+ModelStop: TypeAlias = CompletedStop | LengthLimitedStop | ToolCallsRequestedStop | InterruptedStop
 
 
 class ModelExchange(BaseModel):

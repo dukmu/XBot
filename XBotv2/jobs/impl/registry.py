@@ -246,7 +246,6 @@ class JobRegistry(JobsPort):
             }
             reason = await wait_for_targets(
                 targets, mode=mode, timeout=timeout, inbox=inbox,
-                completion_event="job/completed",
             )
             ready = [job for job in jobs if job.id not in self._completion_events]
             return WaitResult(

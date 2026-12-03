@@ -604,7 +604,7 @@ test("switches away from a running session and replays its result on return", as
   ));
   await composer.fill("Continue this session independently");
   await composer.press("Enter");
-  expect((await historyRequest).postDataJSON().delivery).toBe("steer");
+  expect((await historyRequest).postDataJSON().delivery).toBeUndefined();
   await page.waitForTimeout(500);
   if ((page.viewportSize()?.width || 0) <= 820) {
     await page.getByRole("button", { name: "Open sessions" }).click();
@@ -663,7 +663,7 @@ test("manages the authoritative DSh queue while a turn is running", async ({ pag
   await expect(page.getByRole("button", { name: "Interrupt" })).toBeVisible();
 
   await composer.fill("Queued follow-up");
-  await composer.press("Enter");
+  await composer.press("Tab");
   const dock = page.getByRole("region", { name: "Queued messages" });
   await expect(dock).toContainText("Queued follow-up");
   await dock.getByRole("button", { name: "Edit queued message" }).click();
@@ -673,8 +673,13 @@ test("manages the authoritative DSh queue while a turn is running", async ({ pag
   expect(interrupts).toEqual([]);
   await dock.getByRole("button", { name: "Edit queued message" }).click();
   await editor.fill("Edited follow-up");
+  await editor.press("Shift+Enter");
+  await editor.pressSequentially("second line");
+  await expect(editor).toHaveValue("Edited follow-up\nsecond line");
   await dock.getByRole("button", { name: "Save queued message" }).click();
   await expect(dock).toContainText("Edited follow-up");
+  await dock.getByRole("button", { name: "Send at next step" }).click();
+  await expect(dock).toContainText("Next step");
   await page.screenshot({ path: testInfo.outputPath("queue-dock.png"), fullPage: true });
   await dock.getByRole("button", { name: "Remove queued message" }).click();
   await expect(dock).toBeHidden();
@@ -734,7 +739,7 @@ async function mockProtocol(page: Page) {
   let pendingInputs: Array<{
     message_id: string;
     content: string;
-    target: "next-turn" | "next-step";
+    target: "next-turn" | "next-step" | "steer";
     media_count: number;
     artifact_count: number;
   }> = [];
@@ -1003,12 +1008,12 @@ async function mockProtocol(page: Page) {
     const queueMatch = path.match(/^\/sessions\/[^/]+\/threads\/[^/]+\/queue\/([^/]+)$/);
     if (queueMatch && method === "PATCH") {
       const messageId = decodeURIComponent(queueMatch[1]);
-      const payload = request.postDataJSON() as { action: "edit" | "remove" | "steer"; content?: string };
+      const payload = request.postDataJSON() as { action: "edit" | "remove" | "steer" | "next-step"; content?: string };
       if (payload.action === "remove") pendingInputs = pendingInputs.filter((item) => item.message_id !== messageId);
       else pendingInputs = pendingInputs.map((item) => item.message_id !== messageId ? item : {
         ...item,
         content: payload.action === "edit" ? String(payload.content || "") : item.content,
-        target: payload.action === "steer" ? "next-step" : item.target,
+        target: payload.action === "steer" || payload.action === "next-step" ? payload.action : item.target,
       });
       publishRuntime(routeSessionId, [{ type: "queue_updated", data: { items: pendingInputs } }], messageId);
       return json(route, { items: pendingInputs });

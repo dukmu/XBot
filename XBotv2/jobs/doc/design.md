@@ -36,7 +36,7 @@ completed-job LRU. These defaults are starting values pending workload
 measurement. A wait temporarily pins its targets and can exceed either budget; an evicted
 job is no longer available for lookup. A wait defaults to any target, captures
 the current active set when its target list is empty, and reports `empty`,
-`ready`, `timeout`, or `steered`. Pending next-step inputs interrupt a wait;
+`ready`, `timeout`, or `steered`. Pending steer inputs interrupt a wait;
 completion notices for its own targets do not. Cancelling a wait leaves its
 targets running. The live registry starts empty after shutdown.
 Completed jobs retain only a bounded label and their owner-provided lightweight

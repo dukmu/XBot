@@ -38,6 +38,7 @@ from XBotv2.core.api.artifacts import ArtifactKind
 from XBotv2.tui.impl.attachments import load_image
 from XBotv2.tui.impl.commands import CommandRegistry, ParsedCommand, format_command_help
 from XBotv2.tui.impl.controller import TuiController
+from XBotv2.core.api.domain import InputDelivery
 from XBotv2.core.api.file_io import run_file_io
 from XBotv2.tui.impl.preferences import save_status_line
 from XBotv2.tui.impl.events import ConnectionChanged, InteractionRequest, LocalNotice
@@ -483,7 +484,7 @@ class TuiApp(App[None]):
     # --- actions ------------------------------------------------------
 
     async def _submit(
-        self, text: str, delivery: Literal["queue", "steer"]
+        self, text: str, delivery: InputDelivery | None
     ) -> None:
         """A slash command is the client's to run; anything else is a message.
 
@@ -556,7 +557,7 @@ class TuiApp(App[None]):
         return "There is nothing to send."
 
     async def _run_command(
-        self, parsed: ParsedCommand, *, delivery: Literal["queue", "steer"],
+        self, parsed: ParsedCommand, *, delivery: InputDelivery | None,
     ) -> str | None:
         if parsed.description is None:
             self._notify("command", f"Unknown command: {parsed.raw}")
@@ -1535,7 +1536,16 @@ class TuiApp(App[None]):
                     await self._backend.update_pending_input(*identity, message_id, action=action)
                 except Exception as exc:
                     self._notify("queue", f"Could not update queued input: {exc}")
-            await self._show_panel(SelectionPanel("Queued input", [Option("steer", "Steer"), Option("edit", "Edit"), Option("remove", "Remove")]), callback=lambda value: self._chosen(value, apply))
+            options = []
+            if item.target != "steer":
+                options.append(Option("steer", "Steer"))
+            options.extend((Option("edit", "Edit"), Option("remove", "Remove")))
+            if item.target == "next-turn":
+                options.append(Option("next-step", "Send at next step"))
+            await self._show_panel(
+                SelectionPanel("Queued input", options),
+                callback=lambda value: self._chosen(value, apply),
+            )
         await self._show_panel(SelectionPanel("Queued inputs", options, hint="Up/Down select · Enter actions · Esc cancel"), callback=lambda value: self._chosen(value, selected))
 
     async def _cmd_recover(self, args: str) -> None:

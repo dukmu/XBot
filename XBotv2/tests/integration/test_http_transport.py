@@ -5570,7 +5570,7 @@ async def test_http_messages_preserves_chinese_payload_in_request(
     assert any(part.text == "当前磁盘用了多少" for part in user_message.parts)
 
 @pytest.mark.asyncio
-async def test_input_held_while_busy_is_folded_at_turn_end(
+async def test_next_step_input_waits_for_the_current_model_reply(
     http_app,
 ) -> None:
     release = asyncio.Event()
@@ -5598,7 +5598,7 @@ async def test_input_held_while_busy_is_folded_at_turn_end(
     # dropped or processed out of band.
     ev_stream = ctx.require(THREAD_EVENTS).subscribe()
     second_task = asyncio.create_task(
-        _drain_stream(_runtime_command(ctx, "second", "req-2"))
+        _drain_stream(_runtime_command(ctx, "second", "req-2", delivery="next-step"))
     )
     await _wait_for_pending_input_count(ctx, 1)
 
@@ -5644,10 +5644,7 @@ async def test_pending_queue_is_authoritative_editable_and_removable_over_http(
     client: httpx.AsyncClient,
 ) -> None:
     release = asyncio.Event()
-    llm = _GatedMockLLM(release, responses=[
-        {"content": "session title"},
-        {"content": "first reply"},
-    ])
+    llm = _GatedMockLLM(release, responses=[{"content": "Steered reply"}])
     http_app.state.test_context.require(LLM).unregister("openai")
     http_app.state.test_context.require(LLM).register("openai", lambda *_: llm)
     ctx = await http_app.state.manager.open_session(
@@ -5710,7 +5707,7 @@ async def test_pending_queue_is_authoritative_editable_and_removable_over_http(
         assert steered.json()["items"] == [{
             "message_id": "req-queued",
             "content": "edited draft",
-            "target": "next-step",
+            "target": "steer",
             "kind": "human",
             "media_count": 0,
             "artifact_count": 0,
@@ -5741,14 +5738,14 @@ async def test_pending_queue_is_authoritative_editable_and_removable_over_http(
         turn_events = await asyncio.wait_for(first_task, timeout=3)
 
     assistant_replies = [
-        "".join(
+        (event.message.exchange.stop.kind, "".join(
             part.text for part in event.message.parts
             if isinstance(part, TextPart)
-        )
+        ))
         for event in turn_events
         if isinstance(event, AssistantCompleted)
     ]
-    assert assistant_replies == ["session title", "first reply"]
+    assert assistant_replies == [("interrupted", ""), ("completed", "Steered reply")]
     model_user_text = [
         part.text
         for request in llm.request_history

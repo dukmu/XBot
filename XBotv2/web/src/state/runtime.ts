@@ -1716,7 +1716,7 @@ function pendingInputs(value: unknown): PendingInput[] {
     const item = objectValue(raw);
     const messageId = stringValue(item.message_id);
     const target = stringValue(item.target);
-    if (!messageId || (target !== "next-turn" && target !== "next-step")) return [];
+    if (!messageId || (target !== "next-turn" && target !== "next-step" && target !== "steer")) return [];
     return [{
       message_id: messageId,
       content: stringValue(item.content),

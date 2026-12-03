@@ -131,10 +131,12 @@ Use `kind=main&limit=1` to locate a session's main thread, or
 The shared operation catalog exposes `agent.input.submit`,
 `agent.input.inspect`, `agent.input.wait`, `agent.input.update`,
 `agent.input.cancel`, and `agent.input.interrupt` for conversation input. Submit
-uses `scope`, a client-generated `message_id`, delivery `queue` or `steer`, and
+uses `scope`, a client-generated `message_id`, and
 `input` with `kind: "human"` and `content`. The reply reports the scheduled
 target and whether that input already existed. Reusing an identity with
 different content returns HTTP 409 `input_id_conflict`.
+An optional `delivery` of `steer`, `next-step`, or `queue` overrides the
+thread's configured `agentloop.default_delivery` for this input.
 
 Inspect accepts the scope and returns queue status and pending inputs. Wait
 accepts `scope`, `message_id`, and `timeout_seconds`. It returns the input's
@@ -236,8 +238,10 @@ A client that does not want the whole conversation asks for a bounded window:
   window. A newly opened thread with no persisted records returns an empty
   page with `newest_position=0`; an unknown thread returns not found.
 
-`MessageRequest` supports `content`, `request_id`, `delivery` (`queue` or
-`steer`), `media`, and `attachments`. Each media upload contains base64 `data`,
+`MessageRequest` supports `content`, `request_id`, `delivery`, `media`, and
+`attachments`. Omit `delivery` to use the thread's configured default.
+Set it to `steer` to interrupt generation, `next-step` to deliver after
+the current step, or `queue` to start a later turn. Each media upload contains base64 `data`,
 `media_type`, and an optional `name`. A media-only message is valid. Persisted
 inputs and history records expose `media` as complete `ArtifactRef` values
 (`id`, `kind`, `media_type`, `name`, `size`, `sha256`); download the original bytes

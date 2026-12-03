@@ -23,7 +23,7 @@ from XBotv2.agentloop.api.protocol import (
     ToolListResponse,
 )
 from XBotv2.agentloop.api.storage import ARCHIVE, ConversationArchive, InputProgress
-from XBotv2.core.api.domain import InboxTarget
+from XBotv2.core.api.domain import InboxTarget, InputDelivery
 from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.messages import AssistantMessage
 from XBotv2.core.api.parts import TextPart
@@ -58,7 +58,7 @@ class SubmitInputRequest(WireModel):
     scope: OperationThreadScope = OperationThreadScope()
     message_id: str = ""
     input: SubmittedHuman = SubmittedHuman(kind="human")
-    delivery: Literal["queue", "steer"] = "queue"
+    delivery: InputDelivery | None = None
     literal: bool = False
 
 
@@ -106,7 +106,7 @@ class InputIdentity(WireModel):
 class QueueUpdate(InputIdentity):
     operation: Literal["replace", "remove"] = "replace"
     input: SubmittedHuman | None = None
-    delivery: Literal["queue", "steer"] | None = None
+    delivery: InputDelivery | None = None
 
 
 class InputCancellation(WireModel):

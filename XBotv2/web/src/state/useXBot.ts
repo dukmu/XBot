@@ -2,7 +2,7 @@ import { projectEvent, projectOpened, projectTrajectory } from "./wireProjection
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore } from "react";
 import { clearOpenSession, readOpenSession, writeOpenSession } from "./openSession";
 import { XBotApi, XBotApiError, isMissingSessionError } from "../api/client";
-import type { JsonObject } from "../api/types";
+import type { InputDelivery, JsonObject, PendingInputAction } from "../api/types";
 import type { CommandInfo, CommandResultData, InteractionRequest, SessionView, PluginConfigScope, ViewEvent, JobData, ThreadSummary } from "../api/types";
 import type { PendingAttachment } from "../components/Composer";
 import { WorkspaceManager } from "../client/WorkspaceManager";
@@ -703,6 +703,7 @@ export function useXBot() {
   const sendMessage = useCallback(async (
     rawContent: string,
     attachments: PendingAttachment[] = [],
+    delivery?: InputDelivery,
   ): Promise<boolean> => {
     const current = state.current;
     const generation = navigationGeneration.current;
@@ -714,17 +715,18 @@ export function useXBot() {
     if (!current || state.loading || (!content && attachments.length === 0)) return false;
     const requestId = crypto.randomUUID();
     const requestTarget = `${current.session_id}\n${current.thread_id}`;
-    const delivery = (
-      state.turnRunning || [...messageControllers.current.values()].includes(requestTarget)
-    ) ? "queue" : "steer";
-    if (delivery === "steer") {
+    const showDraftInTranscript = delivery === "steer" || (
+      delivery === undefined && !state.turnRunning
+      && ![...messageControllers.current.values()].includes(requestTarget)
+    );
+    if (showDraftInTranscript) {
       dispatch({
         type: "user_message",
         id: requestId,
         content,
         images: attachments.map((attachment) => ({ label: attachment.name, src: attachment.preview })),
       });
-    } else {
+    } else if (delivery !== undefined) {
       // Queue insertion is intentionally visible before the POST stream
       // completes.  The session event stream remains authoritative and will
       // replace this projection with queue_updated; this only removes the
@@ -736,7 +738,7 @@ export function useXBot() {
           {
             message_id: requestId,
             content,
-            target: "next-turn",
+            target: delivery === "queue" ? "next-turn" : "next-step",
             media_count: attachments.filter((item) => item.media_type.startsWith("image/")).length,
             artifact_count: attachments.filter((item) => !item.media_type.startsWith("image/")).length,
           },
@@ -762,22 +764,22 @@ export function useXBot() {
       );
       return true;
     } catch (error) {
-      if (generation === navigationGeneration.current && delivery === "steer") {
+      if (generation === navigationGeneration.current && showDraftInTranscript) {
         dispatch({ type: "user_message_failed", id: requestId });
       }
-      if (generation === navigationGeneration.current && delivery === "queue") {
+      if (generation === navigationGeneration.current && !showDraftInTranscript && delivery !== undefined) {
         dispatch({ type: "pending_input_failed", messageId: requestId });
       }
-      if (generation === navigationGeneration.current) reportError(error, delivery === "steer");
+      if (generation === navigationGeneration.current) reportError(error, showDraftInTranscript);
       return false;
     } finally {
       messageControllers.current.delete(controller);
     }
-  }, [api, reportError, state.current, state.loading, state.pendingInputs, state.turnRunning]);
+  }, [api, reportError, state.current, state.loading, state.pendingInputs, state.turnRunning, state.viewingSubagent]);
 
   const updatePendingInput = useCallback(async (
     messageId: string,
-    action: { action: "edit"; content: string } | { action: "remove" | "steer" },
+    action: PendingInputAction,
   ): Promise<boolean> => {
     const current = state.current;
     if (!current) return false;

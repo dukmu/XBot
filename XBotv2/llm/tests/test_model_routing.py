@@ -3,6 +3,8 @@ import json
 from uuid import uuid4
 
 from XBotv2.agentloop.api.contracts import AGENT_LOOP, TOOLS
+from XBotv2.agentloop.api.context import BuiltContext
+from XBotv2.agentloop.api.context_events import CONTEXT_COMPONENTS_BUILT
 from XBotv2.agents.api.contracts import AGENT_RUNTIME
 from XBotv2.caption.api.models import CaptionConfig
 from XBotv2.commands.api.contracts import COMMANDS
@@ -68,7 +70,7 @@ def test_layered_configuration_can_clear_a_fixed_auxiliary_route():
         assert config.model_validate(inherited.entry(name).config).model_route is None
 
 
-async def test_catalog_discovery_and_child_selection_through_tools(tmp_path):
+async def test_catalog_discovery_and_child_selection_through_tools(tmp_path, monkeypatch):
     paths = RuntimePaths.from_data_dir(tmp_path / "data")
     workspace = tmp_path / "workspace"
     definitions = workspace / ".agents"
@@ -79,9 +81,14 @@ async def test_catalog_discovery_and_child_selection_through_tools(tmp_path):
         "  generation: {kind: reasoning, effort: high}\n---\nReview the change.\n",
         encoding="utf-8",
     )
+    plugins = configuration()
+    monkeypatch.delenv("XBOT_TEST_MISSING_KEY", raising=False)
+    plugins[0]["config"]["providers"]["missing-key"] = {
+        **provider("model", ["model"], ""), "protocol": "openai", "api_key_env": "XBOT_TEST_MISSING_KEY",
+    }
     scope = await thread_scope(
         paths=paths, workspace_root=workspace, session_id="delegation",
-        extra_plugins=[*configuration(), {"id": "subagents", "config": {
+        extra_plugins=[*plugins, {"id": "subagents", "config": {
             "allowed_model_routes": [{"provider": "worker-probe", "model": "worker"}],
         }}],
     )
@@ -93,6 +100,9 @@ async def test_catalog_discovery_and_child_selection_through_tools(tmp_path):
         catalog = payload(await tool(scope, "list_models"))
         assert catalog["default"] == "chat-probe"
         assert all("models" not in entry for entry in catalog["providers"])
+        entries = {entry["name"]: entry for entry in catalog["providers"]}
+        assert "unavailable_reason" not in entries["chat-probe"]
+        assert "XBOT_TEST_MISSING_KEY" in entries["missing-key"]["unavailable_reason"]
         details = payload(await tool(scope, "list_models", provider="chat-probe", model="second"))
         assert details["effort"] == ["low", "high"]
 
@@ -106,9 +116,15 @@ async def test_catalog_discovery_and_child_selection_through_tools(tmp_path):
         role = payload(await tool(scope, "subagent", action="inspect", agent="reviewer"))
         assert role["agent"]["model_policy"]["route"]["model"] == "first"
         assert role["allowed_model_routes"] == [{"provider": "worker-probe", "model": "worker"}]
+        assert role["default_task_timeout_seconds"] == 0
         blocked = await tool(scope, "subagent", action="spawn", prompt="Blocked", provider="chat-probe", model="first")
         assert isinstance(blocked, ToolFailed)
         assert blocked.error.code == "model_route_not_allowed"
+        fixed = payload(await tool(
+            scope, "subagent", action="spawn", agent="reviewer", prompt="Use the role route",
+            reasoning_effort="low",
+        ))
+        assert (fixed["provider"], fixed["model"], fixed["reasoning_effort"]) == ("chat-probe", "first", "low")
 
         child = payload(await tool(
             scope, "subagent", action="spawn", agent="reviewer", prompt="Use a specific worker",
@@ -128,6 +144,18 @@ async def test_catalog_discovery_and_child_selection_through_tools(tmp_path):
         await tool(scope, "interact", action="resume", thread_id=identity)
         active = await scope.require(SESSIONS).locate("delegation", identity)
         assert active.require(AGENT_RUNTIME).current_selection().provider == "worker-probe"
+
+        context = BuiltContext([])
+        await scope.emit(CONTEXT_COMPONENTS_BUILT, context)
+        prompts = {component.source: component.text for component in context.components}
+        assert "list_models" in prompts["xbot.llm.model_catalog"]
+        assert "interact(action='read'" in prompts["xbot.subagents"]
+        tools.exclude(["interact", "list_models"])
+        filtered = BuiltContext([])
+        await scope.emit(CONTEXT_COMPONENTS_BUILT, filtered)
+        prompts = {component.source: component.text for component in filtered.components}
+        assert "xbot.llm.model_catalog" not in prompts
+        assert "interact(" not in prompts["xbot.subagents"]
     finally:
         await scope.root.close()
 
@@ -158,9 +186,42 @@ async def test_caption_and_compact_use_fixed_routes_without_switching_the_thread
             ("caption", "worker-probe"), ("compact", "worker-probe"),
         ]
         assert events[1].selection.context_window == 2048
+        assert events[0].selection.generation.max_output_tokens == 256
         assert scope.require(AGENT_RUNTIME).current_selection().provider == "chat-probe"
         await send(scope, "Continue the main conversation")
         summary = await scope.require(SESSIONS).thread_summary("auxiliary", "main")
         assert summary.provider == "chat-probe"
+    finally:
+        await scope.root.close()
+
+
+async def test_caption_uses_the_lowest_effort_and_keeps_the_main_model_selection(tmp_path):
+    plugins = configuration()
+    llm = plugins[0]["config"]["providers"]["chat-probe"]
+    model = llm["models"][0]
+    model.update(
+        reasoning_effort="high", effort=["low", "none", "high"], max_output_tokens=8192,
+        max_context_tokens=32768,
+        mock_responses=[{"content": "Short title"}, {"content": "Full reply"}],
+    )
+    scope = await thread_scope(
+        paths=RuntimePaths.from_data_dir(tmp_path / "data"), session_id="caption-effort",
+        extra_plugins=[*plugins, {"id": "caption", "config": {
+            "model_caption": True, "model_route": None,
+        }}],
+    )
+    observations = []
+
+    async def observe(event):
+        observations.append(event.observation)
+
+    scope.on(AUXILIARY_USAGE_OBSERVED, observe)
+    try:
+        await send(scope, "Write a test for routing.")
+        [observation] = observations
+        assert observation.selection.generation.mode.effort == "none"
+        assert observation.selection.generation.max_output_tokens == 4096
+        assert scope.require(AGENT_RUNTIME).current_selection().model_mode == "high"
+        assert scope.require("caption").title == "Short title"
     finally:
         await scope.root.close()

@@ -1,6 +1,6 @@
 import { FileText, Paperclip, Square, SquareSlash, Send, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import type { CommandInfo, MediaInput, UsageData } from "../api/types";
+import type { CommandInfo, InputDelivery, MediaInput, UsageData } from "../api/types";
 import { ContextMeter } from "./ContextMeter";
 import { CommandTriggerMenu } from "./CommandTriggerMenu";
 import { DropOverlay } from "./DropOverlay";
@@ -29,7 +29,7 @@ interface ComposerProps {
   allowImages: boolean;
   usage: UsageData;
   contextWindow: number;
-  onSend: (content: string, attachments: PendingAttachment[]) => Promise<boolean>;
+  onSend: (content: string, attachments: PendingAttachment[], delivery?: InputDelivery) => Promise<boolean>;
   inputHistory: string[];
   onSubmitted: (content: string) => void;
   onInterrupt: () => Promise<void>;
@@ -107,7 +107,7 @@ export function Composer({ running, disabled, commands, draft, allowImages, usag
     requestAnimationFrame(() => textarea.current?.focus());
   }, [draft]);
 
-  const submit = async () => {
+  const submit = async (delivery?: InputDelivery) => {
     const value = content.trim();
     if (!value && attachments.length === 0) return;
     setContent("");
@@ -115,7 +115,7 @@ export function Composer({ running, disabled, commands, draft, allowImages, usag
     const submitted = attachments;
     setAttachments([]);
     setAttachmentError("");
-    if (!await onSend(value, submitted)) {
+    if (!await onSend(value, submitted, delivery)) {
       setContent((current) => current || value);
       setAttachments((current) => [...submitted, ...current]);
     } else if (value) {
@@ -320,6 +320,14 @@ export function Composer({ running, disabled, commands, draft, allowImages, usag
               completeCommand(suggestions[commandIndex]);
               return;
             }
+            if (event.nativeEvent.isComposing) return;
+            if (running && !event.shiftKey && (content.trim() || attachments.length > 0)) {
+              if (event.key === "Tab" || (event.altKey && event.code === "KeyN")) {
+                event.preventDefault();
+                if (!event.repeat) void submit(event.key === "Tab" ? "queue" : "next-step");
+                return;
+              }
+            }
             if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
               event.preventDefault();
               // Held-down Enter must not machine-gun sends or steers.
@@ -330,7 +338,7 @@ export function Composer({ running, disabled, commands, draft, allowImages, usag
                 onSteerAll?.();
                 return;
               }
-              void submit();
+              void submit(event.ctrlKey || event.metaKey ? "steer" : undefined);
             }
           }}
             />
@@ -363,11 +371,12 @@ export function Composer({ running, disabled, commands, draft, allowImages, usag
           {accessMode}
           <span className="composer-spacer" />
           <ContextMeter usage={usage} contextWindow={contextWindow} />
-          {running ? (
+          {running && (
             <button className="composer-action stop" title="Interrupt" aria-label="Interrupt" onClick={() => void onInterrupt()}>
               <Square size={14} fill="currentColor" />
             </button>
-          ) : (
+          )}
+          {(!running || content.trim() || attachments.length > 0) && (
             <button className="composer-action" title="Send" aria-label="Send" disabled={disabled || (!content.trim() && attachments.length === 0)} onClick={() => void submit()}>
               <Send size={15} />
             </button>

@@ -9,7 +9,6 @@ import time
 import uuid
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager
 from dataclasses import dataclass, field
-from typing import Literal
 from XBotv2.agentloop.api.contracts import (
     Claimed,
     Consumed,
@@ -42,6 +41,8 @@ from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.domain import (
     EventScope,
     InboxTarget,
+    InputDelivery,
+    InterruptedStop,
     SessionScope,
     TurnId,
     TurnScope,
@@ -124,6 +125,7 @@ class AgentLoop:
     _engine: Engine
     runtime_log: RuntimeLog = DEFAULT_RUNTIME_LOG
     interactive: bool = True
+    default_delivery: InputDelivery = "steer"
     _turn_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     _submission_lock: asyncio.Lock = field(
         default_factory=asyncio.Lock,
@@ -164,7 +166,7 @@ class AgentLoop:
         self.touch()
         events = self._context
         events.on(Events.INBOX_CHANGED, self._on_inbox_changed)
-        events.on(Events.INBOX_RESTORED, self._publish_queue)
+        events.on(Events.INBOX_RESTORED, self._on_pending_inputs_changed)
         events.on(RUNTIME_EVENT, self._on_runtime_event)
         events.on(HISTORY_CHANGED, self._on_history_changed)
         events.on(THREAD_METADATA_CHANGED, self._on_metadata_changed)
@@ -296,7 +298,9 @@ class AgentLoop:
     ) -> None:
         self._event_stream.publish(event, scope=scope)
 
-    def _publish_queue(self, _: None = None) -> None:
+    def _on_pending_inputs_changed(self, _: None = None) -> None:
+        if self.inbox.has_steer:
+            self._engine.interrupt_model_step()
         self.publish_event(QueueReplacedEvent(items=self.pending_inputs()))
 
     async def _on_inbox_changed(self, event: ObserveInbox) -> None:
@@ -311,7 +315,7 @@ class AgentLoop:
         elif isinstance(change, Removed):
             self._wake_inputs.discard(change.id)
         if event.pending_changed:
-            self._publish_queue()
+            self._on_pending_inputs_changed()
         if isinstance(change, Inserted):
             self.publish_event(
                 InputAcceptedEvent(
@@ -363,8 +367,8 @@ class AgentLoop:
                 await self.inbox.edit(message_id, content)
             elif action == "remove":
                 await self.inbox.remove(message_id)
-            elif action == "steer":
-                await self.inbox.retarget(message_id, InboxTarget.NEXT_STEP)
+            elif action in {"steer", "next-step"}:
+                await self.inbox.retarget(message_id, InboxTarget.for_delivery(action, busy=self.busy))
                 self._request_wakeup(message_id)
             else:
                 raise ValueError(f"Unsupported pending input action: {action}")
@@ -379,15 +383,9 @@ class AgentLoop:
         self,
         message_id: str,
         payload: HumanInput | None,
-        delivery: Literal["queue", "steer"] | None,
+        delivery: InputDelivery | None,
     ) -> None:
-        target = None
-        if delivery is not None:
-            target = (
-                InboxTarget.NEXT_STEP
-                if delivery == "steer" and self.busy
-                else InboxTarget.NEXT_TURN
-            )
+        target = InboxTarget.for_delivery(delivery, busy=self.busy) if delivery is not None else None
         try:
             await self._engine.inbox.replace(message_id, payload, target)
         except KeyError as error:
@@ -400,7 +398,7 @@ class AgentLoop:
         content: str,
         request_id: str,
         *,
-        delivery: str = "steer",
+        delivery: InputDelivery | None = None,
         media: list[ArtifactRef] | None = None,
         artifacts: list[ArtifactRef] | None = None,
     ) -> InputSubmission:
@@ -419,8 +417,6 @@ class AgentLoop:
     async def _accept_message(
         self, content, request_id, *, delivery, media, artifacts, resources=None,
     ):
-        if delivery not in {"queue", "steer"}:
-            raise ValueError(f"Unsupported input delivery mode: {delivery}")
         user_input = HumanInput(
             content=content,
             media=tuple(media or ()),
@@ -433,11 +429,11 @@ class AgentLoop:
                 f"Cannot accept input while the session is {status}.",
             )
         busy = self._turn_lock.locked()
+        if delivery is None:
+            delivery = self.default_delivery
         item = InboxItem(
             id=request_id or f"input-{uuid.uuid4().hex}",
-            target=InboxTarget.NEXT_STEP
-            if busy and delivery == "steer"
-            else InboxTarget.NEXT_TURN,
+            target=InboxTarget.for_delivery(delivery, busy=busy),
             input=user_input,
         )
         # Durable acceptance precedes any model task or successful response.
@@ -761,7 +757,12 @@ async def _execute_turn(
                 if ready is not None:
                     ready.set()
                 if isinstance(event, AssistantCompleted):
-                    router.final_message_id = (None if any(isinstance(part, ToolCall) for part in event.message.parts) else event.message.id)
+                    message = event.message
+                    if not isinstance(message.exchange.stop, InterruptedStop):
+                        router.final_message_id = (
+                            None if any(isinstance(part, ToolCall) for part in message.parts)
+                            else message.id
+                        )
                 if isinstance(event, LoopTurnEnded):
                     terminal = event
                     if event.outcome.kind == "cancelled":

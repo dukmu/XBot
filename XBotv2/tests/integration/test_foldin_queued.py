@@ -311,7 +311,7 @@ async def test_default_steer_is_wrapped_only_for_model_and_survives_resume(foldi
     assert not any(isinstance(event, TurnCancelled) for event in first_events)
     assert all(isinstance(message.outcome, ToolSucceeded) for message in messages if isinstance(message, ToolMessage))
 
-    def assert_model_wrapper(request):
+    def assert_model_input(request):
         ordinary = next(
             message for message in request.messages
             if isinstance(message, ProviderUser) and TextPart(text="first request") in message.parts
@@ -321,12 +321,11 @@ async def test_default_steer_is_wrapped_only_for_model_and_survives_resume(foldi
             message for message in request.messages
             if isinstance(message, ProviderUser) and TextPart(text="second queued") in message.parts
         )
-        assert len(steered.parts) == 2
-        instruction = steered.parts[0].text.lower()
-        assert "temporary" in instruction and "unless" in instruction
-        assert "interrupt" in instruction
+        instruction, text = steered.parts
+        assert "temporary" in instruction.text.lower()
+        assert text == TextPart(text="second queued")
 
-    assert_model_wrapper(llm.request_history[-1])
+    assert_model_input(llm.request_history[-1])
     await foldin_app.state.manager.close_session("foldin")
     resumed_llm = MockLLM(responses=[{"content": "resumed"}])
     resumed = await _open(foldin_app.state.manager,
@@ -336,11 +335,101 @@ async def test_default_steer_is_wrapped_only_for_model_and_survives_resume(foldi
     )
     resumed_events = await _collect(_runtime_command(resumed, "next request", "after-resume"))
     assert not any(isinstance(event, LoopError) for event in resumed_events)
-    assert_model_wrapper(resumed_llm.request_history[-1])
+    assert_model_input(resumed_llm.request_history[-1])
     assert [
         message.steering for message in resumed.require(LOOP_STATE).messages
         if isinstance(message, HumanInputMessage)
     ] == [False, True, False]
+
+
+@pytest.mark.parametrize(("phase", "configured_delivery"), [
+    ("reasoning", "steer"), ("reply", "steer"), ("reply", "queue"), ("reply", "next-step"),
+])
+async def test_steer_cancels_the_provider_read_in_the_same_turn(
+    foldin_app, phase, configured_delivery,
+):
+    from XBotv2.core.api.domain import InboxTarget, InterruptedStop
+    from XBotv2.core.api.messages import AssistantMessage, HumanInputMessage
+    from XBotv2.core.api.stream import ReasoningDelta, TextDelta, ToolCallDelta
+
+    waiting = asyncio.Event()
+    closed = asyncio.Event()
+    requests = []
+
+    class PausedModel(MockLLM):
+        async def _astream_once(self, request):
+            requests.append(request)
+            if len(requests) == 1:
+                try:
+                    if phase == "reasoning":
+                        yield ReasoningDelta(text="Visible reasoning")
+                    else:
+                        yield TextDelta(text="Visible reply")
+                    yield ToolCallDelta(call_id="partial", name_delta="unstarted_tool")
+                    waiting.set()
+                    await asyncio.Future()
+                finally:
+                    closed.set()
+            else:
+                assert closed.is_set()
+                async for event in super()._astream_once(request):
+                    yield event
+
+    model = PausedModel(responses=[{"content": "Steered answer"}, {"content": "Queued answer"}])
+    scope = await _open(
+        foldin_app.state.manager,
+        session_id="live-steer", thread_id="t", provider_name="default",
+        workspace_root=str(foldin_app.state.paths.data_dir),
+        no_plugins=True, llm_override=model,
+        plugin_configs={"agentloop": {"default_delivery": configured_delivery}},
+    )
+    loop = scope.require(AGENT_LOOP)
+    async with asyncio.timeout(5):
+        await loop.send_message("Original task", "original")
+        await waiting.wait()
+        queued = await loop.send_message("Later task", "queued", delivery="queue")
+        next_step = await loop.send_message("Step note", "step", delivery="next-step")
+        assert queued.target is InboxTarget.NEXT_TURN
+        assert next_step.target is InboxTarget.NEXT_STEP
+        assert not closed.is_set()
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=foldin_app), base_url="http://test",
+        ) as client:
+            submitted = await client.post(
+                "/sessions/live-steer/threads/t/messages",
+                json={"content": "Change direction", "request_id": "steer"},
+            )
+            assert submitted.status_code == 202
+            if configured_delivery != "steer":
+                items = {item.message_id: item for item in loop.pending_inputs()}
+                assert items["steer"].target is InboxTarget.for_delivery(configured_delivery, busy=True)
+                assert not closed.is_set()
+                queue_url = "/sessions/live-steer/threads/t/queue/steer"
+                if configured_delivery == "queue":
+                    moved = await client.patch(queue_url, json={"action": "next-step"})
+                    assert moved.status_code == 200
+                    assert not closed.is_set()
+                moved = await client.patch(queue_url, json={"action": "steer"})
+                assert moved.status_code == 200
+        while loop.busy or loop.pending_input_count:
+            await asyncio.sleep(0.005)
+
+    assert len(requests) == 3
+    assert [message.parts[-1].text for message in requests[1].messages
+            if message.role == "user"] == ["Original task", "Step note", "Change direction"]
+    assert requests[2].messages[-1].parts == (TextPart(text="Later task"),)
+    assert "Visible reasoning" not in str(requests[1].messages)
+    history = scope.require(LOOP_STATE).messages
+    assert [message.id for message in history if isinstance(message, HumanInputMessage)] == [
+        "original", "step", "steer", "queued",
+    ]
+    interrupted = [message for message in history if isinstance(message, AssistantMessage)
+                   and isinstance(message.exchange.stop, InterruptedStop)]
+    assert [tuple(part.text for part in message.parts) for message in interrupted] == [
+        ("Visible reasoning" if phase == "reasoning" else "Visible reply",),
+    ]
+    assert scope.require(LOOP_STATE).turn_count == 2
 
 
 async def _run_multi_queue(app, llm):

@@ -38,7 +38,7 @@ from XBotv2.commands.api.protocol import CommandListResponse, CommandRequest, Co
 from XBotv2.workspaces.api.protocol import WorkspaceListResponse, WorkspaceSessionPageResponse
 from XBotv2.protocol.api.sse import SSE_KEEPALIVE_SECONDS, SseDecoder, decode_server_event
 from XBotv2.protocol.api.version import PROTOCOL_VERSION
-from XBotv2.core.api.domain import Cursor
+from XBotv2.core.api.domain import Cursor, InputDelivery
 from XBotv2.core.api.history import HistoryPage, TrajectoryRead
 from XBotv2.core.api.file_io import publish_new_file, run_file_io
 from XBotv2.session.api.records import ConversationRecord, DisplayBodyPage, DisplayHistoryPage
@@ -718,7 +718,7 @@ class XBotClient:
         thread_id: str,
         message_id: str,
         *,
-        action: Literal["edit", "remove", "steer"],
+        action: Literal["edit", "remove", "steer", "next-step"],
         content: str = "",
     ) -> PendingInputListResponse:
         return await self._request(
@@ -735,7 +735,7 @@ class XBotClient:
         content: str,
         *,
         request_id: str = "",
-        delivery: Literal["queue", "steer"] = "steer",
+        delivery: InputDelivery | None = None,
         media: list[MediaInput] | None = None,
         attachments: list[AttachmentInput] | None = None,
     ) -> None:

@@ -16,6 +16,7 @@ from contextlib import suppress
 import time
 from typing import Any, Awaitable, Callable, Literal, Protocol, Sequence
 
+from XBotv2.core.api.domain import InputDelivery
 from XBotv2.jobs.api.contracts import JobView
 from XBotv2.interactions.api.models import UserInputRequest
 from XBotv2.permissions.api.models import PermissionRequest
@@ -284,7 +285,7 @@ class TuiController:
             or self.state.submission_in_flight
         )
 
-    async def submit(self, text: str, *, delivery: Literal["queue", "steer"]) -> str:
+    async def submit(self, text: str, *, delivery: InputDelivery | None) -> str:
         """Send a composer submission with its explicit keyboard delivery mode."""
         following_tail = self._history_state is None and self._view.reader_at_end
         media = list(self._attachments)

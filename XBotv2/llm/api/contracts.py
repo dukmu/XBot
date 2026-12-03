@@ -197,6 +197,7 @@ class ProviderDescription(BaseModel):
     provider: str = Field(min_length=1)
     default_model: str = Field(min_length=1)
     models: tuple[ModelDescription, ...] = ()
+    unavailable_reason: str = Field(default="", exclude_if=lambda reason: not reason)
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 

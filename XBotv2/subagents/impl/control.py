@@ -10,7 +10,7 @@ from fastapi.responses import JSONResponse
 
 from XBotv2.agentloop.api.contracts import AGENT_LOOP
 from XBotv2.agentloop.api.wait import wait_for_targets
-from XBotv2.core.api.domain import InboxTarget
+from XBotv2.core.api.domain import InboxTarget, InputDelivery
 from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.tools import failed_text, succeeded_text
 from XBotv2.core.api.domain import OperationThreadScope
@@ -213,7 +213,6 @@ class ChildControl:
             mode=mode,
             timeout=timeout,
             inbox=self._launcher.inbox,
-            completion_event="subagent/completed",
         )
         states = [
             thread_state(await self._launcher.resolve(identity), turn.status)
@@ -264,8 +263,8 @@ class ChildControl:
             return thread_state(await self._launcher.resolve(identity), turn.status)
         delivery = (
             InboxTarget.NEXT_STEP
-            if not request.wake or (request.delivery == "steer" and loop.busy)
-            else InboxTarget.NEXT_TURN
+            if not request.wake
+            else InboxTarget.for_delivery(request.delivery, busy=loop.busy)
         )
         item = _message_item(
             input_id=f"input-{uuid4().hex}",
@@ -300,6 +299,8 @@ class ChildControl:
         Omit the model fields to use the role policy and inherit the parent model.
         Explicit provider and model must be supplied together. Reasoning effort
         can also override the default for the selected route on its own.
+        Spawn's timeout_seconds limits the child task. Omit it for the configured
+        default or pass 0 to run without a child-task deadline.
         List pages direct children; pass next_cursor as cursor. Agents lists visible roles. Inspect with a
         thread_id shows the child's binding; with an agent name it shows the role
         policy and selectable routes. Inspect with neither lists selectable routes.
@@ -330,7 +331,7 @@ class ChildControl:
                     return _tool_json((await describe(self._launcher.sessions, summary)).model_dump())
                 result = {"allowed_model_routes": [
                     route.model_dump() for route in self._launcher.allowed_model_routes()
-                ]}
+                ], "default_task_timeout_seconds": self._timeout}
                 if agent:
                     definition = self._launcher.definition(agent)
                     result["agent"] = definition.model_dump(
@@ -360,7 +361,7 @@ class ChildControl:
         action: Literal["send", "wait", "read", "interrupt", "close", "resume"] = "wait",
         thread_id: str = "",
         message: str = "",
-        delivery: Literal["steer", "queue"] = "steer",
+        delivery: InputDelivery = "steer",
         wake: bool = True,
         reopen: bool = False,
         timeout_seconds: float = 0,
@@ -371,11 +372,13 @@ class ChildControl:
     ):
         """Send work, wait for children, or control a direct child thread.
 
-        Send takes thread_id and message. Choose steer for the next step or
-        queue for a later turn. Set wake=false to leave a message without starting
+        Send takes thread_id and message. Choose steer to redirect active model
+        generation, next-step to finish the current step first, or queue to
+        start a later turn. Set wake=false to leave a message without starting
         work, or reopen=true to reopen a closed direct child. Wait takes thread_ids
-        and mode any or all. Omit thread_ids to wait for running children. Zero
-        timeout means no deadline. Read pages the latest task reply by next_cursor.
+        and mode any or all. Omit thread_ids to wait for running children. A
+        wait timeout returns without interrupting children. Zero waits without
+        a deadline. Read pages the latest task reply by next_cursor.
         Interrupt stops the current task. Close releases the child slot.
         Resume reuses the saved thread and its context.
         """

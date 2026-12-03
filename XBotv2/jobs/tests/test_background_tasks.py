@@ -255,10 +255,13 @@ async def test_completed_jobs_are_bounded_and_running_wait_keeps_its_result():
 @pytest.mark.asyncio
 async def test_wait_observes_unclaimed_steer_but_ignores_own_completion():
     class Inbox:
-        pending = []
-
         def __init__(self):
+            self.pending = []
             self.observers = set()
+
+        @property
+        def has_steer(self):
+            return any(item.target is InboxTarget.STEER for item in self.pending)
 
         def subscribe(self):
             event = asyncio.Event()
@@ -284,7 +287,7 @@ async def test_wait_observes_unclaimed_steer_but_ignores_own_completion():
     waiter = asyncio.create_task(registry.wait([job.id], inbox=inbox))
     await asyncio.sleep(0)
     assert not waiter.done()
-    inbox.send(InboxItem(target=InboxTarget.NEXT_STEP, input=HumanInput(content="stop")))
+    inbox.send(InboxItem(target=InboxTarget.STEER, input=HumanInput(content="stop")))
     assert (await waiter).reason == "steered"
     assert not inbox.observers
     await registry.shutdown()

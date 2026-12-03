@@ -36,9 +36,9 @@ The TUI uses the full terminal by default and adapts when the terminal is resize
 
 Conversation turns use compact markers, tools and reasoning remain foldable, and the composer stays compact. Markdown code uses ANSI syntax colors without a contrasting background block.
 
-Enter starts a turn when idle and steers an active turn at its next model step. Ctrl+Enter and Alt+S also steer; Tab queues a follow-up while a turn is running. If the session is disconnected or still opening, submitting preserves the draft.
+Enter sends with the thread's configured `agentloop.default_delivery`. The bundled default is `steer`. During a turn, Ctrl+Enter or Alt+S explicitly steers, Alt+N delivers at the next step boundary, and Tab queues a new turn. Shift+Enter or Alt+J adds a line to the draft. If the session is disconnected or still opening, submitting preserves the draft.
 
-Approvals, questions, and selection lists share the same TUI controls. An approval or question stays next to the conversation it belongs to. Command panels open over the transcript and leave its layout and composer draft in place. Ctrl+Q opens queued inputs, where you can edit the text, remove the input, or steer it. Enter saves an edit, and Esc restores the previous draft. Inputs reporting artifacts can be removed or steered.
+Approvals, questions, and selection lists share the same TUI controls. An approval or question stays next to the conversation it belongs to. Command panels open over the transcript and leave its layout and composer draft in place. Ctrl+Q opens queued inputs. A message queued for another turn can move to the next step or steer. A next-step message can steer. Enter saves an edit, Shift+Enter adds a line, and Esc restores the previous draft.
 
 Up and Down browse the composer's submission history at the edges of the draft. The newest position restores the unsent draft and its cursor. With completion open, the arrows select a suggestion. History includes submitted text and slash commands from the open TUI, plus accepted messages already loaded for the current thread. Reopening a thread can recall its loaded messages. Slash command entries are held in TUI memory. Recall restores the full text and keeps the original submit behavior. Files from the recalled message must be reattached.
 
@@ -91,8 +91,7 @@ Page Up and Page Down within its body. Esc or Ctrl+End resumes live output.
 Ctrl+O toggles disclosures. The bundled
 `textual-tui.config.expanded_block_lines` limit is 12 rows including the heading.
 
-Enter steers a running turn and starts a new turn when idle. Tab queues a
-follow-up while the turn is running. In slash completion, Tab fills the selected
+In slash completion, Tab fills the selected
 command and Enter runs it. Up and Down move within the visible list.
 Multiline paste edits the composer or the active queue editor. Ctrl+C copies the
 terminal selection through OSC 52.

@@ -14,6 +14,7 @@ from XBotv2.agents.api.contracts import AgentDefinition, AgentSelection
 from XBotv2.agentloop.api.context import BuiltContext, InlinePromptComponent
 from XBotv2.core.api.domain import InboxTarget, ModelRoute
 from XBotv2.core.api.prompts import prompt_container, prompt_element
+from XBotv2.core.api.runtime_logging import DEFAULT_RUNTIME_LOG
 from XBotv2.llm.api.contracts import ModelSelectionOverride
 from XBotv2.session.api.contracts import (
     OpenThread, THREAD_EVENTS, THREAD_INFO, SessionNotFound, ThreadNotActive,
@@ -22,6 +23,8 @@ from XBotv2.session.api.contracts import (
 from XBotv2.core.api.errors import OperationError
 from XBotv2.session.api.events import InputClaimedEvent
 from XBotv2.subagents.api.contracts import SubagentAgentError
+
+_log = DEFAULT_RUNTIME_LOG.bind("subagents")
 
 
 @dataclass(slots=True)
@@ -102,7 +105,6 @@ class SubagentLauncher:
             return None
         if bool(provider) != bool(model):
             raise SubagentAgentError("Specify provider and model together.", "invalid_model_route")
-        allowed = self.allowed_model_routes()
         route = ModelRoute(provider=provider, model=model) if provider else None
         role_route = definition.model_policy.route
         parent = self._current_model()
@@ -110,7 +112,7 @@ class SubagentLauncher:
             role_route if isinstance(role_route, ModelRoute) else
             ModelRoute(provider=parent.provider, model=parent.model)
         )
-        if effective not in allowed:
+        if route is not None and route not in self.allowed_model_routes():
             raise SubagentAgentError(
                 f"The caller may not select {effective.provider}/{effective.model}. "
                 "Use subagent(action='inspect') to inspect permitted routes.",
@@ -196,7 +198,7 @@ class SubagentLauncher:
         deadline = None
         if timeout_seconds:
             deadline = asyncio.get_running_loop().call_later(
-                timeout_seconds, lambda: asyncio.create_task(self._expire(thread_id, turn))
+                timeout_seconds, lambda: asyncio.create_task(self._expire(thread_id, turn, timeout_seconds))
             )
 
         def release(completed):
@@ -208,10 +210,14 @@ class SubagentLauncher:
                 logging.getLogger("xbotv2.subagents").error("Child observer failed", exc_info=completed.exception())
         task.add_done_callback(release)
 
-    async def _expire(self, thread_id, turn):
+    async def _expire(self, thread_id, turn, timeout_seconds):
         if self.coordinator.turns.get(thread_id) is not turn or turn.done.is_set():
             return
         try:
+            _log.info(
+                "subagent.task.deadline_reached", session_id=self.session.session_id, thread_id=thread_id,
+                input_id=turn.input_id, timeout_seconds=timeout_seconds,
+            )
             await self.interrupt(thread_id, turn)
         except (SessionNotFound, ThreadNotActive):
             return
@@ -413,22 +419,29 @@ class SubagentCatalogPrompt:
         self._tools = tools
 
     def contribute(self, event: BuiltContext) -> None:
-        if self._tools.resolve("subagent") is None:
-            return
+        launch = self._tools.resolve("subagent")
+        interact = self._tools.resolve("interact")
         visible = tuple(self._launcher.visible_roles())
-        if not visible:
+        if not (launch and visible) and interact is None:
             return
-        lines = [
-            "Delegate only when useful and allowed. Give each subagent a bounded task, "
-            "and review and integrate the result before relying on it.",
-        ]
+        lines = []
         if self._tools.resolve("discover_tools") is not None:
-            lines.append("Use discover_tools with group subagents to load delegation tools.")
-        lines.append("Use subagent to start delegated work and retain its thread ID for interact.")
-        lines.append("Available subagents:")
-        lines.extend(
-            f"- {definition.name}: {definition.description}" for definition in visible
-        )
+            lines.append("Use discover_tools(group='subagents') to load delegation tools.")
+        if launch and visible:
+            lines.append(
+                "Give subagent(action='spawn') a bounded task and keep its returned thread_id. "
+                "Omit provider and model to use the role's default selection. "
+                "Use subagent(action='inspect') before choosing a different route."
+            )
+            lines.append("Available subagents:")
+            lines.extend(f"- {definition.name}: {definition.description}" for definition in visible)
+        if interact:
+            lines.append(
+                "Use interact(action='wait', thread_ids=[...]) until work is ready. "
+                "A completion notice reports status. Use interact(action='read', thread_id=...) to get "
+                "the reply, and interact(action='send', thread_id=..., message=...) for follow-up. "
+                "Review the reply before relying on it."
+            )
         event.components.append(
             InlinePromptComponent(
                 stage="context_suffix",

@@ -3,7 +3,7 @@
 The hint is a pure function of the facts (``composer_hint``), so the wording can
 be checked without a terminal. Two things it must get right:
 
-* Enter queues an input; Ctrl+Enter or Alt+S steers the next model step;
+* Enter uses the configured mode, Alt+N waits for the next step, and Tab queues a new turn;
 * a blocking prompt outranks the running hint, because that is what the user has
   to act on.
 """
@@ -11,17 +11,20 @@ be checked without a terminal. Two things it must get right:
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from typing import Any, Awaitable, Callable, Literal
+from typing import Any, Awaitable, Callable
 
 from textual.containers import Horizontal, Vertical
 from textual.events import Key
 from textual.widgets import Static, TextArea
 
+from XBotv2.core.api.domain import InputDelivery
 from XBotv2.tui.impl.status import Interaction, Interrupt, ServerTurn, StatusFacts
 
-InputDelivery = Literal["queue", "steer"]
-SubmitCallback = Callable[[str, InputDelivery], Awaitable[None] | None]
+SubmitCallback = Callable[[str, InputDelivery | None], Awaitable[None] | None]
 HistoryCallback = Callable[[int, bool], Awaitable[bool]]
+_SEND_KEYS: dict[str, InputDelivery | None] = {
+    "enter": None, "ctrl+enter": "steer", "alt+s": "steer", "alt+n": "next-step",
+}
 
 COMPOSER_CSS = """
 Composer {
@@ -131,7 +134,7 @@ def composer_placeholder(model: ComposerModel) -> str:
     if facts.compaction:
         return "compacting conversation"
     if running:
-        return "Steer the current turn"
+        return "Send a follow-up"
     return "Ask XBot anything"
 
 
@@ -172,7 +175,7 @@ class ComposerInput(TextArea):
                 event.prevent_default()
                 self.choose_completion(submit=event.key == "enter")
                 if event.key == "enter":
-                    await self.submit(delivery="steer")
+                    await self.submit()
                 return
             if event.key in {"up", "down"}:
                 event.stop()
@@ -192,17 +195,17 @@ class ComposerInput(TextArea):
                 event.stop()
                 event.prevent_default()
                 return
-        if event.key in {"enter", "ctrl+enter", "alt+s"}:
+        if event.key in _SEND_KEYS:
             event.stop()
             event.prevent_default()
-            await self.submit(delivery="steer")
+            await self.submit(delivery=_SEND_KEYS[event.key])
             return
         if event.key == "tab" and self.turn_running and (self.text.strip() or self.may_submit_empty):
             event.stop()
             event.prevent_default()
             await self.submit(delivery="queue")
             return
-        if event.key == "shift+enter":
+        if event.key in {"shift+enter", "alt+j"}:
             event.stop()
             event.prevent_default()
             if not self.read_only:
@@ -210,7 +213,7 @@ class ComposerInput(TextArea):
             return
         await super()._on_key(event)
 
-    async def submit(self, *, delivery: InputDelivery) -> bool:
+    async def submit(self, *, delivery: InputDelivery | None = None) -> bool:
         """Hand the line to the app.
 
         Whether it may be *sent* is not decided here: a read-only thread view

@@ -1,4 +1,4 @@
-"""Durable two-target input queue owned by an agent loop."""
+"""Durable input queue owned by an agent loop."""
 
 from __future__ import annotations
 
@@ -38,7 +38,7 @@ def message_from_input(item: InboxItem) -> HumanInputMessage | RuntimeNoticeMess
         return RuntimeNoticeMessage(id=item.id, source=payload.source, event=payload.event,
                                     parts=parts, artifacts=payload.artifacts)
     return HumanInputMessage(id=item.id, parts=parts, artifacts=payload.artifacts,
-                             steering=item.target is InboxTarget.NEXT_STEP)
+                             steering=item.target is not InboxTarget.NEXT_TURN)
 
 
 def edited_input(item: InboxItem, change: Edited) -> InboxItem:
@@ -51,7 +51,7 @@ def edited_input(item: InboxItem, change: Edited) -> InboxItem:
 
 
 class AgentInbox:
-    """A two-target FIFO for model-visible human and runtime inputs."""
+    """One FIFO per delivery target for model-visible inputs."""
 
     def __init__(
         self,
@@ -62,6 +62,12 @@ class AgentInbox:
     ) -> None:
         self._next_turn: dict[str, InboxItem] = {}
         self._next_step: dict[str, InboxItem] = {}
+        self._steer: dict[str, InboxItem] = {}
+        self._queues = {
+            InboxTarget.NEXT_STEP: self._next_step,
+            InboxTarget.STEER: self._steer,
+            InboxTarget.NEXT_TURN: self._next_turn,
+        }
         self._claimed: dict[str, InboxItem] = {}
         self._observers: set[asyncio.Event] = set()
         self._lock = asyncio.Lock()
@@ -69,7 +75,7 @@ class AgentInbox:
         self._sink = sink
         self._events = events
         for item in items:
-            if item.id in self._next_step or item.id in self._next_turn:
+            if self.get_pending(item.id) is not None:
                 raise ValueError(f"Duplicate restored inbox id: {item.id}")
             self._queue(item.target)[item.id] = item
 
@@ -79,9 +85,10 @@ class AgentInbox:
         # Refresh pending delivery after an uncertain write. Claims still
         # belong to their turn, including an already committed body.
         pending = await self._sink.load()
-        restored = {item.id for item in pending} - self._next_step.keys() - self._next_turn.keys()
-        self._next_step.clear()
-        self._next_turn.clear()
+        restored = {item.id for item in pending}
+        for queue in self._queues.values():
+            restored.difference_update(queue)
+            queue.clear()
         pending_items = (item for item in pending if item.id not in self._claimed)
         for item in chain(self._claimed.values(), pending_items):
             self._queue(item.target)[item.id] = item
@@ -172,7 +179,7 @@ class AgentInbox:
     async def claim_turn(self) -> list[InboxItem]:
         async with self._lock:
             await self._synchronize()
-            items = list(self._unclaimed(self._next_step.values()))
+            items = list(self._step_items())
             next_turn = next(self._unclaimed(self._next_turn.values()), None)
             if next_turn is not None:
                 items.append(next_turn)
@@ -181,8 +188,7 @@ class AgentInbox:
     async def claim_step(self) -> list[InboxItem]:
         async with self._lock:
             await self._synchronize()
-            items = list(self._unclaimed(self._next_step.values()))
-            return await self._claim(items)
+            return await self._claim(list(self._step_items()))
 
     async def _claim(self, items: list[InboxItem]) -> list[InboxItem]:
         # Both callers hold the queue lock. A failed handoff must release only
@@ -339,23 +345,30 @@ class AgentInbox:
                 return []
             change = Discarded(ids=tuple(item.id for item in items))
             await self._persist(change)
-            self._next_step.clear()
-            self._next_turn.clear()
+            for queue in self._queues.values():
+                queue.clear()
             self._claimed.clear()
             await self._record(change)
             return items
 
     def _queue(self, target: InboxTarget) -> dict[str, InboxItem]:
-        return self._next_turn if target is InboxTarget.NEXT_TURN else self._next_step
+        return self._queues[target]
+
+    @property
+    def has_steer(self) -> bool:
+        return bool(self._steer) and any(identity not in self._claimed for identity in self._steer)
+
+    def _step_items(self) -> Iterator[InboxItem]:
+        return self._unclaimed(chain(self._next_step.values(), self._steer.values()))
 
     def _items(self) -> Iterator[InboxItem]:
-        return chain(self._next_step.values(), self._next_turn.values())
+        return chain.from_iterable(queue.values() for queue in self._queues.values())
 
     def _claims(self) -> Iterator[InboxItem]:
         # Claim order follows the FIFO within each target. Step inputs precede
         # turn inputs in consumption records even after additional step claims.
         return (
-            item for target in (InboxTarget.NEXT_STEP, InboxTarget.NEXT_TURN)
+            item for target in self._queues
             for item in self._claimed.values() if item.target is target
         )
 
@@ -365,7 +378,7 @@ class AgentInbox:
     def get_pending(self, input_id: str) -> InboxItem | None:
         if input_id in self._claimed:
             return None
-        return self._next_step.get(input_id) or self._next_turn.get(input_id)
+        return self._next_step.get(input_id) or self._steer.get(input_id) or self._next_turn.get(input_id)
 
     def _pending_item(self, input_id: str) -> InboxItem:
         item = self.get_pending(input_id)
@@ -394,7 +407,7 @@ class AgentInbox:
         self._observers.discard(observer)
 
     def __len__(self) -> int:
-        return len(self._next_step) + len(self._next_turn) - len(self._claimed)
+        return len(self._next_step) + len(self._steer) + len(self._next_turn) - len(self._claimed)
 
     @property
     def pending(self) -> list[InboxItem]:

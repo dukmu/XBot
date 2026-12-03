@@ -85,6 +85,13 @@ chooses the Chat Completions parameter; Responses always sends
 runtime default. The provider named `openai` uses Responses and GPT-6.2 Sol
 by default. In the TUI, `/provider` and `/model` open the live catalog.
 
+An Agent can call `discover_tools(group="models")` and then `list_models()`
+for provider names and default models. Use `list_models(provider="opencode-go")`
+to see the model names and their reasoning tiers. Entries with
+`unavailable_reason` have a local configuration problem such as missing
+credentials or an unknown adapter. The catalog reads configuration and
+environment variables without making provider requests.
+
 ```yaml
 plugins:
 - id: llm

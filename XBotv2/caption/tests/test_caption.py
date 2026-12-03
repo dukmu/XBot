@@ -146,7 +146,7 @@ async def test_caption_agent_tool_uses_typed_results_in_the_standard_agent_loop(
         thread_id="main",
         workspace_root=temp_workspace,
         llm_override=llm,
-        extra_plugins=[{"id": "caption", "config": {"model_caption": True}}],
+        extra_plugins=[{"id": "caption", "config": {"model_caption": True, "model_route": None}}],
     )
     application.permissions.replace_policies((PermissionPolicy(
         default_decision="allow",
@@ -216,7 +216,10 @@ async def test_caption_auto_and_tool_access_are_independent_application_options(
         llm_override=llm,
         extra_plugins=[{
             "id": "caption",
-            "config": {"auto": auto, "allow_access": allow_access, "model_caption": model_caption},
+            "config": {
+                "auto": auto, "allow_access": allow_access,
+                "model_caption": model_caption, "model_route": None,
+            },
         }],
     )
     application.permissions.replace_policies((PermissionPolicy(

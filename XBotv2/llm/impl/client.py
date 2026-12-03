@@ -14,6 +14,7 @@ from XBotv2.core.api.domain import merge_json_objects
 logger = logging.getLogger("xbotv2.llm")
 
 DEFAULT_PROVIDER_MAX_RETRIES = 16
+KEYED_PROTOCOLS = frozenset({"openai", "openai-responses", "anthropic"})
 
 
 def _require_api_key(provider: str, model: str, api_key: str) -> None:
@@ -44,18 +45,23 @@ def _retry_settings() -> tuple[int | None, float]:
     return max_retries, backoff
 
 
-def _provider_arguments(
-    provider_config: ProviderConfig,
-    model_config: ModelConfig,
-) -> dict[str, JsonValue]:
-    """Resolve configuration shared by concrete remote adapters."""
+def provider_api_key(provider_config: ProviderConfig, model: str) -> str:
     api_key = provider_config.api_key or ""
     if not api_key and provider_config.api_key_env:
         name = provider_config.api_key_env
         api_key = os.environ.get(name, "")
         if not api_key:
-            raise InvalidProviderConfig(f"Set {name} to use model {model_config.model!r}.")
-    _require_api_key(provider_config.protocol, model_config.model, api_key)
+            raise InvalidProviderConfig(f"Set {name} to use model {model!r}.")
+    _require_api_key(provider_config.protocol, model, api_key)
+    return api_key
+
+
+def _provider_arguments(
+    provider_config: ProviderConfig,
+    model_config: ModelConfig,
+) -> dict[str, JsonValue]:
+    """Resolve configuration shared by concrete remote adapters."""
+    api_key = provider_api_key(provider_config, model_config.model)
     max_retries, retry_backoff_factor = _retry_settings()
     derived_extra_body: dict[str, JsonValue] = {}
     if model_config.thinking is not None:

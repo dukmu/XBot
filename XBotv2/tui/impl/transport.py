@@ -31,7 +31,7 @@ from XBotv2.agentloop.api.protocol import RecoveryDraft, RecoveryDraftList
 from XBotv2.commands.api.contracts import CommandDescription, CommandExecution
 from XBotv2.commands.api.protocol import CommandListResponse, CommandResponse
 from XBotv2.client import XBotClientError
-from XBotv2.core.api.domain import Cursor
+from XBotv2.core.api.domain import Cursor, InputDelivery
 from XBotv2.core.api.history import HistoryPage
 from XBotv2.interactions.api.protocol import InteractionResponse, PendingSessionInteractions
 from XBotv2.jobs.api.protocol import JobListResponse
@@ -195,7 +195,7 @@ class SessionBackend(Protocol):
 
     async def read_artifact(self, session_id: str, thread_id: str, artifact_id: str) -> bytes: ...
 
-    async def update_pending_input(self, session_id: str, thread_id: str, message_id: str, *, action: Literal["edit", "remove", "steer"], content: str = ""): ...
+    async def update_pending_input(self, session_id: str, thread_id: str, message_id: str, *, action: Literal["edit", "remove", "steer", "next-step"], content: str = ""): ...
 
     async def run_command(
         self, session_id: str, thread_id: str, *, raw: str
@@ -208,7 +208,7 @@ class SessionBackend(Protocol):
         content: str,
         *,
         request_id: str,
-        delivery: Literal["queue", "steer"],
+        delivery: InputDelivery | None,
         media: list[MediaInput],
         attachments: list[AttachmentInput],
     ) -> None: ...
@@ -872,7 +872,7 @@ class TransportSession:
         self,
         text: str,
         *,
-        delivery: Literal["queue", "steer"],
+        delivery: InputDelivery | None,
         media: Sequence[MediaInput] = (),
     ) -> str:
         """Send input, binding it to a client-generated id.

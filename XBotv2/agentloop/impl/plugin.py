@@ -1,6 +1,7 @@
 """Compose the Agent loop runtime, tool service, and HTTP integration."""
 
 from __future__ import annotations
+from functools import partial
 from XBotv2.persistence.api.contracts import PERSISTENCE
 from XBotv2.persistence.api.log import ORDERED_LOG
 from XBotv2.session.api.storage import COPY_SESSION, SESSION_DISCARDING, SESSION_LEASE, THREAD_REPOSITORY
@@ -24,6 +25,7 @@ from XBotv2.config.api.contracts import SETTINGS
 from XBotv2.llm.api.contracts import MODEL
 from XBotv2.session.api.contracts import SESSIONS, THREAD_EVENTS
 from XBotv2.agentloop.api.state import LOOP_STATE
+from XBotv2.agentloop.api.models import AgentLoopConfig
 from XBotv2.agentloop.impl.state import LoopRuntimeState
 from XBotv2.agentloop.impl.history import ConversationHistory
 from XBotv2.agentloop.impl.context_builder import mount_context
@@ -105,7 +107,7 @@ async def mount_tools(ctx: Context) -> None:
     ctx.on(LIST_TOOLS.name, tools.catalog)
 
 
-async def mount_engine(ctx):
+async def mount_engine(ctx, config: AgentLoopConfig):
     state = ctx.require(LOOP_STATE)
     settings = ctx.require(SETTINGS)
     selection = state.metadata.value.runtime_selection
@@ -123,7 +125,10 @@ async def mount_engine(ctx):
         inbox=ctx.require(INBOX),
         record_step=store.journal.record_step,
     )
-    runner = AgentLoop(_context=ctx, _engine=engine, interactive=ctx.interactive)
+    runner = AgentLoop(
+        _context=ctx, _engine=engine, interactive=ctx.interactive,
+        default_delivery=config.default_delivery,
+    )
     ctx.provide(AGENT_LOOP, runner)
     ctx.pre_stop(runner.drain)
     await engine.start_session()
@@ -132,9 +137,10 @@ async def mount_engine(ctx):
 @facet(
     inject=('runtime_log', 'thread_info', ARCHIVE, SESSIONS),
     provide=(TOOLS, INBOX, LOOP_STATE, AGENT_LOOP, 'artifacts', CONTEXT_BUILDER, THREAD_STORE),
+    config=AgentLoopConfig,
     supports_subagents=True,
 )
-async def mount_thread(ctx, config):
+async def mount_thread(ctx, config: AgentLoopConfig):
     await mount_tools(ctx)
     ctx.inject(
         ["thread_paths", THREAD_REPOSITORY, SESSION_LEASE, _ARTIFACT_OBJECTS], mount_artifacts
@@ -156,7 +162,7 @@ async def mount_thread(ctx, config):
             THREAD_EVENTS,
             "interactive",
         ],
-        mount_engine,
+        partial(mount_engine, config=config),
     )
 
 

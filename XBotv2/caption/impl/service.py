@@ -21,7 +21,7 @@ from XBotv2.core.api.provider import (
     ProviderUser,
 )
 from XBotv2.core.api.metadata import Metadata
-from XBotv2.core.api.domain import AuxiliaryRequest, RequestObservation
+from XBotv2.core.api.domain import AuxiliaryRequest, ReasoningGenerationMode, RequestObservation
 from XBotv2.core.api.tokens import estimate_request_tokens
 from XBotv2.llm.api.invoke import auxiliary_model, invoke_llm
 from XBotv2.llm.api.contracts import (
@@ -29,6 +29,8 @@ from XBotv2.llm.api.contracts import (
 )
 
 logger = logging.getLogger("xbotv2.caption")
+
+_EFFORT_ORDER = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 
 _SYSTEM = (
     "You derive one short, human-readable title for a chat session. "
@@ -141,9 +143,21 @@ class CaptionService:
                 self._providers, self.model, self.state.value.runtime_selection.model,
                 self.config.model_route,
             ) as (client, selection):
-                output_tokens = min(self.config.output_tokens, selection.generation.max_output_tokens)
+                generation = selection.generation
+                mode = generation.mode
+                if isinstance(mode, ReasoningGenerationMode):
+                    route = selection.route
+                    model = self._providers.provider_config(route.provider).resolve(route.model)
+                    effort = next(
+                        (tier for tier in _EFFORT_ORDER if model.supports_effort(tier)),
+                        mode.effort,
+                    )
+                    mode = ReasoningGenerationMode(effort=effort)
                 selection = selection.model_copy(update={
-                    "generation": selection.generation.model_copy(update={"max_output_tokens": output_tokens}),
+                    "generation": generation.model_copy(update={
+                        "mode": mode,
+                        "max_output_tokens": min(self.config.output_tokens, generation.max_output_tokens),
+                    }),
                 })
                 model_request = ModelRequest(messages=request, tools=(), selection=selection)
                 response = await invoke_llm(client, model_request)

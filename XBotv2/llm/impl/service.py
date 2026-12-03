@@ -19,6 +19,7 @@ import asyncio
 from collections.abc import AsyncIterator
 from contextlib import aclosing
 from typing import Callable
+from XBotv2.llm.impl.client import KEYED_PROTOCOLS, provider_api_key
 from XBotv2.llm.api.contracts import (
     InvalidProviderConfig,
     LlmConfig,
@@ -80,6 +81,16 @@ class LlmService(LlmServicePort):
         """Configured provider names (minimax / deepseek / ...)."""
         return tuple(self._config.providers)
 
+    def _unavailable_reason(self, provider: ProviderConfig) -> str:
+        if not self.has(provider.protocol):
+            return f"Unknown protocol implementation: {provider.protocol!r}"
+        if provider.protocol in KEYED_PROTOCOLS:
+            try:
+                provider_api_key(provider, provider.default_model)
+            except InvalidProviderConfig as error:
+                return str(error)
+        return ""
+
     def catalog(self) -> ProviderCatalog:
         warnings = [
             f"Invalid provider {name!r}: {problem}"
@@ -98,6 +109,7 @@ class LlmService(LlmServicePort):
                     name=name,
                     provider=provider.protocol,
                     default_model=provider.default_model,
+                    unavailable_reason=self._unavailable_reason(provider),
                     models=tuple(
                         ModelDescription(
                             model=model.model,

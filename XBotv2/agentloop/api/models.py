@@ -3,10 +3,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
-from XBotv2.core.api.domain import InboxTarget
+from XBotv2.core.api.domain import InboxTarget, InputDelivery, StrictModel
 from XBotv2.core.api.history import HistoryPage
 from XBotv2.core.api.timing import SessionStats
 from XBotv2.session.api.records import ConversationRecord
+
+
+class AgentLoopConfig(StrictModel):
+    default_delivery: InputDelivery = "steer"
+
 
 class AttachmentInput(BaseModel):
     data: str = Field(min_length=1)
@@ -49,7 +54,7 @@ class PendingInputUpdate:
     session_id: str
     thread_id: str
     message_id: str
-    action: Literal["edit", "remove", "steer"]
+    action: Literal["edit", "remove", "steer", "next-step"]
     content: str = ""
 
 
@@ -59,7 +64,7 @@ class SendMessage:
     thread_id: str
     content: str
     request_id: str
-    delivery: Literal["queue", "steer"] = "steer"
+    delivery: InputDelivery | None = None
     media: tuple[MediaInput, ...] = ()
     attachments: tuple[AttachmentInput, ...] = ()
 

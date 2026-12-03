@@ -107,7 +107,7 @@ def test_a_pending_approval_outranks_the_running_hint() -> None:
 def test_the_placeholder_tracks_the_same_state() -> None:
     assert composer_placeholder(
         model(facts=StatusFacts(connection=Connection.CONNECTED, server_turn=ServerTurn.RUNNING))
-    ) == "Steer the current turn"
+    ) == "Send a follow-up"
     permission = composer_placeholder(
         model(facts=StatusFacts(connection=Connection.CONNECTED, interaction=Interaction.PERMISSION))
     ).lower()
@@ -123,7 +123,7 @@ class Harness(App[None]):
     def __init__(self) -> None:
         super().__init__()
         self.submitted: list[str] = []
-        self.deliveries: list[str] = []
+        self.deliveries: list[str | None] = []
         self.model = model()
 
     def compose(self) -> ComposeResult:
@@ -135,7 +135,7 @@ class Harness(App[None]):
         self.composer.show(self.model)
         self.composer.focus()
 
-    async def submit(self, text: str, delivery: str) -> None:
+    async def submit(self, text: str, delivery: str | None) -> None:
         self.submitted.append(text)
         self.deliveries.append(delivery)
 
@@ -147,7 +147,7 @@ async def test_enter_submits_and_clears_the_composer() -> None:
         await pilot.press("enter")
         await pilot.pause()
         assert app.submitted == ["hello"]
-        assert app.deliveries == ["steer"]
+        assert app.deliveries == [None]
         assert app.composer.text == ""
 
 
@@ -285,7 +285,7 @@ async def test_enter_sends_an_image_with_no_text() -> None:
         await pilot.press("enter")
         await pilot.pause()
         assert app.submitted == [""], "an attached image is a message on its own"
-        assert app.deliveries == ["steer"]
+        assert app.deliveries == [None]
 
 
 async def test_enter_still_refuses_an_empty_composer_with_no_image() -> None:

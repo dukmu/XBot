@@ -2,11 +2,8 @@
 
 import asyncio
 
-from XBotv2.agentloop.api.contracts import RuntimeInput
-from XBotv2.core.api.domain import InboxTarget
 
-
-async def wait_for_targets(targets, *, mode, timeout, inbox, completion_event):
+async def wait_for_targets(targets, *, mode, timeout, inbox):
     """Targets map identities to (terminal predicate, completion event)."""
     deadline = None if timeout is None else asyncio.get_running_loop().time() + timeout
     observer = inbox.subscribe() if inbox is not None else None
@@ -14,15 +11,7 @@ async def wait_for_targets(targets, *, mode, timeout, inbox, completion_event):
         while True:
             if observer is not None:
                 observer.clear()
-                if any(
-                    item.target is InboxTarget.NEXT_STEP
-                    and not (
-                        isinstance(item.input, RuntimeInput)
-                        and item.input.event == completion_event
-                        and item.input.source in targets
-                    )
-                    for item in inbox.pending
-                ):
+                if inbox.has_steer:
                     return "steered"
             if not targets:
                 return "empty"

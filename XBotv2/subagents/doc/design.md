@@ -31,15 +31,22 @@ list direct children, or browse available roles. A list call takes a limit
 (default 100) and returns `items`, `previous_cursor`, and `next_cursor`. Pass a
 cursor to visit the adjacent page. Inspect a child by its thread ID or an agent
 by its name. Inspect with neither to see the selectable model routes.
+Inspecting a role or the route list also shows the default child-task timeout.
+Discover `list_models` from the `models` tool group to look up locally
+configured providers, credentials status, model names, and reasoning tiers.
 
 Use `interact` to send work, wait, read a result, interrupt, close, or resume.
-Send accepts `queue` or `steer`. Set `wake=false` to leave a message for the
+Send accepts `steer` (default), `next-step`, or `queue`. Steer interrupts
+model generation, next-step waits for the current step, and queue starts a
+later turn. Set `wake=false` to leave a message for the
 child's next work, or `reopen=true` to reopen a closed direct child. Live
 threads in the same session can send messages to one another. Wait, read,
 interrupt, close, and resume require a direct child. Wait supports any or all
 of the selected children, and returns when the selected work is ready, the
 wait times out, or a new instruction steers the caller. Read returns the
 latest completed task reply with a character cursor for long replies.
+Completion notices report the child thread and its status. Read the reply
+with that thread ID before integrating the result.
 Closing a child releases its live slot and preserves its history.
 
 Clients use `subagent.spawn`, `subagent.list`, and `subagent.interact` through
@@ -78,8 +85,12 @@ conversation.
 `SubagentsConfig.max_live_threads` defaults to `None`, allowing unlimited live
 child threads. A limit counts all open children in a session, including idle and
 nested children. Reopening a child consumes a slot again. Zero disables new child
-activation. `timeout_seconds` defaults to 600. Spawn can override the deadline,
-and zero disables it. An `interact` wait timeout limits the wait itself.
+activation. `timeout_seconds` defaults to zero, which leaves the child run
+without a deadline. Spawn can set a deadline for an individual task.
+Sending a new task to an idle child uses the default
+deadline. An `interact` wait timeout returns control to the caller while
+the child continues. A zero wait timeout leaves the wait open until work is
+ready or a new instruction steers the caller.
 
 ## Complete configuration example
 
@@ -95,7 +106,7 @@ explicit child overrides. An empty list permits the parent's route.
 plugins:
 - id: subagents
   config:
-    timeout_seconds: 600
+    timeout_seconds: 0
     max_live_threads: null
     allowed_model_routes: []
 ```

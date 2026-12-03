@@ -6,6 +6,21 @@
 
 Tree `agentloop` uses a process archive, session artifact-object scope and child-compatible thread engine in Agent/server profiles. The engine waits for model and scoped dependencies.
 
+`default_delivery` controls input submissions that omit a delivery mode.
+It can be set in user, workspace, or session configuration.
+
+An idle thread starts a turn for any of the three modes. In a running thread:
+
+- `steer` stops the active provider stream and admits the instruction in
+  the current turn. Visible output is recorded. Unfinished tool calls are
+  discarded and a Tool that is already executing can finish.
+- `next-step` admits the input after the current model and Tool step finishes.
+- `queue` admits the input at the start of a later turn.
+
+The user can retarget a pending queue item before it is claimed. Once a
+provider has reported usage, that measurement is retained when the stream is
+interrupted. A cancelled provider stream can end before reporting token usage.
+
 ### Public surfaces and ownership
 
 `AGENT_LOOP`, `INBOX`, `TOOLS`, `LOOP_STATE`, `CONTEXT_BUILDER` and `ARCHIVE` expose distinct owner capabilities. Clients use scoped operations; Tools pass through the shared registry and guards.
@@ -116,5 +131,6 @@ tool deadlines, and Agent definitions for role-specific execution limits.
 ```yaml
 plugins:
 - id: agentloop
-  disabled: false
+  config:
+    default_delivery: steer
 ```

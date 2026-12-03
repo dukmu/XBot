@@ -706,7 +706,7 @@ async def test_enter_in_the_composer_sends_a_message() -> None:
         await settle(pilot)
         assert backend.sent, "the message must reach the server"
         assert backend.sent[0]["content"] == "please look at this"
-        assert backend.sent[0]["delivery"] == "steer"
+        assert backend.sent[0]["delivery"] is None
         assert composer.text == ""
 
 
@@ -719,7 +719,7 @@ async def test_ctrl_enter_steers_through_the_production_app_path() -> None:
     async with app.run_test(size=(100, 24)) as pilot:
         await settle(pilot)
         composer = app.query_one("#composer", Composer)
-        assert composer.input.placeholder == "Steer the current turn"
+        assert composer.input.placeholder == "Send a follow-up"
         composer.load_text("change direction")
         await pilot.press("ctrl+enter")
         await settle(pilot)

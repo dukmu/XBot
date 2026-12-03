@@ -25,6 +25,8 @@ describe("QueueDock", () => {
 
     fireEvent.click(screen.getAllByRole("button", { name: "Steer queued message" })[1]);
     await waitFor(() => expect(update).toHaveBeenCalledWith("q-2", { action: "steer" }));
+    fireEvent.click(screen.getAllByRole("button", { name: "Send at next step" })[1]);
+    await waitFor(() => expect(update).toHaveBeenCalledWith("q-2", { action: "next-step" }));
     fireEvent.click(screen.getAllByRole("button", { name: "Remove queued message" })[0]);
     await waitFor(() => expect(update).toHaveBeenCalledWith("q-1", { action: "remove" }));
   });
@@ -43,7 +45,7 @@ describe("QueueDock", () => {
   it("keeps steering items out of the dock and disables an unsupported edit", () => {
     const items: PendingInput[] = [
       { message_id: "q-1", content: "", target: "next-turn", media_count: 1, artifact_count: 0 },
-      { message_id: "s-1", content: "steer me", target: "next-step", media_count: 0, artifact_count: 0 },
+      { message_id: "s-1", content: "steer me", target: "steer", media_count: 0, artifact_count: 0 },
     ];
     render(<QueueDock items={items} running onUpdate={vi.fn()} />);
     // One queued row renders directly, without a count header.
@@ -52,6 +54,15 @@ describe("QueueDock", () => {
     const edit = screen.getByRole("button", { name: "Edit queued message" });
     expect(edit).toHaveProperty("disabled", true);
     expect(edit.getAttribute("title")).toBe(QUEUE_EDIT_UNSUPPORTED);
+  });
+
+  it("offers steer for a next-step message without offering the same move again", async () => {
+    const update = vi.fn().mockResolvedValue(true);
+    render(<QueueDock items={[{ ...queued[0], target: "next-step" }]} running onUpdate={update} />);
+    expect(screen.getByText("first queued")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Send at next step" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Steer queued message" }));
+    await waitFor(() => expect(update).toHaveBeenCalledWith("q-1", { action: "steer" }));
   });
 
   it("hints why steering is unavailable while no turn runs", () => {

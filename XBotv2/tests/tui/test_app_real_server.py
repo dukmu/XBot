@@ -263,7 +263,9 @@ async def base_url(
             )
         )
     if scenario == "caption_retry":
-        plugin_entries.append({"id": "caption", "config": {"model_caption": True}})
+        plugin_entries.append({
+            "id": "caption", "config": {"model_caption": True, "model_route": None},
+        })
     if scenario == "compact":
         plugin_entries.append({
             "id": "compact",
@@ -543,6 +545,7 @@ async def base_url(
                 ],
                 "chunk_delay_ms": 6000,
             },
+            {"content": "redirected response"},
             {"content": "queued follow-up complete"},
         ]
     elif scenario == "long_history_stream":
@@ -1758,7 +1761,7 @@ async def test_real_cli_settings_command_edits_reviews_and_saves_an_overlay(
                 pass
 
 @pytest.mark.parametrize("base_url", ["queue_stream"], indirect=True)
-async def test_real_cli_tab_queues_and_enter_steers_during_a_running_turn(
+async def test_real_cli_supports_all_three_delivery_modes(
     real_client: XBotClient,
     base_url: str,
 ) -> None:
@@ -1811,6 +1814,8 @@ async def test_real_cli_tab_queues_and_enter_steers_during_a_running_turn(
         )
 
         _tmux("send-keys", "-t", session_name, "-l", "queued follow-up")
+        _tmux("send-keys", "-t", session_name, "M-j")
+        _tmux("send-keys", "-t", session_name, "-l", "second line")
         _tmux("send-keys", "-t", session_name, "Tab")
         strip = await _wait_for_tmux_screen(
             session_name,
@@ -1822,37 +1827,32 @@ async def test_real_cli_tab_queues_and_enter_steers_during_a_running_turn(
             description="the queued prompt visible above the composer during the first turn",
         )
         pending = await real_client.list_pending_inputs(SESSION_ID, THREAD_ID)
-        assert [item.content for item in pending.items] == ["queued follow-up"]
+        assert [item.content for item in pending.items] == ["queued follow-up\nsecond line"]
         assert "queued follow-up" in strip
 
+        _tmux("send-keys", "-t", session_name, "-l", "next step request")
+        _tmux("send-keys", "-t", session_name, "M-n")
+        await _wait_for_tmux_screen(
+            session_name,
+            lambda screen: "next step request" in screen and "next-step" in screen,
+            description="Alt+N holding a message until the next step",
+        )
+        pending = await real_client.list_pending_inputs(SESSION_ID, THREAD_ID)
+        assert [(item.content, item.target) for item in pending.items] == [
+            ("next step request", "next-step"),
+            ("queued follow-up\nsecond line", "next-turn"),
+        ]
         _tmux("send-keys", "-t", session_name, "-l", "steer request")
         _tmux("send-keys", "-t", session_name, "Enter")
-        deadline = asyncio.get_running_loop().time() + 5.0
-        while True:
-            pending = await real_client.list_pending_inputs(SESSION_ID, THREAD_ID)
-            if len(pending.items) == 2:
-                break
-            if asyncio.get_running_loop().time() >= deadline:
-                raise AssertionError(
-                    "Enter did not add a next-step input; "
-                    f"pending={pending.items!r}\nscreen:\n{_capture_tmux_screen(session_name)}"
-                )
-            await asyncio.sleep(0.05)
-        assert [(item.content, item.target) for item in pending.items] == [
-            ("steer request", "next-step"),
-            ("queued follow-up", "next-turn"),
-        ]
-        steered = await _wait_for_tmux_screen(
+        completed = await _wait_for_tmux_screen(
             session_name,
             lambda screen: (
-                "steer request" in screen
-                and "queued follow-up" in screen
-                and "next-step" in screen
-                and "next-turn" in screen
+                "redirected response" in screen
+                and "queued follow-up complete" in screen
             ),
-            description="the accepted Enter steer alongside the queued input",
+            description="steered reply and queued follow-up after Enter",
         )
-        assert "Ctrl+O details" in steered
+        assert "now completing" not in completed
     finally:
         try:
             await _stop_tmux_tui(session_name)
@@ -2515,7 +2515,7 @@ async def test_caption_retries_after_a_real_first_turn_provider_failure(
         await pilot.press("enter")
         await wait_for(
             pilot,
-            lambda: REPLY in transcript_text(app),
+            lambda: REPLY in transcript_text(app) and connected_and_idle(app),
             description="first answer despite caption provider failure",
         )
         assert app.controller is not None

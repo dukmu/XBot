@@ -18,6 +18,8 @@ import logging
 from xcore.api.context import Context
 from xcore.api.services import ServiceKey
 from XBotv2.agentloop.api.contracts import TOOLS
+from XBotv2.agentloop.api.context import InlinePromptComponent
+from XBotv2.agentloop.api.context_events import CONTEXT_COMPONENTS_BUILT
 from XBotv2.llm.impl.service import LlmService, ModelService, ProviderPool
 from XBotv2.llm.impl.config import MountLlmConfig
 from XBotv2.core.api.operations import EmptyRequest
@@ -152,9 +154,20 @@ def mount_thread(ctx, config):
     ctx.on(LIST_PROVIDERS.name, catalog.list_providers)
 
     def register_catalog(scope: Context) -> None:
-        scope.require(TOOLS).register(replace(
+        tools = scope.require(TOOLS)
+        tools.register(replace(
             Tool.from_function(catalog.list_models), kind="search", disclosure_group="models",
         ))
+
+        def contribute(event) -> None:
+            if tools.resolve("list_models") and tools.resolve("discover_tools"):
+                event.components.append(InlinePromptComponent(
+                    stage="context_suffix",
+                    source="xbot.llm.model_catalog",
+                    text="To check configured providers and models, call discover_tools(group='models'), then list_models.",
+                ))
+
+        scope.on(CONTEXT_COMPONENTS_BUILT, contribute)
 
     ctx.inject((TOOLS,), register_catalog)
 
@@ -169,7 +182,8 @@ class ProviderCatalogHandler:
     def list_models(self, provider: str = "", model: str = "") -> ToolOutcome:
         """Look up configured model providers and their capabilities.
 
-        Omit both fields to list provider names and default models. Set provider
+        Omit both fields to list provider names, default models, and local
+        configuration problems such as missing credentials. Set provider
         to list its models, or set both to see one model and its reasoning tiers.
         """
         catalog = self._service.catalog()
@@ -180,6 +194,7 @@ class ProviderCatalogHandler:
                 "default": catalog.default,
                 "providers": [entry.model_dump(mode="json", exclude={"models"})
                               for entry in catalog.providers],
+                "warnings": catalog.warnings,
             }, ensure_ascii=False))
         name = catalog.default if provider == "default" else provider
         for entry in catalog.providers:

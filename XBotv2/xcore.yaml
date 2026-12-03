@@ -307,6 +307,8 @@
 - id: agentloop
   name: agentloop
   profiles: [agent, server]
+  config:
+    default_delivery: steer
 
 - id: sandbox
   name: sandbox
@@ -378,7 +380,7 @@
   optional: true
   name: subagents
   config:
-    timeout_seconds: 600
+    timeout_seconds: 0
     max_live_threads: null
     allowed_model_routes: []
 

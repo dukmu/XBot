@@ -21,18 +21,7 @@ from XBotv2.tests.runtime import engine_of, thread_scope
 
 @pytest.mark.asyncio
 async def test_model_wait_yields_to_pending_steer_and_consumes_it(tmp_path):
-    generating = asyncio.Event()
-    finish_generation = asyncio.Event()
-
-    class Provider(MockLLM):
-        async def _astream_once(self, request):
-            if self.call_count == 0:
-                generating.set()
-                await finish_generation.wait()
-            async for event in super()._astream_once(request):
-                yield event
-
-    provider = Provider(responses=[
+    provider = MockLLM(responses=[
         {"tool_calls": [{"id": "wait", "name": "job", "args": {}}]},
         {"content": "acknowledged"},
     ])
@@ -59,12 +48,13 @@ async def test_model_wait_yields_to_pending_steer_and_consumes_it(tmp_path):
         events = scope.require(THREAD_EVENTS).subscribe()
         await runtime.send_message("start", "start")
         async with asyncio.timeout(5):
-            await generating.wait()
+            async for frame in events:
+                if frame.event.kind == "tool_calls_started":
+                    break
             await runtime.submit_input(InboxItem(
-                id="steer-wait", target=InboxTarget.NEXT_STEP,
+                id="steer-wait", target=InboxTarget.STEER,
                 input=HumanInput(content="change direction"),
             ), wake=False)
-            finish_generation.set()
             async for frame in events:
                 if frame.event.kind == "turn_ended":
                     break
@@ -83,5 +73,4 @@ async def test_model_wait_yields_to_pending_steer_and_consumes_it(tmp_path):
             for message in provider.request_history[-1].messages
         )
     finally:
-        finish_generation.set()
         await scope.root.close()

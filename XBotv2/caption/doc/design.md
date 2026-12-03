@@ -43,7 +43,9 @@ Paste this overlay into the applicable [configuration file](../../loader/doc/des
 model-generated titles. With `model_route: null` the caption uses the
 thread model; a configured pair pins a separate model. `allow_access`
 controls caption tool registration. `max_chars` bounds display length and
-`output_tokens` caps the auxiliary model request.
+`output_tokens` caps the auxiliary request within the selected model's output
+limit. A reasoning request uses the lowest configured effort, including
+`none` when the model supports it.
 
 ```yaml
 plugins:
@@ -54,7 +56,7 @@ plugins:
     model_route: null
     allow_access: true
     max_chars: 60
-    output_tokens: 96
+    output_tokens: 4096
 ```
 
 ### Use an explicit catalog route

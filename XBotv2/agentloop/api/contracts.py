@@ -18,7 +18,7 @@ from typing import (
     TypeAlias,
     overload,
 )
-from XBotv2.core.api.domain import InboxTarget, MessageId, TurnId
+from XBotv2.core.api.domain import InboxTarget, InputDelivery, MessageId, TurnId
 from XBotv2.core.api.operations import EmptyRequest, Operation
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 from xcore.api.context import Context
@@ -152,6 +152,8 @@ class InboxSink(Protocol):
 class Inbox(Protocol):
     @property
     def pending(self) -> list[InboxItem]: ...
+    @property
+    def has_steer(self) -> bool: ...
     def get_pending(self, input_id: str) -> InboxItem | None: ...
     def subscribe(self) -> asyncio.Event: ...
     def unsubscribe(self, observer: asyncio.Event) -> None: ...
@@ -242,7 +244,7 @@ class AgentLoopPort(Protocol):
         content: str,
         request_id: str,
         *,
-        delivery: str = "steer",
+        delivery: InputDelivery | None = None,
         media: list[ArtifactRef] | None = None,
         artifacts: list[ArtifactRef] | None = None,
     ) -> InputSubmission: ...
@@ -253,7 +255,7 @@ class AgentLoopPort(Protocol):
         self,
         message_id: str,
         payload: HumanInput | None,
-        delivery: Literal["queue", "steer"] | None,
+        delivery: InputDelivery | None,
     ) -> None: ...
     async def regenerate(self, request_id: str) -> None: ...
     async def clear_history(self, *, history_limit: int | None = None) -> HistoryMutation: ...
