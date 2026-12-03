@@ -6,7 +6,6 @@ from XBotv2.agentloop.api.context import RequestContext
 
 import secrets
 from dataclasses import dataclass
-from collections.abc import AsyncIterator
 from contextlib import AbstractAsyncContextManager
 from datetime import datetime
 from pathlib import Path
@@ -18,6 +17,7 @@ from XBotv2.core.api.timing import SessionStats
 from XBotv2.core.api.messages import ConversationMessage
 from XBotv2.core.api.domain import EventScope, UsageSnapshot
 from XBotv2.session.api.records import ConversationRecord
+from XBotv2.session.api.replay import ReplaySubscriptionPort
 
 if TYPE_CHECKING:
     from XBotv2.core.api.providers import Provider
@@ -73,10 +73,7 @@ class SessionEventFrame:
     event: SessionEvent
 
 
-class SessionEventSubscription(AsyncIterator[SessionEventFrame], Protocol):
-    """A live cursor over one session's event stream."""
-
-    async def aclose(self) -> None: ...
+SessionEventSubscription = ReplaySubscriptionPort[SessionEventFrame]
 
 
 @dataclass(frozen=True, slots=True)

@@ -1,4 +1,6 @@
 import { expect, test, type Page, type Route } from "@playwright/test";
+import type { ArtifactRef, JsonObject, SessionStatsData } from "../src/api/types";
+import type { ConversationRecord, ServerEvent, ToolCall } from "../src/api/wire";
 
 test.beforeEach(async ({ page }) => {
   await mockProtocol(page);
@@ -57,13 +59,15 @@ test("edits plugin configuration through the declared schema catalog", async ({ 
   await expect(dialog.getByText("Saved")).toBeVisible();
 });
 
-test("collapses to the DSh rail and expands into focused session search", async ({ page }) => {
+test("collapses the sidebar and restores session search on expand", async ({ page }) => {
   test.skip((page.viewportSize()?.width || 0) <= 760, "mobile uses the overlay sidebar");
   await page.getByRole("button", { name: "Collapse sidebar" }).click();
-  const railSearch = page.getByRole("button", { name: "Search sessions" });
-  await expect(railSearch).toBeVisible();
-  await railSearch.click();
-  await expect(page.getByRole("textbox", { name: "Search sessions" })).toBeFocused();
+  const search = page.getByRole("textbox", { name: "Search current page" });
+  await expect(search).toBeHidden();
+  await page.getByRole("button", { name: "Expand sidebar" }).click();
+  await search.fill("Historical");
+  await expect(page.getByTitle("history-session")).toBeVisible();
+  await expect(page.getByTitle("demo-session")).toBeHidden();
 });
 
 test("renders an active workbench without overflow", async ({ page }, testInfo) => {
@@ -73,7 +77,9 @@ test("renders an active workbench without overflow", async ({ page }, testInfo) 
   await expect(restoredTool).toHaveAttribute("data-state", "success");
   if ((page.viewportSize()?.width || 0) <= 580) {
     await page.getByRole("button", { name: "Runtime settings" }).click();
-    await expect(page.locator(".mobile-runtime-menu select")).toHaveCount(2);
+    const controls = page.locator(".mobile-runtime-menu");
+    await expect(controls.getByRole("combobox", { name: "Agent" })).toBeVisible();
+    await expect(controls.getByRole("combobox", { name: "Provider" })).toBeVisible();
     await page.getByRole("button", { name: "Runtime settings" }).click();
   }
   const composer = page.getByRole("textbox", { name: "Message XBot" });
@@ -95,6 +101,7 @@ test("renders an active workbench without overflow", async ({ page }, testInfo) 
   await argumentsDisclosure.getByText("Arguments", { exact: true }).click();
   await expect(argumentsDisclosure.getByText("path", { exact: true })).toBeVisible();
   await expect(argumentsDisclosure.getByText("docs/sdk.md", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Close details" }).click();
   const jobDock = page.getByRole("button", { name: "1 active background job" });
   await jobDock.click();
   await expect(page.getByText("Explorer: inspect protocol boundaries", { exact: true })).toBeVisible();
@@ -116,11 +123,14 @@ test("answers a permission request through the interaction endpoint", async ({ p
   await composer.fill("Write a report");
   await composer.press("Enter");
 
-  await expect(page.getByRole("heading", { name: "Approval required" })).toBeVisible();
-  await expect(page.getByRole("heading", { name: "Approval required" })).toHaveCount(1);
-  await expect(page.getByRole("dialog", { name: "Approval required" }).locator(".permission-tool strong")).toHaveText("filesystem_write");
-  await page.getByRole("button", { name: "Allow once" }).click();
-  await expect(page.getByRole("heading", { name: "Approval required" })).toBeHidden();
+  const approval = page.getByRole("group", { name: "Approval details" });
+  await expect(approval).toBeVisible();
+  await expect(approval).toHaveCount(1);
+  await expect(approval.locator(".permission-tool strong")).toHaveText("write");
+  const response = page.waitForRequest((request) => request.url().endsWith("/interactions/permission-response"));
+  await approval.getByRole("button", { name: "Allow once" }).click();
+  expect((await response).postDataJSON()).toEqual({ request_id: "permission-1", decision: "allow", scope: "once" });
+  await expect(approval).toBeHidden();
 });
 
 test("rebuilds an unanswered approval after a reload", async ({ page }) => {
@@ -128,14 +138,13 @@ test("rebuilds an unanswered approval after a reload", async ({ page }) => {
   const composer = page.getByRole("textbox", { name: "Message XBot" });
   await composer.fill("Write a report");
   await composer.press("Enter");
-  await expect(page.getByRole("heading", { name: "Approval required" })).toBeVisible();
+  const approval = page.getByRole("group", { name: "Approval details" });
+  await expect(approval).toBeVisible();
 
   await page.reload();
 
-  // The request only exists in the event stream; the resumed session snapshot
-  // must replay it or the dialog is unreachable.
-  await expect(page.getByRole("heading", { name: "Approval required" })).toBeVisible();
-  await expect(page.getByRole("dialog", { name: "Approval required" }).locator(".permission-tool strong")).toHaveText("filesystem_write");
+  await expect(approval).toBeVisible();
+  await expect(approval.locator(".permission-tool strong")).toHaveText("write");
 });
 
 test("renders task state as a checklist", async ({ page }) => {
@@ -144,13 +153,14 @@ test("renders task state as a checklist", async ({ page }) => {
   await composer.fill("Plan the fix");
   await composer.press("Enter");
 
-  await expect(page.getByText("task_update", { exact: true })).toBeVisible();
-  await expect(page.getByText("1/2 done · Verifying the fix", { exact: true })).toBeVisible();
-  await page.getByText("task_update", { exact: true }).click();
+  const update = page.getByText("Update to-do list", { exact: true });
+  await expect(update).toBeVisible();
+  await expect(page.getByText("1/2 completed · Verifying the fix", { exact: true })).toBeVisible();
+  await update.click();
   await expect(page.getByRole("region", { name: "Task list" })).toContainText("Inspect the bug");
   await expect(page.getByRole("region", { name: "Task list" })).toContainText("Verifying the fix");
-  await expect(page.getByRole("region", { name: "Task list" })).toContainText("In progress");
-  await expect(page.getByRole("region", { name: "Task list" })).toContainText("Done");
+  await expect(page.getByRole("region", { name: "Task list" })).toContainText("1 in progress");
+  await expect(page.getByRole("region", { name: "Task list" })).toContainText("1 completed");
 });
 
 test("renders an applied file edit as a bounded DSh diff", async ({ page }) => {
@@ -161,6 +171,7 @@ test("renders an applied file edit as a bounded DSh diff", async ({ page }) => {
 
   await expect(page.getByText("edit", { exact: true })).toBeVisible();
   await page.getByText("edit", { exact: true }).click();
+  await page.getByRole("button", { name: "Close details" }).click();
   const diff = page.locator("[data-diff]");
   await expect(diff.getByText("src/app.py", { exact: true })).toBeVisible();
   await expect(diff.getByText("old implementation", { exact: true })).toBeVisible();
@@ -265,25 +276,26 @@ test("persists manual session order within a workspace", async ({ page }) => {
   const mobile = (page.viewportSize()?.width || 0) <= 820;
   if (mobile) await page.getByRole("button", { name: "Open sessions" }).click();
 
+  await page.getByRole("button", { name: /^XBot.*workspace\/XBot/ }).click();
   await page.getByRole("button", { name: "More actions for Demo session" }).click();
   const request = page.waitForRequest((candidate) => (
     candidate.method() === "POST"
-    && candidate.url().endsWith("/workspaces/ws-xbot/sessions/demo-session/order")
+    && candidate.url().endsWith("/workspaces/ws-xbot/sessions/second-session/order")
   ));
   await page.getByRole("menuitem", { name: "Move down" }).click();
   await request;
 
-  const rows = page.locator(".workspace-group").filter({ hasText: "XBot" }).locator(".session-row");
+  const rows = page.getByRole("navigation", { name: "Sessions" }).locator(".session-row");
   await expect(rows.nth(0)).toContainText("Second session");
   await expect(rows.nth(1)).toContainText("Demo session");
 });
 
-test("reuses an unarchived blank session in the current workspace", async ({ page }) => {
+test("opens a new blank session in the current workspace", async ({ page }) => {
   await openDemoSession(page);
   const openRequest = page.waitForRequest((request) => (
     request.method() === "POST"
     && request.url().endsWith("/sessions")
-    && request.postDataJSON().session_id === "second-session"
+    && request.postDataJSON().mode === "new"
   ));
 
   if ((page.viewportSize()?.width || 0) <= 820) {
@@ -293,9 +305,8 @@ test("reuses an unarchived blank session in the current workspace", async ({ pag
   await page.getByRole("dialog").getByRole("button", { name: "Create" }).click();
 
   expect((await openRequest).postDataJSON()).toMatchObject({
-    session_id: "second-session",
     workspace_root: "/workspace/XBot",
-    mode: "resume",
+    mode: "new",
   });
   await expect(page.locator(".message-block, .tool-block")).toHaveCount(0);
 });
@@ -307,10 +318,12 @@ test("archives and restores a session without deleting its history", async ({ pa
 
   await page.getByRole("button", { name: "More actions for Demo session" }).click();
   await page.getByRole("menuitem", { name: "Archive" }).click();
-  await page.locator(".archived-sessions > summary").click();
+  await page.getByRole("button", { name: "Archived", exact: true }).click();
   await expect(page.getByTitle("demo-session")).toBeVisible();
   await page.getByRole("button", { name: "More actions for Demo session" }).click();
   await page.getByRole("menuitem", { name: "Restore" }).click();
+  await expect(page.getByTitle("demo-session")).toBeHidden();
+  await page.getByRole("button", { name: "All sessions", exact: true }).click();
   await expect(page.getByTitle("demo-session")).toBeVisible();
   await expect(page.getByText("Inspect API boundaries", { exact: true })).toBeVisible();
 });
@@ -318,10 +331,9 @@ test("archives and restores a session without deleting its history", async ({ pa
 test("discovers and executes server commands without sending a chat message", async ({ page }) => {
   await openDemoSession(page);
   const composer = page.getByRole("textbox", { name: "Message XBot" });
-  const resourceReads: string[] = [];
+  const messages: string[] = [];
   page.on("request", (request) => {
-    const path = new URL(request.url()).pathname;
-    if (request.method() === "GET" && !path.endsWith("/events")) resourceReads.push(path);
+    if (request.method() === "POST" && request.url().endsWith("/messages")) messages.push(request.url());
   });
   await composer.fill("/st");
   await expect(page.getByRole("option", { name: /status.*server/i })).toBeVisible();
@@ -331,10 +343,10 @@ test("discovers and executes server commands without sending a chat message", as
     request.method() === "POST" && request.url().endsWith("/commands")
   ));
   await composer.press("Enter");
-  expect((await commandRequest).postDataJSON()).toMatchObject({ command: "status", raw: "/status", kind: "server" });
+  expect((await commandRequest).postDataJSON()).toEqual({ raw: "/status" });
   await expect(page.getByRole("region", { name: "/status result" })).toContainText("session_id=demo-session thread_id=agent");
   await expect(page.locator(".notice-row")).toHaveCount(0);
-  expect(resourceReads).toEqual([]);
+  expect(messages).toEqual([]);
 });
 
 test("shows help as a searchable command directory", async ({ page }, testInfo) => {
@@ -377,7 +389,7 @@ test("pastes a clipboard image directly into the composer", async ({ page }) => 
   const messageRequest = page.waitForRequest((request) => request.method() === "POST" && request.url().endsWith("/messages"));
   await page.getByRole("button", { name: "Send" }).click();
   expect((await messageRequest).postDataJSON()).toMatchObject({
-    images: [{ media_type: "image/png" }],
+    media: [{ media_type: "image/png" }],
   });
 });
 
@@ -435,6 +447,7 @@ test("does not rebuild history when a read-only command follows a turn", async (
   await composer.fill("Inspect the current state");
   await composer.press("Enter");
   await expect(page.getByText("The Web client remains behind the typed v3 API.", { exact: true })).toBeVisible();
+  await expect(page.getByRole("status", { name: "Session usage" })).toContainText("2 turns · 2 steps");
   const resourceReads: string[] = [];
   page.on("request", (request) => {
     const path = new URL(request.url()).pathname;
@@ -571,8 +584,8 @@ test("detaches the workbench after deleting the current session", async ({ page 
   await page.getByRole("button", { name: "More actions for Demo session" }).click();
   await page.getByRole("menuitem", { name: "Delete" }).click();
   await page.getByRole("dialog", { name: "Delete this session?" }).getByRole("button", { name: "Delete session" }).click();
-  await expect(page.getByText("No session selected", { exact: true })).toBeVisible();
-  await expect(page.getByRole("textbox", { name: "Message XBot" })).toHaveCount(0);
+  await expect(page.getByText("Choose a workspace to start a session", { exact: true })).toBeVisible();
+  await expect(page.getByRole("textbox", { name: "Message XBot" })).toBeDisabled();
 });
 
 test("confirms clear history in the application and replaces the transcript", async ({ page }) => {
@@ -614,13 +627,13 @@ test("switches away from a running session and replays its result on return", as
 });
 
 test("selects a new-session workspace with the directory browser", async ({ page }) => {
-  await page.getByRole("main").getByRole("button", { name: "New session" }).click();
+  await page.getByRole("main").getByRole("button", { name: "Choose workspace" }).click();
   const create = page.getByRole("dialog", { name: "New workspace" });
   await create.getByRole("button", { name: "Browse folders" }).click();
-  const browser = page.getByRole("dialog", { name: "Select workspace folder" });
-  await browser.getByRole("button", { name: "Open src" }).click();
-  await expect(browser.getByRole("textbox", { name: "Directory path" })).toHaveValue("/workspace/XBot/src");
-  await browser.getByRole("button", { name: "Select" }).click();
+  const browser = page.getByRole("dialog", { name: "Select Workspace Directory" });
+  await browser.getByRole("list", { name: "Folders", exact: true }).getByRole("button", { name: "src", exact: true }).click();
+  await expect(browser.getByRole("button", { name: "components", exact: true })).toBeVisible();
+  await browser.getByRole("button", { name: "Open", exact: true }).click();
   await expect(page.getByRole("dialog", { name: "New workspace" }).getByLabel("Workspace path")).toHaveValue("/workspace/XBot/src");
 });
 
@@ -632,7 +645,7 @@ test("does not navigate away while a server command is active", async ({ page })
   });
   await page.route("**/commands", async (route) => {
     const request = route.request();
-    if (request.method() === "POST" && request.postDataJSON().command === "diagnostics") {
+    if (request.method() === "POST" && request.postDataJSON().raw === "/diagnostics") {
       await commandGate;
     }
     await route.fallback();
@@ -726,16 +739,16 @@ async function mockProtocol(page: Page) {
   let demoMessageCount = 3;
   const deletedSessions = new Set<string>();
   const removedWorkspaces = new Set<string>();
-  let xbotWorkspaceTitle = "XBot";
-  let workspaceOrder = ["ws-xbot", "ws-history"];
-  let xbotSessionOrder = ["demo-session", "second-session"];
+  const workspaces = [workspace("ws-xbot", "/workspace/XBot", "XBot"), workspace("ws-history", "/workspace/history", "History")];
+  const sessionOrder = ["demo-session", "second-session", "history-session", "long-session"];
   let demoSessionTitle = "Demo session";
   let regenerated = false;
   let cleared = false;
   let pluginConfigRevision = "plugin-config-rev-1";
   let pluginConfig = { automatic: true };
   const archivedSessions = new Set<string>();
-  let pendingPermission: { type: string; data: Record<string, unknown> } | null = null;
+  let pendingPermission: JsonObject | null = null;
+  let stats = sessionStats(1);
   let pendingInputs: Array<{
     message_id: string;
     content: string;
@@ -743,34 +756,46 @@ async function mockProtocol(page: Page) {
     media_count: number;
     artifact_count: number;
   }> = [];
-  type MockRuntimeEvent = {
-    type: string;
-    data: Record<string, unknown>;
-    requestId: string;
-    sequence: number;
-  };
-  const runtimeEvents = new Map<string, MockRuntimeEvent[]>();
+  const runtimeEvents = new Map<string, ServerEvent[]>();
   const publishRuntime = (
     sessionId: string,
-    events: Array<{ type: string; data: Record<string, unknown> }>,
+    threadId: string,
     requestId: string,
+    events: RuntimeEvent[],
   ) => {
-    const published = runtimeEvents.get(sessionId) || [];
-    for (const event of events) {
-      published.push({
-        ...event,
-        requestId,
-        sequence: published.length + 1,
-      });
-    }
-    runtimeEvents.set(sessionId, published);
+    const key = `${sessionId}/${threadId}`;
+    const published = runtimeEvents.get(key) || [];
+    for (const event of events) published.push({
+      protocol_version: "xbotv2.v3", session_id: sessionId, thread_id: threadId,
+      scope: event.kind === "queue_updated" ? { kind: "session" } : { kind: "turn", turn_id: requestId },
+      sequence: published.length + 1,
+      ...event,
+    });
+    runtimeEvents.set(key, published);
   };
+  const workspaceHasSession = (workspaceId: string, sessionId: string) => (
+    workspaceId === "ws-xbot" && ["demo-session", "second-session", "new-session"].includes(sessionId)
+    || workspaceId === "ws-history" && sessionId === "history-session"
+  );
+  const sessionPage = (ids: string[]) => ({
+    sessions: ids.filter((id) => !deletedSessions.has(id)).map((sessionId) => {
+      const thread = threadSummary(sessionId, "agent", demoMessageCount);
+      return {
+        session_id: sessionId, title: sessionId === "demo-session" ? demoSessionTitle : thread.title,
+        workspace_root: thread.workspace_root, status: "inactive", active_threads: 0,
+        thread_count: 1, blank: thread.message_count === 0,
+      };
+    }),
+    archived_session_ids: ids.filter((id) => archivedSessions.has(id)),
+    previous_cursor: null, next_cursor: null, event_cursor: 0,
+  });
   await page.route((url) => url.pathname.startsWith("/api/"), async (route) => {
     const request = route.request();
     const url = new URL(request.url());
     const path = url.pathname.replace(/^\/api/, "");
     const method = request.method();
     const routeSessionId = path.match(/^\/sessions\/([^/]+)/)?.[1] || "";
+    const routeThreadId = path.match(/\/threads\/([^/]+)/)?.[1] || "";
 
     if (path === "/hello") return json(route, { server_name: "xbotv2", protocol_version: "xbotv2.v3" });
     if (path === "/directories" && method === "GET") {
@@ -839,67 +864,76 @@ async function mockProtocol(page: Page) {
       });
     }
     if (path === "/workspaces" && method === "GET") return json(route, {
-      items: [
-        { workspace_id: "ws-xbot", path: "/workspace/XBot", title: xbotWorkspaceTitle, session_ids: xbotSessionOrder.filter((id) => !deletedSessions.has(id)), created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z" },
-        { workspace_id: "ws-history", path: "/workspace/history", title: "History", session_ids: deletedSessions.has("history-session") ? [] : ["history-session"], created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z" },
-      ].filter((workspace) => !removedWorkspaces.has(workspace.workspace_id))
-        .sort((left, right) => workspaceOrder.indexOf(left.workspace_id) - workspaceOrder.indexOf(right.workspace_id)),
-      archived_session_ids: [...archivedSessions],
-      event_cursor: 0,
+      items: workspaces.filter((item) => !removedWorkspaces.has(item.workspace_id)).map((item) => ({
+        ...item, session_count: sessionOrder.filter((id) => !deletedSessions.has(id) && workspaceHasSession(item.workspace_id, id)).length,
+      })),
+      previous_cursor: null, next_cursor: null, event_cursor: 0,
     });
+    if (path === "/workspaces" && method === "POST") {
+      const directory = String(request.postDataJSON().path);
+      const existing = workspaces.find((item) => item.path === directory);
+      if (existing) return json(route, { workspace: existing, created: false });
+      const created = workspace("ws-new", directory, directory.split("/").at(-1) || directory);
+      workspaces.push(created);
+      return json(route, { workspace: created, created: true });
+    }
+    if (path === "/workspaces/archived-sessions" && method === "GET") return json(route, sessionPage([...archivedSessions]));
+    const workspaceSessions = path.match(/^\/workspaces\/([^/]+)\/sessions$/);
+    if (workspaceSessions && method === "GET") {
+      return json(route, sessionPage(sessionOrder.filter((id) => workspaceHasSession(workspaceSessions[1], id))));
+    }
     if (path === "/workspaces/ws-xbot" && method === "PATCH") {
-      xbotWorkspaceTitle = String(request.postDataJSON().title);
-      return json(route, { workspace: { workspace_id: "ws-xbot", path: "/workspace/XBot", title: xbotWorkspaceTitle, session_ids: ["demo-session"], created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:01Z" } });
+      const item = workspaces.find((workspace) => workspace.workspace_id === "ws-xbot")!;
+      item.title = String(request.postDataJSON().title);
+      return json(route, { workspace: item });
     }
     if (path === "/workspaces/ws-xbot" && method === "DELETE") {
       removedWorkspaces.add("ws-xbot");
       return json(route, { workspace_id: "ws-xbot", status: "deleted" });
     }
-    if (path === "/workspaces/ws-xbot/order" && method === "POST") {
-      const before = request.postDataJSON().before_workspace_id as string | null;
-      workspaceOrder = workspaceOrder.filter((workspaceId) => workspaceId !== "ws-xbot");
-      const index = before === null ? workspaceOrder.length : workspaceOrder.indexOf(before);
-      workspaceOrder.splice(index, 0, "ws-xbot");
-      return json(route, { workspace_ids: workspaceOrder });
+    const order = path.match(/^\/workspaces\/([^/]+)\/order$/);
+    if (order && method === "POST") {
+      const [, id] = order;
+      const { before_workspace_id: before } = request.postDataJSON();
+      const [moving] = workspaces.splice(workspaces.findIndex((item) => item.workspace_id === id), 1);
+      const index = before === null ? workspaces.length : workspaces.findIndex((item) => item.workspace_id === before);
+      workspaces.splice(index, 0, moving);
+      return json(route, { workspace_id: id, before_workspace_id: before });
     }
-    if (path === "/workspaces/ws-xbot/sessions/demo-session/order" && method === "POST") {
+    const sessionReorder = path.match(/^\/workspaces\/ws-xbot\/sessions\/([^/]+)\/order$/);
+    if (sessionReorder && method === "POST") {
+      const [, id] = sessionReorder;
       const before = request.postDataJSON().before_session_id as string | null;
-      xbotSessionOrder = xbotSessionOrder.filter((sessionId) => sessionId !== "demo-session");
-      const index = before === null ? xbotSessionOrder.length : xbotSessionOrder.indexOf(before);
-      xbotSessionOrder.splice(index, 0, "demo-session");
-      return json(route, { workspace: { workspace_id: "ws-xbot", path: "/workspace/XBot", title: xbotWorkspaceTitle, session_ids: xbotSessionOrder, created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:02Z" } });
+      sessionOrder.splice(sessionOrder.indexOf(id), 1);
+      sessionOrder.splice(before === null ? sessionOrder.length : sessionOrder.indexOf(before), 0, id);
+      return json(route, { workspace: workspaces.find((item) => item.workspace_id === "ws-xbot") });
     }
-    if (path === "/sessions" && method === "GET") return json(route, {
-      sessions: [
-        { session_id: "demo-session", title: demoSessionTitle, workspace_root: "/workspace/XBot", status: "inactive", active_threads: 0, thread_count: 1, blank: false },
-        { session_id: "second-session", title: "Second session", workspace_root: "/workspace/XBot", status: "inactive", active_threads: 0, thread_count: 1, blank: true },
-        { session_id: "history-session", title: "Historical review", workspace_root: "/workspace/history", status: "inactive", active_threads: 0, thread_count: 1, blank: false },
-        { session_id: "long-session", title: "Long history", workspace_root: "/workspace/long", status: "inactive", active_threads: 0, thread_count: 1, blank: false },
-      ].filter((session) => !deletedSessions.has(session.session_id)),
-      event_cursor: 0,
-    });
+    if (path === "/sessions" && method === "GET") return json(route, sessionPage(sessionOrder));
     if (path === "/sessions/demo-session" && method === "PATCH") {
       demoSessionTitle = String(request.postDataJSON().title);
       return json(route, { session_id: "demo-session", title: demoSessionTitle, workspace_root: "/workspace/XBot", status: "active", active_threads: 1, thread_count: 1, blank: false });
     }
     if (path === "/sessions/demo-session/archive" && method === "PUT") {
       archivedSessions.add("demo-session");
-      return json(route, { archived_session_ids: [...archivedSessions] });
+      return json(route, { session_id: "demo-session", archived: true });
     }
     if (path === "/sessions/demo-session/archive" && method === "DELETE") {
       archivedSessions.delete("demo-session");
-      return json(route, { archived_session_ids: [...archivedSessions] });
+      return json(route, { session_id: "demo-session", archived: false });
     }
-    if (path.startsWith("/sessions/") && method === "DELETE") {
+    if (/^\/sessions\/[^/]+$/.test(path) && method === "DELETE") {
       const sessionId = path.split("/")[2];
       deletedSessions.add(sessionId);
       return json(route, { session_id: sessionId, status: "deleted" });
     }
     if (path === "/sessions" && method === "POST") {
       const payload = request.postDataJSON();
-      const sessionId = String(payload.session_id || "demo-session");
+      const sessionId = String(payload.session_id || "new-session");
       const threadId = String(payload.thread_id || "agent");
-      return json(route, { data: openedThread(sessionId, threadId, String(payload.workspace_root || ""), pendingInputs) });
+      const pending = sessionId === "demo-session" && pendingPermission ? [pendingPermission] : [];
+      if (sessionId === "new-session" && !sessionOrder.includes(sessionId)) sessionOrder.push(sessionId);
+      const cursor = pending.length ? runtimeEvents.get(`${sessionId}/${threadId}`)?.length ?? 0 : 0;
+      return json(route, { data: openedThread(sessionId, threadId, String(payload.workspace_root || ""), pendingInputs, pending, cursor) });
     }
     if (path === "/sessions/demo-session/threads" && method === "POST") {
       return json(route, { data: openedThread("demo-session", "subagent-research", "", []) });
@@ -907,7 +941,7 @@ async function mockProtocol(page: Page) {
     const threadPath = path.match(/^\/sessions\/([^/]+)\/threads(?:\/([^/]+))?$/);
     if (threadPath && method === "GET") {
       const [, sessionId, threadId] = threadPath;
-      if (threadId) return json(route, threadSummary(sessionId, threadId, demoMessageCount));
+      if (threadId) return json(route, { ...threadSummary(sessionId, threadId, demoMessageCount), session_stats: stats });
       const main = sessionId === "history-session" ? "history-main" : sessionId === "long-session" ? "long-main" : "agent";
       const threads = [threadSummary(sessionId, main, demoMessageCount)];
       if (sessionId === "demo-session" && url.searchParams.get("kind") !== "main") {
@@ -935,7 +969,7 @@ async function mockProtocol(page: Page) {
       ],
     });
     if (path.endsWith("/commands") && method === "POST") {
-      const command = String(request.postDataJSON().command || "");
+      const command = String(request.postDataJSON().raw).replace(/^\//, "");
       return json(route, {
         type: "command_result",
         data: {
@@ -951,23 +985,12 @@ async function mockProtocol(page: Page) {
     if (path.endsWith("/trajectory") && method === "GET") {
       const sessionId = path.split("/")[2];
       const threadId = path.split("/")[4];
-      const all = cleared && sessionId === "demo-session" ? [] : trajectoryMessages(sessionId, threadId);
+      const all = cleared && sessionId === "demo-session" ? [] : trajectoryMessages(sessionId, threadId, regenerated);
       const end = Number(url.searchParams.get("before") || url.searchParams.get("cursor") || all.length + 1);
       const limit = Number(url.searchParams.get("limit") || 160);
       const page = all.filter((item) => item.position < end).slice(-limit);
       const older = page.length && page[0].position > 1 ? String(page[0].position) : null;
       return json(route, { page: { items: page, older_cursor: older, newer_cursor: null }, newest_position: all.length });
-    }
-    if (path.endsWith("/messages") && method === "GET") {
-      const sessionId = path.split("/")[2];
-      const all = openSession(sessionId).history;
-      const end = Number(url.searchParams.get("cursor") || all.length);
-      const limit = Number(url.searchParams.get("limit") || all.length);
-      const start = Math.max(0, end - limit);
-      return json(route, {
-        messages: all.slice(start, end),
-        next_cursor: start ? String(start) : null,
-      });
     }
     if (path.endsWith("/history/clear") && method === "POST") {
       demoMessageCount = 0;
@@ -976,20 +999,24 @@ async function mockProtocol(page: Page) {
     }
     if (path.endsWith("/history/regenerate") && method === "POST") {
       regenerated = true;
-      const events = [
-        { type: "history_updated", data: { operation: "regenerate", turns: 1, history: [] } },
-        { type: "message", data: { id: "regen-user", role: "user", content: "Inspect API boundaries", images: [], artifacts: [] } },
-        { type: "turn_started", data: { turn: 1 } },
-        { type: "assistant_message", data: { id: "assistant-1-0", content: "Regenerated from the persisted input.", tool_calls: [] } },
-        { type: "turn_finished", data: { turn: 1 } },
-      ];
-      const requestId = String(request.postDataJSON().request_id || "request-1");
-      publishRuntime(routeSessionId, events, requestId);
-      return sse(route, events);
+      demoMessageCount = 2;
+      const { request_id: requestId } = request.postDataJSON();
+      const input = { kind: "human_input", id: "regen-user", content: "Inspect API boundaries", media: [], artifacts: [] };
+      publishRuntime(routeSessionId, routeThreadId, requestId, [
+        { kind: "history_updated", payload: { operation: "regenerate", mutation: {
+          removed_turns: 1,
+          history: { items: [], older_cursor: null, newer_cursor: null },
+          stats: sessionStats(0),
+        } } },
+        { kind: "turn_started", payload: { turn: 1 } },
+        { kind: "message", payload: input },
+        completedAssistant("regen-answer", "Regenerated from the persisted input."),
+        finishedTurn(1),
+      ]);
+      return route.fulfill({ status: 202 });
     }
     if (path.endsWith("/todos") && method === "GET") return json(route, {
-      schema_version: 1,
-      items: [],
+      version: 0, next_id: 1, tasks: [], edges: [], completed_prerequisites: [], completed_count: 0,
     });
     if (path.endsWith("/jobs") && method === "GET") return json(route, {
       session_id: routeSessionId, thread_id: path.split("/")[4],
@@ -997,13 +1024,8 @@ async function mockProtocol(page: Page) {
     });
     if (path.endsWith("/events")) {
       const after = Number(url.searchParams.get("after") || 0);
-      return runtimeSse(
-        route,
-        (runtimeEvents.get(routeSessionId) || []).filter((event) => event.sequence > after),
-        after,
-        routeSessionId,
-        path.split("/")[4],
-      );
+      return runtimeSse(route, (runtimeEvents.get(`${routeSessionId}/${routeThreadId}`) || [])
+        .filter((event) => event.sequence > after));
     }
     const queueMatch = path.match(/^\/sessions\/[^/]+\/threads\/[^/]+\/queue\/([^/]+)$/);
     if (queueMatch && method === "PATCH") {
@@ -1015,7 +1037,7 @@ async function mockProtocol(page: Page) {
         content: payload.action === "edit" ? String(payload.content || "") : item.content,
         target: payload.action === "steer" || payload.action === "next-step" ? payload.action : item.target,
       });
-      publishRuntime(routeSessionId, [{ type: "queue_updated", data: { items: pendingInputs } }], messageId);
+      publishRuntime(routeSessionId, routeThreadId, messageId, [{ kind: "queue_updated", payload: { items: pendingInputs } }]);
       return json(route, { items: pendingInputs });
     }
     if (path.endsWith("/messages") && method === "POST") {
@@ -1030,152 +1052,118 @@ async function mockProtocol(page: Page) {
           media_count: Array.isArray(payload.media) ? payload.media.length : 0,
           artifact_count: Array.isArray(payload.attachments) ? payload.attachments.length : 0,
         });
-        publishRuntime(routeSessionId, [{ type: "queue_updated", data: { items: pendingInputs } }], requestId);
+        publishRuntime(routeSessionId, routeThreadId, requestId, [{ kind: "queue_updated", payload: { items: pendingInputs } }]);
         return route.fulfill({ status: 204 });
       }
-      demoMessageCount += content.startsWith("Plan") ? 4 : content.startsWith("Write") ? 1 : 2;
+      const publish = (...events: RuntimeEvent[]) => publishRuntime(routeSessionId, routeThreadId, requestId, events);
+      publish({ kind: "turn_started", payload: { turn: 2 } });
       if (content.startsWith("Hold")) {
-        await new Promise((resolve) => setTimeout(resolve, content.startsWith("Hold queue") ? 1600 : 400));
-        const events = [
-          { type: "turn_started", data: { turn: 2 } },
-          { type: "assistant_completed", data: { kind: "assistant", id: "delayed-answer", content: "The delayed turn completed.", reasoning: "", tool_calls: [], timing: { total_ms: 0, first_delta_ms: null }, stop: { kind: "completed" } } },
-          { type: "turn_ended", data: { turn: 2, outcome: { kind: "finished", stop_reason: "completed" } } },
-        ];
-        publishRuntime(routeSessionId, events, requestId);
-        return route.fulfill({ status: 204 });
-      }
-      if (content.startsWith("Write")) {
-        const events = [{
-          type: "permission_request",
-          data: {
-            request_id: "permission-1",
-            source: "tool",
-            reason: "Write the requested report",
-            tool_call: { id: "call-write", name: "filesystem_write", args: { path: "report.md" } },
-            decision: "ask",
-            resume_supported: true,
-          },
-        }];
-        pendingPermission = events[0];
-        publishRuntime(routeSessionId, events, requestId);
-        return sse(route, events);
-      }
-      if (content.startsWith("Plan")) {
-        const todos = [
-          { id: "1", subject: "Inspect the bug", status: "in_progress", blocks: [], blockedBy: [] },
-          { id: "2", subject: "Verify the fix", status: "pending", blocks: [], blockedBy: [] },
-        ];
-        const current = [
+        const delay = content.startsWith("Hold queue") ? 1600 : 400;
+        setTimeout(() => {
+          publish(completedAssistant("delayed-answer", "The delayed turn completed."), finishedTurn(2));
+        }, delay);
+      } else if (content.startsWith("Write")) {
+        pendingPermission = {
+          kind: "permission_request", interaction_id: "permission-1", source: "tool",
+          subject: { kind: "tool", tool_call: toolCall("call-write", "write", { path: "report.md" }) },
+          reason: "Write the requested report", approval_kind: "permission", resume_supported: true,
+        };
+        publish({ kind: "permission_request", payload: pendingPermission });
+      } else if (content.startsWith("Plan")) {
+        const tasks = [
           { id: "1", subject: "Inspect the bug", status: "completed", blocks: [], blockedBy: [] },
           { id: "2", subject: "Verify the fix", status: "in_progress", activeForm: "Verifying the fix", blocks: [], blockedBy: [] },
         ];
-        const events = [
-          { type: "turn_started", data: { turn: 2 } },
-          { type: "tool_calls_started", data: { tool_calls: [{ id: "todo-1", name: "task_update", args: { taskId: "2", status: "in_progress" } }] } },
-          { type: "tool_result", data: {
-            tool_call_id: "todo-1",
-            name: "task_update",
-            content: "Updated task #2: in_progress",
-            status: "success",
-            data: { kind: "todo_snapshot", schema_version: 2, next_id: 3, tasks: current },
-          } },
-          { type: "assistant_message", data: { content: "I will work through the checklist.", tool_calls: [] } },
-          { type: "turn_finished", data: { turn: 2, status_slots: { goal: "active" } } },
-        ];
-        publishRuntime(routeSessionId, events, requestId);
-        return sse(route, events);
-      }
-      if (content.startsWith("Long tool")) {
+        const call = toolCall("todo-1", "task_update", { task_id: "2", status: "in_progress" });
+        publish(
+          startedTool(call),
+          completedTool(call, "Updated task #2: in_progress", { kind: "todo_snapshot", schema_version: 2, next_id: 3, tasks }),
+          completedAssistant("plan-answer", "I will work through the checklist."),
+          finishedTurn(2),
+        );
+      } else if (content.startsWith("Long tool")) {
         const output = Array.from({ length: 40 }, (_, index) => `line-${index}`).join("\n");
-        const events = [
-          { type: "turn_started", data: { turn: 2 } },
-          { type: "tool_calls_started", data: { tool_calls: [{ id: "shell-long", name: "shell", args: { command: "emit-lines" } }] } },
-          { type: "tool_result", data: { tool_call_id: "shell-long", name: "shell", content: output, status: "success" } },
-          { type: "assistant_message", data: { content: "Long output inspected.", tool_calls: [] } },
-          { type: "turn_finished", data: { turn: 2, status_slots: { goal: "active" } } },
-        ];
-        publishRuntime(routeSessionId, events, requestId);
-        return sse(route, events);
-      }
-      if (content.startsWith("Edit file")) {
+        const call = toolCall("shell-long", "shell", { command: "emit-lines" });
+        publish(
+          startedTool(call), completedTool(call, output),
+          completedAssistant("shell-answer", "Long output inspected."),
+          finishedTurn(2),
+        );
+      } else if (content.startsWith("Edit file")) {
         const replacement = Array.from({ length: 20 }, (_, index) => `replacement-${index}`).join("\n");
-        const events = [
-          { type: "turn_started", data: { turn: 2 } },
-          { type: "tool_calls_started", data: { tool_calls: [{
-            id: "edit-long",
-            name: "edit",
-            args: {
-              mode: "replace",
-              path: "src/app.py",
-              old_text: "old implementation",
-              new_text: replacement,
-            },
-          }] } },
-          { type: "tool_result", data: {
-            tool_call_id: "edit-long",
-            name: "edit",
-            content: "Updated src/app.py",
-            status: "success",
-            data: { changed: true, resolved_path: "/workspace/XBot/src/app.py" },
-            artifacts: [{
-              id: "tool_results/edit-report.txt",
-              kind: "tool_results",
-              media_type: "text/plain",
-              name: "edit-report.txt",
-              size: 1536,
-              sha256: "mock-sha256",
-            }],
-          } },
-          { type: "assistant_message", data: { content: "The file was updated.", tool_calls: [] } },
-          { type: "turn_finished", data: { turn: 2, status_slots: { goal: "active" } } },
-        ];
-        publishRuntime(routeSessionId, events, requestId);
-        return sse(route, events);
+        const call = toolCall("edit-long", "edit", {
+          mode: "replace", path: "src/app.py", old_text: "old implementation", new_text: replacement,
+        });
+        publish(
+          startedTool(call),
+          completedTool(call, "Updated src/app.py", { changed: true, resolved_path: "/workspace/XBot/src/app.py" }, [{
+            id: "tool_results/edit-report.txt", kind: "tool_results", media_type: "text/plain", name: "edit-report.txt",
+            size: 1536, sha256: "mock-sha256",
+          }]),
+          completedAssistant("edit-answer", "The file was updated."),
+          finishedTurn(2),
+        );
+      } else {
+        const content = "The Web client remains behind the typed v3 API.";
+        const reasoning = "I am checking the public resources.";
+        demoMessageCount += 2;
+        stats = sessionStats(2);
+        publish(
+          { kind: "assistant_reasoning_delta", payload: { text: reasoning } },
+          { kind: "assistant_text_delta", payload: { text: content } },
+          completedAssistant("review-answer", content, reasoning),
+          { kind: "usage_updated", payload: { snapshot: usage(1080, 290, 1200) } },
+          finishedTurn(2),
+        );
       }
-      const events = [
-        { type: "turn_started", data: { turn: 2 } },
-        { type: "assistant_message_delta", data: { reasoning: "I am checking the public resources." } },
-        { type: "assistant_message_delta", data: { content: "The Web client remains behind the typed v3 API." } },
-        { type: "assistant_message", data: { content: "The Web client remains behind the typed v3 API.", tool_calls: [] } },
-        { type: "usage", data: { input_tokens: 280, output_tokens: 90, total_tokens: 370, requests: 1, context_tokens: 1200 } },
-        { type: "turn_finished", data: {
-          turn: 2,
-          status_slots: { goal: "active" },
-          session_stats: {
-            turns: 2, steps: 2, llm_ms: 2400, tool_ms: 300,
-            ttft_ms: 420, ttft_steps: 2, decode_ms: 1980, decode_tokens: 290,
-          },
-        } },
-      ];
-      publishRuntime(routeSessionId, events, requestId);
-      return sse(route, events);
+      return route.fulfill({ status: 202 });
     }
-    if (path.endsWith("/interactions/permission-response")) return json(route, {
-      request_id: "permission-1",
-      recorded: true,
-      pending_interactions: [],
-    });
+    if (path.endsWith("/interactions/permission-response") && method === "POST") {
+      const body = request.postDataJSON();
+      if (body.request_id !== pendingPermission?.interaction_id) return json(route, { code: "invalid_request" }, 400);
+      pendingPermission = null;
+      const response = {
+        kind: "permission_response_recorded",
+        interaction_id: body.request_id,
+        approval: body.decision === "allow" ? { kind: "allowed", scope: body.scope, reviewer: "human" } : { kind: "denied", reason: "Rejected" },
+        pending_ids: [],
+      };
+      publishRuntime(routeSessionId, routeThreadId, "approval-turn", [{ kind: response.kind, payload: response }, finishedTurn(2)]);
+      return json(route, response);
+    }
     return json(route, { code: "not_mocked", message: `${method} ${path}` }, 404);
   });
+}
+
+function workspace(workspace_id: string, path: string, title: string) {
+  return { workspace_id, path, title, session_count: 0, created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z" };
+}
+
+function sessionStats(turns: number): SessionStatsData {
+  return {
+    turns, steps: turns, llm_ms: turns * 1000, tool_ms: turns * 300,
+    ttft_ms: turns * 200, ttft_steps: turns, decode_ms: turns * 800, decode_tokens: turns * 200,
+  };
 }
 
 function threadSummary(sessionId: string, threadId: string, demoMessageCount: number) {
   const child = threadId === "subagent-research";
   const history = sessionId === "history-session";
   const long = sessionId === "long-session";
+  const blank = sessionId === "second-session" || sessionId === "new-session";
   return {
     session_id: sessionId, thread_id: threadId, status: "active", kind: child ? "subagent" : "main",
     turn_status: "idle", parent_thread_id: child ? "agent" : "", agent: child ? "researcher" : "default",
     provider: "minimax", model: "Minimax-M3", model_mode: "high", context_window: 32000,
-    message_count: sessionId === "second-session" ? 0 : history ? 2 : long ? 200 : demoMessageCount,
-    usage: usage(), session_stats: { turns: 1, steps: 1, llm_ms: 1000, tool_ms: 300, ttft_ms: 200, ttft_steps: 1, decode_ms: 800, decode_tokens: 200 },
+    message_count: blank ? 0 : history ? 2 : long ? 200 : demoMessageCount,
+    usage: usage(), session_stats: sessionStats(blank ? 0 : 1),
     pending_interactions: [], status_slots: { goal: "active" },
     workspace_root: history ? "/workspace/history" : long ? "/workspace/long" : "/workspace/XBot",
-    title: history ? "Historical review" : long ? "Long history" : sessionId === "second-session" ? "Second session" : "Demo session",
+    title: history ? "Historical review" : long ? "Long history" : sessionId === "second-session" ? "Second session" : blank ? "New session" : "Demo session",
   };
 }
 
-function openedThread(sessionId: string, threadId: string, workspace: string, pendingInputs: unknown[]) {
+function openedThread(sessionId: string, threadId: string, workspace: string, pendingInputs: unknown[], pendingInteractions: JsonObject[] = [], eventCursor = 0) {
   const summary = threadSummary(sessionId, threadId, 3);
   return {
     key: { session_id: sessionId, thread_id: threadId },
@@ -1187,137 +1175,87 @@ function openedThread(sessionId: string, threadId: string, workspace: string, pe
         generation: { mode: { kind: "reasoning", effort: "high" } }, context_window: summary.context_window,
       } },
     },
-    usage: usage(), status_slots: summary.status_slots, event_cursor: 0,
+    usage: usage(), status_slots: summary.status_slots, event_cursor: eventCursor,
     history: { items: [], older_cursor: null, newer_cursor: null },
-    pending_inputs: pendingInputs, pending_interactions: [],
+    pending_inputs: pendingInputs, pending_interactions: pendingInteractions,
   };
 }
 
-function trajectoryMessages(sessionId: string, threadId: string) {
+function trajectoryMessages(sessionId: string, threadId: string, regenerated: boolean) {
   const human = (id: string, content: string) => ({ kind: "human_input", id, parts: [{ kind: "text", text: content }], artifacts: [] });
-  const assistant = (id: string, content: string, reasoning = "", calls: unknown[] = []) => ({
+  const assistant = (id: string, content: string, reasoning = "", calls: ToolCall[] = []) => ({
     kind: "assistant", id, parts: [{ kind: "text", text: content }, { kind: "reasoning", text: reasoning }, ...calls],
     exchange: { timing: { total_ms: 0, first_delta_ms: null }, stop: { kind: "completed" } },
   });
   let messages: object[];
   if (threadId === "subagent-research") {
     messages = [human("child-user", "Inspect persistence"), assistant("child-answer", "Subagent inspected the persistence boundary.")];
-  } else if (sessionId === "second-session") {
+  } else if (sessionId === "second-session" || sessionId === "new-session") {
     messages = [];
   } else if (sessionId === "history-session") {
     messages = [human("history-user", "Review the persisted workspace"), assistant("history-answer", "A persisted answer from history.", "I checked the persisted context.")];
   } else if (sessionId === "long-session") {
     messages = Array.from({ length: 100 }, (_, i) => [human(`user-${i}`, `Historical message ${i + 1}`), assistant(`answer-${i}`, `Historical answer ${i + 1}`)]).flat();
+  } else if (regenerated && sessionId === "demo-session") {
+    messages = [human("regen-user", "Inspect API boundaries"), assistant("regen-answer", "Regenerated from the persisted input.")];
   } else {
+    const call = toolCall("call-read", "filesystem_read", { path: "docs/sdk.md" });
     messages = [
       human("demo-user", "Inspect API boundaries"),
-      assistant("demo-answer", "I will inspect the public SDK surface.", "", [{ type: "tool_call", id: "call-read", name: "filesystem_read", args: { path: "docs/sdk.md" } }]),
-      { kind: "tool", id: "demo-tool", call: { id: "call-read", name: "filesystem_read" }, outcome: { kind: "succeeded", output: { parts: [{ kind: "text", text: "Protocol v3 is the source contract." }], structured: null, artifacts: [] } }, timing: { duration_ms: 0 } },
+      assistant("demo-answer", "I will inspect the public SDK surface.", "", [call]),
+      toolRecord(call, "Protocol v3 is the source contract."),
     ];
   }
   return messages.map((message, index) => ({ kind: "message_appended", position: index + 1, message }));
 }
 
-function openSession(sessionId = "demo-session", workspaceOverride = "", historyLimit = 0) {
-  const historical = sessionId === "history-session";
-  const longHistory = sessionId === "long-session";
-  const blank = sessionId === "second-session";
-  const history = blank ? [] : historical ? [
-    { role: "user", content: "Review the persisted workspace", tool_calls: [], tool_call_id: "", status: "", data: null, error: null, artifacts: [] },
-    { role: "assistant", content: "A persisted answer from history.", reasoning: "I checked the persisted context.", tool_calls: [], tool_call_id: "", status: "", data: null, error: null, artifacts: [] },
-  ] : longHistory ? Array.from({ length: 100 }, (_, index) => [
-    { role: "user", content: `Historical message ${index + 1}`, tool_calls: [], tool_call_id: "", status: "", data: null, error: null, artifacts: [] },
-    { role: "assistant", content: `Historical answer ${index + 1}`, tool_calls: [], tool_call_id: "", status: "", data: null, error: null, artifacts: [] },
-  ]).flat() : [
-    { role: "user", content: "Inspect API boundaries", tool_calls: [], tool_call_id: "", status: "", data: null, error: null, artifacts: [] },
-    { role: "assistant", content: "I will inspect the public SDK surface.", tool_calls: [{ id: "call-read", name: "filesystem_read", args: { path: "docs/sdk.md" } }], tool_call_id: "", status: "", data: null, error: null, artifacts: [] },
-    { role: "tool", content: "Protocol v3 is the source contract.", tool_calls: [], tool_call_id: "call-read", status: "success", data: null, error: null, artifacts: [] },
-  ];
-  const start = historyLimit ? Math.max(0, history.length - historyLimit) : 0;
+function usage(input = 800, output = 200, context = input) {
   return {
-    session_id: sessionId,
-    thread_id: historical ? "history-main" : longHistory ? "long-main" : "agent",
-    status: "ready",
-    agent_name: "default",
-    workspace_root: workspaceOverride || (historical ? "/workspace/history" : longHistory ? "/workspace/long" : "/workspace/XBot"),
-    provider: "minimax",
-    model: "Minimax-M3",
-    model_mode: "high",
-    context_window: 32000,
-    usage: usage(),
-    session_stats: {
-      turns: 1, steps: 1, llm_ms: 1000, tool_ms: 300,
-      ttft_ms: 200, ttft_steps: 1, decode_ms: 800, decode_tokens: 200,
-    },
-    status_slots: { goal: "active" },
-    pending_inputs: [],
-    history: history.slice(start).map((item) => ({ images: [], ...item })),
-    history_cursor: start ? String(start) : null,
-    event_cursor: 0,
+    total_counters: { input, output, cache_read: 0, cache_create: 0, prompt_cache_write: 0 },
+    latest_turn_observation: { estimated_input_tokens: input, observed_context: { kind: "provider_measured", tokens: context } },
   };
 }
 
-function usage() {
+type RuntimeEvent = Pick<ServerEvent, "kind" | "payload">;
+
+function toolCall(id: string, name: string, args: JsonObject): ToolCall {
+  return { type: "tool_call", id, name, args };
+}
+
+function toolRecord(call: ToolCall, text: string, structured: JsonObject | null = null, artifacts: ArtifactRef[] = []): ConversationRecord {
   return {
-    total_counters: { input: 800, output: 200, cache_read: 0, cache_create: 0, prompt_cache_write: 0 },
-    latest_turn_observation: { estimated_input_tokens: 800, observed_context: { kind: "provider_measured", tokens: 800 } },
+    kind: "tool", id: `tool-${call.id}`, call: { id: call.id, name: call.name },
+    outcome: { kind: "succeeded", output: { parts: [{ kind: "text", text }], structured, artifacts } },
+    timing: { duration_ms: 0 },
   };
+}
+
+function startedTool(call: ToolCall): RuntimeEvent {
+  return { kind: "tool_calls_started", payload: { calls: [{ call, category: "builtin" }] } };
+}
+
+function completedTool(call: ToolCall, text: string, structured: JsonObject | null = null, artifacts: ArtifactRef[] = []): RuntimeEvent {
+  return { kind: "tool_completed", payload: toolRecord(call, text, structured, artifacts) };
+}
+
+function completedAssistant(id: string, content: string, reasoning = ""): RuntimeEvent {
+  const message: ConversationRecord = {
+    kind: "assistant", id, content, reasoning, tool_calls: [],
+    timing: { total_ms: 0, first_delta_ms: null }, stop: { kind: "completed" },
+  };
+  return { kind: "assistant_completed", payload: message };
+}
+
+function finishedTurn(turn: number): RuntimeEvent {
+  return { kind: "turn_ended", payload: { turn, outcome: { kind: "finished", stop_reason: "completed" }, duration_ms: 1000 } };
 }
 
 function json(route: Route, body: unknown, status = 200) {
   return route.fulfill({ status, contentType: "application/json", body: JSON.stringify(body) });
 }
 
-function sse(route: Route, events: Array<{ type: string; data: Record<string, unknown> }>) {
-  const envelopes = [...events, { type: "end", data: { status: "ok" } }];
-  const body = envelopes.map((event, index) => {
-    const payload = {
-      protocol_version: "xbotv2.v3",
-      session_id: "demo-session",
-      thread_id: "agent",
-      request_id: "request-1",
-      sequence: index + 1,
-      ...event,
-    };
-    return `event: ${event.type}\nid: ${index + 1}\ndata: ${JSON.stringify(payload)}\n\n`;
-  }).join("");
-  return route.fulfill({ status: 200, contentType: "text/event-stream", body });
-}
-
-function runtimeSse(
-  route: Route,
-  events: Array<{
-    type: string;
-    data: Record<string, unknown>;
-    requestId: string;
-    sequence: number;
-  }>,
-  after: number,
-  sessionId: string,
-  threadId: string,
-) {
-  const body = [
-    ...events.map((event) => ({
-      protocol_version: "xbotv2.v3",
-      session_id: sessionId,
-      thread_id: threadId,
-      scope: event.type === "queue_updated"
-        ? { kind: "session" }
-        : { kind: "turn", turn_id: event.requestId },
-      sequence: event.sequence,
-      kind: event.type,
-      payload: event.data,
-    })),
-    {
-      protocol_version: "xbotv2.v3",
-      session_id: sessionId,
-      thread_id: threadId,
-      scope: { kind: "session" },
-      sequence: events.at(-1)?.sequence ?? after,
-      kind: "end",
-      payload: { status: "ok" },
-    },
-  ].map((event) => (
+function runtimeSse(route: Route, events: ServerEvent[]) {
+  const body = events.map((event) => (
     `event: ${event.kind}\nid: ${event.sequence}\ndata: ${JSON.stringify(event)}\n\n`
   )).join("");
   return route.fulfill({ status: 200, contentType: "text/event-stream", body });
