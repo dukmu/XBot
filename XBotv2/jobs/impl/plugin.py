@@ -8,7 +8,7 @@ from __future__ import annotations
 from XBotv2.agentloop.api.contracts import AGENT_LOOP
 from XBotv2.commands.api.contracts import COMMANDS
 
-import json
+import logging
 from functools import partial
 from xcore.api.context import Context
 from XBotv2.agentloop.api.events import RUNTIME_EVENT
@@ -38,13 +38,15 @@ from XBotv2.jobs.impl.tools import build_job_tool
 from XBotv2.jobs.impl.shell import shell_job_tool
 from XBotv2.jobs.api.protocol import job_completed_event, job_updated_event
 from XBotv2.jobs.impl.registry import JobRegistry
-from XBotv2.jobs.impl.history import JobHistory, SCHEMA
-from XBotv2.persistence.api.contracts import Domain, PERSISTENCE, ThreadScope
+from XBotv2.jobs.impl.history import JobHistory, JobRecord
+from XBotv2.persistence.api.contracts import PERSISTENCE, ThreadScope
+from XBotv2.persistence.api.orm import Models
 from XBotv2.session.api.storage import COPY_SESSION, SESSION_LEASE, THREAD_REPOSITORY
 from xcore.api.services import ServiceKey
 
+_log = logging.getLogger("xbotv2.jobs")
 JOB_REGISTRY = ServiceKey[JobRegistry]("jobs.registry")
-_HISTORY = ServiceKey[Domain]("jobs.storage")
+_HISTORY = ServiceKey[Models]("jobs.storage")
 from XBotv2.core.api.operations import EmptyRequest
 from XBotv2.session.api.contracts import PREPARE_FORK, PrepareFork
 from XBotv2.session.api.events import DEFER_IDLE_UNLOAD
@@ -135,28 +137,26 @@ class JobHandlers:
 
     async def publish_completion(self, view: JobView) -> None:
         event = job_completed_event(view)
-        payload = event.model_dump(mode="json")
-        await self._engine.submit_input(
-            InboxItem(
-                target=InboxTarget.NEXT_STEP,
-                input=RuntimeInput(
-                    source=view.id,
-                    event="job/completed",
-                    content=prompt_container(
-                        "runtime_event",
-                        [
-                            prompt_element(
-                                "payload",
-                                json.dumps(payload, ensure_ascii=False, sort_keys=True),
-                                attributes={"encoding": "json"},
-                            )
-                        ],
-                        attributes={"source": "jobs", "event": "completed"},
+        try:
+            await self._engine.submit_input(
+                InboxItem(
+                    target=InboxTarget.NEXT_STEP,
+                    input=RuntimeInput(
+                        source=view.id,
+                        event="job/completed",
+                        content=prompt_container(
+                            "runtime_event",
+                            [prompt_element(
+                                "payload", event.model_dump_json(), attributes={"encoding": "json"},
+                            )],
+                            attributes={"source": "jobs", "event": "completed"},
+                        ),
                     ),
                 ),
-            ),
-            wake=False,
-        )
+                wake=False,
+            )
+        except OperationError as error:
+            _log.warning("job completion input was not queued job_id=%s code=%s", view.id, error.code)
         await self._events.emit(
             RUNTIME_EVENT,
             RuntimeEvent(event=event),
@@ -194,7 +194,7 @@ def mount_process(ctx, config):
         completed_bytes=config.completed_bytes,
     )
     ctx.provide(JOB_REGISTRY, registry)
-    ctx.provide(_HISTORY, ctx.require(PERSISTENCE).bind(SCHEMA))
-    ctx.on(COPY_SESSION, lambda event: event.completed.add(SCHEMA.owner))
+    ctx.provide(_HISTORY, ctx.require(PERSISTENCE).bind("jobs", JobRecord))
+    ctx.on(COPY_SESSION, lambda event: event.completed.add("jobs"))
     ctx.dispose(registry.shutdown)
     ctx.inject(["server", "sessions"], mount_http)

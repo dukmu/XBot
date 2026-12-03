@@ -15,7 +15,7 @@ from XBotv2.workspaces.impl.service import WorkspaceRegistry
 from XBotv2.workspaces.api.contracts import WORKSPACE_RESOURCE_CHANGED
 from XBotv2.workspaces.impl.protocol import build_router
 from XBotv2.workspaces.impl.directories import DirectoryBrowser
-from XBotv2.workspaces.impl.storage import SCHEMA
+from XBotv2.workspaces.impl.storage import MODELS
 
 
 @pytest.fixture
@@ -25,7 +25,7 @@ async def workspace_state(tmp_path):
         registry = root.require(WORKSPACES)
         for workspace in (await registry.list()).items:
             await registry.delete(workspace.workspace_id)
-        yield root.require(PERSISTENCE).bind(SCHEMA).at(Global())
+        yield root.require(PERSISTENCE).bind("workspaces", *MODELS).at(Global())
     finally:
         await root.close()
 

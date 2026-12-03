@@ -119,43 +119,81 @@ class _ReadStream(io.BufferedReader):
         metadata["sha256"] = self.digest.hexdigest()
 
 
+_TEXT_CHUNK_CHARS = 64 * 1024
+_LINE_BREAK = re.compile(r"\r\n?|\n")
+
+
+def _text_chunks(handle):
+    carry = ""
+    while chunk := handle.read(_TEXT_CHUNK_CHARS):
+        chunk = carry + chunk
+        # Keep CRLF together across reads without normalizing the original text.
+        chunk, carry = (chunk[:-1], "\r") if chunk.endswith("\r") else (chunk, "")
+        if chunk:
+            yield chunk
+    if carry:
+        yield carry
+
+
+def _line_fragments(chunk):
+    start = 0
+    for ending in _LINE_BREAK.finditer(chunk):
+        end = ending.end()
+        yield chunk[start:end], True
+        start = end
+    if start < len(chunk):
+        yield chunk[start:], False
+
+
 def _read_text_page(handle, path, offset, limit, char_offset, max_chars) -> dict[str, JsonValue]:
     parts: list[str] = []
-    chars = 0
-    total_lines = 0
-    returned_lines = 0
-    next_offset = offset
-    next_char_offset = char_offset
-    partial = False
-    first_selected_seen = False
-    for index, line in enumerate(handle):
-        total_lines = index + 1
-        if index < offset or partial or returned_lines >= limit:
-            continue
-        skip = char_offset if not first_selected_seen else 0
-        first_selected_seen = True
-        if skip > len(line):
-            raise FilesystemError(
-                "invalid_range",
-                f"char_offset {char_offset} exceeds line {offset + 1}",
-                path=path,
-            )
-        segment = line[skip:]
-        remaining = max_chars - chars
-        if len(segment) > remaining:
-            parts.append(segment[:remaining])
-            chars += remaining
-            next_offset = index
-            next_char_offset = skip + remaining
-            partial = True
-            continue
-        parts.append(segment)
-        chars += len(segment)
-        returned_lines += 1
-        next_offset = index + 1
-        next_char_offset = 0
+    remaining = max_chars
+    breaks = returned_lines = column = 0
+    next_offset, next_char_offset = offset, char_offset
+    partial = unterminated = False
 
-    content = "".join(parts)
+    def invalid_column() -> FilesystemError:
+        return FilesystemError(
+            "invalid_range", f"char_offset {char_offset} exceeds line {offset + 1}", path=path,
+        )
+
+    for chunk in _text_chunks(handle):
+        line = breaks
+        breaks += chunk.count("\n") + chunk.count("\r") - chunk.count("\r\n")
+        unterminated = not chunk.endswith(("\r", "\n"))
+        if partial or returned_lines >= limit or breaks < offset:
+            continue
+        for fragment, ended in _line_fragments(chunk):
+            if line < offset:
+                line += ended
+                continue
+            skip = max(0, char_offset - column) if line == offset else 0
+            if ended and skip > len(fragment):
+                raise invalid_column()
+            piece = fragment[skip:skip + remaining]
+            if piece:
+                parts.append(piece)
+            remaining -= len(piece)
+            if len(fragment) - skip > len(piece):
+                next_offset, next_char_offset = line, column + skip + len(piece)
+                partial = True
+                break
+            if ended:
+                returned_lines += 1
+                line += 1
+                column = 0
+                next_offset, next_char_offset = line, 0
+                if returned_lines >= limit:
+                    break
+            else:
+                column += len(fragment)
+
+    total_lines = breaks + unterminated
+    if unterminated and not partial and returned_lines < limit and breaks >= offset:
+        if breaks == offset and char_offset > column:
+            raise invalid_column()
+        returned_lines += 1
+        next_offset, next_char_offset = total_lines, 0
     truncated_after = partial or next_offset < total_lines
     return {
         "is_text": True,
@@ -165,12 +203,12 @@ def _read_text_page(handle, path, offset, limit, char_offset, max_chars) -> dict
         "limit": limit,
         "max_chars": max_chars,
         "returned_lines": returned_lines,
-        "returned_chars": len(content),
+        "returned_chars": max_chars - remaining,
         "truncated_before": offset > 0 or char_offset > 0,
         "truncated_after": truncated_after,
         "next_offset": next_offset if truncated_after else None,
         "next_char_offset": next_char_offset if truncated_after else None,
-        "content": content,
+        "content": "".join(parts),
     }
 
 

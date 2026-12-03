@@ -4,7 +4,8 @@ from hashlib import sha256
 
 from XBotv2.agentloop.api.contracts import AGENT_LOOP, InboxItem, RuntimeInput
 from XBotv2.core.api.domain import InboxTarget, MessageId
-from XBotv2.persistence.api.contracts import Domain, SessionScope
+from XBotv2.persistence.api.contracts import SessionScope
+from XBotv2.persistence.api.orm import Models
 from XBotv2.session.api.contracts import SessionNotFound, ThreadNotActive
 from XBotv2.session.api.storage import THREAD_REPOSITORY
 from XBotv2.team.api.models import DeliveryResult, Published
@@ -13,7 +14,7 @@ from XBotv2.team.impl.storage import TeamFailure, TeamStorage
 
 
 class TeamService:
-    def __init__(self, domain: Domain, session_id: str, sessions, archive, *, lease=None):
+    def __init__(self, domain: Models, session_id: str, sessions, archive, *, lease=None):
         self.sessions = sessions
         self.session_id = session_id
         self.storage = TeamStorage(domain.at(SessionScope(session_id), lease), session_id)
@@ -21,7 +22,7 @@ class TeamService:
         self._read_only = lease is None
 
     @classmethod
-    async def for_actor(cls, domain: Domain, sessions, archive, actor):
+    async def for_actor(cls, domain: Models, sessions, archive, actor):
         try:
             scope = await sessions.locate(actor.session_id, actor.thread_id)
         except ThreadNotActive:

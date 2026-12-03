@@ -2,41 +2,33 @@
 
 from __future__ import annotations
 
+from peewee import CompositeKey
+
 from XBotv2.core.api.domain import RequestObservation, UsageDelta, UsageSnapshot
 from XBotv2.core.api.file_io import run_file_io
-from XBotv2.persistence.api.contracts import (
-    Domain,
-    Field,
-    Model,
-    OwnerSchema,
-    ReadTx,
-    ScopedStore,
-    ThreadScope,
-    ValueType,
-    WriteLease,
-)
+from XBotv2.persistence.api.contracts import ThreadScope, WriteLease
+from XBotv2.persistence.api.orm import DocumentField, Models, Read, Record, Repository
 from XBotv2.session.api.storage import ThreadRepository
 
-_SNAPSHOT = Model(
-    "snapshot",
-    "thread",
-    (Field("id", ValueType.TEXT), Field("body", ValueType.TEXT)),
-    ("id",),
-)
-_KEY = ("current",)
-SCHEMA = OwnerSchema("usage", 1, (_SNAPSHOT,))
+OWNER = "usage"
 
 
-def _read(tx: ReadTx) -> UsageSnapshot:
-    return _decode(tx.get(_SNAPSHOT, _KEY))
+class UsageRecord(Record):
+    body = DocumentField(UsageSnapshot)
+
+    class Meta:
+        table_name = "data:usage:snapshot"
+        without_rowid = True
+        primary_key = CompositeKey("scope")
 
 
-def _decode(row) -> UsageSnapshot:
-    return UsageSnapshot.model_validate_json(row["body"]) if row is not None else UsageSnapshot()
+def _read(tx: Read) -> UsageSnapshot:
+    row = tx.get(UsageRecord, ())
+    return row["body"] if row is not None else UsageSnapshot()
 
 
 class UsageRepository:
-    def __init__(self, store: ScopedStore, thread: ThreadRepository) -> None:
+    def __init__(self, store: Repository, thread: ThreadRepository) -> None:
         self._store, self._thread = store, thread
 
     async def read(self) -> UsageSnapshot:
@@ -44,13 +36,8 @@ class UsageRepository:
 
     async def add(self, observation: RequestObservation, usage: UsageDelta) -> UsageSnapshot:
         def write(tx):
-            row = tx.get(_SNAPSHOT, _KEY)
-            snapshot = _decode(row).add(observation, usage)
-            body = snapshot.model_dump_json()
-            if row is None:
-                tx.insert(_SNAPSHOT, {"id": _KEY[0], "body": body})
-            else:
-                tx.update(_SNAPSHOT, _KEY, {"body": body})
+            snapshot = _read(tx).add(observation, usage)
+            tx.put(UsageRecord, {"body": snapshot})
             return snapshot
 
         await self._thread.ensure()
@@ -58,7 +45,7 @@ class UsageRepository:
 
 
 class UsageArchive:
-    def __init__(self, domain: Domain) -> None:
+    def __init__(self, domain: Models) -> None:
         self._domain = domain
 
     async def read(self, session_id: str, thread_id: str) -> UsageSnapshot:

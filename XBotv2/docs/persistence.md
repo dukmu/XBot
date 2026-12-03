@@ -1,42 +1,51 @@
 # Persistence and storage
 
-The [storage and recovery reference](../.agents/skills/xbot-plugin-development/references/session-trace.md)
-define owner schemas, scopes, transactions, pagination and write leases.
-The public types and store factory live in
-[persistence.api.contracts](../persistence/api/contracts.py).
-
 The Python backend uses `<data-root>/storage/state.sqlite3` in WAL mode.
-Each thread's `sessions/<id>/threads/<id>/rollout.jsonl` is the source of
-committed conversation facts. The SQLite history, inbox and execution tables
-are projections with a byte checkpoint per thread. See the
-[rollout contract](../../SESSION_ROLLOUT.md).
-Session and thread writes use an exclusive session lease. Each plugin binds
-its schema, then opens a handle at global, session or thread scope. Plugins
-declare queries and indexes for their own models. Opening a blank thread
-keeps it in memory until it has state to persist.
+Session owns session and thread identities and coordinates forks. AgentLoop
+owns conversation facts. Each thread's
+`sessions/<session>/threads/<thread>/rollout.jsonl` stores the committed
+events and message bodies. SQLite holds AgentLoop's positions, statuses and
+query indexes. Each other plugin owns its durable state.
 
-Database initialization is serialized by a local file lock. The initialized
-database and new session-owned objects are published from staged files.
-Artifact forks can use hard links or stream a copy in bounded chunks. For a
-user-selected backup or export path, exclusive creation preserves any existing
-file. On a filesystem without hard links, a new export can be visible during
-its copy. Use the file after the command completes.
+## Declaring plugin data
 
-Session owns identity, the session directory, and fork coordination.
-AgentLoop owns message bodies, transcripts, working sets, inbox and
-execution records. Long tool output and media can live in immutable
-session-level objects. AgentLoop resolves their references through the
-active thread's artifact store. Todo, Usage, Permissions, Goal, Jobs, Team
-and Workspaces bind their own schemas. During fork, each owner copies its
-data before Session publishes the new entry.
+Define a Peewee model that extends
+[`Record`](../persistence/api/orm.py). Give its table a
+`data:<owner>:<name>` name and declare its global, session or thread scope.
+Put `scope` first in the primary key and in indexes that serve scoped
+queries. Use normal columns for values filtered, joined or ordered by a query.
+Use `DocumentField(Type)` for a bounded document read and written as one
+value. The field validates the Python type and encodes it as SQLite text.
 
-Transcript pages seek by persistent position with a row and byte budget.
-Compaction replaces the model working set while preserving the transcript.
-Reopening a thread catches up its unprojected log suffix and loads the current
-working set. Workspace membership follows
-the session directory's durable revision cursor. Artifact bodies and saved
-Shell output support range reads.
+Bind the models once in a process facet with
+`ctx.require(PERSISTENCE).bind(owner, *models)`. Open a repository with
+`models.at(scope, lease)`. Use `read` and `write` with synchronous callbacks
+and schedule them through `run_file_io` from async code. Query via
+`tx.relation(Model)` and Peewee expressions. Pass a stable unique order and
+`PageRequest(rows, bytes, after)` to `tx.page`. Use `tx.scan` to consume
+successive pages inside the same transaction. A global query over
+session or thread rows requires an explicit `catalog=(Model, ...)` binding.
+See the [working plugin example](../.agents/skills/xbot-plugin-development/assets/release-note/src/xbot_release_note/plugin.py).
+
+Session and thread writes require the existing session lease. Each owner
+with scoped data handles `COPY_SESSION` and records completion once it has
+copied or deliberately reset its state. `copy_models` copies rows in bounded
+pages. Built-in schema changes belong to the release migration. Third-party
+owners manage their own migrations.
+
+## Conversation reads and archives
+
+Transcript pages seek by persistent position. The working set has its own
+order and points at the same bodies. Compact replaces ranges in the working
+set and keeps the transcript available. A normal reopen reads the current
+working set and projects the Rollout suffix after the last SQLite
+checkpoint. See the [rollout contract](../../SESSION_ROLLOUT.md).
 
 `xbot session export/import` and the TUI's `/export` and `/import` use the
-same conversation archive. The package preserves a fixed JSONL prefix and the
-objects it references. Imports publish a new session after replay and validation.
+same archive. An export packages a fixed JSONL prefix and the immutable
+objects it references. An import replays the package and then publishes
+the staged session. Artifacts and saved shell output support byte-range
+reads through the owner's API.
+
+The ORM storage format requires a new data root during development.
+Upgrading a 0.0.1 data root to this format requires a future release migration.

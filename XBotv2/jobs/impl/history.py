@@ -3,66 +3,59 @@
 from __future__ import annotations
 
 import asyncio
+from peewee import CompositeKey, FloatField, IntegerField, TextField
 
 from XBotv2.core.api.artifacts import ArtifactRef, ArtifactStorePort
 from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.file_io import run_file_io
 from XBotv2.jobs.api.contracts import Job, JobView, JobsPort, MAX_SUMMARY_CHARS
 from XBotv2.jobs.impl.shell import ShellJobResult, read_output_page
-from XBotv2.persistence.api.contracts import (
-    Field,
-    Index,
-    Model,
-    OwnerSchema,
-    PageRequest,
-    Query,
-    ScopedStore,
-    ValueType,
-)
+from XBotv2.persistence.api.contracts import Change, PageRequest
+from XBotv2.persistence.api.orm import DocumentField, Record, Repository
 from XBotv2.session.api.storage import ThreadRepository
 
-_FIELDS = (
-    Field("id", ValueType.TEXT),
-    Field("created", ValueType.FLOAT),
-    Field("view", ValueType.BYTES),
-    Field("output", ValueType.BYTES, nullable=True),
-    Field("exit_code", ValueType.INT, nullable=True),
-)
-_JOBS = Model("jobs", "thread", _FIELDS, ("id",), (Index(("created", "id")),))
-_RECENT = Query(
-    "recent_jobs",
-    "thread",
-    "SELECT id, created, view FROM jobs",
-    _FIELDS[:3],
-    order=("created", "id"),
-    descending=True,
-)
-SCHEMA = OwnerSchema("jobs", 1, (_JOBS,), (_RECENT,))
+class JobRecord(Record):
+    id = TextField()
+    created = FloatField()
+    kind = TextField()
+    label = TextField()
+    state = TextField()
+    elapsed_ms = IntegerField()
+    summary = TextField(null=True)
+    output = DocumentField(ArtifactRef, null=True)
+    exit_code = IntegerField(null=True)
+
+    class Meta:
+        table_name = "data:jobs:jobs"
+        without_rowid = True
+        primary_key = CompositeKey("scope", "id")
+        indexes = ((("scope", "created", "id"), False),)
+
+
+def _view(row):
+    return JobView.model_validate({name: row[name] for name in JobView.model_fields})
 
 
 class JobHistory:
-    def __init__(self, store: ScopedStore, thread: ThreadRepository) -> None:
+    def __init__(self, store: Repository, thread: ThreadRepository) -> None:
         self._store = store
         self._thread = thread
 
     async def record(self, job: Job, view: JobView) -> None:
         result = job.result
         shell = result if isinstance(result, ShellJobResult) else None
-        view = view.model_copy(update={"label": view.label[:MAX_SUMMARY_CHARS]})
         values = {
-            "view": view.model_dump_json().encode(),
-            "output": shell.output_ref.model_dump_json().encode() if shell is not None else None,
+            **view.model_dump(exclude={"id"}),
+            "label": view.label[:MAX_SUMMARY_CHARS],
+            "output": shell.output_ref if shell is not None else None,
             "exit_code": shell.exit_code if shell is not None else None,
         }
 
         def write(tx):
-            existing = tx.get(_JOBS, (job.id,))
-            if existing is None:
-                if view.state != "queued":
-                    raise OperationError("job_history_missing", f"No saved start for {job.id}")
-                tx.insert(_JOBS, {"id": job.id, "created": job.created_at, **values})
-            else:
-                tx.update(_JOBS, (job.id,), values)
+            if view.state == "queued":
+                tx.put(JobRecord, {"id": job.id, "created": job.created_at, **values})
+            elif tx.update(JobRecord, (job.id,), values) == Change.MISSING:
+                raise OperationError("job_history_missing", f"No saved start for {job.id}")
 
         if view.state == "queued":
             await self._thread.ensure()
@@ -78,10 +71,14 @@ class JobHistory:
         await run_file_io(self._store.write, write)
 
     async def recent(self) -> tuple[JobView, ...]:
-        page = await run_file_io(
-            self._store.read, lambda tx: tx.page(_RECENT, {}, PageRequest(20, 64 * 1024))
-        )
-        return tuple(JobView.model_validate_json(row["view"]) for row in page.rows)
+        def read(tx):
+            jobs = tx.relation(JobRecord)
+            view_fields = (getattr(jobs.c, name) for name in JobView.model_fields)
+            query = jobs.select_from(jobs.c.created, *view_fields)
+            return tx.page(query, PageRequest(20, 64 * 1024), order=("created", "id"), descending=True)
+
+        page = await run_file_io(self._store.read, read)
+        return tuple(map(_view, page.rows))
 
     async def review(
         self, job_id: str, offset: int, *, live: JobsPort, artifacts: ArtifactStorePort
@@ -96,16 +93,15 @@ class JobHistory:
         if not job_id:
             views = await self.recent()
             return "\n".join(map(summary, views)) or "No saved background jobs.", True
-        row = await run_file_io(self._store.read, lambda tx: tx.get(_JOBS, (job_id,)))
+        row = await run_file_io(self._store.read, lambda tx: tx.get(JobRecord, (job_id,)))
         if row is None:
             return f"Unknown saved job: {job_id}", False
-        message = summary(JobView.model_validate_json(row["view"]))
+        message = summary(_view(row))
         if row["exit_code"] is not None:
             message += f"\nExit code: {row['exit_code']}"
         if row["output"] is None:
             return message, True
-        ref = ArtifactRef.model_validate_json(row["output"])
-        page = await read_output_page(artifacts, ref, offset, 8192)
+        page = await read_output_page(artifacts, row["output"], offset, 8192)
         if page.next_cursor is not None:
             return f"{message}\n{page.data}\nNext byte offset: {page.next_cursor}", True
         return f"{message}\n{page.data}", True

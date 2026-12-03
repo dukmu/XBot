@@ -92,12 +92,12 @@ class _Backups:
 
 
 def migrate_startup(paths, version: str, workspace: str | None = None) -> None:
-    target = next(release.STORAGE_TO for release in _RELEASES if release.RELEASE == version)
+    target = database.FORMAT_VERSION
     root = paths.data_dir.resolve()
     database_path = root / database.DATABASE
     fresh = not database_path.exists() and not database_path.is_symlink()
     if fresh:
-        database.initialize(root, database_path, version=_RELEASES[0].STORAGE_FROM)
+        database.initialize(root, database_path, version=target)
     if database_path.is_symlink() or not database_path.is_file():
         raise OperationError("unsupported_format", "Storage requires a regular database file.")
     with closing(database.connect(database_path, "ro")) as reader:

@@ -20,7 +20,8 @@ import re
 from pydantic import JsonValue
 from xcore.api.context import Context
 from xcore.api.services import ServiceKey
-from XBotv2.persistence.api.contracts import Domain, PERSISTENCE, ThreadScope
+from XBotv2.persistence.api.contracts import PERSISTENCE, ThreadScope
+from XBotv2.persistence.api.orm import Models
 from XBotv2.session.api.storage import COPY_SESSION, SESSION_LEASE, THREAD_REPOSITORY
 from XBotv2.agents.api.events import AGENT_CONFIGURED, COLLECT_AGENT_PLUGIN_SETTINGS, AgentConfigured
 from XBotv2.agents.api.contracts import AgentCatalogPort, AgentDefinition
@@ -62,7 +63,7 @@ from XBotv2.permissions.impl.guard import PermissionGuard
 from XBotv2.permissions.impl.commands import build_permissions_commands
 from XBotv2.permissions.impl.rules import permission_rule_for_tool_call
 from XBotv2.permissions.impl.system import PermissionSystem
-from XBotv2.permissions.impl.storage import SCHEMA, PermissionGrants
+from XBotv2.permissions.impl.storage import OWNER, GrantRecord, PermissionGrants
 from XBotv2.permissions.impl.approval import ApprovalService
 from XBotv2.permissions.impl.review import PermissionReviewer
 from XBotv2.permissions.api.protocol import PermissionResponseRecorded
@@ -72,7 +73,7 @@ from XBotv2.agentloop.api.events import Events
 from XBotv2.loader.api.facets import facet
 
 
-_GRANTS_DATA = ServiceKey[Domain]("permissions.grants")
+_GRANTS_DATA = ServiceKey[Models]("permissions.grants")
 _REVIEWER = ServiceKey[PermissionReviewer]("permissions.reviewer")
 
 
@@ -451,9 +452,9 @@ class PermissionHandlers:
 
 @facet(inject=(PERSISTENCE,), provide=(_GRANTS_DATA,))
 def mount_process(ctx, config):
-    ctx.provide(_GRANTS_DATA, ctx.require(PERSISTENCE).bind(SCHEMA))
+    ctx.provide(_GRANTS_DATA, ctx.require(PERSISTENCE).bind(OWNER, GrantRecord))
     # Approved scoped grants stay with the thread the user approved.
-    ctx.on(COPY_SESSION, lambda event: event.completed.add(SCHEMA.owner))
+    ctx.on(COPY_SESSION, lambda event: event.completed.add(OWNER))
     ctx.inject(["server", SESSIONS], mount_http)
 
 

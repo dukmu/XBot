@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from peewee import BooleanField, CompositeKey, IntegerField, TextField, fn
+
 from XBotv2.agentloop.api.rollout import InboxUpdated
-from XBotv2.agentloop.impl.journal import ThreadJournal
+from XBotv2.agentloop.impl.journal import EVENT_POSITION_FIELDS, EventIndexRecord, EventPosition, ThreadJournal
 from XBotv2.agentloop.api.contracts import (
     Consumed,
     Discarded,
@@ -18,110 +20,89 @@ from XBotv2.agentloop.api.contracts import (
 )
 from XBotv2.agentloop.api.storage import InputRecord
 from XBotv2.agentloop.impl.artifacts import remember_artifact
-from XBotv2.agentloop.impl.inbox import edited_input
 from XBotv2.core.api.domain import InboxTarget
 from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.file_io import run_file_io
-from XBotv2.persistence.api.contracts import (
-    Change,
-    Field,
-    Index,
-    Model,
-    PageRequest,
-    Query,
-    ScopedStore,
-    ValueType,
-)
+from XBotv2.persistence.api.contracts import Change, PageRequest
+from XBotv2.persistence.api.orm import Repository
 
 
-_ITEM = Field("item", ValueType.TEXT)
-_ORDER = Field("ordinal", ValueType.INT)
-_ACCEPTED_ORDER = Field("accepted_ordinal", ValueType.INT)
-_FINGERPRINT = Field("fingerprint", ValueType.TEXT)
-_DIGEST = Field("digest", ValueType.TEXT)
-_FACTS = (
-    Field("id", ValueType.TEXT),
-    Field("status", ValueType.TEXT),
-    Field("source", ValueType.TEXT, nullable=True),
-    Field("event", ValueType.TEXT, nullable=True),
-    Field("target", ValueType.TEXT),
-)
-INPUT = Model(
-    "inputs",
-    "thread",
-    (
-        *_FACTS,
-        _ITEM,
-        _FINGERPRINT,
-        _DIGEST,
-        Field("wake", ValueType.BOOL),
-        _ORDER,
-        _ACCEPTED_ORDER,
-    ),
-    ("id",),
-    indexes=(
-        Index(("ordinal",), unique=True),
-        Index(("status", "ordinal")),
-        Index(("status", "wake", "ordinal")),
-        Index(("accepted_ordinal",), unique=True),
-        Index(("source", "accepted_ordinal")),
-        Index(("event", "accepted_ordinal")),
-        Index(("source", "event", "accepted_ordinal")),
-    ),
-)
-PENDING = Query(
-    "pending_inputs",
-    "thread",
-    "SELECT item, target, ordinal FROM inputs WHERE status = 'pending'",
-    (_ITEM, _FACTS[4], _ORDER),
-    order=("ordinal",),
-)
-PENDING_WAKE = Query(
-    "pending_wake",
-    "thread",
-    "SELECT id, ordinal FROM inputs WHERE status='pending' AND wake=1",
-    (_FACTS[0], _ORDER),
-    order=("ordinal",),
-)
-PENDING_IDS = Query(
-    "pending_ids", "thread", "SELECT id, ordinal FROM inputs WHERE status = 'pending'",
-    (_FACTS[0], _ORDER), order=("ordinal",),
-)
-NEXT_ORDINAL = Query(
-    "next_input_ordinal",
-    "thread",
-    "SELECT coalesce(max(ordinal), 0) + 1 AS ordinal FROM inputs",
-    (_ORDER,),
-)
-_INPUT_HEADER = Query(
-    "input_header", "thread",
-    "SELECT status, target, fingerprint, digest FROM inputs WHERE id = :id",
-    (_FACTS[1], _FACTS[4], _FINGERPRINT, _DIGEST),
-)
-_FILTERS = ((), ("source",), ("event",), ("source", "event"))
-_LATEST = {
-    fields: Query(
-        "_".join(("latest_input", *fields)),
-        "thread",
-        "SELECT id, status, source, event, target FROM inputs"
-        + (" WHERE " + " AND ".join(f"{field} = :{field}" for field in fields) if fields else "")
-        + " ORDER BY accepted_ordinal DESC LIMIT 1",
-        _FACTS,
-    )
-    for fields in _FILTERS
-}
-INPUT_QUERIES = (PENDING, PENDING_WAKE, PENDING_IDS, NEXT_ORDINAL, _INPUT_HEADER, *_LATEST.values())
+class InputRow(EventIndexRecord):
+    id = TextField()
+    status = TextField()
+    source = TextField(null=True)
+    event = TextField(null=True)
+    target = TextField()
+    media_offset = IntegerField(null=True)
+    media_batch_end = IntegerField(null=True)
+    media_sequence = IntegerField(null=True)
+    media_event_index = IntegerField(null=True)
+    fingerprint = TextField()
+    digest = TextField()
+    wake = BooleanField()
+    ordinal = IntegerField()
+    accepted_ordinal = IntegerField()
+
+    class Meta:
+        table_name = "data:agentloop:inputs"
+        without_rowid = True
+        primary_key = CompositeKey("scope", "id")
+        indexes = (
+            (("scope", "ordinal"), True),
+            (("scope", "status", "ordinal"), False),
+            (("scope", "status", "wake", "ordinal"), False),
+            (("scope", "accepted_ordinal"), True),
+            (("scope", "source", "accepted_ordinal"), False),
+            (("scope", "event", "accepted_ordinal"), False),
+            (("scope", "source", "event", "accepted_ordinal"), False),
+        )
 
 
-def _read_item(row) -> InboxItem:
-    item = InboxItem.model_validate_json(row["item"])
-    target = InboxTarget(row["target"])
-    return item if item.target is target else item.model_copy(update={"target": target})
+_NO_MEDIA = {name: None for name in InputRow._meta.fields if name.startswith("media_")}
 
 
-def pending_input(tx, input_id: str) -> InboxItem | None:
-    row = tx.get(INPUT, (input_id,))
-    return _read_item(row) if row is not None and row["status"] == "pending" else None
+def pending_inputs(tx, *columns):
+    rows = tx.relation(InputRow)
+    query = rows.select_from(*(getattr(rows.c, name) for name in columns))
+    return rows, query.where(rows.c.status == "pending")
+
+
+def _next_ordinal(tx):
+    rows = tx.relation(InputRow)
+    query = rows.select_from((fn.COALESCE(fn.MAX(rows.c.ordinal), 0) + 1).alias("ordinal"))
+    return tx.one(query)["ordinal"]
+
+
+def _input_change(row, read_event, prefix=""):
+    event = read_event(EventPosition.from_row(row, prefix))
+    if isinstance(event, InboxUpdated):
+        if isinstance(event.change, Inserted) and event.change.item.id == row["id"]:
+            return event.change
+        if isinstance(event.change, Edited) and event.change.id == row["id"]:
+            return event.change
+    raise OperationError("rollout_corrupt", f"Invalid indexed body for input {row['id']}.")
+
+
+def read_item(row, read_event) -> InboxItem:
+    change = _input_change(row, read_event)
+    if isinstance(change, Inserted):
+        payload = change.item.input
+    else:
+        media = change.media
+        if media is None and row["media_offset"] is not None:
+            original = _input_change(row, read_event, "media_")
+            media = original.item.input.media if isinstance(original, Inserted) else original.media
+        values = {"content": change.content, "artifacts": change.artifacts, "media": media or ()}
+        payload = (
+            HumanInput(**values) if row["source"] is None
+            else RuntimeInput(source=row["source"], event=row["event"], **values)
+        )
+    return InboxItem(id=row["id"], target=InboxTarget(row["target"]), input=payload)
+
+
+def pending_input(tx, input_id: str, read_event) -> InboxItem | None:
+    row = tx.get(InputRow, (input_id,))
+    return read_item(row, read_event) if row is not None and row["status"] == "pending" else None
 
 
 def _record(row) -> InputRecord:
@@ -143,80 +124,82 @@ def _accepted(row, fingerprint: str) -> bool:
 
 
 class InputRepository:
-    def __init__(self, data: ScopedStore, journal: ThreadJournal) -> None:
+    def __init__(self, data: Repository, journal: ThreadJournal) -> None:
         self._data = data
         self._journal = journal
 
     async def load(self) -> list[InboxItem]:
         def read(transaction):
-            items = []
-            cursor = None
-            while True:
-                page = transaction.page(PENDING, {}, PageRequest(128, 16 * 1024 * 1024, cursor))
-                items.extend(_read_item(row) for row in page.rows)
-                cursor = page.next
-                if cursor is None:
-                    return items
+            _, query = pending_inputs(
+                transaction, "id", "source", "event", "target", *EVENT_POSITION_FIELDS, *_NO_MEDIA, "ordinal",
+            )
+            rows = transaction.scan(query, PageRequest(128, 16 * 1024 * 1024), order=("ordinal",))
+            with self._journal.reader(transaction) as read_event:
+                return [read_item(row, read_event) for row in rows]
 
         return await run_file_io(self._data.read, read)
 
     async def accepted(self, input_id: str, fingerprint: str) -> bool:
         return await run_file_io(
-            self._data.read, lambda tx: _accepted(tx.one(_INPUT_HEADER, {"id": input_id}), fingerprint)
+            self._data.read, lambda tx: _accepted(tx.get(InputRow, (input_id,)), fingerprint)
         )
 
     async def pending_wake_ids(self) -> tuple[str, ...]:
         def read(tx):
-            ids = []
-            cursor = None
-            while True:
-                page = tx.page(PENDING_WAKE, {}, PageRequest(128, 64 * 1024, cursor))
-                ids.extend(row["id"] for row in page.rows)
-                cursor = page.next
-                if cursor is None:
-                    return tuple(ids)
+            rows, query = pending_inputs(tx, "id", "ordinal")
+            query = query.where(rows.c.wake == 1)
+            pending = tx.scan(query, PageRequest(128, 64 * 1024), order=("ordinal",))
+            return tuple(row["id"] for row in pending)
 
         return await run_file_io(self._data.read, read)
 
     async def current_content_sha256(self, input_id: str) -> str:
-        row = await run_file_io(self._data.read, lambda tx: tx.one(_INPUT_HEADER, {"id": input_id}))
+        row = await run_file_io(self._data.read, lambda tx: tx.get(InputRow, (input_id,)))
         if row is None:
             raise KeyError(input_id)
         return row["digest"]
 
     async def input_for_id(self, input_id: str) -> tuple[InboxItem, InputRecord] | None:
-        row = await run_file_io(self._data.read, lambda tx: tx.get(INPUT, (input_id,)))
-        if row is None:
+        def read(tx):
+            row = tx.get(InputRow, (input_id,))
+            if row is not None:
+                with self._journal.reader(tx) as read_event:
+                    return read_item(row, read_event), _record(row)
             return None
-        return _read_item(row), _record(row)
+
+        return await run_file_io(self._data.read, read)
 
     async def latest(self, *, source=None, event=None) -> InputRecord | None:
-        params = {
-            name: value
-            for name, value in (("source", source), ("event", event))
-            if value is not None
-        }
-        query = _LATEST[tuple(params)]
-        row = await run_file_io(self._data.read, lambda tx: tx.one(query, params))
-        return _record(row) if row is not None else None
+        def read(tx):
+            rows = tx.relation(InputRow)
+            query = rows.select_from(rows.c.id, rows.c.status, rows.c.source, rows.c.event, rows.c.target)
+            if source is not None:
+                query = query.where(rows.c.source == source)
+            if event is not None:
+                query = query.where(rows.c.event == event)
+            row = tx.one(query.order_by(rows.c.accepted_ordinal.desc()).limit(1))
+            return _record(row) if row is not None else None
+
+        return await run_file_io(self._data.read, read)
 
     async def append(self, change: InboxMutation) -> bool:
         return await self._journal.commit(InboxUpdated(change=change))
 
 
-def project_input(transaction, change: InboxMutation) -> bool:
+def project_input(transaction, change: InboxMutation, position: EventPosition) -> bool:
     if isinstance(change, Inserted):
         item = change.item
         runtime_input = item.input if isinstance(item.input, RuntimeInput) else None
         fingerprint = change.request_fingerprint
-        if _accepted(transaction.one(_INPUT_HEADER, {"id": str(item.id)}), fingerprint):
+        if _accepted(transaction.get(InputRow, (str(item.id),)), fingerprint):
             return False
-        ordinal = transaction.one(NEXT_ORDINAL, {})["ordinal"]
+        ordinal = _next_ordinal(transaction)
         transaction.insert(
-            INPUT,
+            InputRow,
             {
                 "id": str(item.id),
-                "item": item.model_dump_json(),
+                **position.columns(),
+                **(position.columns("media_") if item.input.media else _NO_MEDIA),
                 "fingerprint": fingerprint,
                 "digest": change.content_sha256,
                 "wake": change.wake or isinstance(item.input, HumanInput),
@@ -232,28 +215,28 @@ def project_input(transaction, change: InboxMutation) -> bool:
             remember_artifact(transaction, artifact)
     elif isinstance(change, Retargeted):
         key = (str(change.id),)
-        row = transaction.one(_INPUT_HEADER, {"id": key[0]})
+        row = transaction.get(InputRow, key)
         if row is None or row["status"] != "pending":
             raise KeyError(change.id)
         if change.target.value == row["target"]:
             return False
-        transaction.update(INPUT, key, {
+        transaction.update(InputRow, key, {
             "target": change.target.value,
-            "ordinal": transaction.one(NEXT_ORDINAL, {})["ordinal"],
+            "ordinal": _next_ordinal(transaction),
         })
     elif isinstance(change, Edited):
         key = (str(change.id),)
-        row = transaction.get(INPUT, key)
+        row = transaction.get(InputRow, key)
         if row is None or row["status"] != "pending":
             raise KeyError(change.id)
-        item = _read_item(row)
-        edited = edited_input(item, change)
-        updates = {"digest": change.content_sha256}
-        if edited.target != item.target:
-            updates["ordinal"] = transaction.one(NEXT_ORDINAL, {})["ordinal"]
-            updates["target"] = edited.target.value
-        transaction.update(INPUT, key, {"item": edited.model_dump_json(), **updates})
-        for artifact in (*edited.input.artifacts, *edited.input.media):
+        updates = {"digest": change.content_sha256, **position.columns()}
+        if change.media is not None:
+            updates.update(position.columns("media_") if change.media else _NO_MEDIA)
+        if change.target is not None and change.target.value != row["target"]:
+            updates["ordinal"] = _next_ordinal(transaction)
+            updates["target"] = change.target.value
+        transaction.update(InputRow, key, updates)
+        for artifact in (*change.artifacts, *(change.media or ())):
             remember_artifact(transaction, artifact)
     else:
         if isinstance(change, Removed):
@@ -267,7 +250,7 @@ def project_input(transaction, change: InboxMutation) -> bool:
         changed = False
         for identity in identities:
             result = transaction.update(
-                INPUT, (str(identity),), {"status": status}, {"status": "pending"}
+                InputRow, (str(identity),), {"status": status}, {"status": "pending"}
             )
             changed |= result is Change.CHANGED
         return changed

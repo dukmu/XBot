@@ -877,8 +877,6 @@ async def test_fork_copies_active_graph_and_completed_history(
 async def test_incompatible_owner_schema_leaves_the_saved_board_readable(
     temp_data_dir, temp_workspace, monkeypatch,
 ):
-    from dataclasses import replace
-
     from XBotv2.todolist.impl import plugin
 
     config = {"max_tasks": 2}
@@ -893,7 +891,7 @@ async def test_incompatible_owner_schema_leaves_the_saved_board_readable(
         await application.root.close()
 
     with monkeypatch.context() as patch:
-        patch.setattr(plugin, "SCHEMA", replace(plugin.SCHEMA, version=plugin.SCHEMA.version + 1))
+        patch.setattr(plugin, "MODELS", plugin.MODELS[:-1])
         resumed, _ = await _start(temp_data_dir, temp_workspace, [], config=config, mode="resume")
         try:
             assert not resumed.has("todolist")

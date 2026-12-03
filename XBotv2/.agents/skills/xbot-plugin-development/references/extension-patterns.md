@@ -73,8 +73,9 @@ have different reconnect, persistence, model visibility and wake behavior.
 
 ## Bind owner data and release resources
 
-Bind an `OwnerSchema` using `PERSISTENCE.bind(schema)` in a process facet.
-Publish its `Domain` under your own key if another facet needs it. A thread
+Declare Peewee `Record` models and bind them with
+`PERSISTENCE.bind(owner, *models)` in a process facet. Publish the resulting
+`Models` under your own key if another facet needs it. A thread
 facet can open `domain.at(ThreadScope(session_id, thread_id), lease)`
 using `THREAD_INFO` and `SESSION_LEASE`. See the
 [release-note implementation](../assets/release-note/src/xbot_release_note/plugin.py)
@@ -85,9 +86,9 @@ objects are valid only inside their synchronous callback.
 
 A process owner with session or thread rows must handle `COPY_SESSION`.
 Session supplies scope identities and both leases. Clean-copy and intentional
-reset policies both finish by adding the schema owner to `event.completed`.
+reset policies both finish by adding the owner to `event.completed`.
 Missing owners fail the staged fork with `fork_owner_unavailable`. Use
-`copy_records` for bounded copying of declared queries. Persist logical
+`copy_models` for bounded copying of declared models. Persist logical
 artifact IDs. AgentLoop resolves authorized originals for its working set.
 Keep pending waits, live streams, child handles and provider clients in
 their owning fibers. Use `pre_stop` to stop intake and drain existing work,

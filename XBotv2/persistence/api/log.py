@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO, Protocol
+from typing import BinaryIO, ContextManager, Protocol
 
 from xcore.api.services import ServiceKey
 
@@ -37,6 +37,7 @@ class OrderedLog(Protocol):
         limit: int,
         budget: int,
     ) -> LogPage: ...
+    def indexed_reader(self, through_offset: int) -> ContextManager[Callable[[int, int], bytes]]: ...
     def flush(self, *, discard_after: int | None = None) -> None: ...
     def copy_prefix(self, output: BinaryIO, through_offset: int) -> None: ...
 

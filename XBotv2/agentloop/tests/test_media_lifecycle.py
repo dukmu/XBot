@@ -9,6 +9,7 @@ import pytest
 
 from XBotv2.agentloop.api.state import LOOP_STATE
 from XBotv2.agentloop.api.storage import ARCHIVE
+from XBotv2.agentloop.impl import exchange
 from XBotv2.core.api.artifacts import ArtifactKind
 from XBotv2.core.api.domain import ToolCallId, ToolTiming
 from XBotv2.core.api.messages import ToolMessage
@@ -71,6 +72,12 @@ async def test_tool_media_authorization_fork_resume_and_exchange(tmp_path, monke
         await archive.export_rollout("media", "main", package)
         with pytest.raises(FileExistsError):
             await archive.export_rollout("media", "main", package)
+        oversized = tmp_path / "oversized.zip"
+        with monkeypatch.context() as patch:
+            patch.setattr(exchange, "_MANIFEST_BYTES", 1)
+            with pytest.raises(ValueError, match="manifest is too large"):
+                await archive.export_rollout("media", "main", oversized)
+        assert not oversized.exists()
         standalone = tmp_path / "attachment.png"
         await scope.artifacts.export_file(ref, standalone)
         assert standalone.read_bytes() == b"media bytes"

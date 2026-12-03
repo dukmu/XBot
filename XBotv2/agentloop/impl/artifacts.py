@@ -16,35 +16,37 @@ import os
 from XBotv2.core.api.artifacts import ArtifactKind, ArtifactPayload, ArtifactRef
 from XBotv2.core.api.paths import ThreadPaths
 from XBotv2.core.api.file_io import copy_file_contents, publish_new_file, run_file_io, sync_directory, try_hardlink
-from XBotv2.persistence.api.contracts import (
-    Field,
-    Model,
-    PageRequest,
-    ReadTx,
-    ScopedStore,
-    ValueType,
-    WriteTx,
-)
-from XBotv2.persistence.api.copy import select_records
+from peewee import CompositeKey, IntegerField, TextField
+
+from XBotv2.persistence.api.contracts import PageRequest
+from XBotv2.persistence.api.orm import Read, Record, Repository, Write
 from XBotv2.session.api.storage import ThreadRepository
 
 CHUNK_BYTES = 256 * 1024
-ARTIFACT_REFS = Model(
-    "artifact_refs",
-    "thread",
-    (Field("id", ValueType.TEXT), Field("body", ValueType.BYTES)),
-    ("id",),
-)
 
 
-def artifact_ref(tx: ReadTx, identity: str) -> ArtifactRef | None:
-    row = tx.get(ARTIFACT_REFS, (identity,))
-    return ArtifactRef.model_validate_json(row["body"]) if row is not None else None
+class ArtifactRecord(Record):
+    id = TextField()
+    media_type = TextField()
+    name = TextField()
+    kind = TextField()
+    size = IntegerField()
+    sha256 = TextField()
+
+    class Meta:
+        table_name = "data:agentloop:artifact_refs"
+        without_rowid = True
+        primary_key = CompositeKey("scope", "id")
 
 
-def remember_artifact(tx: WriteTx, ref: ArtifactRef) -> None:
-    if tx.get(ARTIFACT_REFS, (ref.id,)) is None:
-        tx.insert(ARTIFACT_REFS, {"id": ref.id, "body": ref.model_dump_json().encode()})
+def artifact_ref(tx: Read, identity: str) -> ArtifactRef | None:
+    row = tx.get(ArtifactRecord, (identity,))
+    return ArtifactRef.model_validate(row) if row is not None else None
+
+
+def remember_artifact(tx: Write, ref: ArtifactRef) -> None:
+    if tx.get(ArtifactRecord, (ref.id,)) is None:
+        tx.insert(ArtifactRecord, ref.model_dump(mode="json"))
 
 
 def _artifact_id(value: str | ArtifactRef) -> str:
@@ -143,12 +145,11 @@ def _seal_spool(path: Path) -> tuple[str, int]:
         return digest.hexdigest(), os.fstat(stream.fileno()).st_size
 
 
-async def copy_objects(source: ScopedStore, origin: ThreadPaths, destination: ThreadPaths) -> None:
-    query = select_records(ARTIFACT_REFS)
+async def copy_objects(source: Repository, origin: ThreadPaths, destination: ThreadPaths) -> None:
     cursor = None
     while True:
         page = await run_file_io(
-            source.read, lambda tx: tx.page(query, {}, PageRequest(128, 1024 * 1024, cursor))
+            source.read, lambda tx: tx.page_records(ArtifactRecord, PageRequest(128, 1024 * 1024, cursor))
         )
         for row in page.rows:
             identity = row["id"]
@@ -210,7 +211,7 @@ class ArtifactStore:
     def __init__(
         self,
         paths: ThreadPaths,
-        data: ScopedStore,
+        data: Repository,
         thread: ThreadRepository,
         objects: ArtifactObjects | None = None,
     ) -> None:

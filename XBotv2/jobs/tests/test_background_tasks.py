@@ -76,6 +76,44 @@ class _Runner:
 
     async def cancel(self, _job):
         return None
+
+
+async def test_job_completion_event_survives_an_unavailable_agent_inbox():
+    from xcore.api.context import Context
+
+    from XBotv2.agentloop.api.events import RUNTIME_EVENT
+    from XBotv2.core.api.errors import OperationError
+    from XBotv2.jobs.impl.plugin import JobHandlers
+
+    class UnavailableAgent:
+        async def submit_input(self, item, *, wake):
+            assert item.input.event == "job/completed" and not wake
+            raise OperationError("busy", "The inbox is temporarily unavailable.")
+
+    context = Context()
+    await context.start()
+    registry = JobRegistry()
+    jobs = registry.bind("thread", context)
+    handlers = JobHandlers(jobs, UnavailableAgent(), context)
+    client_events = []
+    completed = asyncio.Event()
+    context.on(RUNTIME_EVENT, lambda frame: client_events.append(frame.event))
+    context.on(JOB_COMPLETED, handlers.publish_completion)
+    context.on(JOB_COMPLETED, lambda _view: completed.set())
+    try:
+        job = await jobs.create(spec=_Spec(), owner="test")
+        runner = _Runner()
+        jobs.start(job.id, runner)
+        runner.release.set()
+        await asyncio.wait_for(completed.wait(), timeout=3)
+        event, = client_events
+        assert event.kind == "job_completed"
+        assert event.view.id == job.id and event.view.state == "succeeded"
+    finally:
+        await registry.shutdown()
+        await context.close()
+
+
 async def test_job_transitions_from_queued_to_running_to_succeeded():
     registry = JobRegistry()
     job = await registry.create(spec=_Spec(), owner="test")

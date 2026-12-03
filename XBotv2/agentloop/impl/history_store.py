@@ -3,21 +3,24 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator, Sequence
+from collections.abc import Sequence
 from datetime import datetime, timezone
 from functools import lru_cache
 
+from peewee import CompositeKey, FloatField, IntegerField, TextField, fn
 from pydantic import TypeAdapter
 
-from XBotv2.agentloop.impl.artifacts import ARTIFACT_REFS, remember_artifact
+from XBotv2.agentloop.impl.artifacts import ArtifactRecord, remember_artifact
 from XBotv2.agentloop.impl.inbox import message_from_input
-from XBotv2.agentloop.impl.input_store import INPUT, pending_input
+from XBotv2.agentloop.impl.input_store import InputRow, pending_input, read_item
 from XBotv2.agentloop.api.rollout import (
-    HistoryContext, HistoryEdited, HistorySpan, InputPromoted, MessagesCommitted, ModelRequested, RequestStarted,
+    HistoryEdited, HistorySpan, InputPromoted, LiteralContext, MessagesCommitted, RequestStarted,
     TransactionRecorded, TurnEndedRecorded,
 )
-from XBotv2.agentloop.impl.journal import ThreadJournal
-from XBotv2.agentloop.api.turns import LoopTurnEnded
+from XBotv2.agentloop.impl.journal import (
+    EVENT_POSITION_FIELDS, EventIndexRecord, EventPosition, RolloutPageFull, ThreadJournal,
+)
+from XBotv2.agentloop.impl.request_trace import index_literals
 from XBotv2.core.api.domain import (
     HistoryRevision, TransactionCommitted, TransactionEnded, TransactionRef, TransactionStarted,
 )
@@ -44,307 +47,208 @@ from XBotv2.core.api.messages import (
     message_artifacts,
 )
 from XBotv2.core.api.timing import SessionStats, message_stats
+from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.tools import ToolCall
 from XBotv2.core.api.provider import ResolvedMediaPart
 from XBotv2.core.api.file_io import run_file_io
-from XBotv2.persistence.api.contracts import (
-    Domain,
-    Field,
-    Global,
-    Index,
-    Model,
-    PageRequest,
-    Query,
-    ReadTx,
-    ScopedStore,
-    ThreadScope,
-    ValueType,
-    WriteTx,
-)
+from XBotv2.persistence.api.contracts import Global, PageRequest, ThreadScope
+from XBotv2.persistence.api.orm import Models, Read, Record, Repository, Write
 from XBotv2.session.api.records import DisplayHistoryPage
 
 _MESSAGE = TypeAdapter(ConversationMessage)
-_POSITION = Field("position", ValueType.INT)
-_ID = Field("id", ValueType.TEXT)
-_BODY = Field("body", ValueType.BYTES)
-_KIND = Field("kind", ValueType.TEXT)
-_STATS = (
-    Field("steps", ValueType.INT),
-    Field("llm_ms", ValueType.FLOAT),
-    Field("tool_ms", ValueType.FLOAT),
-    Field("ttft_ms", ValueType.FLOAT),
-    Field("ttft_steps", ValueType.INT),
-    Field("decode_ms", ValueType.FLOAT),
-    Field("decode_tokens", ValueType.INT),
-)
 _VERSION = "version"
 _TRANSCRIPT_VERSION = "transcript_version"
 _TURNS = "turns"
 _SEQUENCE = "sequence"
 _SURFACE_COUNT = "surface_count"
 _TRANSCRIPT_COUNT = "transcript_count"
-_HEAD_FIELDS = (_VERSION, _TRANSCRIPT_VERSION, _TURNS, _SEQUENCE)
-_COUNTS = (_SURFACE_COUNT, _TRANSCRIPT_COUNT)
-_SESSION_ID = Field("session_id", ValueType.TEXT)
-_HEAD_KEY = ("head",)
-_HEAD = Model(
-    "history_head",
-    "thread",
-    (
-        _ID,
-        _SESSION_ID,
-        *(Field(name, ValueType.INT) for name in (*_HEAD_FIELDS, *_COUNTS)),
-        *_STATS,
-    ),
-    ("id",),
-    indexes=(Index(("session_id", _TRANSCRIPT_COUNT), across_scopes=True),),
-)
-_EMPTY_HEAD = {
-    field.name: 0.0 if field.type == ValueType.FLOAT else 0 for field in _HEAD.fields[2:]
-}
-_MESSAGES = Model("messages", "thread", (_ID, _BODY, *_STATS), ("id",))
-_SURFACE = Model(
-    "surface", "thread", (_ID, _POSITION), ("id",), indexes=(Index(("position",), unique=True),)
-)
-_TRANSCRIPT = Model(
-    "transcript", "thread", (_ID, _POSITION), ("id",), indexes=(Index(("position",), unique=True),)
-)
-_TURN_END = Model("turn_ends", "thread", (_ID, _BODY), ("id",))
-_LINEAGE = Model(
-    "lineage", "thread",
-    (_ID, Field("first_message", ValueType.TEXT), Field("last_message", ValueType.TEXT)),
-    ("id",),
-)
-_TRAJECTORY_ROWS = Model("trajectory", "thread", (_POSITION, _KIND, _BODY), ("position",))
-_TRANSACTION = Model(
-    "open_transactions", "thread", (Field("kind", ValueType.TEXT), _ID), ("kind", "id")
-)
-_CALL_OWNER = Model(
-    "call_owners",
-    "thread",
-    (Field("call_id", ValueType.TEXT), _ID),
-    ("call_id", "id"),
-)
+_HEAD_FIELDS = (_VERSION, _TRANSCRIPT_VERSION, _TURNS, _SEQUENCE, _SURFACE_COUNT, _TRANSCRIPT_COUNT)
+
+
+class _HistoryStats(Record):
+    steps = IntegerField()
+    llm_ms = FloatField()
+    tool_ms = FloatField()
+    ttft_ms = FloatField()
+    ttft_steps = IntegerField()
+    decode_ms = FloatField()
+    decode_tokens = IntegerField()
+
+
+class HistoryHead(_HistoryStats):
+    version = IntegerField()
+    transcript_version = IntegerField()
+    turns = IntegerField()
+    sequence = IntegerField()
+    surface_count = IntegerField()
+    transcript_count = IntegerField()
+
+    class Meta:
+        table_name = "data:agentloop:history_head"
+        primary_key = CompositeKey("scope")
+        without_rowid = True
+
+
+class MessageRow(EventIndexRecord, _HistoryStats):
+    id = TextField()
+    message_index = IntegerField()
+    body_bytes = IntegerField()
+
+    class Meta:
+        table_name = "data:agentloop:messages"
+        primary_key = CompositeKey("scope", "id")
+        without_rowid = True
+
+
+class _MessageOrder(Record):
+    id = TextField()
+    position = IntegerField()
+
+    class Meta:
+        indexes = ((("scope", "position"), True),)
+        primary_key = CompositeKey("scope", "id")
+
+
+class SurfaceRow(_MessageOrder):
+    class Meta:
+        table_name = "data:agentloop:surface"
+        primary_key = CompositeKey("scope", "id")
+        without_rowid = True
+
+
+class TranscriptRow(_MessageOrder):
+    class Meta:
+        table_name = "data:agentloop:transcript"
+        primary_key = CompositeKey("scope", "id")
+        without_rowid = True
+
+
+class TurnEndRow(EventIndexRecord):
+    id = TextField()
+
+    class Meta:
+        table_name = "data:agentloop:turn_ends"
+        primary_key = CompositeKey("scope", "id")
+        without_rowid = True
+
+
+class LineageRow(Record):
+    id = TextField()
+    first_message = TextField()
+    last_message = TextField()
+
+    class Meta:
+        table_name = "data:agentloop:lineage"
+        primary_key = CompositeKey("scope", "id")
+        without_rowid = True
+
+
+class TrajectoryRow(Record):
+    position = IntegerField()
+    kind = TextField()
+    message_id = TextField(null=True)
+    offset = IntegerField(null=True)
+    batch_end = IntegerField(null=True)
+    sequence = IntegerField(null=True)
+    event_index = IntegerField(null=True)
+
+    class Meta:
+        table_name = "data:agentloop:trajectory"
+        primary_key = CompositeKey("scope", "position")
+        without_rowid = True
+
+
+class OpenTransactionRow(Record):
+    kind = TextField()
+    id = TextField()
+
+    class Meta:
+        table_name = "data:agentloop:open_transactions"
+        primary_key = CompositeKey("scope", "kind", "id")
+        without_rowid = True
+
+
+class CallOwnerRow(Record):
+    call_id = TextField()
+    id = TextField()
+
+    class Meta:
+        table_name = "data:agentloop:call_owners"
+        primary_key = CompositeKey("scope", "call_id", "id")
+        without_rowid = True
+
+
 HISTORY_MODELS = (
-    _HEAD,
-    _MESSAGES,
-    _SURFACE,
-    _TRANSCRIPT,
-    _TURN_END,
-    _LINEAGE,
-    _TRAJECTORY_ROWS,
-    _TRANSACTION,
-    _CALL_OWNER,
-    ARTIFACT_REFS,
+    HistoryHead, MessageRow, SurfaceRow, TranscriptRow, TurnEndRow, LineageRow,
+    TrajectoryRow, OpenTransactionRow, CallOwnerRow, ArtifactRecord,
 )
+_STATS = ("steps", "llm_ms", "tool_ms", "ttft_ms", "ttft_steps", "decode_ms", "decode_tokens")
+_MESSAGE_FIELDS = ("id", *EVENT_POSITION_FIELDS, "message_index", "body_bytes")
+_TRAJECTORY_FIELDS = ("position", "kind", "message_id", *EVENT_POSITION_FIELDS)
+_EMPTY_HEAD = {**dict.fromkeys(_HEAD_FIELDS, 0), **{name: getattr(SessionStats(), name) for name in _STATS}}
 
 # Reserve positions between messages. Most replacements reuse the deleted
 # span, so appending and compacting do not move the retained suffix.
 _SPACING = 1024
 _MAX_POSITION = 2**63 - 1
 _PAGE_BYTES = 32 * 1024 * 1024
+_SCAN = PageRequest(256, _PAGE_BYTES)
 
 
-def _order_queries(model: Model) -> tuple[Query, ...]:
-    name = model.name
-    return (
-        Query(
-            f"{name}_first",
-            "thread",
-            f"SELECT id, position FROM {name} ORDER BY position LIMIT 1",
-            (_ID, _POSITION),
-        ),
-        Query(
-            f"{name}_last",
-            "thread",
-            f"SELECT id, position FROM {name} ORDER BY position DESC LIMIT 1",
-            (_ID, _POSITION),
-        ),
-        Query(
-            f"{name}_older",
-            "thread",
-            f"SELECT id, position FROM {name} WHERE position < :bound",
-            (_ID, _POSITION),
-            order=("position",),
-            descending=True,
-        ),
-        Query(
-            f"{name}_newer",
-            "thread",
-            f"SELECT id, position FROM {name} WHERE position > :bound",
-            (_ID, _POSITION),
-            order=("position",),
-        ),
-        Query(
-            f"{name}_span",
-            "thread",
-            f"SELECT id, position FROM {name} WHERE position BETWEEN :first AND :last",
-            (_ID, _POSITION),
-            order=("position",),
-        ),
-    )
+def _ordered_messages(tx: Read, model: type[Record]):
+    order, messages = tx.relation(model), tx.relation(MessageRow)
+    query = order.select_from(
+        order.c.position, *(getattr(messages.c, name) for name in _MESSAGE_FIELDS),
+    ).join(messages, on=(messages.c.id == order.c.id))
+    return order, query
 
 
-_ORDER = {model: _order_queries(model) for model in (_SURFACE, _TRANSCRIPT)}
-_WORKSET = Query(
-    "workset_messages",
-    "thread",
-    "SELECT s.position, m.body FROM surface s JOIN messages m ON m.id = s.id",
-    (_POSITION, _BODY),
-    order=("position",),
-)
-_TRANSCRIPT_MESSAGES = tuple(
-    Query(
-        f"transcript_messages_{direction}",
-        "thread",
-        "SELECT t.position AS position, m.body AS body "
-        "FROM transcript t JOIN messages m ON m.id = t.id "
-        f"WHERE t.position {operator} :bound",
-        (_POSITION, _BODY),
-        order=("position",),
-        descending=operator == "<",
-    )
-    for direction, operator in (("older", "<"), ("newer", ">"))
-)
-_DISPLAY_MESSAGES = tuple(
-    Query(
-        f"display_messages_{direction}",
-        "thread",
-        "SELECT t.id AS id, t.position AS position, length(m.body) AS body_bytes "
-        "FROM transcript t JOIN messages m ON m.id = t.id "
-        f"WHERE t.position {operator} :bound",
-        (_ID, _POSITION, Field("body_bytes", ValueType.INT)),
-        order=("position",),
-        descending=operator == "<",
-    )
-    for direction, operator in (("older", "<"), ("newer", ">"))
-)
-_SURFACE_SPAN_STATS = Query(
-    "workset_span_stats",
-    "thread",
-    "SELECT " + ", ".join(f"coalesce(sum(m.{field.name}), 0) AS {field.name}" for field in _STATS)
-    + " FROM surface s JOIN messages m ON m.id = s.id WHERE s.position BETWEEN :first AND :last",
-    _STATS,
-)
-_SESSION_CONTENT = Query(
-    "session_has_messages",
-    "global",
-    "SELECT id FROM history_head WHERE session_id=:session AND transcript_count>0 LIMIT 1",
-    (_ID,),
-    all_scopes=True,
-)
-_SESSIONS_WITH_CONTENT = Query(
-    "sessions_with_content",
-    "global",
-    "WITH RECURSIVE requested(position, id) AS ("
-    "SELECT 0, json_extract(:sessions, '$[0]') UNION ALL "
-    "SELECT position + 1, json_extract(:sessions, '$[' || (position + 1) || ']') "
-    "FROM requested WHERE position + 1 < json_array_length(:sessions)) "
-    "SELECT DISTINCT session_id FROM history_head "
-    "WHERE session_id IN (SELECT id FROM requested) AND transcript_count>0",
-    (_SESSION_ID,),
-    order=("session_id",),
-    all_scopes=True,
-)
-_OPEN = Query(
-    "open_by_kind",
-    "thread",
-    "SELECT id FROM open_transactions WHERE kind = :kind",
-    (_ID,),
-    order=("id",),
-)
-_TRAJECTORY_PAGE = Query(
-    "trajectory_older",
-    "thread",
-    "SELECT position, kind, body FROM trajectory WHERE position < :bound",
-    (_POSITION, _KIND, _BODY),
-    order=("position",),
-    descending=True,
-)
-_TRAJECTORY_RANGE = Query(
-    "trajectory_range",
-    "thread",
-    "SELECT position, kind, body FROM trajectory WHERE position > :after AND position <= :through",
-    (_POSITION, _KIND, _BODY),
-    order=("position",),
-)
-_TOOL_OWNER = Query(
-    "tool_call_owner",
-    "thread",
-    "SELECT assistant.id AS id FROM call_owners o "
-    "JOIN transcript assistant ON assistant.id = o.id "
-    "JOIN transcript result ON result.id = :result_id "
-    "WHERE o.call_id = :call_id AND assistant.position < result.position "
-    "ORDER BY assistant.position DESC LIMIT 1",
-    (_ID,),
-)
-HISTORY_QUERIES = (
-    *_ORDER[_SURFACE],
-    *_ORDER[_TRANSCRIPT],
-    _WORKSET,
-    *_TRANSCRIPT_MESSAGES,
-    *_DISPLAY_MESSAGES,
-    _SURFACE_SPAN_STATS,
-    _SESSION_CONTENT,
-    _SESSIONS_WITH_CONTENT,
-    _OPEN,
-    _TRAJECTORY_PAGE,
-    _TRAJECTORY_RANGE,
-    _TOOL_OWNER,
-)
+def _trajectory(tx: Read):
+    rows = tx.relation(TrajectoryRow)
+    return rows, rows.select_from(*(getattr(rows.c, name) for name in _TRAJECTORY_FIELDS))
 
 
-def _rows(tx: ReadTx, query: Query, params: dict, rows: int = 256) -> Iterator[dict]:
-    cursor = None
-    while True:
-        page = tx.page(query, params, PageRequest(rows, _PAGE_BYTES, cursor))
-        yield from page.rows
-        if page.next is None:
-            return
-        cursor = page.next
+def _head(tx: Read) -> dict:
+    return tx.get(HistoryHead, ()) or _EMPTY_HEAD
 
 
-def _head(tx: ReadTx) -> dict:
-    return tx.get(_HEAD, _HEAD_KEY) or _EMPTY_HEAD
-
-
-def _set_head(tx: WriteTx, session_id: str, **changes) -> None:
-    if tx.get(_HEAD, _HEAD_KEY) is None:
-        tx.insert(_HEAD, {"id": _HEAD_KEY[0], "session_id": session_id, **_EMPTY_HEAD, **changes})
+def _set_head(tx: Write, **changes) -> None:
+    if tx.get(HistoryHead, ()) is None:
+        tx.insert(HistoryHead, {**_EMPTY_HEAD, **changes})
     else:
-        tx.update(_HEAD, _HEAD_KEY, changes)
+        tx.update(HistoryHead, (), changes)
 
 
-async def session_has_messages(domain: Domain, session_id: str) -> bool:
-    row = await run_file_io(
-        domain.at(Global()).read, lambda tx: tx.one(_SESSION_CONTENT, {"session": session_id})
-    )
-    return row is not None
+async def session_has_messages(domain: Models, session_id: str) -> bool:
+    def has_messages(tx):
+        heads = tx.catalog(HistoryHead)
+        return tx.one(heads.select_from(heads.c._session).where(
+            heads.c._session == session_id, heads.c.transcript_count > 0,
+        ).limit(1)) is not None
+
+    return await run_file_io(domain.at(Global()).read, has_messages)
 
 
-async def sessions_with_messages(domain: Domain, session_ids: Sequence[str]) -> set[str]:
+async def sessions_with_messages(domain: Models, session_ids: Sequence[str]) -> set[str]:
     if not session_ids:
         return set()
-    params = {"sessions": json.dumps(session_ids)}
-    page = await run_file_io(
-        domain.at(Global()).read,
-        lambda tx: tx.page(
-            _SESSIONS_WITH_CONTENT, params, PageRequest(len(session_ids), _PAGE_BYTES),
-        ),
-    )
-    return {row["session_id"] for row in page.rows}
 
+    def with_messages(tx):
+        heads = tx.catalog(HistoryHead)
+        present = set()
+        for start in range(0, len(session_ids), 500):
+            query = heads.select_from(heads.c._session).where(
+                heads.c._session.in_(session_ids[start:start + 500]), heads.c.transcript_count > 0,
+            ).distinct()
+            present.update(row["_session"] for row in tx.scan(query, _SCAN, order=("_session",)))
+        return present
 
-async def reassign_copied_head(data: ScopedStore, session_id: str) -> None:
-    await run_file_io(
-        data.write, lambda tx: tx.update(_HEAD, _HEAD_KEY, {"session_id": session_id})
-    )
+    return await run_file_io(domain.at(Global()).read, with_messages)
 
 
 def _summed_stats(head, added: SessionStats, removed=None) -> dict:
     values = {}
-    for field in _STATS:
-        name = field.name
+    for name in _STATS:
         total = head[name] + getattr(added, name)
         values[name] = max(_EMPTY_HEAD[name], total - removed[name]) if removed else total
     return values
@@ -355,113 +259,138 @@ def _check_version(head: dict, expected: int | None) -> None:
         raise HistoryRevisionConflict("Canonical working set changed before commit")
 
 
-def _append_position(tx: WriteTx, model: Model, identity: str, position: int) -> None:
+def _append_position(tx: Write, model: type[Record], identity: str, position: int) -> None:
     tx.insert(model, {"id": identity, "position": position})
 
 
-def _edge(tx: ReadTx, model: Model, *, last: bool) -> int:
-    first, final, _, _, _ = _ORDER[model]
-    row = tx.one(final if last else first, {})
+def _edge(tx: Read, model: type[Record], *, last: bool) -> int:
+    ordered = tx.relation(model)
+    position = ordered.c.position
+    row = tx.one(ordered.select_from(position).order_by(position.desc() if last else position).limit(1))
     return row["position"] if row else 0
 
 
-def _record(tx: WriteTx, position: int, kind: str, payload: dict) -> None:
+def _record(tx: Write, sequence: int, kind: str, *, message_id=None, event: EventPosition | None = None) -> None:
+    location = event.columns() if event is not None else dict.fromkeys(EVENT_POSITION_FIELDS)
     tx.insert(
-        _TRAJECTORY_ROWS,
-        {"position": position, "kind": kind, "body": json.dumps(payload).encode()},
+        TrajectoryRow,
+        {"position": sequence, "kind": kind, "message_id": message_id, **location},
     )
 
 
 def _read_record(
-    tx: ReadTx, row: dict, budget: int | None = None,
+    tx: Read, row: dict, read_event, budget: int | None = None,
 ) -> tuple[TrajectoryEntry, int] | None:
     position, kind = row["position"], row["kind"]
-    payload = json.loads(row["body"])
-    identities = (
-        (payload["id"],) if kind == "message_appended" else payload.pop("replacements", ())
-    )
-    bodies = []
-    size = len(row["body"])
-    for identity in identities:
-        body = _message_body(tx, identity)
-        size += len(body)
+    if kind == "message_appended":
+        header = _message_row(tx, row["message_id"])
+        size = header["body_bytes"]
         if budget is not None and size > budget:
             return None
-        bodies.append(body)
+        return MessageAppended(position=position, message=_read_message_row(tx, header, read_event)), size
+
+    location = EventPosition.from_row(row)
+    size = location.batch_end - location.offset
     if budget is not None and size > budget:
         return None
-    if kind == "message_appended":
-        record = MessageAppended(position=position, message=_MESSAGE.validate_json(bodies[0]))
-    elif kind == "surface_replaced":
+    event = read_event(location)
+    if kind == "surface_replaced" and isinstance(event, HistoryEdited):
         record = SurfaceReplaced(
             position=position,
-            replacements=tuple(_MESSAGE.validate_json(body) for body in bodies),
-            **payload,
+            operation=event.operation,
+            transcript_policy="preserve" if event.preserve_transcript else "replace",
+            source_ids=event.source_ids,
+            replacements=event.messages,
         )
-    elif kind == "durable_event_recorded":
-        record = DurableEventRecorded(position=position, **payload)
+    elif kind == "durable_event_recorded" and isinstance(event, TransactionRecorded):
+        record = DurableEventRecorded(position=position, timestamp=event.timestamp, event=event.event)
     else:
-        raise ValueError(f"Unknown trajectory record kind: {kind}")
+        raise OperationError("rollout_corrupt", f"Invalid indexed trajectory event at position {position}.")
     return record, size
 
 
-def _read_trajectory_page(tx: ReadTx, query: Query, params: dict, limit: int):
-    page = tx.page(query, params, PageRequest(limit, _PAGE_BYTES))
+def _read_trajectory_page(tx: Read, query, limit: int, journal: ThreadJournal, *, descending=False):
+    page = tx.page(query, PageRequest(limit, _PAGE_BYTES), order=("position",), descending=descending)
     entries = []
     remaining = _PAGE_BYTES
-    for row in page.rows:
-        result = _read_record(tx, row, remaining if entries else None)
-        if result is None:
-            return entries, True
-        entry, size = result
-        entries.append(entry)
-        remaining -= size
-        if remaining <= 0:
-            break
+    with journal.page_reader(tx, _PAGE_BYTES) as read_event:
+        for row in page.rows:
+            try:
+                result = _read_record(tx, row, read_event, remaining if entries else None)
+            except RolloutPageFull:
+                break
+            if result is None:
+                break
+            entry, size = result
+            entries.append(entry)
+            read_event.item_read()
+            remaining -= size
+            if remaining <= 0:
+                break
     return entries, len(entries) < len(page.rows) or page.next is not None
 
 
-def _insert_message(tx: WriteTx, message: ConversationMessage) -> SessionStats:
-    if tx.get(_MESSAGES, (message.id,)) is not None:
+def _insert_message(
+    tx: Write, message: ConversationMessage, position: EventPosition, message_index: int,
+) -> SessionStats:
+    if tx.get(MessageRow, (message.id,)) is not None:
         raise ValueError(f"Conversation message identity already committed: {message.id}")
     stats = message_stats(message) or SessionStats()
     tx.insert(
-        _MESSAGES,
+        MessageRow,
         {
             "id": message.id,
-            "body": _MESSAGE.dump_json(message),
-            **{field.name: getattr(stats, field.name) for field in _STATS},
+            **position.columns(),
+            "message_index": message_index,
+            "body_bytes": len(_MESSAGE.dump_json(message)),
+            **{name: getattr(stats, name) for name in _STATS},
         },
     )
     for artifact in message_artifacts(message):
         remember_artifact(tx, artifact)
     if isinstance(message, AssistantMessage):
         for call_id in {part.id for part in message.parts if isinstance(part, ToolCall)}:
-            tx.insert(_CALL_OWNER, {"call_id": call_id, "id": message.id})
+            tx.insert(CallOwnerRow, {"call_id": call_id, "id": message.id})
     return stats
 
 
-def _message_body(tx: ReadTx, identity: str) -> bytes:
-    row = tx.get(_MESSAGES, (identity,))
+def _message_row(tx: Read, identity: str) -> dict:
+    row = tx.get(MessageRow, (identity,))
     if row is None:
         raise KeyError(identity)
-    return row["body"]
+    return row
 
 
-def _read_message(tx: ReadTx, identity: str) -> ConversationMessage:
-    return _MESSAGE.validate_json(_message_body(tx, identity))
+def _read_message_row(tx: Read, row, read_event) -> ConversationMessage:
+    index = row["message_index"]
+    if index == -1:
+        item = tx.get(InputRow, (row["id"],))
+        if item is not None and item["status"] == "consumed":
+            return message_from_input(read_item(item, read_event))
+    else:
+        event = read_event(EventPosition.from_row(row))
+        if isinstance(event, (MessagesCommitted, HistoryEdited)) and 0 <= index < len(event.messages):
+            message = event.messages[index]
+            if message.id == row["id"]:
+                return message
+    raise OperationError("rollout_corrupt", f"Invalid indexed body for message {row['id']}.")
 
 
-def _active_compaction(tx: ReadTx) -> CompactionSummaryMessage | None:
-    head = tx.one(_ORDER[_SURFACE][0], {})
-    if head is None or tx.get(_LINEAGE, (head["id"],)) is None:
+def _read_message(tx: Read, identity: str, read_event) -> ConversationMessage:
+    return _read_message_row(tx, _message_row(tx, identity), read_event)
+
+
+def _active_compaction(tx: Read, read_event) -> CompactionSummaryMessage | None:
+    surface = tx.relation(SurfaceRow)
+    head = tx.one(surface.select_from(surface.c.id).order_by(surface.c.position).limit(1))
+    if head is None or tx.get(LineageRow, (head["id"],)) is None:
         return None
-    message = _read_message(tx, head["id"])
+    message = _read_message(tx, head["id"], read_event)
     return message if isinstance(message, CompactionSummaryMessage) else None
 
 
-def _assistant_arguments(tx: ReadTx, identity: str) -> dict:
-    assistant = _read_message(tx, identity)
+def _assistant_arguments(tx: Read, identity: str, read_event) -> dict:
+    assistant = _read_message(tx, identity, read_event)
     if isinstance(assistant, AssistantMessage):
         return {
             part.id: part.args for part in reversed(assistant.parts) if isinstance(part, ToolCall)
@@ -469,18 +398,24 @@ def _assistant_arguments(tx: ReadTx, identity: str) -> dict:
     return {}
 
 
-def _tool_arguments(tx: ReadTx, message: ToolMessage, read_arguments) -> dict | None:
-    row = tx.one(_TOOL_OWNER, {"result_id": message.id, "call_id": message.call.id})
+def _tool_arguments(tx: Read, message: ToolMessage, read_arguments) -> dict | None:
+    result = tx.get(TranscriptRow, (message.id,))
+    if result is None:
+        return None
+    owners, transcript = tx.relation(CallOwnerRow), tx.relation(TranscriptRow)
+    row = tx.one(owners.select_from(owners.c.id).join(transcript, on=(owners.c.id == transcript.c.id)).where(
+        owners.c.call_id == message.call.id, transcript.c.position < result["position"],
+    ).order_by(transcript.c.position.desc()).limit(1))
     return read_arguments(row["id"]).get(message.call.id) if row is not None else None
 
 
-def _transcript_bound(tx: ReadTx, identity: str, edge: str) -> str:
-    lineage = tx.get(_LINEAGE, (identity,))
+def _transcript_bound(tx: Read, identity: str, edge: str) -> str:
+    lineage = tx.get(LineageRow, (identity,))
     return lineage[edge] if lineage is not None else identity
 
 
 def _rewrite_positions(
-    tx: WriteTx, model: Model, first_id: str, last_id: str, replacement: Sequence[str],
+    tx: Write, model: type[Record], first_id: str, last_id: str, replacement: Sequence[str],
     *, source_ids: Sequence[str] | None = None,
 ) -> tuple[int, dict | None]:
     first_row = tx.get(model, (first_id,))
@@ -488,12 +423,19 @@ def _rewrite_positions(
     if first_row is None or last_row is None:
         raise HistoryRevisionConflict("History replacement source is missing")
     first, last = first_row["position"], last_row["position"]
-    params = {"first": first, "last": last}
-    stats = tx.one(_SURFACE_SPAN_STATS, params) if model == _SURFACE else None
-    _, _, older, newer, span = _ORDER[model]
+    rows = tx.relation(model)
+    position = rows.c.position
+    stats = None
+    if model is SurfaceRow:
+        messages = tx.relation(MessageRow)
+        sums = (fn.COALESCE(fn.SUM(getattr(messages.c, name)), 0).alias(name) for name in _STATS)
+        stats = tx.one(rows.select_from(*sums).join(messages, on=(messages.c.id == rows.c.id)).where(
+            position.between(first, last),
+        ))
+    ordered = rows.select_from(rows.c.id, position)
     positions = []
     count = 0
-    for row in _rows(tx, span, params):
+    for row in tx.scan(ordered.where(position.between(first, last)), _SCAN, order=("position",)):
         identity = row["id"]
         if source_ids is not None and (count >= len(source_ids) or identity != source_ids[count]):
             raise HistoryRevisionConflict("History replacement source is not contiguous")
@@ -504,15 +446,14 @@ def _rewrite_positions(
     if not count or (source_ids is not None and count != len(source_ids)):
         raise HistoryRevisionConflict("History replacement source is not contiguous")
     if len(replacement) > count:
-        following = tx.page(newer, {"bound": last}, PageRequest(1, 1024)).rows
-        bound = following[0]["position"] if following else _MAX_POSITION
+        suffix = ordered.where(position > last)
+        following = tx.one(suffix.order_by(position).limit(1))
+        bound = following["position"] if following else _MAX_POSITION
         if first + len(replacement) > bound:
             # An expansion larger than the reserved gap moves the suffix
             # backwards through its index so each new position is free.
             shift = first + len(replacement) - bound + _SPACING
-            for row in _rows(tx, older, {"bound": _MAX_POSITION}):
-                if row["position"] <= last:
-                    break
+            for row in tx.scan(suffix, _SCAN, order=("position",), descending=True):
                 tx.update(model, (row["id"],), {"position": row["position"] + shift})
         positions = range(first, first + len(replacement))
     for identity, position in zip(replacement, positions):
@@ -520,27 +461,26 @@ def _rewrite_positions(
     return count, stats
 
 
-def _append_messages(tx, session_id, messages, starts_turn):
+def _append_messages(tx, messages, starts_turn, position, *, promoted=False):
     head = _head(tx)
     sequence = head[_SEQUENCE]
-    surface = _edge(tx, _SURFACE, last=True)
-    transcript = _edge(tx, _TRANSCRIPT, last=True)
+    surface = _edge(tx, SurfaceRow, last=True)
+    transcript = _edge(tx, TranscriptRow, last=True)
     added = SessionStats()
-    for message in messages:
+    for index, message in enumerate(messages):
         sequence += 1
         surface += _SPACING
         transcript += _SPACING
-        added = added.add(_insert_message(tx, message))
-        _append_position(tx, _SURFACE, message.id, surface)
-        _append_position(tx, _TRANSCRIPT, message.id, transcript)
+        added = added.add(_insert_message(tx, message, position, -1 if promoted else index))
+        _append_position(tx, SurfaceRow, message.id, surface)
+        _append_position(tx, TranscriptRow, message.id, transcript)
         if isinstance(message, (HumanInputMessage, RuntimeNoticeMessage)):
-            tx.update(INPUT, (message.id,), {"status": "consumed"}, {"status": "pending"})
-        _record(tx, sequence, "message_appended", {"id": message.id})
+            tx.update(InputRow, (message.id,), {"status": "consumed"}, {"status": "pending"})
+        _record(tx, sequence, "message_appended", message_id=message.id)
     version = head[_VERSION] + len(messages)
     turns = head[_TURNS] + int(starts_turn)
     _set_head(
         tx,
-        session_id,
         version=version,
         sequence=sequence,
         turns=turns,
@@ -551,43 +491,32 @@ def _append_messages(tx, session_id, messages, starts_turn):
     return version, turns
 
 
-def _edit_history(tx, session_id, source_ids, messages, operation, preserve_transcript):
+def _edit_history(tx, source_ids, messages, preserve_transcript, position):
     if preserve_transcript and len(messages) != 1:
         raise ValueError("Invalid history replacement")
     head = _head(tx)
     replacement = tuple(message.id for message in messages)
     added = SessionStats()
-    for message in messages:
-        added = added.add(_insert_message(tx, message))
+    for index, message in enumerate(messages):
+        added = added.add(_insert_message(tx, message, position, index))
     _, removed = _rewrite_positions(
-        tx, _SURFACE, source_ids[0], source_ids[-1], replacement, source_ids=source_ids,
+        tx, SurfaceRow, source_ids[0], source_ids[-1], replacement, source_ids=source_ids,
     )
     generation = head[_TRANSCRIPT_VERSION]
     transcript_count = head[_TRANSCRIPT_COUNT]
     first = _transcript_bound(tx, source_ids[0], "first_message")
     last = _transcript_bound(tx, source_ids[-1], "last_message")
     if preserve_transcript:
-        tx.insert(_LINEAGE, {"id": replacement[0], "first_message": first, "last_message": last})
+        tx.insert(LineageRow, {"id": replacement[0], "first_message": first, "last_message": last})
     else:
-        count, _ = _rewrite_positions(tx, _TRANSCRIPT, first, last, replacement)
+        count, _ = _rewrite_positions(tx, TranscriptRow, first, last, replacement)
         transcript_count += len(replacement) - count
         generation += 1
     sequence = head[_SEQUENCE] + 1
-    _record(
-        tx,
-        sequence,
-        "surface_replaced",
-        {
-            "operation": operation,
-            "transcript_policy": "preserve" if preserve_transcript else "replace",
-            "source_ids": tuple(source_ids),
-            "replacements": replacement,
-        },
-    )
+    _record(tx, sequence, "surface_replaced", event=position)
     version = head[_VERSION] + 1
     _set_head(
         tx,
-        session_id,
         version=version,
         sequence=sequence,
         transcript_version=generation,
@@ -598,65 +527,51 @@ def _edit_history(tx, session_id, source_ids, messages, operation, preserve_tran
     return version
 
 
-def _record_transaction(tx, session_id, event, timestamp):
+def _record_transaction(tx, event, position):
     sequence = _head(tx)[_SEQUENCE] + 1
-    _record(
-        tx,
-        sequence,
-        "durable_event_recorded",
-        {
-            "timestamp": timestamp.isoformat(),
-            "event": event.model_dump(mode="json"),
-        },
-    )
+    _record(tx, sequence, "durable_event_recorded", event=position)
     key = (event.transaction.kind, event.transaction.id)
     if isinstance(event, TransactionStarted):
-        if tx.get(_TRANSACTION, key) is None:
-            tx.insert(_TRANSACTION, {"kind": key[0], "id": key[1]})
+        if tx.get(OpenTransactionRow, key) is None:
+            tx.insert(OpenTransactionRow, {"kind": key[0], "id": key[1]})
     else:
-        tx.delete(_TRANSACTION, key)
-    _set_head(tx, session_id, sequence=sequence)
+        tx.delete(OpenTransactionRow, key)
+    _set_head(tx, sequence=sequence)
 
 
-def project_history(tx: WriteTx, session_id: str, event):
+def project_history(tx: Write, event, position: EventPosition, read_event):
     match event:
         case InputPromoted(input_id=input_id, starts_turn=starts_turn):
-            item = pending_input(tx, input_id)
+            item = pending_input(tx, input_id, read_event)
             if item is None:
                 raise ValueError(f"Rollout promotion has no pending input: {input_id}")
-            return _append_messages(tx, session_id, (message_from_input(item),), starts_turn)
+            return _append_messages(tx, (message_from_input(item),), starts_turn, position, promoted=True)
         case MessagesCommitted():
-            return _append_messages(tx, session_id, event.messages, event.starts_turn)
+            return _append_messages(tx, event.messages, event.starts_turn, position)
         case HistoryEdited():
             return _edit_history(
-                tx, session_id, event.source_ids, event.messages, event.operation, event.preserve_transcript,
+                tx, event.source_ids, event.messages, event.preserve_transcript, position,
             )
-        case TurnEndedRecorded(event=end):
-            last = tx.one(_ORDER[_TRANSCRIPT][1], {})
+        case TurnEndedRecorded():
+            transcript = tx.relation(TranscriptRow)
+            last = tx.one(transcript.select_from(transcript.c.id).order_by(transcript.c.position.desc()).limit(1))
             if last is not None:
-                identity = last["id"]
-                entry = {"body": end.model_dump_json().encode()}
-                if tx.get(_TURN_END, (identity,)) is None:
-                    tx.insert(_TURN_END, {"id": identity, **entry})
-                else:
-                    tx.update(_TURN_END, (identity,), entry)
+                tx.put(TurnEndRow, {"id": last["id"], **position.columns()})
         case TransactionRecorded():
-            _record_transaction(tx, session_id, event.event, event.timestamp)
-        case ModelRequested() | RequestStarted():
+            _record_transaction(tx, event.event, position)
+        case RequestStarted():
             head = _head(tx)
             for component in event.context:
-                if isinstance(component, HistoryContext):
-                    if component.revision != head[_VERSION] or component.count != head[_SURFACE_COUNT]:
-                        raise HistoryRevisionConflict("Recorded model context does not match the working set.")
-                elif isinstance(component, HistorySpan):
+                if isinstance(component, HistorySpan):
                     if event.history_revision != head[_VERSION] or not (
                         component.start < component.stop <= head[_SURFACE_COUNT]
                     ):
                         raise HistoryRevisionConflict("Recorded model context does not match the working set.")
-                else:
+                elif isinstance(component, LiteralContext):
                     for part in component.message.parts:
                         if isinstance(part, ResolvedMediaPart):
                             remember_artifact(tx, part.artifact)
+            index_literals(tx, event.context)
         case _:
             raise TypeError(f"Unsupported history event: {event.kind}")
 
@@ -664,7 +579,7 @@ def project_history(tx: WriteTx, session_id: str, event):
 class HistoryRepository:
     """An indexed working set with immutable message bodies and history records."""
 
-    def __init__(self, data: ScopedStore, scope: ThreadScope, journal: ThreadJournal) -> None:
+    def __init__(self, data: Repository, scope: ThreadScope, journal: ThreadJournal) -> None:
         self._data = data
         self._journal = journal
         self._scope = scope
@@ -674,9 +589,10 @@ class HistoryRepository:
             json.dumps((self._scope.session_id, self._scope.thread_id, name, generation))
         )
 
-    @staticmethod
-    def _surface(tx: ReadTx) -> tuple[ConversationMessage, ...]:
-        return tuple(_MESSAGE.validate_json(row["body"]) for row in _rows(tx, _WORKSET, {}))
+    def _surface(self, tx: Read) -> tuple[ConversationMessage, ...]:
+        _, query = _ordered_messages(tx, SurfaceRow)
+        with self._journal.reader(tx) as read_event:
+            return tuple(_read_message_row(tx, row, read_event) for row in tx.scan(query, _SCAN, order=("position",)))
 
     async def load_working_set(self) -> tuple[int, int, tuple[ConversationMessage, ...]]:
         def read(tx):
@@ -698,21 +614,27 @@ class HistoryRepository:
         return (await self.surface_state())[1]
 
     async def message(self, message_id: str) -> ConversationMessage:
-        return await run_file_io(self._data.read, lambda tx: _read_message(tx, message_id))
+        def read(tx):
+            with self._journal.reader(tx) as read_event:
+                return _read_message(tx, message_id, read_event)
+
+        return await run_file_io(self._data.read, read)
 
     async def execution_output(self, message_id: str | None):
         def read(tx):
             head = _head(tx)
-            message = _read_message(tx, message_id) if message_id else None
+            with self._journal.reader(tx) as read_event:
+                message = _read_message(tx, message_id, read_event) if message_id else None
             return message, head[_TURNS], head[_TRANSCRIPT_COUNT]
 
         return await run_file_io(self._data.read, read)
 
     async def tool_arguments(self, message: ToolMessage) -> dict | None:
-        return await run_file_io(
-            self._data.read,
-            lambda tx: _tool_arguments(tx, message, lambda identity: _assistant_arguments(tx, identity)),
-        )
+        def read(tx):
+            with self._journal.reader(tx) as read_event:
+                return _tool_arguments(tx, message, lambda identity: _assistant_arguments(tx, identity, read_event))
+
+        return await run_file_io(self._data.read, read)
 
     async def count_turns(self) -> int:
         return await run_file_io(self._data.read, lambda tx: _head(tx)[_TURNS])
@@ -728,11 +650,12 @@ class HistoryRepository:
         if positions is not None:
 
             def by_position(tx, position):
-                row = tx.get(_TRAJECTORY_ROWS, (position,))
+                row = tx.get(TrajectoryRow, (position,))
                 if row is None:
                     raise ValueError(f"Unknown trajectory position: {position}")
-                entry, _ = _read_record(tx, row)
-                return entry
+                with self._journal.reader(tx) as read_event:
+                    entry, _ = _read_record(tx, row, read_event)
+                    return entry
 
             for position in positions:
                 if not 1 <= position <= newest:
@@ -743,11 +666,14 @@ class HistoryRepository:
             through = newest
         if not 0 <= after <= through <= newest:
             raise ValueError("Invalid trajectory range")
-        while True:
-            entries, more = await run_file_io(
-                self._data.read,
-                lambda tx: _read_trajectory_page(tx, _TRAJECTORY_RANGE, {"after": after, "through": through}, 16),
+        def read_page(tx):
+            rows, query = _trajectory(tx)
+            return _read_trajectory_page(
+                tx, query.where(rows.c.position > after, rows.c.position <= through), 16, self._journal,
             )
+
+        while True:
+            entries, more = await run_file_io(self._data.read, read_page)
             for entry in entries:
                 yield entry
             if not more:
@@ -762,7 +688,7 @@ class HistoryRepository:
         def read(tx):
             row = _head(tx)
             return row[_SURFACE_COUNT], SessionStats(
-                turns=row[_TURNS], **{field.name: row[field.name] for field in _STATS}
+                turns=row[_TURNS], **{name: row[name] for name in _STATS}
             )
 
         return await run_file_io(self._data.read, read)
@@ -778,11 +704,12 @@ class HistoryRepository:
             )
         committed = MessagesCommitted(messages=tuple(messages), starts_turn=starts_turn)
 
-        def prepare(tx: WriteTx) -> InputPromoted | MessagesCommitted:
+        def prepare(tx: Write) -> InputPromoted | MessagesCommitted:
             if len(committed.messages) == 1 and isinstance(
                 message := committed.messages[0], (HumanInputMessage, RuntimeNoticeMessage),
             ):
-                item = pending_input(tx, message.id)
+                with self._journal.reader(tx) as read_event:
+                    item = pending_input(tx, message.id, read_event)
                 if item is not None and message_from_input(item) == message:
                     return InputPromoted(input_id=message.id, starts_turn=starts_turn)
             return committed
@@ -813,7 +740,7 @@ class HistoryRepository:
             _check_version(_head(tx), expected_version)
             if complete_transaction is not None:
                 key = (complete_transaction.kind, complete_transaction.id)
-                if tx.get(_TRANSACTION, key) is None:
+                if tx.get(OpenTransactionRow, key) is None:
                     raise HistoryRevisionConflict("History transaction is no longer open")
 
         version, *_ = await self._journal.commit_batch(events, validate=validate)
@@ -827,10 +754,12 @@ class HistoryRepository:
         ))
 
     async def open_transactions(self, transaction_kind: str) -> frozenset[str]:
-        return await run_file_io(
-            self._data.read,
-            lambda tx: frozenset(row["id"] for row in _rows(tx, _OPEN, {"kind": transaction_kind})),
-        )
+        def read(tx):
+            rows = tx.relation(OpenTransactionRow)
+            query = rows.select_from(rows.c.id).where(rows.c.kind == transaction_kind)
+            return frozenset(row["id"] for row in tx.scan(query, _SCAN, order=("id",)))
+
+        return await run_file_io(self._data.read, read)
 
     async def page_transcript(self, *, limit, cursor=None, before_id=None, after_id=None, oldest=False):
         return await self._transcript_page(limit, cursor, before_id, after_id, oldest=oldest)
@@ -844,10 +773,10 @@ class HistoryRepository:
         if sum((oldest, cursor is not None, before_id is not None, after_id is not None)) > 1:
             raise HistoryCursorInvalid("Pass only one history cursor or record anchor")
 
-        def read(tx):
+        def read_page(tx, read_event):
             active = None
             if project is not None and cursor is None and before_id is None and after_id is None:
-                if summary := _active_compaction(tx):
+                if summary := _active_compaction(tx, read_event):
                     active = project(summary, None, None)
 
             def page_result(items=(), older=None, newer=None):
@@ -858,11 +787,11 @@ class HistoryRepository:
                 return HistoryPage(items, older, newer)
 
             revision = self._revision("transcript", _head(tx)[_TRANSCRIPT_VERSION])
-            first = _edge(tx, _TRANSCRIPT, last=False)
-            last = _edge(tx, _TRANSCRIPT, last=True)
+            first = _edge(tx, TranscriptRow, last=False)
+            last = _edge(tx, TranscriptRow, last=True)
             anchor = before_id if before_id is not None else after_id
             if anchor is not None:
-                row = tx.get(_TRANSCRIPT, (anchor,))
+                row = tx.get(TranscriptRow, (anchor,))
                 if row is None:
                     raise HistoryCursorInvalid("History anchor is not in the transcript")
                 boundary = row["position"] if before_id is not None else -row["position"]
@@ -877,40 +806,57 @@ class HistoryRepository:
             if not last:
                 return page_result()
             forwards = oldest or boundary < 0
-            query = (_TRANSCRIPT_MESSAGES if project is None else _DISPLAY_MESSAGES)[forwards]
-            page = tx.page(query, {"bound": abs(boundary)}, PageRequest(limit, _PAGE_BYTES))
+            ordered, query = _ordered_messages(tx, TranscriptRow)
+            position = ordered.c.position
+            condition = position > abs(boundary) if forwards else position < abs(boundary)
+            page = tx.page(
+                query.where(condition), PageRequest(limit, _PAGE_BYTES),
+                order=("position",), descending=not forwards,
+            )
             rows = page.rows
-            if project is not None:
-                budget = _PAGE_BYTES
-                for index, row in enumerate(rows):
-                    budget -= row["body_bytes"]
-                    if index and budget < 0:
-                        rows = rows[:index]
-                        break
-            if not forwards:
-                rows = rows[::-1]
-            if not rows:
-                return page_result()
-
+            budget = _PAGE_BYTES
+            for index, row in enumerate(rows):
+                budget -= row["body_bytes"]
+                if index and budget < 0:
+                    rows = rows[:index]
+                    break
             @lru_cache(maxsize=1)
             def read_arguments(identity):
-                return _assistant_arguments(tx, identity)
+                return _assistant_arguments(tx, identity, read_event)
 
             def render(row):
+                message = _read_message_row(tx, row, read_event)
                 if project is None:
-                    return _MESSAGE.validate_json(row["body"])
-                message = _read_message(tx, row["id"])
+                    return message
                 args = _tool_arguments(tx, message, read_arguments) if isinstance(message, ToolMessage) else None
-                end = tx.get(_TURN_END, (row["id"],))
-                return project(message, args, LoopTurnEnded.model_validate_json(end["body"]) if end else None)
+                end = tx.get(TurnEndRow, (row["id"],))
+                if end is None:
+                    return project(message, args, None)
+                event = read_event(EventPosition.from_row(end))
+                if not isinstance(event, TurnEndedRecorded):
+                    raise ValueError("Indexed turn ending refers to a different rollout event")
+                return project(message, args, event.event)
 
-            items = tuple(render(row) for row in rows)
-            left, right = rows[0]["position"], rows[-1]["position"]
+            items = []
+            for row in rows:
+                try:
+                    items.append(render(row))
+                except RolloutPageFull:
+                    break
+                read_event.item_read()
+            if not items:
+                return page_result()
+            first_position, last_position = rows[0]["position"], rows[len(items) - 1]["position"]
+            left, right = (first_position, last_position) if forwards else (last_position, first_position)
             return page_result(
-                items,
+                tuple(items if forwards else reversed(items)),
                 encode_history_cursor(revision, left) if left > first else None,
                 encode_history_cursor(revision, -right) if right < last else None,
             )
+
+        def read(tx):
+            with self._journal.page_reader(tx, _PAGE_BYTES) as read_event:
+                return read_page(tx, read_event)
 
         return await run_file_io(self._data.read, read)
 
@@ -928,7 +874,10 @@ class HistoryRepository:
                 bound = newest + 1
             if not 1 <= bound <= newest + 1:
                 raise HistoryCursorInvalid("Invalid trajectory anchor")
-            entries, more = _read_trajectory_page(tx, _TRAJECTORY_PAGE, {"bound": bound}, limit)
+            rows, query = _trajectory(tx)
+            entries, more = _read_trajectory_page(
+                tx, query.where(rows.c.position < bound), limit, self._journal, descending=True,
+            )
             return TrajectoryRead(
                 HistoryPage(
                     tuple(reversed(entries)),

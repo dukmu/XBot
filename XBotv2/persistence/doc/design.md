@@ -10,8 +10,9 @@ process scope, and registers `PERSISTENCE` and `ORDERED_LOG`.
 
 ### Public surfaces and ownership
 
-`api/contracts.py` exposes `Store.bind(OwnerSchema)`, `Domain.at(scope, lease)`,
-and scoped `read` and `write` callbacks. AgentLoop obtains an `OrderedLog`
+`api/contracts.py` exposes `Store.bind(owner, *models)`.
+`api/orm.py` defines the Peewee base model, `Models.at(scope, lease)` and
+scoped `read` and `write` callbacks. AgentLoop obtains an `OrderedLog`
 for each rollout path through `ORDERED_LOG`. AgentLoop owns the event records
 and index schema. Persistence implements file I/O, append and bounded reads.
 Before runtime startup, the native CLI opens a temporary read-only store to
@@ -19,7 +20,7 @@ look up a saved session's workspace.
 
 ### Events and failure behavior
 
-The store runs a synchronous transaction callback and commits or rolls back before `ScopedStore.write` returns. Owners publish their own events after commit. An append with uncertain durability is reported as such so owners can reconcile the canonical log.
+The store runs a synchronous transaction callback and commits or rolls back before `Repository.write` returns. Owners publish their own events after commit. An append with uncertain durability is reported as such so owners can reconcile the canonical log.
 
 ### Model context and cache
 
@@ -29,9 +30,10 @@ The store is model-agnostic. Reading, writing, backup and paging contribute no p
 
 SQLite stores owner-scoped rows and indexed cursors. Scope writes use the session lease. JSONL indexed paging is bounded by the committed prefix. The process closes the store after dependent scopes release leases.
 
-An owner can advance its schema by one version to add tables. The store
-checks the existing table definitions and creates the new tables in one
-transaction. Existing rows and rollout files stay in place.
+Owners declare their fields, indexes and query expressions with Peewee.
+The store checks that a binding agrees with the applied schema. Built-in
+schema changes run in the release migration before plugin mounting.
+Third-party owners manage their own migrations.
 
 ### Verification
 

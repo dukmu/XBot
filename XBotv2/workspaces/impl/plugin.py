@@ -13,7 +13,7 @@ from XBotv2.session.api.contracts import (
     SessionResourceRemoved,
 )
 from XBotv2.workspaces.impl.service import WorkspaceRegistry
-from XBotv2.workspaces.impl.storage import SCHEMA
+from XBotv2.workspaces.impl.storage import MODELS
 from XBotv2.workspaces.api.contracts import (
     WORKSPACES,
     WORKSPACE_EVENTS,
@@ -72,7 +72,7 @@ async def mount_process(ctx: Context, config: dict[str, JsonValue] | None = None
     stream = WorkspaceEventStream(pool=ctx.require(REPLAY_POOL))
     ctx.dispose(stream.close)
     registry = WorkspaceRegistry(
-        ctx.require(PERSISTENCE).bind(SCHEMA).at(Global()),
+        ctx.require(PERSISTENCE).bind("workspaces", *MODELS).at(Global()),
         ctx.sessions,
         ctx,
         ctx.runtime_log,

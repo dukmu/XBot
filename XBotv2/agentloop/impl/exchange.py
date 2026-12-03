@@ -13,21 +13,20 @@ from zipfile import ZIP_DEFLATED, ZipFile
 from pydantic import BaseModel, ConfigDict, Field
 
 from XBotv2.agentloop.api.rollout import ForkProjected
-from XBotv2.agentloop.impl.artifacts import ARTIFACT_REFS, ArtifactStore, CHUNK_BYTES
+from XBotv2.agentloop.impl.artifacts import ArtifactRecord, ArtifactStore, CHUNK_BYTES
 from XBotv2.core.api.artifacts import ArtifactRef
+from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.file_io import publish_new_file, run_file_io, sync_directory
 from XBotv2.persistence.api.contracts import PageRequest
-from XBotv2.persistence.api.copy import select_records
-from XBotv2.persistence.api.log import MAX_BATCH_BYTES
 from XBotv2.session.api.storage import ThreadFacts
 
 _MANIFEST = "manifest.json"
+_MANIFEST_BYTES = 32 * 1024 * 1024
 _ROLLOUT = "rollout.jsonl"
-_REFS = select_records(ARTIFACT_REFS)
 
 
 class Manifest(BaseModel):
-    format: Literal["xbot-python-rollout-v1"] = "xbot-python-rollout-v1"
+    format: Literal["xbot-python-rollout-v2"] = "xbot-python-rollout-v2"
     thread: ThreadFacts
     through: int = Field(ge=0)
     sequence: int = Field(ge=0)
@@ -68,25 +67,27 @@ def _object_suffix(ref: ArtifactRef) -> str:
 async def export_package(
     archive, session_id: str, thread_id: str, destination: Path
 ) -> Path:
-    facts = await archive.sessions.thread_repository(session_id, thread_id).load()
-    if (
-        facts is None
-        or not await archive.sessions.thread_repository(session_id, thread_id).persisted()
-    ):
+    thread = archive.sessions.thread_repository(session_id, thread_id)
+    facts = await thread.load()
+    if facts is None or not await thread.persisted():
         raise FileNotFoundError(f"Unknown thread {session_id}/{thread_id}")
     store = await archive._read_store(session_id, thread_id)
     artifacts = archive._artifacts(session_id, thread_id)
+    through, sequence, refs = await run_file_io(store.data.read, _snapshot)
+    manifest = Manifest(thread=facts, through=through, sequence=sequence, artifacts=refs)
+    manifest_bytes = manifest.model_dump_json().encode()
+    if len(manifest_bytes) > _MANIFEST_BYTES:
+        raise ValueError("The conversation package manifest is too large")
+
     destination = Path(destination).expanduser().absolute()
     descriptor, temporary_name = mkstemp(prefix=f".{destination.name}.", dir=destination.parent)
     os.close(descriptor)
     temporary = Path(temporary_name)
     try:
         with ZipFile(temporary, "w", compression=ZIP_DEFLATED, compresslevel=1) as package:
-            through, sequence, refs = await run_file_io(store.data.read, _snapshot)
             with package.open(_ROLLOUT, "w", force_zip64=True) as output:
                 await run_file_io(store.journal.log.copy_prefix, output, through)
-            manifest = Manifest(thread=facts, through=through, sequence=sequence, artifacts=refs)
-            package.writestr(_MANIFEST, manifest.model_dump_json())
+            package.writestr(_MANIFEST, manifest_bytes)
             sent = set()
             for ref in refs:
                 _object_suffix(ref)
@@ -147,9 +148,9 @@ def _snapshot(tx):
 def _refs(tx):
     cursor = None
     while True:
-        page = tx.page(_REFS, {}, PageRequest(128, 1024 * 1024, cursor))
+        page = tx.page_records(ArtifactRecord, PageRequest(128, 1024 * 1024, cursor))
         for row in page.rows:
-            yield ArtifactRef.model_validate_json(row["body"])
+            yield ArtifactRef.model_validate(row)
         if page.next is None:
             return
         cursor = page.next
@@ -178,7 +179,7 @@ async def import_package(
         paths = package.namelist()
         if len(paths) != len(set(paths)):
             raise ValueError("The conversation package contains duplicate paths")
-        if package.getinfo(_MANIFEST).file_size > MAX_BATCH_BYTES:
+        if package.getinfo(_MANIFEST).file_size > _MANIFEST_BYTES:
             raise ValueError("The conversation package manifest is too large")
         manifest = Manifest.model_validate_json(await run_file_io(package.read, _MANIFEST))
         if len({ref.id for ref in manifest.artifacts}) != len(manifest.artifacts):
@@ -196,7 +197,12 @@ async def import_package(
             artifacts = ArtifactStore(store_paths, store.data, thread)
             await _import_objects(package, manifest.artifacts, artifacts)
             await run_file_io(_restore_prefix, package, manifest, store_paths.rollout_file)
-            await store.journal.recover()
+            try:
+                await store.journal.recover()
+            except OperationError as error:
+                if error.code not in {"rollout_conflict", "rollout_corrupt", "rollout_missing"}:
+                    raise
+                raise ValueError(error.message) from error
             if await store.journal.committed_position() != (manifest.through, manifest.sequence):
                 raise ValueError("The log sequence does not match the export manifest")
             declared = {ref.id: (ref.sha256, ref.size) for ref in manifest.artifacts}

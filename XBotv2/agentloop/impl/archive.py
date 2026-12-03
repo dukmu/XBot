@@ -17,12 +17,11 @@ from XBotv2.agentloop.api.rollout import ForkProjected
 from XBotv2.agentloop.impl.artifacts import ArtifactStore, copy_objects
 from XBotv2.agentloop.impl.exchange import export_package, import_package
 from XBotv2.agentloop.impl.history_store import (
-    reassign_copied_head,
     session_has_messages,
     sessions_with_messages,
 )
 from XBotv2.agentloop.impl.inbox import content_digest
-from XBotv2.agentloop.impl.storage import FORK_RECORDS, SCHEMA, ConversationStore
+from XBotv2.agentloop.impl.storage import MODELS, OWNER, ConversationStore, bind_agentloop
 from XBotv2.core.api.artifacts import ArtifactKind, ArtifactRef
 from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.file_io import run_file_io, sync_directory
@@ -34,7 +33,7 @@ from XBotv2.core.api.parts import MediaPart, ReasoningPart, TextPart
 from XBotv2.core.api.tools import ToolFailed, ToolSucceeded
 from XBotv2.core.api.cache import SizedLRU
 from XBotv2.persistence.api.contracts import ThreadScope
-from XBotv2.persistence.api.copy import copy_records
+from XBotv2.persistence.api.copy import copy_models
 from XBotv2.session.api.records import DisplayBody, DisplayBodyPage, DisplayRecord
 from XBotv2.session.api.storage import CopySession
 
@@ -89,7 +88,7 @@ class ArchiveService:
     def __init__(self, backend, sessions, paths, log_at):
         self.paths = paths
         self.sessions = sessions
-        self.domain = backend.bind(SCHEMA)
+        self.domain = bind_agentloop(backend)
         self._log_at = log_at
         self._display_fields: SizedLRU[
             tuple[str, str, str, str, _ThreadGeneration | None, int | None],
@@ -147,7 +146,7 @@ class ArchiveService:
         return archive_records
 
     async def copy_session(self, event: CopySession) -> None:
-        if SCHEMA.owner not in event.owners:
+        if OWNER not in event.owners:
             return
         source_paths = self.paths.session(event.source_session_id)
         target_paths = self.paths.session(event.target_session_id)
@@ -160,14 +159,13 @@ class ArchiveService:
                 await run_file_io(
                     _copy_rollout, source.journal.log, target_paths.thread(thread_id).rollout_file, through,
                 )
-            await copy_records(source.data, target.data, FORK_RECORDS)
-            await reassign_copied_head(target.data, event.target_session_id)
+            await copy_models(source.data, target.data, MODELS)
             await copy_objects(
                 source.data, source_paths.thread(thread_id), target_paths.thread(thread_id)
             )
             if through:
                 await target.journal.commit(ForkProjected())
-        event.completed.add(SCHEMA.owner)
+        event.completed.add(OWNER)
 
     async def session_has_messages(self, session_id: str, *, recover: bool = False) -> bool:
         committed = await session_has_messages(self.domain, session_id)

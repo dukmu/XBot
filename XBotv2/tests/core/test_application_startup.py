@@ -235,16 +235,24 @@ async def test_direct_restore_from_another_directory_uses_saved_workspace(tmp_pa
 
 @pytest.mark.asyncio
 async def test_runtime_state_is_shared_restorable_and_thread_local(tmp_path):
-    from XBotv2.persistence.api.contracts import Field, Model, OwnerSchema, ThreadScope, ValueType
+    from peewee import CompositeKey, IntegerField, TextField
+
+    from XBotv2.persistence.api.contracts import ThreadScope
+    from XBotv2.persistence.api.orm import Record
     from XBotv2.session.api.storage import SESSION_LEASE
 
     paths = RuntimePaths.from_data_dir(tmp_path / "data")
-    entry = Model("entries", "thread", (Field("key", ValueType.TEXT), Field("value", ValueType.INT)), ("key",))
-    schema = OwnerSchema("startup_test_extension", 1, (entry,))
+    class Entry(Record):
+        key = TextField()
+        value = IntegerField()
+
+        class Meta:
+            table_name = "data:startup_test_extension:entries"
+            primary_key = CompositeKey("scope", "key")
 
     def state(scope):
         info = scope.require(THREAD_INFO)
-        store = scope.require(PERSISTENCE).bind(schema)
+        store = scope.require(PERSISTENCE).bind("startup_test_extension", Entry)
         return store.at(ThreadScope(info.session_id, info.thread_id), scope.require(SESSION_LEASE))
 
     async def start(thread_id, mode="new"):
@@ -261,25 +269,25 @@ async def test_runtime_state_is_shared_restorable_and_thread_local(tmp_path):
         persisted_view = state(first)
         await first.require(THREAD_REPOSITORY).ensure()
         # Load both views before writing: separate caches would lose a key.
-        assert plugin_state.read(lambda tx: tx.get(entry, ("first",))) is None
-        assert persisted_view.read(lambda tx: tx.get(entry, ("second",))) is None
-        plugin_state.write(lambda tx: tx.insert(entry, {"key": "first", "value": 1}))
-        persisted_view.write(lambda tx: tx.insert(entry, {"key": "second", "value": 2}))
-        assert plugin_state.read(lambda tx: tx.get(entry, ("second",)))["value"] == 2
+        assert plugin_state.read(lambda tx: tx.get(Entry, ("first",))) is None
+        assert persisted_view.read(lambda tx: tx.get(Entry, ("second",))) is None
+        plugin_state.write(lambda tx: tx.insert(Entry, {"key": "first", "value": 1}))
+        persisted_view.write(lambda tx: tx.insert(Entry, {"key": "second", "value": 2}))
+        assert plugin_state.read(lambda tx: tx.get(Entry, ("second",)))["value"] == 2
     finally:
         await first.root.close()
 
     restored = await start("first", mode="resume")
     try:
         saved = state(restored)
-        assert saved.read(lambda tx: tx.get(entry, ("first",)))["value"] == 1
-        assert saved.read(lambda tx: tx.get(entry, ("second",)))["value"] == 2
+        assert saved.read(lambda tx: tx.get(Entry, ("first",)))["value"] == 1
+        assert saved.read(lambda tx: tx.get(Entry, ("second",)))["value"] == 2
         sibling = await restored.root.require(SESSIONS).open_thread(OpenThread(
             "state-owner", "second", "first", str(tmp_path), None, "new", True,
             model_override=MockLLM(),
         ))
         try:
-            assert state(sibling).read(lambda tx: tx.get(entry, ("first",))) is None
+            assert state(sibling).read(lambda tx: tx.get(Entry, ("first",))) is None
             assert not paths.session("state-owner").thread("second").root.exists()
         finally:
             await restored.root.require(SESSIONS).close_thread("state-owner", "second")

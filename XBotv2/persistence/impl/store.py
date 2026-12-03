@@ -19,13 +19,13 @@ from XBotv2.persistence.api.contracts import (
     BackupInfo,
     Global,
     IntegrityReport,
-    OwnerSchema,
     Removal,
     Scope,
     SessionScope,
     ThreadScope,
 )
 from XBotv2.persistence.impl import database, schema
+from XBotv2.persistence.impl.catalog import DomainRecord, RemovedScope, ScopeOwner, ScopeRecord, execute
 
 
 def scope_key(scope: Scope) -> tuple[str, str]:
@@ -44,28 +44,29 @@ def scope_key(scope: Scope) -> tuple[str, str]:
     return scope.session_id, scope.thread_id
 
 
-def scope_id(
-    connection: sqlite3.Connection, scope: Scope, *, create: bool = False
-) -> int | None:
+def _find_scope(connection, session, thread):
+    return execute(connection, ScopeRecord.select(ScopeRecord.id).where(
+        (ScopeRecord.session == session) & (ScopeRecord.thread == thread)
+    )).fetchone()
+
+
+def scope_id(connection: sqlite3.Connection, scope: Scope, *, create: bool = False) -> int | None:
     session, thread = scope_key(scope)
-    row = connection.execute(
-        "SELECT id FROM storage_scopes WHERE session=? AND thread=?", (session, thread)
-    ).fetchone()
+    row = _find_scope(connection, session, thread)
     if row is not None:
         return row[0]
-    if connection.execute(
-        "SELECT 1 FROM storage_removed_scopes WHERE session=? AND (thread='' OR thread=?)",
-        (session, thread),
-    ).fetchone():
+    removed = RemovedScope.select(RemovedScope.session).where(
+        (RemovedScope.session == session) & RemovedScope.thread.in_(("", thread))
+    ).limit(1)
+    if execute(connection, removed).fetchone():
         raise OperationError("scope_conflict", "The storage scope has been removed.")
     if not create:
         return None
     parent = 1 if not thread else scope_id(connection, SessionScope(session))
     if parent is None:
         raise OperationError("scope_conflict", "The parent session is missing.")
-    return connection.execute(
-        "INSERT INTO storage_scopes(session, thread, parent) VALUES (?, ?, ?) RETURNING id",
-        (session, thread, parent),
+    return execute(
+        connection, ScopeRecord.insert(session=session, thread=thread, parent=parent).returning(ScopeRecord.id),
     ).fetchone()[0]
 
 
@@ -182,17 +183,33 @@ class Store:
             if connection.in_transaction:
                 connection.rollback()
 
-    def bind(self, owner: OwnerSchema):
-        from XBotv2.persistence.impl.transactions import Domain
+    def bind(self, owner, *models, catalog=()):
+        from XBotv2.persistence.impl.orm import Domain, schema_statements
 
-        schema.validate(owner)
-        models = {model.name: model for model in owner.models}
-        definition = schema.definition(owner)
+        schema.name(owner)
+        names = {model._meta.table_name for model in models}
+        prefix = f"data:{owner}:"
+        if not names or len(names) != len(models) or any(not name.startswith(prefix) for name in names):
+            raise ValueError("Storage models must have distinct names in the owner's namespace")
+        if any(model not in models or model._meta.scope_level == "global" for model in catalog):
+            raise ValueError("Catalog access must name an owner model with session or thread scope")
+        statements = []
+        for model in models:
+            table = schema.name(model._meta.table_name.removeprefix(prefix))
+            statements.extend(schema_statements(model))
+            statements.extend(schema.owner_triggers(owner, table))
+        levels = [
+            f"{model._meta.table_name}:{model._meta.scope_level}" for model in models
+        ]
+        definition = "\n".join(sorted((*levels, *statements))).encode()
+        self._register(owner, sha256(definition).digest(), statements)
+        return Domain(self, owner, models, catalog)
 
+    def _register(self, owner, digest, statements):
         def stored(connection):
-            return connection.execute(
-                "SELECT version, models FROM storage_domains WHERE owner=?", (owner.owner,)
-            ).fetchone()
+            query = DomainRecord.select(DomainRecord.schema_digest).where(DomainRecord.owner == owner)
+            row = execute(connection, query).fetchone()
+            return row[0] if row is not None else None
 
         with self._transaction() as connection:
             registered = stored(connection)
@@ -200,19 +217,14 @@ class Store:
             with self._transaction(write=True) as connection:
                 registered = stored(connection)
                 if registered is None:
-                    connection.execute(
-                        "INSERT INTO storage_domains VALUES (?, ?, ?)",
-                        (owner.owner, owner.version, definition),
-                    )
-                    for model in models.values():
-                        for statement in schema.create_model(owner.owner, model, models):
-                            connection.execute(statement)
-                    registered = (owner.version, definition)
+                    execute(connection, DomainRecord.insert(owner=owner, schema_digest=digest))
+                    for statement in statements:
+                        connection.execute(statement)
+                    registered = digest
         if registered is None:
-            raise OperationError("storage_missing", f"Storage owner {owner.owner!r} is unregistered.")
-        if registered != (owner.version, definition):
-            raise OperationError("schema_conflict", f"Storage schema changed for {owner.owner!r}.")
-        return Domain(self, owner, models)
+            raise OperationError("storage_missing", f"Storage owner {owner!r} is unregistered.")
+        if registered != digest:
+            raise OperationError("schema_conflict", f"Storage schema changed for {owner!r}.")
 
     def acquire(self, session: SessionScope) -> WriteLease:
         if not isinstance(session, SessionScope):
@@ -256,15 +268,11 @@ class Store:
             identity = scope_id(connection, scope)
             if identity is None:
                 return frozenset()
-            return frozenset(
-                row[0]
-                for row in connection.execute(
-                    "SELECT DISTINCT owned.owner FROM storage_scope_owners owned "
-                    "JOIN storage_scopes space ON owned.scope = space.id "
-                    "WHERE space.id=? OR (? AND space.parent=?)",
-                    (identity, isinstance(scope, SessionScope), identity),
-                )
-            )
+            predicate = ScopeRecord.id == identity
+            if isinstance(scope, SessionScope):
+                predicate |= ScopeRecord.parent == identity
+            query = ScopeOwner.select(ScopeOwner.owner).join(ScopeRecord).where(predicate).distinct()
+            return frozenset(row[0] for row in execute(connection, query))
 
     def remove_scope(self, scope: SessionScope | ThreadScope, lease: WriteLease) -> Removal:
         if isinstance(scope, Global):
@@ -272,13 +280,11 @@ class Store:
         with self._transaction(write=True) as connection:
             self._require_lease(scope, lease)
             session, thread = scope_key(scope)
-            row = connection.execute(
-                "SELECT id FROM storage_scopes WHERE session=? AND thread=?", (session, thread)
-            ).fetchone()
+            row = _find_scope(connection, session, thread)
             if row is None:
                 return Removal.MISSING
-            connection.execute("DELETE FROM storage_scopes WHERE id=?", (row[0],))
-            connection.execute("INSERT INTO storage_removed_scopes VALUES (?, ?)", (session, thread))
+            execute(connection, ScopeRecord.delete().where(ScopeRecord.id == row[0]))
+            execute(connection, RemovedScope.insert(session=session, thread=thread))
         if isinstance(scope, SessionScope):
             lease.release()
         return Removal.REMOVED

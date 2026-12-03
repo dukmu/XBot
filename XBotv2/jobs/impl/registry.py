@@ -44,9 +44,16 @@ logger = logging.getLogger("xbotv2.jobs")
 _ALL_SCOPES = object()
 
 
-@dataclass(frozen=True, eq=False, slots=True)
+@dataclass(eq=False, slots=True)
 class _Binding:
     key: object
+    publisher: EventEmitter | None
+    history: JobHistory | None
+    closing: bool = False
+
+    def close(self) -> None:
+        self.closing = True
+        self.publisher = self.history = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,7 +84,6 @@ class JobRegistry(JobsPort):
         self._cancel_pending = set()
         self._runners: dict[JobId, JobRunner] = {}
         self._tasks: dict[JobId, asyncio.Task[None]] = {}
-        self._histories: dict[_Binding, JobHistory] = {}
         self._next_id = 1
         self._prefix = prefix
         self._limits = {
@@ -87,17 +93,12 @@ class JobRegistry(JobsPort):
         self._publisher = publisher
         self._scopes = {}
         self._bindings = {}
-        self._publishers = {}
-        self._closing_scopes = set()
 
     def bind(self, key, publisher, inbox=None, *, history: JobHistory | None = None):
         if self._closing or key in self._bindings:
             raise JobRegistryClosed("job owner is already bound or closing")
-        binding = _Binding(key)
+        binding = _Binding(key, publisher, history)
         self._bindings[key] = binding
-        self._publishers[binding] = publisher
-        if history is not None:
-            self._histories[binding] = history
         return ThreadJobs(self, binding, inbox)
 
     def _authorize(self, scope):
@@ -120,13 +121,14 @@ class JobRegistry(JobsPort):
         scope=None,
     ) -> Job:
         self._authorize(scope)
-        if self._closing or scope in self._closing_scopes:
+        if self._closing or (scope is not None and scope.closing):
             raise JobRegistryClosed("session_closing")
         if not owner.strip() or not spec.kind.strip() or not spec.label.strip():
             raise ValueError("job owner, kind, and label are required")
+        history = scope.history if scope is not None else None
         job = Job(
             identity=JobIdentity(
-                id=uuid4().hex if scope in self._histories else self._next_job_id(spec.kind),
+                id=uuid4().hex if history is not None else self._next_job_id(spec.kind),
                 owner=owner,
                 parent=parent_job_id,
                 name=name,
@@ -134,9 +136,9 @@ class JobRegistry(JobsPort):
             ),
             spec=spec,
         )
-        if history := self._histories.get(scope):
+        if history is not None:
             await history.record(job, self._view(job))
-        if self._closing or scope in self._closing_scopes:
+        if self._closing or (scope is not None and scope.closing):
             raise JobRegistryClosed("thread_closing")
         self._authorize(scope)
         self._jobs[job.id] = job
@@ -147,7 +149,8 @@ class JobRegistry(JobsPort):
 
     def start(self, job_id: JobId, runner: JobRunner, *, scope=_ALL_SCOPES) -> Job:
         job = self._require(job_id, scope=scope)
-        if self._closing or self._scopes.get(job_id) in self._closing_scopes:
+        owner = self._scopes.get(job_id)
+        if self._closing or (owner is not None and owner.closing):
             raise JobRegistryClosed("thread_closing")
         if not isinstance(job.state, Queued):
             raise ValueError(f"Job {job_id} is not queued")
@@ -298,9 +301,9 @@ class JobRegistry(JobsPort):
         views = await self.stop_all()
         await self._join_tasks()
         self.remove_all()
+        for binding in self._bindings.values():
+            binding.close()
         self._bindings.clear()
-        self._publishers.clear()
-        self._histories.clear()
         return views
 
     def remove(self, job_id: JobId, *, scope=_ALL_SCOPES) -> None:
@@ -320,14 +323,13 @@ class JobRegistry(JobsPort):
     async def shutdown_scope(self, scope):
         if self._bindings.get(scope.key) is not scope:
             return []
-        self._closing_scopes.add(scope)
+        scope.closing = True
         views = await self.stop_all(scope=scope)
         await self._join_tasks(scope)
-        self.remove_all(scope=scope)
-        self._publishers.pop(scope, None)
-        self._histories.pop(scope, None)
-        self._bindings.pop(scope.key, None)
-        self._closing_scopes.discard(scope)
+        if self._bindings.get(scope.key) is scope:
+            self.remove_all(scope=scope)
+            scope.close()
+            self._bindings.pop(scope.key)
         return views
 
     async def _join_tasks(self, scope=_ALL_SCOPES) -> None:
@@ -351,8 +353,9 @@ class JobRegistry(JobsPort):
                 return
             started = time.time()
             job.state = Running(started)
-            if history := self._histories.get(self._scopes[job.id]):
-                await history.record(job, self._view(job))
+            owner = self._scopes[job.id]
+            if owner is not None and owner.history is not None:
+                await owner.history.record(job, self._view(job))
             await self._notify(job)
             result = await runner.run(job)
             result_bytes = _result_bytes(result)
@@ -388,9 +391,10 @@ class JobRegistry(JobsPort):
                 await self._complete(job, result_bytes=result_bytes)
 
     async def _complete(self, job: Job, *, result_bytes: int = 0) -> None:
-        if history := self._histories.get(self._scopes[job.id]):
+        owner = self._scopes[job.id]
+        if owner is not None and owner.history is not None:
             try:
-                await history.record(job, self._view(job))
+                await owner.history.record(job, self._view(job))
             except Exception:
                 logger.exception("job result could not be saved for %s", job.id)
         await self._notify(job)
@@ -415,8 +419,8 @@ class JobRegistry(JobsPort):
 
     async def _notify(self, job: Job, event=JOB_UPDATED) -> None:
         scope = self._scopes.get(job.id)
-        publisher = self._publishers.get(scope, self._publisher)
-        if publisher is None or self._closing or scope in self._closing_scopes:
+        publisher = scope.publisher if scope is not None else self._publisher
+        if publisher is None or self._closing or (scope is not None and scope.closing):
             return
         try:
             await publisher.emit(event, self.view(job))
@@ -512,7 +516,7 @@ class ThreadJobs:
 
     @property
     def closing(self):
-        return self._registry.closing or self._registry._bindings.get(self._key.key) is not self._key or self._key in self._registry._closing_scopes
+        return self._registry.closing or self._key.closing
 
     async def create(self, *, spec, owner, parent_job_id=None, name=None):
         if self.closing:

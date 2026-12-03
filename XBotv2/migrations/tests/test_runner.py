@@ -29,6 +29,7 @@ def installation(tmp_path, monkeypatch):
     first = SimpleNamespace(RELEASE="1.0.0", STORAGE_FROM=10, STORAGE_TO=11, upgrade=upgrade_first)
     second = SimpleNamespace(RELEASE="1.1.0", STORAGE_FROM=11, STORAGE_TO=12, upgrade=upgrade_second)
     monkeypatch.setattr(runner, "_RELEASES", (first, second))
+    monkeypatch.setattr(database, "FORMAT_VERSION", second.STORAGE_TO)
     return paths, state, config, second
 
 

@@ -5884,10 +5884,8 @@ async def test_queued_input_enters_transcript_only_when_the_next_turn_claims_it(
         await shared.aclose()
 
 @pytest.mark.asyncio
-async def test_input_during_thinking_is_folded_at_tool_boundary(http_app) -> None:
-    """A message submitted while the LLM is thinking (not a tool window) must
-    be held and fused into the running turn at the next tool boundary, so it
-    is injected mid-turn rather than waiting for the turn to end."""
+async def test_next_step_input_during_thinking_is_folded_at_tool_boundary(http_app) -> None:
+    """Deliver a next-step message at the tool boundary within the running turn."""
 
     release_call1 = asyncio.Event()
     release_tool = asyncio.Event()
@@ -5934,11 +5932,11 @@ async def test_input_during_thinking_is_folded_at_tool_boundary(http_app) -> Non
     first_task = asyncio.create_task(collect(
         _runtime_command(ctx, "A", "req-A")
     ))
-    await asyncio.sleep(0)
-    # B is submitted while A is still thinking (the gated LLM has not returned
-    # a tool call yet); it must be held, not rejected.
+    async with asyncio.timeout(5):
+        while llm.calls == 0:
+            await asyncio.sleep(0.001)
     second_task = asyncio.create_task(collect(
-        _runtime_command(ctx, "B", "req-B")
+        _runtime_command(ctx, "B", "req-B", delivery="next-step")
     ))
     await _wait_for_pending_input_count(ctx, 1)
 

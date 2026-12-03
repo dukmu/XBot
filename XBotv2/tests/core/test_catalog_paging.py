@@ -7,7 +7,7 @@ from XBotv2.runtime import open_runtime
 from XBotv2.persistence.api.contracts import Global, PERSISTENCE
 from XBotv2.session.api.contracts import SessionCatalogChange, SessionSummary
 from XBotv2.workspaces.impl.service import WorkspaceRegistry
-from XBotv2.workspaces.impl.storage import SCHEMA, _ARCHIVE, _ITEM, _MEMBER
+from XBotv2.workspaces.impl.storage import MODELS, WorkspaceArchive, WorkspaceMember, WorkspaceRecord
 
 
 class Sessions:
@@ -39,14 +39,14 @@ async def test_large_workspace_and_member_pages(tmp_path):
     try:
         path = str(tmp_path)
         events = Events()
-        store = root.require(PERSISTENCE).bind(SCHEMA).at(Global())
+        store = root.require(PERSISTENCE).bind("workspaces", *MODELS).at(Global())
         registry = WorkspaceRegistry(store, Sessions(path), events)
         view, _ = await registry.create(path)
 
         def seed(tx):
             for i in range(550):
                 tx.insert(
-                    _ITEM,
+                    WorkspaceRecord,
                     {
                         "id": f"ws_{i:04}",
                         "path": f"/x/{i}",
@@ -59,15 +59,15 @@ async def test_large_workspace_and_member_pages(tmp_path):
                     },
                 )
                 tx.insert(
-                    _MEMBER,
+                    WorkspaceMember,
                     {
                         "workspace_id": view.workspace_id,
                         "session_id": f"s{i:04}",
                         "ordinal": i,
                     },
                 )
-                tx.insert(_ARCHIVE, {"session_id": f"a{i:04}", "ordinal": i})
-            tx.update(_ITEM, (view.workspace_id,), {"session_count": 550})
+                tx.insert(WorkspaceArchive, {"session_id": f"a{i:04}", "ordinal": i})
+            tx.update(WorkspaceRecord, (view.workspace_id,), {"session_count": 550})
 
         await run_file_io(store.write, seed)
         first = await registry.list(limit=100)
@@ -135,7 +135,7 @@ async def test_large_workspace_and_member_pages(tmp_path):
 async def test_deleted_last_page_can_return_to_previous(tmp_path):
     root = await open_runtime(paths=RuntimePaths.from_data_dir(tmp_path / "data"))
     try:
-        store = root.require(PERSISTENCE).bind(SCHEMA).at(Global())
+        store = root.require(PERSISTENCE).bind("workspaces", *MODELS).at(Global())
         sessions = Sessions(str(tmp_path))
         registry = WorkspaceRegistry(store, sessions, Events())
         view, _ = await registry.create(tmp_path)

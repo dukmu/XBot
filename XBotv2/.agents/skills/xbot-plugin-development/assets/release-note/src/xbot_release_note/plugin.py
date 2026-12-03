@@ -1,6 +1,7 @@
 from dataclasses import replace
 from functools import partial
 
+from peewee import CompositeKey, TextField
 from pydantic import BaseModel, ConfigDict, Field
 from xcore.api.context import Context
 from xcore.api.events import EventEmitter
@@ -13,11 +14,9 @@ from XBotv2.commands.api.contracts import COMMANDS, Command, CommandResult, comm
 from XBotv2.core.api.file_io import run_file_io
 from XBotv2.core.api.tools import Tool, ToolOutcome, failed_text, succeeded_text
 from XBotv2.loader.api.facets import facet
-from XBotv2.persistence.api.contracts import (
-    PERSISTENCE, Domain, Field as Column, Model, OwnerSchema, ScopedStore,
-    ThreadScope, ValueType, WriteTx,
-)
-from XBotv2.persistence.api.copy import copy_records, select_records
+from XBotv2.persistence.api.contracts import PERSISTENCE, ThreadScope
+from XBotv2.persistence.api.copy import copy_models
+from XBotv2.persistence.api.orm import Models, Record, Repository, Write
 from XBotv2.session.api.contracts import THREAD_INFO
 from XBotv2.session.api.storage import COPY_SESSION, SESSION_LEASE, CopySession
 
@@ -29,24 +28,31 @@ class Config(BaseModel):
     max_characters: int = Field(default=400, ge=1, le=4000)
 
 
-NOTE = Model(
-    "note", "thread", (Column("name", ValueType.TEXT), Column("body", ValueType.TEXT)),
-    ("name",),
-)
-COPY_NOTE = select_records(NOTE)
-SCHEMA = OwnerSchema("example_release_note", 1, (NOTE,), queries=(COPY_NOTE,))
-NOTE_DOMAIN = ServiceKey[Domain]("example_release_note/domain")
+OWNER = "example_release_note"
+NOTE_DOMAIN = ServiceKey[Models]("example_release_note/domain")
+
+
+class Note(Record):
+    name = TextField()
+    body = TextField()
+
+    class Meta:
+        table_name = f"data:{OWNER}:note"
+        primary_key = CompositeKey("scope", "name")
+        without_rowid = True
+
+
 SOURCE = "example.release-note"
 
 
 class ReleaseNotes:
-    def __init__(self, store: ScopedStore, events: EventEmitter, config: Config) -> None:
+    def __init__(self, store: Repository, events: EventEmitter, config: Config) -> None:
         self.store = store
         self.events = events
         self.max_characters = config.max_characters
 
     async def _current(self) -> str:
-        row = await run_file_io(self.store.read, lambda tx: tx.get(NOTE, ("latest",)))
+        row = await run_file_io(self.store.read, lambda tx: tx.get(Note, ("latest",)))
         if row is None:
             return ""
         body = row["body"]
@@ -54,15 +60,15 @@ class ReleaseNotes:
         return body
 
     @staticmethod
-    def _save(tx: WriteTx, text: str) -> bool:
+    def _save(tx: Write, text: str) -> bool:
         key = ("latest",)
-        row = tx.get(NOTE, key)
+        row = tx.get(Note, key)
         if row is None:
-            tx.insert(NOTE, {"name": key[0], "body": text})
+            tx.insert(Note, {"name": key[0], "body": text})
         elif row["body"] == text:
             return False
         else:
-            tx.update(NOTE, key, {"body": text})
+            tx.update(Note, key, {"body": text})
         return True
 
     async def save_release_note(self, text: str) -> ToolOutcome:
@@ -93,18 +99,18 @@ class ReleaseNotes:
             context.components.append(RequestNote(SOURCE, f"Saved release note: {len(note)} characters."))
 
 
-async def _copy_session(event: CopySession, *, domain: Domain) -> None:
-    if SCHEMA.owner in event.owners:
+async def _copy_session(event: CopySession, *, domain: Models) -> None:
+    if OWNER in event.owners:
         for thread_id in event.thread_ids:
             source = domain.at(ThreadScope(event.source_session_id, thread_id), event.source_lease)
             target = domain.at(ThreadScope(event.target_session_id, thread_id), event.target_lease)
-            await copy_records(source, target, ((NOTE, COPY_NOTE),))
-        event.completed.add(SCHEMA.owner)
+            await copy_models(source, target, (Note,))
+        event.completed.add(OWNER)
 
 
 @facet(inject=(PERSISTENCE,), provide=(NOTE_DOMAIN,), config=Config)
 def mount_process(ctx: Context, _config: Config) -> None:
-    domain = ctx.require(PERSISTENCE).bind(SCHEMA)
+    domain = ctx.require(PERSISTENCE).bind(OWNER, Note)
     ctx.provide(NOTE_DOMAIN, domain)
     ctx.on(COPY_SESSION, partial(_copy_session, domain=domain))
 

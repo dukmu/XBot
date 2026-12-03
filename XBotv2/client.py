@@ -739,9 +739,10 @@ class XBotClient:
         media: list[MediaInput] | None = None,
         attachments: list[AttachmentInput] | None = None,
     ) -> None:
-        await self._request_no_content(
+        await self._request(
             "POST",
             f"{thread_path(session_id, thread_id)}/messages",
+            None,
             MessageRequest(
                 content=content,
                 request_id=request_id,
@@ -758,9 +759,10 @@ class XBotClient:
         *,
         request_id: str = "",
     ) -> None:
-        await self._request_no_content(
+        await self._request(
             "POST",
             f"{thread_path(session_id, thread_id)}/history/regenerate",
+            None,
             RegenerateRequest(request_id=request_id),
         )
 
@@ -805,25 +807,14 @@ class XBotClient:
         response = await self._http.request(
             method,
             path,
-            json=payload.model_dump() if payload is not None else None,
+            json=payload.model_dump(mode="json") if payload is not None else None,
             params=params,
             timeout=timeout if timeout is not None else httpx.USE_CLIENT_DEFAULT,
         )
         await _raise_for_status(response)
-        return TypeAdapter(response_model).validate_python(response.json())
-
-    async def _request_no_content(
-        self,
-        method: str,
-        path: str,
-        payload: WireModel | None = None,
-    ) -> None:
-        response = await self._http.request(
-            method,
-            path,
-            json=payload.model_dump() if payload is not None else None,
-        )
-        await _raise_for_status(response)
+        if response_model is not None:
+            return TypeAdapter(response_model).validate_python(response.json())
+        return None
 
     async def _stream(
         self,

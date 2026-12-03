@@ -42,7 +42,7 @@ async def test_unpersisted_active_threads_are_listed_and_addressable(tmp_path):
 @pytest.mark.asyncio
 async def test_thread_pages_beyond_500_and_parent_filter(tmp_path, monkeypatch):
     from XBotv2.session.impl import manager as module
-    from XBotv2.session.impl.storage import THREAD
+    from XBotv2.session.impl.storage import ThreadRecord
     root = await open_runtime(paths=RuntimePaths.from_data_dir(tmp_path / "data"))
     try:
         manager = root.require(SESSIONS)
@@ -57,11 +57,10 @@ async def test_thread_pages_beyond_500_and_parent_filter(tmp_path, monkeypatch):
         def seed(tx):
             for index in range(550):
                 parent = "zzmain" if index % 2 == 0 else "other"
-                tx.insert(THREAD, {
+                tx.insert(ThreadRecord, {
                     "thread_id": f"child-{index:04}",
                     "parent_thread_id": parent,
                     "agent_ref": "agent",
-                    "selection": "{}",
                     "created_at": "2026-01-01T00:00:00+00:00",
                 })
 
@@ -88,7 +87,7 @@ async def test_thread_pages_beyond_500_and_parent_filter(tmp_path, monkeypatch):
         assert exact.parent_thread_id == "other"
         def delete_after_first_page(tx):
             for index in range(200, 550, 2):
-                tx.delete(THREAD, (f"child-{index:04}",))
+                tx.delete(ThreadRecord, (f"child-{index:04}",))
 
         repository.write(delete_after_first_page)
         empty = await manager.list_threads(

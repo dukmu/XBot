@@ -7,20 +7,21 @@ from xcore.api.services import ServiceKey
 from XBotv2.agentloop.api.contracts import TOOLS
 from XBotv2.agentloop.api.storage import ARCHIVE
 from XBotv2.core.api.tools import Tool
-from XBotv2.persistence.api.contracts import Domain, PERSISTENCE, SessionScope
-from XBotv2.persistence.api.copy import copy_records
+from XBotv2.persistence.api.contracts import PERSISTENCE, SessionScope
+from XBotv2.persistence.api.orm import Models
+from XBotv2.persistence.api.copy import copy_models
 from XBotv2.core.api.domain import OperationThreadScope
 from XBotv2.session.api.contracts import SESSION_INFO, SESSIONS, THREAD_INFO
 from XBotv2.session.api.storage import COPY_SESSION, SESSION_LEASE, CopySession
 from XBotv2.team.api.service import TEAM
 from XBotv2.team.impl.http import mount_operations
 from XBotv2.team.impl.service import TeamService
-from XBotv2.team.impl.storage import FORK_RECORDS, SCHEMA
+from XBotv2.team.impl.storage import FORK_MODELS, MODELS, OWNER
 from XBotv2.team.impl.tools import ReadParameters, TeamTools
 from XBotv2.loader.api.facets import facet
 
 
-_DATA = ServiceKey[Domain]("teams.data")
+_DATA = ServiceKey[Models]("teams.data")
 
 
 async def mount_http(ctx):
@@ -29,17 +30,17 @@ async def mount_http(ctx):
 
 @facet(inject=(PERSISTENCE,), provide=(_DATA,))
 def mount_process(ctx, config):
-    domain = ctx.require(PERSISTENCE).bind(SCHEMA)
+    domain = ctx.require(PERSISTENCE).bind(OWNER, *MODELS)
     ctx.provide(_DATA, domain)
 
     async def copy_session(event: CopySession) -> None:
-        if SCHEMA.owner in event.owners:
-            await copy_records(
+        if OWNER in event.owners:
+            await copy_models(
                 domain.at(SessionScope(event.source_session_id)),
                 domain.at(SessionScope(event.target_session_id), event.target_lease),
-                FORK_RECORDS,
+                FORK_MODELS,
             )
-            event.completed.add(SCHEMA.owner)
+            event.completed.add(OWNER)
 
     ctx.on(COPY_SESSION, copy_session)
     ctx.inject(["server", SESSIONS, ARCHIVE], mount_http)

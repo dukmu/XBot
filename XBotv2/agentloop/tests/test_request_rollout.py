@@ -4,7 +4,7 @@ from uuid import uuid4
 from XBotv2.agentloop.api.contracts import AGENT_LOOP
 from XBotv2.agentloop.api.events import Events, ReplaceRequest
 from XBotv2.agentloop.api.rollout import (
-    HistorySpan, InputPromoted, RequestStarted, RolloutBatch,
+    HistorySpan, InputPromoted, LiteralContext, LiteralSpan, RequestStarted, RolloutBatch,
 )
 from XBotv2.agentloop.api.state import LOOP_STATE
 from XBotv2.agentloop.impl.rollout_replay import replay_requests
@@ -38,6 +38,7 @@ async def test_request_rollout_records_changes_and_replays_actual_requests(tmp_p
         {"tool_calls": [{"id": "disclose", "name": "discover_tools", "args": {"query": "rollout-probe"}}]},
         {"content": "skill disclosed"},
         {"content": "changed request"},
+        {"content": "reused request context"},
         {"content": "after compact"},
         {"content": "after resume"},
         {"content": "after second resume"},
@@ -84,6 +85,7 @@ async def test_request_rollout_records_changes_and_replays_actual_requests(tmp_p
 
         remove = scope.on(Events.BEFORE_MODEL_REQUEST, replace_request, prepend=True)
         await send(scope, "Use the changed request")
+        await send(scope, "Reuse the request note")
         remove()
         await scope.require(LOOP_STATE).history.replace_range(
             0, 4, [CompactionSummaryMessage(id="summary", summary="Four entries summarized")],
@@ -108,10 +110,12 @@ async def test_request_rollout_records_changes_and_replays_actual_requests(tmp_p
     assert b'"kind":"system_prompt_changed"' not in tail
     assert b'"kind":"model_requested"' not in recorded
     events = [event for line in recorded.splitlines() for event in RolloutBatch.model_validate_json(line).events]
-    assert len(model.request_history) == 10
+    assert len(model.request_history) == 11
     assert any(isinstance(event, InputPromoted) for event in events)
     assert tuple(request for _, request in replay_requests(events)) == model.request_history
-    changed = [event for event in events if isinstance(event, RequestStarted)][6]
-    literals = [component.message for component in changed.context if not isinstance(component, HistorySpan)]
+    changed, repeated = [event for event in events if isinstance(event, RequestStarted)][6:8]
+    literals = [component.message for component in changed.context if isinstance(component, LiteralContext)]
+    assert recorded.count(b"One request note") == 1
+    assert any(isinstance(component, LiteralSpan) for component in repeated.context)
     assert literals == [ProviderUser(parts=(TextPart(text="One request note"),))]
     assert sum(isinstance(component, HistorySpan) for component in changed.context) == 2

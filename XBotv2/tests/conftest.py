@@ -56,7 +56,7 @@ def temp_workspace(tmp_path):
 @pytest.fixture
 async def artifact_store(tmp_path):
     from XBotv2.agentloop.impl.artifacts import ArtifactStore
-    from XBotv2.agentloop.impl.storage import SCHEMA
+    from XBotv2.agentloop.impl.storage import bind_agentloop
     from XBotv2.core.api.paths import RuntimePaths
     from XBotv2.persistence.api.contracts import ThreadScope
     from XBotv2.persistence.impl.store import Store
@@ -70,5 +70,5 @@ async def artifact_store(tmp_path):
         lease = sessions.claim(paths.session_id)
         thread = sessions.bind_thread(paths.session_id, paths.thread_id)
         await thread.remember(ThreadFacts(workspace_root=str(tmp_path)))
-        data = store.bind(SCHEMA).at(ThreadScope(paths.session_id, paths.thread_id), lease)
+        data = bind_agentloop(store).at(ThreadScope(paths.session_id, paths.thread_id), lease)
         yield ArtifactStore(paths, data, thread)

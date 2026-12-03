@@ -2,184 +2,148 @@
 
 from __future__ import annotations
 
-import json
-
+from peewee import CompositeKey, IntegerField, Select, TextField, fn
 from xcore.api.services import ServiceKey
+
 from XBotv2.agentloop.api.contracts import InboxItem
-from XBotv2.agentloop.api.turns import LoopTurnEnded
-from XBotv2.agentloop.api.storage import ExecutionRecord, InputProgress
-from XBotv2.agentloop.api.rollout import ExecutionInterrupted, ExecutionUpdated, ForkProjected, InboxUpdated, ModelRequestFailed, TurnEndedRecorded
-from XBotv2.agentloop.impl.journal import CHECKPOINT, ThreadJournal
-from XBotv2.agentloop.impl.history_store import HISTORY_MODELS, HISTORY_QUERIES, HistoryRepository, project_history
-from XBotv2.agentloop.impl.input_store import INPUT, INPUT_QUERIES, PENDING_IDS, InputRepository, project_input
-from XBotv2.core.api.errors import OperationError
-from XBotv2.core.api.domain import InboxTarget
-from XBotv2.core.api.file_io import run_file_io
-from XBotv2.persistence.api.contracts import (
-    Domain,
-    Field,
-    Index,
-    Model,
-    PageRequest,
-    OwnerSchema,
-    Query,
-    Reference,
-    ScopedStore,
-    ThreadScope,
-    WriteTx,
-    ValueType,
-    WriteLease,
+from XBotv2.agentloop.api.rollout import (
+    ExecutionFinished, ExecutionInputsAdded, ExecutionInterrupted, ExecutionStarted,
+    ForkProjected, InboxUpdated, ModelRequestFailed, TurnEndedRecorded,
 )
-from XBotv2.persistence.api.copy import select_records
+from XBotv2.agentloop.api.storage import ExecutionRecord, InputProgress
+from XBotv2.agentloop.api.turns import LoopTurnEnded
+from XBotv2.agentloop.impl.history_store import HISTORY_MODELS, HistoryHead, HistoryRepository, project_history
+from XBotv2.agentloop.impl.input_store import InputRepository, InputRow, project_input, read_item
+from XBotv2.agentloop.impl.journal import CheckpointRecord, ThreadJournal
+from XBotv2.agentloop.impl.request_trace import LiteralRow
+from XBotv2.core.api.domain import InboxTarget
+from XBotv2.core.api.errors import OperationError
+from XBotv2.core.api.file_io import run_file_io
+from XBotv2.persistence.api.contracts import PageRequest, ThreadScope, WriteLease
 from XBotv2.persistence.api.log import OrderedLog
+from XBotv2.persistence.api.orm import Models, Read, Record, Repository, Write, scoped_reference
 from XBotv2.session.api.storage import ThreadRepository
 
-_TURN_ID = Field("turn_id", ValueType.TEXT)
-_INPUT_ID = Field("input_id", ValueType.TEXT)
-_ORDINAL = Field("ordinal", ValueType.INT)
-_EXECUTION_FIELDS = (
-    _TURN_ID,
-    Field("status", ValueType.TEXT),
-    Field("input_ids", ValueType.TEXT),
-    Field("final_message_id", ValueType.TEXT, nullable=True),
-)
-_EXECUTION = Model(
-    "executions",
-    "thread",
-    (*_EXECUTION_FIELDS, _ORDINAL),
-    ("turn_id",),
-    indexes=(Index(("ordinal",), unique=True), Index(("status", "ordinal"))),
-)
-_EXECUTION_INPUT = Model(
-    "execution_inputs",
-    "thread",
-    (_INPUT_ID, _TURN_ID, _ORDINAL),
-    ("input_id", "ordinal"),
-    indexes=(Index(("turn_id", "input_id")),),
-    references=(Reference(("turn_id",), _EXECUTION.name, on_delete="cascade"),),
-)
-_NEXT_EXECUTION = Query(
-    "next_execution",
-    "thread",
-    "SELECT coalesce(max(ordinal), 0) + 1 AS ordinal FROM executions",
-    (_ORDINAL,),
-)
-_LATEST_EXECUTION = Query(
-    "latest_execution",
-    "thread",
-    "SELECT turn_id, status, input_ids, final_message_id FROM executions ORDER BY ordinal DESC LIMIT 1",
-    _EXECUTION_FIELDS,
-)
-_EXECUTION_FOR_INPUT = Query(
-    "execution_for_input",
-    "thread",
-    "SELECT e.turn_id, e.status, e.input_ids, e.final_message_id "
-    "FROM execution_inputs i JOIN executions e ON e.turn_id = i.turn_id "
-    "WHERE i.input_id = :input_id ORDER BY i.ordinal DESC LIMIT 1",
-    _EXECUTION_FIELDS,
-)
-_LATEST_INPUT_EXECUTION = (
-    " FROM inputs h LEFT JOIN execution_inputs i ON i.input_id = h.id "
-    "LEFT JOIN executions e ON e.turn_id = i.turn_id "
-    "WHERE h.id = :input_id ORDER BY i.ordinal DESC LIMIT 1"
-)
-_INPUT_PROGRESS = Query(
-    "input_progress",
-    "thread",
-    "SELECT h.status, h.target, e.status AS execution_status, "
-    "CASE WHEN e.status <> 'running' THEN json_extract(e.input_ids, '$[0]') END AS turn_message_id, "
-    "e.final_message_id" + _LATEST_INPUT_EXECUTION,
-    (
-        Field("status", ValueType.TEXT),
-        Field("target", ValueType.TEXT),
-        Field("execution_status", ValueType.TEXT, nullable=True),
-        Field("turn_message_id", ValueType.TEXT, nullable=True),
-        _EXECUTION_FIELDS[-1],
-    ),
-)
-_RECOVERY_INPUT = Query(
-    "recovery_input",
-    "thread",
-    "SELECT CASE WHEN h.status = 'consumed' AND e.status = 'interrupted' "
-    "THEN h.item END AS item, h.digest" + _LATEST_INPUT_EXECUTION,
-    (Field("item", ValueType.TEXT, nullable=True), Field("digest", ValueType.TEXT)),
-)
-_RUNNING = Query(
-    "running_execution",
-    "thread",
-    "SELECT turn_id, ordinal FROM executions WHERE status = 'running'",
-    (_TURN_ID, _ORDINAL),
-    order=("ordinal",),
-)
-_PREVIEW = Field("preview", ValueType.TEXT)
-_RECOVERABLE = Query(
-    "recoverable_inputs",
-    "thread",
-    "SELECT e.ordinal, i.input_id, substr(json_extract(h.item, '$.input.content'), 1, 160) "
-    "AS preview FROM executions e JOIN execution_inputs i ON i.turn_id = e.turn_id "
-    "JOIN inputs h ON h.id = i.input_id WHERE e.status = 'interrupted' "
-    "AND h.status = 'consumed' AND h.source IS NULL "
-    "AND json_extract(h.item, '$.input.content') <> '' "
-    "AND NOT EXISTS (SELECT 1 FROM execution_inputs newer "
-    "WHERE newer.input_id=i.input_id AND newer.ordinal>i.ordinal)",
-    (_ORDINAL, _INPUT_ID, _PREVIEW),
-    order=("ordinal", "input_id"),
-    descending=True,
-)
-_MODELS = (INPUT, *HISTORY_MODELS, _EXECUTION, _EXECUTION_INPUT, CHECKPOINT)
-FORK_RECORDS = tuple((model, select_records(model)) for model in _MODELS)
-SCHEMA = OwnerSchema(
-    "agentloop",
-    2,
-    _MODELS,
-    (
-        *INPUT_QUERIES,
-        *HISTORY_QUERIES,
-        _NEXT_EXECUTION,
-        _LATEST_EXECUTION,
-        _EXECUTION_FOR_INPUT,
-        _INPUT_PROGRESS,
-        _RECOVERY_INPUT,
-        _RUNNING,
-        _RECOVERABLE,
-        *(query for _, query in FORK_RECORDS),
-    ),
-)
+
+class ExecutionRow(Record):
+    turn_id = TextField()
+    ordinal = IntegerField()
+    status = TextField()
+    final_message_id = TextField(null=True)
+
+    class Meta:
+        table_name = "data:agentloop:executions"
+        primary_key = CompositeKey("scope", "ordinal")
+        indexes = ((("scope", "turn_id"), True), (("scope", "status", "ordinal"), False))
+        without_rowid = True
 
 
-def _record(row) -> ExecutionRecord | None:
+class ExecutionInputRow(Record):
+    input_id = TextField()
+    execution = IntegerField()
+    input_position = IntegerField()
+
+    class Meta:
+        table_name = "data:agentloop:execution_inputs"
+        primary_key = CompositeKey("scope", "input_id", "execution")
+        indexes = ((("scope", "execution", "input_position"), True),)
+        constraints = (scoped_reference(("execution",), ExecutionRow, cascade=True),)
+        without_rowid = True
+
+
+OWNER = "agentloop"
+MODELS = (InputRow, *HISTORY_MODELS, ExecutionRow, ExecutionInputRow, LiteralRow, CheckpointRecord)
+
+
+def bind_agentloop(store) -> Models:
+    return store.bind(OWNER, *MODELS, catalog=(HistoryHead,))
+
+
+def _execution(tx: Read):
+    rows = tx.relation(ExecutionRow)
+    return rows, rows.select_from(rows.c.turn_id, rows.c.ordinal, rows.c.status, rows.c.final_message_id)
+
+
+def _by_turn(tx: Read, turn_id: str):
+    executions, query = _execution(tx)
+    return tx.one(query.where(executions.c.turn_id == turn_id))
+
+
+def _by_input(tx: Read, input_id: str):
+    links = tx.relation(ExecutionInputRow)
+    query = links.select_from(links.c.execution).where(links.c.input_id == input_id)
+    row = tx.one(query.order_by(links.c.execution.desc()).limit(1))
+    return tx.get(ExecutionRow, (row["execution"],)) if row is not None else None
+
+
+def _related_inputs(tx: Read, ordinal: int):
+    links = tx.relation(ExecutionInputRow)
+    return links, links.select_from(links.c.input_id, links.c.input_position).where(links.c.execution == ordinal)
+
+
+def _running(tx: Read, limit: int):
+    executions, query = _execution(tx)
+    return tx.page(query.where(executions.c.status == "running"), PageRequest(limit, 32 * 1024), order=("ordinal",))
+
+
+def _recoverable(tx: Read):
+    executions = tx.relation(ExecutionRow)
+    links = tx.relation(ExecutionInputRow)
+    inputs = tx.relation(InputRow)
+    newer = tx.relation(ExecutionInputRow, instance="newer")
+    newer_link = Select((newer,), (newer.c.execution,)).where(
+        newer.c.input_id == links.c.input_id, newer.c.execution > links.c.execution,
+    )
+    return (
+        executions.select_from(executions.c.ordinal, links.c.input_id)
+        .join(links, on=(links.c.execution == executions.c.ordinal))
+        .join(inputs, on=(inputs.c.id == links.c.input_id))
+        .where(
+            executions.c.status == "interrupted",
+            inputs.c.status == "consumed",
+            inputs.c.source.is_null(),
+            ~fn.EXISTS(newer_link),
+        )
+    )
+
+
+def _record(tx, row) -> ExecutionRecord | None:
     if row is None:
         return None
+    _, query = _related_inputs(tx, row["ordinal"])
+    inputs = tx.scan(query, PageRequest(256, 32 * 1024), order=("input_position",))
     return ExecutionRecord(
         turn_id=row["turn_id"],
-        input_ids=tuple(json.loads(row["input_ids"])),
+        input_ids=tuple(item["input_id"] for item in inputs),
         status=row["status"],
         final_message_id=row["final_message_id"],
     )
 
 
 class ExecutionRepository:
-    def __init__(self, data: ScopedStore, journal: ThreadJournal) -> None:
+    def __init__(self, data: Repository, journal: ThreadJournal) -> None:
         self._data = data
         self._journal = journal
 
     async def by_turn(self, turn_id: str) -> ExecutionRecord | None:
-        return _record(
-            await run_file_io(self._data.read, lambda tx: tx.get(_EXECUTION, (turn_id,)))
-        )
+        return await run_file_io(self._data.read, lambda tx: _record(tx, _by_turn(tx, turn_id)))
 
     async def by_input(self, input_id: str) -> ExecutionRecord | None:
-        return await self._query(_EXECUTION_FOR_INPUT, {"input_id": input_id})
+        return await run_file_io(self._data.read, lambda tx: _record(tx, _by_input(tx, input_id)))
 
     async def latest(self) -> ExecutionRecord | None:
-        return await self._query(_LATEST_EXECUTION, {})
+        def read(tx):
+            executions, query = _execution(tx)
+            return _record(tx, tx.one(query.order_by(executions.c.ordinal.desc()).limit(1)))
+
+        return await run_file_io(self._data.read, read)
 
     async def interrupt_abandoned(self) -> None:
         """Only called by the new thread owner before an execution can start."""
 
         while True:
             page = await run_file_io(
-                self._data.read, lambda tx: tx.page(_RUNNING, {}, PageRequest(32, 8192)),
+                self._data.read, lambda tx: _running(tx, 32),
             )
             if not page.rows:
                 return
@@ -190,73 +154,69 @@ class ExecutionRepository:
                 return
 
     async def recovery_previews(self) -> tuple[tuple[str, str], ...]:
-        page = await run_file_io(
-            self._data.read, lambda tx: tx.page(_RECOVERABLE, {}, PageRequest(30, 32 * 1024))
+        def read(tx):
+            query = _recoverable(tx)
+            previews = []
+            rows = tx.scan(query, PageRequest(30, 32 * 1024), order=("ordinal", "input_id"), descending=True)
+            with self._journal.reader(tx) as read_event:
+                for row in rows:
+                    identity = row["input_id"]
+                    item = read_item(tx.get(InputRow, (identity,)), read_event)
+                    if item.input.content:
+                        previews.append((identity, item.input.content[:160]))
+                        if len(previews) == 30:
+                            break
+            return tuple(previews)
+
+        return await run_file_io(self._data.read, read)
+
+    async def start(self, turn_id: str, input_ids: tuple[str, ...]) -> None:
+        await self._journal.commit(ExecutionStarted(turn_id=turn_id, input_ids=input_ids))
+
+    async def add_inputs(self, turn_id: str, input_ids: tuple[str, ...]) -> None:
+        await self._journal.commit(ExecutionInputsAdded(turn_id=turn_id, input_ids=input_ids))
+
+    async def finish(self, record: ExecutionRecord, *, end: LoopTurnEnded | None = None) -> None:
+        updated = ExecutionFinished(
+            turn_id=record.turn_id, status=record.status, final_message_id=record.final_message_id,
         )
-        return tuple((row["input_id"], row["preview"]) for row in page.rows)
-
-    async def _query(self, query, params) -> ExecutionRecord | None:
-        return _record(await run_file_io(self._data.read, lambda tx: tx.one(query, params)))
-
-    async def write(self, record: ExecutionRecord, *, end: LoopTurnEnded | None = None) -> None:
-        updated = ExecutionUpdated(execution=record)
         if end is None:
             await self._journal.commit(updated)
         else:
             await self._journal.commit_batch((updated, TurnEndedRecorded(event=end)))
 
 
-def project_execution(tx: WriteTx, record: ExecutionRecord) -> bool:
-    key = (record.turn_id,)
-    previous = tx.get(_EXECUTION, key)
-    attributes = {
-        "input_ids": json.dumps(record.input_ids),
-        "status": record.status,
-        "final_message_id": record.final_message_id,
-    }
-    if previous is None:
-        if record.status != "running":
-            raise OperationError("execution_missing", "Execution has no durable start.")
-        ordinal = tx.one(_NEXT_EXECUTION, {})["ordinal"]
-        tx.insert(_EXECUTION, {"turn_id": record.turn_id, "ordinal": ordinal, **attributes})
-        known = set()
-    else:
-        if _record(previous) == record:
-            return False
-        if previous["status"] != "running":
-            raise OperationError(
-                "execution_conflict", "Execution already has a durable record."
-            )
-        known = set(json.loads(previous["input_ids"]))
-        if not known.issubset(record.input_ids):
-            raise OperationError("execution_conflict", "Execution lost accepted input IDs.")
-        ordinal = previous["ordinal"]
-        tx.update(_EXECUTION, key, attributes)
-    for input_id in dict.fromkeys(record.input_ids):
-        if input_id not in known:
-            tx.insert(
-                _EXECUTION_INPUT,
-                {
-                    "input_id": input_id,
-                    "turn_id": record.turn_id,
-                    "ordinal": ordinal,
-                },
-            )
-
-    return True
+def _running_execution(tx: Write, turn_id: str) -> dict:
+    row = _by_turn(tx, turn_id)
+    if row is None:
+        raise OperationError("execution_missing", "Execution has no durable start.")
+    if row["status"] != "running":
+        raise OperationError("execution_conflict", "Execution already has a terminal record.")
+    return row
 
 
-def _prepare_fork(tx: WriteTx) -> None:
-    for model, query, key in ((INPUT, PENDING_IDS, "id"), (_EXECUTION, _RUNNING, "turn_id")):
-        while rows := tx.page(query, {}, PageRequest(128, 32 * 1024)).rows:
-            for row in rows:
-                tx.delete(model, (row[key],))
+def _append_execution_inputs(tx: Write, ordinal: int, input_ids: tuple[str, ...]) -> bool:
+    links = tx.relation(ExecutionInputRow)
+    maximum = (fn.COALESCE(fn.MAX(links.c.input_position), 0) + 1).alias("position")
+    position = tx.one(links.select_from(maximum).where(links.c.execution == ordinal))["position"]
+    initial = position
+    for identity in input_ids:
+        if tx.get(ExecutionInputRow, (identity, ordinal)) is not None:
+            continue
+        tx.insert(ExecutionInputRow, {"input_id": identity, "execution": ordinal, "input_position": position})
+        position += 1
+    return position != initial
+
+
+def _prepare_fork(tx: Write) -> None:
+    tx.delete_matching(InputRow, {"status": "pending"})
+    tx.delete_matching(ExecutionRow, {"status": "running"})
 
 
 class ConversationStore:
     def __init__(
         self,
-        domain: Domain,
+        domain: Models,
         scope: ThreadScope,
         thread: ThreadRepository,
         log: OrderedLog,
@@ -264,21 +224,36 @@ class ConversationStore:
     ) -> None:
         self.data = domain.at(scope, lease)
 
-        def project(tx, event):
+        def project(tx, event, position, read_event):
             match event:
                 case InboxUpdated(change=change):
-                    return project_input(tx, change)
-                case ExecutionUpdated(execution=execution):
-                    return project_execution(tx, execution)
+                    return project_input(tx, change, position)
+                case ExecutionStarted(turn_id=turn_id, input_ids=input_ids):
+                    executions = tx.relation(ExecutionRow)
+                    maximum = (fn.COALESCE(fn.MAX(executions.c.ordinal), 0) + 1).alias("ordinal")
+                    ordinal = tx.one(executions.select_from(maximum))["ordinal"]
+                    tx.insert(ExecutionRow, {
+                        "turn_id": turn_id, "ordinal": ordinal, "status": "running", "final_message_id": None,
+                    })
+                    if input_ids:
+                        _append_execution_inputs(tx, ordinal, input_ids)
+                case ExecutionInputsAdded(turn_id=turn_id, input_ids=input_ids):
+                    now = _running_execution(tx, turn_id)
+                    return _append_execution_inputs(tx, now["ordinal"], input_ids)
+                case ExecutionFinished(turn_id=turn_id, status=status, final_message_id=final_message_id):
+                    row = _running_execution(tx, turn_id)
+                    tx.update(ExecutionRow, (row["ordinal"],), {"status": status, "final_message_id": final_message_id})
                 case ExecutionInterrupted(turn_ids=turn_ids):
                     for identity in turn_ids:
-                        tx.update(_EXECUTION, (identity,), {"status": "interrupted"}, {"status": "running"})
+                        row = _by_turn(tx, identity)
+                        if row is not None and row["status"] == "running":
+                            tx.update(ExecutionRow, (row["ordinal"],), {"status": "interrupted"})
                 case ForkProjected():
                     _prepare_fork(tx)
                 case ModelRequestFailed():
                     pass
                 case _:
-                    return project_history(tx, scope.session_id, event)
+                    return project_history(tx, event, position, read_event)
 
         self.journal = ThreadJournal(self.data, thread, log, project)
         self.history = HistoryRepository(self.data, scope, self.journal)
@@ -286,19 +261,37 @@ class ConversationStore:
         self.executions = ExecutionRepository(self.data, self.journal)
 
     async def input_progress(self, identity: str) -> InputProgress | None:
-        row = await run_file_io(self.data.read, lambda tx: tx.one(_INPUT_PROGRESS, {"input_id": identity}))
-        return InputProgress(
-            row["status"], InboxTarget(row["target"]), row["execution_status"],
-            row["turn_message_id"], row["final_message_id"],
-        ) if row is not None else None
+        def read(tx):
+            item = tx.get(InputRow, (identity,))
+            if item is None:
+                return None
+            execution = _by_input(tx, identity)
+            if execution is None:
+                return InputProgress(item["status"], InboxTarget(item["target"]), None, None, None)
+            status = execution["status"]
+            first = None
+            if status != "running":
+                links, query = _related_inputs(tx, execution["ordinal"])
+                first = tx.one(query.order_by(links.c.input_position).limit(1))
+            return InputProgress(
+                item["status"], InboxTarget(item["target"]), status,
+                first["input_id"] if first is not None else None, execution["final_message_id"],
+            )
+
+        return await run_file_io(self.data.read, read)
 
     async def recovery_input(self, identity: str) -> tuple[InboxItem, str] | None:
-        row = await run_file_io(
-            self.data.read, lambda tx: tx.one(_RECOVERY_INPUT, {"input_id": identity}),
-        )
-        if row is None or row["item"] is None:
-            return None
-        return InboxItem.model_validate_json(row["item"]), row["digest"]
+        def read(tx):
+            row = tx.get(InputRow, (identity,))
+            if row is None or row["status"] != "consumed":
+                return None
+            execution = _by_input(tx, identity)
+            if execution is None or execution["status"] != "interrupted":
+                return None
+            with self.journal.reader(tx) as read_event:
+                return read_item(row, read_event), row["digest"]
+
+        return await run_file_io(self.data.read, read)
 
 
 THREAD_STORE = ServiceKey[ConversationStore]("agentloop.thread_store")

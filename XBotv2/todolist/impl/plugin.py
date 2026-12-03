@@ -13,10 +13,11 @@ from xml.sax.saxutils import escape
 from xcore.api.context import Context
 from xcore.api.services import ServiceKey
 from XBotv2.commands.api.contracts import COMMANDS, Command, CommandResult, command_usage
-from XBotv2.persistence.api.contracts import Domain, PERSISTENCE, ThreadScope
-from XBotv2.persistence.api.copy import copy_records
+from XBotv2.persistence.api.contracts import PERSISTENCE, ThreadScope
+from XBotv2.persistence.api.orm import Models
+from XBotv2.persistence.api.copy import copy_models
 from XBotv2.session.api.storage import COPY_SESSION, SESSION_LEASE, THREAD_REPOSITORY, CopySession
-from XBotv2.todolist.impl.storage import FORK_RECORDS, SCHEMA, TaskStorage
+from XBotv2.todolist.impl.storage import MODELS, OWNER, TaskStorage
 from XBotv2.agentloop.api.events import Events, TurnStarted
 from XBotv2.agentloop.api.events import RUNTIME_EVENT
 from XBotv2.agentloop.api.events import RuntimeEvent
@@ -49,7 +50,7 @@ from XBotv2.todolist.impl.parsing import (
 from XBotv2.todolist.impl.http import board_operation, build_router
 from XBotv2.loader.api.facets import facet
 
-_TASK_DATA = ServiceKey[Domain]("todolist.data")
+_TASK_DATA = ServiceKey[Models]("todolist.data")
 _COMPACT_OPERATION = "compact:"
 #: Nudge injected as a persisted turn when the list has not moved for a while.
 _STALE_NAG = (
@@ -546,17 +547,17 @@ def mount_thread(ctx: Context, config: TaskConfig) -> None:
 
 @facet(inject=(PERSISTENCE,), provide=(_TASK_DATA,))
 def mount_process(ctx, config):
-    domain = ctx.require(PERSISTENCE).bind(SCHEMA)
+    domain = ctx.require(PERSISTENCE).bind(OWNER, *MODELS)
     ctx.provide(_TASK_DATA, domain)
 
     async def copy_session(event: CopySession) -> None:
-        if SCHEMA.owner not in event.owners:
+        if OWNER not in event.owners:
             return
         for thread in event.thread_ids:
             source = domain.at(ThreadScope(event.source_session_id, thread))
             target = domain.at(ThreadScope(event.target_session_id, thread), event.target_lease)
-            await copy_records(source, target, FORK_RECORDS)
-        event.completed.add(SCHEMA.owner)
+            await copy_models(source, target, MODELS)
+        event.completed.add(OWNER)
 
     ctx.on(COPY_SESSION, copy_session)
     ctx.inject(["server", "sessions"], mount_http)

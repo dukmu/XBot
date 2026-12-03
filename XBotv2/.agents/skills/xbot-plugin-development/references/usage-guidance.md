@@ -62,7 +62,7 @@ standard pipeline rather than only the handler.
 | Unknown config keys remain in validated data | Declare `ConfigDict(extra="forbid")` on the facet's Pydantic schema when unknown keys should fail. |
 | Stop leaves a client/process alive | Register cleanup immediately after acquisition and test partial apply failure. |
 | Consumer needs hand-written reload | Publish a service and declare required `inject`; let XCore roll consumers between running and pending. |
-| State resets after restart | Check `--data-dir`, `OwnerSchema.owner`, schema version, session/thread scope, and writer lease. |
+| State resets after restart | Check `--data-dir`, the registered model owner, release migration, session/thread scope, and writer lease. |
 | Model sees Tool but call is denied | Registration worked; inspect permission/sandbox through the standard pipeline. |
 | Wheel works from checkout only | Install it cleanly and verify non-Python package data. |
 

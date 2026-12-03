@@ -139,6 +139,27 @@ def test_versioned_read_keeps_one_open_file_when_path_is_replaced(tmp_path, monk
     assert result["sha256"] == sha256(original).hexdigest()
 
 
+def test_read_keeps_universal_line_endings_and_character_cursors_across_blocks(tmp_path, monkeypatch):
+    target = tmp_path / "mixed.txt"
+    original = ("abc\r\n" + "λ" * 1000 + "\r" + "end").encode()
+    target.write_bytes(original)
+    monkeypatch.setattr(filesystem_operations, "_TEXT_CHUNK_CHARS", 4)
+
+    first = filesystem_operations.execute("read", {
+        "path": str(target), "offset": 1, "char_offset": 997, "max_chars": 2,
+        "capture_version": True,
+    })
+    assert first["ok"] and first["content"] == "λλ"
+    assert (first["next_offset"], first["next_char_offset"]) == (1, 999)
+    assert first["line_count"] == 3 and first["sha256"] == sha256(original).hexdigest()
+
+    last = filesystem_operations.execute("read", {
+        "path": str(target), "offset": 1, "char_offset": 999, "max_chars": 5,
+    })
+    assert last["ok"] and last["content"] == "λ\rend"
+    assert last["line_count"] == 3 and not last["truncated_after"]
+
+
 @pytest.mark.parametrize(("data", "is_text"), [
     ("原始记录\r\n".encode() * 4096, True),
     (b"\xff" + b"x" * (2 * 1024 * 1024), False),

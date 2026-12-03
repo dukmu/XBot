@@ -20,7 +20,7 @@ the installed package or source checkout.
 | Usage and status | `XBotv2.usage.api.service`, `XBotv2.session.api.events` | `USAGE`, `COLLECT_STATUS_SLOTS` |
 | Permissions and Sandbox | `XBotv2.permissions.api.models`, `.approvals`, `XBotv2.sandbox.api.models` | `PERMISSIONS`, `APPROVAL`, `request_decision`, `SANDBOX` |
 | Typed questions and client notices | `XBotv2.interactions.api.contracts`, `.models`, `.protocol` | `INTERACTIONS`, `CLIENT_EVENTS`, `UserInputRequest`, `PendingSessionInteractions` |
-| Durable plugin data | `XBotv2.persistence.api.contracts` | `PERSISTENCE`, `OwnerSchema`, `Domain`, `ScopedStore`, `PageRequest` |
+| Durable plugin data | `XBotv2.persistence.api.contracts`, `XBotv2.persistence.api.orm` | `PERSISTENCE`, `Record`, `Models`, `Repository`, `PageRequest` |
 | Configuration and loader | `XBotv2.config.api.contracts`, `.events`, `XBotv2.loader.api.service` | `SETTINGS`, `PLUGIN_CONFIG_CHANGED`, `LOADER`, `create_loader` |
 | Python client and terminal carrier | `XBotv2.client`, `XBotv2.tui.api.service` | `XBotClient`, `TerminalClient`, `TERMINAL_CLIENT` |
 

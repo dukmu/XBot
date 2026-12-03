@@ -705,22 +705,25 @@ class TurnEventRouter:
     ) -> None:
         self._runtime = runtime
         self._turn_id = turn_id
-        self.input_ids: tuple[str, ...] = ()
+        self._inputs: dict[str, None] = {}
         self.final_message_id: str | None = None
         self.execution_started = False
 
+    @property
+    def input_ids(self) -> tuple[str, ...]:
+        return tuple(self._inputs)
+
     async def claim(self, identities) -> None:
-        combined = tuple(dict.fromkeys((*self.input_ids, *identities)))
-        if self.execution_started and self.input_ids != combined:
-            await self.record_running(combined)
-        self.input_ids = combined
+        additions = dict.fromkeys(identity for identity in identities if identity not in self._inputs)
+        if self.execution_started and additions:
+            await self._runtime._context.require(THREAD_STORE).executions.add_inputs(self._turn_id, tuple(additions))
+        self._inputs.update(additions)
         self.final_message_id = None
 
     async def record_running(self, identities) -> None:
-        input_ids = tuple(identities)
-        record = ExecutionRecord(turn_id=self._turn_id, input_ids=input_ids, status="running")
-        await self._runtime._context.require(THREAD_STORE).executions.write(record)
-        self.input_ids = input_ids
+        accepted = dict.fromkeys(identities)
+        await self._runtime._context.require(THREAD_STORE).executions.start(self._turn_id, tuple(accepted))
+        self._inputs = accepted
         self.execution_started = True
 
     def emit(self, event) -> None:
@@ -805,7 +808,7 @@ async def _execute_turn(
                 record = ExecutionRecord(turn_id=router._turn_id, input_ids=router.input_ids,
                     status=status, final_message_id=router.final_message_id if status == "completed" else None)
                 try:
-                    await executions.write(record, end=terminal)
+                    await executions.finish(record, end=terminal)
                     await runtime._context.emit(Events.EXECUTION_STORED, record)
                 except Exception as exc:
                     status = "failed"

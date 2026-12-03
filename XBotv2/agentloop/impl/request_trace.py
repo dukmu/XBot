@@ -3,16 +3,81 @@
 from collections import Counter
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
-from hashlib import blake2b
+from hashlib import blake2b, sha256
 from itertools import islice
+
+from peewee import BlobField, CompositeKey, IntegerField, fn
 
 from XBotv2.agentloop.api.context import CompiledContext, RequestContext
 from XBotv2.agentloop.api.rollout import (
-    HistorySpan, LiteralContext, RequestComponent, RequestHeaderChanged, RequestStarted,
+    HistorySpan, LiteralContext, LiteralSpan, RequestComponent, RequestHeaderChanged, RequestStarted,
     SystemPromptChanged,
 )
 from XBotv2.core.api.messages import CompactionSummaryMessage, ConversationMessage, RuntimeNoticeMessage
+from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.provider import ModelRequest, ProviderMessage, ProviderSystem
+from XBotv2.persistence.api.orm import Read, Record, Write
+
+
+class LiteralRow(Record):
+    digest = BlobField()
+    position = IntegerField()
+
+    class Meta:
+        table_name = "data:agentloop:request_literals"
+        primary_key = CompositeKey("scope", "digest")
+        indexes = ((("scope", "position"), True),)
+        without_rowid = True
+
+
+def _literal_digest(literal: LiteralContext) -> bytes:
+    return sha256(literal.message.model_dump_json().encode()).digest()
+
+
+def _next_literal(tx: Read) -> int:
+    rows = tx.relation(LiteralRow)
+    column = (fn.COALESCE(fn.MAX(rows.c.position), -1) + 1).alias("position")
+    return tx.one(rows.select_from(column))["position"]
+
+
+def reuse_literals(tx: Read, request: RequestStarted) -> RequestStarted:
+    if not any(isinstance(component, LiteralContext) for component in request.context):
+        return request
+    next_position = _next_literal(tx)
+    positions = {}
+    context = []
+    for component in request.context:
+        if not isinstance(component, LiteralContext):
+            context.append(component)
+            continue
+        digest = _literal_digest(component)
+        position = positions.get(digest)
+        if position is None:
+            known = tx.get(LiteralRow, (digest,))
+            if known is None:
+                positions[digest] = next_position
+                next_position += 1
+                context.append(component)
+                continue
+            position = positions[digest] = known["position"]
+        previous = context[-1] if context else None
+        if isinstance(previous, LiteralSpan) and previous.stop == position:
+            context[-1] = LiteralSpan(start=previous.start, stop=position + 1)
+        else:
+            context.append(LiteralSpan(start=position, stop=position + 1))
+    return request.model_copy(update={"context": tuple(context)})
+
+
+def index_literals(tx: Write, components: tuple[RequestComponent, ...]) -> None:
+    if not any(isinstance(component, (LiteralContext, LiteralSpan)) for component in components):
+        return
+    next_position = _next_literal(tx)
+    for component in components:
+        if isinstance(component, LiteralContext):
+            tx.insert(LiteralRow, {"digest": _literal_digest(component), "position": next_position})
+            next_position += 1
+        elif isinstance(component, LiteralSpan) and not component.start < component.stop <= next_position:
+            raise OperationError("rollout_corrupt", "Model request refers to context that has not been defined.")
 
 
 @dataclass(frozen=True, slots=True)

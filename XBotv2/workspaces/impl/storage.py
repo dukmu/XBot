@@ -8,18 +8,11 @@ from collections import Counter
 from pathlib import Path
 from uuid import uuid4
 
+from peewee import BooleanField, CompositeKey, IntegerField, TextField, Tuple, fn
+
 from XBotv2.core.api.file_io import run_file_io
-from XBotv2.persistence.api.contracts import (
-    Field,
-    Index,
-    Model,
-    OwnerSchema,
-    PageRequest,
-    Query,
-    Reference,
-    ScopedStore,
-    ValueType,
-)
+from XBotv2.persistence.api.contracts import PageRequest
+from XBotv2.persistence.api.orm import Record, Repository, scoped_reference
 from XBotv2.session.api.contracts import SessionCatalogChange
 from XBotv2.workspaces.api.contracts import (
     WorkspaceNotFound,
@@ -27,138 +20,66 @@ from XBotv2.workspaces.api.contracts import (
     WorkspaceView,
 )
 
-_ORDINAL = Field("ordinal", ValueType.INT)
-_ID = Field("id", ValueType.TEXT)
-_SESSION = Field("session_id", ValueType.TEXT)
-_WORKSPACE = Field("workspace_id", ValueType.TEXT)
-_COUNT = Field("session_count", ValueType.INT)
-_VISIBLE = Field("visible", ValueType.BOOL)
-_ITEM_FIELDS = (
-    _ID,
-    Field("path", ValueType.TEXT),
-    Field("title", ValueType.TEXT),
-    Field("created_at", ValueType.TEXT),
-    Field("updated_at", ValueType.TEXT),
-    _ORDINAL,
-    _COUNT,
-)
-_ITEM = Model(
-    "workspaces",
-    "global",
-    (*_ITEM_FIELDS, _VISIBLE),
-    ("id",),
-    indexes=(
-        Index(("path",), unique=True),
-        Index(("visible", "ordinal", "id")),
-        Index(("visible", "title")),
-    ),
-)
-_MEMBER = Model(
-    "membership",
-    "global",
-    (_SESSION, _WORKSPACE, _ORDINAL),
-    ("session_id",),
-    indexes=(Index(("workspace_id", "ordinal", "session_id")),),
-    references=(Reference(("workspace_id",), _ITEM.name),),
-)
-_ARCHIVE = Model(
-    "archives",
-    "global",
-    (_SESSION, _ORDINAL),
-    ("session_id",),
-    indexes=(Index(("ordinal", "session_id")),),
-)
-_CHECKPOINT = Model(
-    "catalog_checkpoint", "global", (_ID, Field("revision", ValueType.INT)), ("id",)
-)
-_CHECKPOINT_KEY = ("sessions",)
-_VIEW_FIELDS = _ITEM_FIELDS
-_UNARCHIVED = "NOT EXISTS (SELECT 1 FROM archives a WHERE a.session_id=m.session_id)"
-_VIEW_SQL = "SELECT w.id, w.path, w.title, w.created_at, w.updated_at, w.ordinal, w.session_count FROM workspaces w"
-_VIEW = Query(
-    "workspace_view", "global", _VIEW_SQL + " WHERE w.visible=1 AND w.id=:id", _VIEW_FIELDS
-)
-_BY_PATH = Query(
-    "workspace_by_path",
-    "global",
-    "SELECT id, visible FROM workspaces WHERE path=:path",
-    (_ID, _VISIBLE),
-)
-_DUPLICATE_TITLE = Query(
-    "duplicate_title",
-    "global",
-    "SELECT id FROM workspaces WHERE visible=1 AND title=:title AND id<>:id LIMIT 1",
-    (_ID,),
-)
-_PAGE_SPECS = {
-    "workspace": (_VIEW_SQL, "w", "id", _VIEW_FIELDS, "w.visible=1"),
-    "member": (
-        "SELECT m.ordinal, m.session_id FROM membership m",
-        "m",
-        "session_id",
-        (_ORDINAL, _SESSION),
-        "m.workspace_id=:workspace AND " + _UNARCHIVED,
-    ),
-    "archived": (
-        "SELECT a.ordinal, a.session_id FROM archives a",
-        "a",
-        "session_id",
-        (_ORDINAL, _SESSION),
-        "1",
-    ),
-}
-_PAGES = {
-    (kind, backwards): Query(
-        f"{kind}_{'previous' if backwards else 'next'}",
-        "global",
-        f"{base} WHERE {constraint} AND "
-        f"(({alias}.ordinal, {alias}.{identity}) {'<' if backwards else '>'} (:ordinal, :id) "
-        f"OR (:inclusive AND ({alias}.ordinal, {alias}.{identity})=(:ordinal, :id)))",
-        fields,
-        order=("ordinal", identity),
-        descending=backwards,
-    )
-    for kind, (base, alias, identity, fields, constraint) in _PAGE_SPECS.items()
-    for backwards in (False, True)
-}
-_MEMBER_SCOPE = " WHERE workspace_id=:workspace"
-_ORDINAL_SCOPE = {_MEMBER: _MEMBER_SCOPE, _ITEM: " WHERE visible=1"}
-_EXTREMES = {
-    (model, maximum): Query(
-        f"{model.name}_{'max' if maximum else 'min'}",
-        "global",
-        f"SELECT {('max' if maximum else 'min')}(ordinal) AS ordinal FROM {model.name}"
-        + _ORDINAL_SCOPE.get(model, ""),
-        (Field("ordinal", ValueType.INT, nullable=True),),
-    )
-    for model in (_ITEM, _MEMBER, _ARCHIVE)
-    for maximum in (True, False)
-}
-_SHIFT = {
-    (model, backwards): Query(
-        f"{model.name}_shift_{'earlier' if backwards else 'later'}",
-        "global",
-        f"SELECT {identity}, ordinal FROM {model.name}"
-        + _ORDINAL_SCOPE[model]
-        + " AND "
-        + (
-            "ordinal>=:target AND ordinal<:source"
-            if backwards
-            else "ordinal>:source AND ordinal<=:target"
-        ),
-        (Field(identity, ValueType.TEXT), _ORDINAL),
-        order=("ordinal", identity),
-        descending=backwards,
-    )
-    for model, identity in ((_ITEM, "id"), (_MEMBER, "session_id"))
-    for backwards in (False, True)
-}
-SCHEMA = OwnerSchema(
-    "workspaces",
-    1,
-    (_ITEM, _MEMBER, _ARCHIVE, _CHECKPOINT),
-    (_VIEW, _BY_PATH, _DUPLICATE_TITLE, *_PAGES.values(), *_EXTREMES.values(), *_SHIFT.values()),
-)
+
+class WorkspaceRecord(Record):
+    id = TextField()
+    path = TextField()
+    title = TextField()
+    created_at = TextField()
+    updated_at = TextField()
+    ordinal = IntegerField()
+    session_count = IntegerField()
+    visible = BooleanField()
+
+    class Meta:
+        table_name = "data:workspaces:workspaces"
+        scope_level = "global"
+        without_rowid = True
+        primary_key = CompositeKey("scope", "id")
+        indexes = (
+            (("scope", "path"), True),
+            (("scope", "visible", "ordinal", "id"), False),
+            (("scope", "visible", "title"), False),
+        )
+
+
+class WorkspaceMember(Record):
+    session_id = TextField()
+    workspace_id = TextField()
+    ordinal = IntegerField()
+
+    class Meta:
+        table_name = "data:workspaces:membership"
+        scope_level = "global"
+        without_rowid = True
+        primary_key = CompositeKey("scope", "session_id")
+        indexes = ((("scope", "workspace_id", "ordinal", "session_id"), False),)
+        constraints = (scoped_reference(("workspace_id",), WorkspaceRecord),)
+
+
+class WorkspaceArchive(Record):
+    session_id = TextField()
+    ordinal = IntegerField()
+
+    class Meta:
+        table_name = "data:workspaces:archives"
+        scope_level = "global"
+        without_rowid = True
+        primary_key = CompositeKey("scope", "session_id")
+        indexes = ((("scope", "ordinal", "session_id"), False),)
+
+
+class CatalogCheckpoint(Record):
+    revision = IntegerField()
+
+    class Meta:
+        table_name = "data:workspaces:catalog_checkpoint"
+        scope_level = "global"
+        without_rowid = True
+        primary_key = CompositeKey("scope")
+
+
+MODELS = (WorkspaceRecord, WorkspaceMember, WorkspaceArchive, CatalogCheckpoint)
 _PAGE_BYTES = 2 * 1024 * 1024
 
 
@@ -194,20 +115,58 @@ def _view(row) -> WorkspaceView:
 
 
 def _require_view(tx, identity):
-    row = tx.one(_VIEW, {"id": identity})
-    if row is None:
+    row = tx.get(WorkspaceRecord, (identity,))
+    if row is None or not row["visible"]:
         raise WorkspaceNotFound(identity)
     return _view(row)
 
 
+def _order_scope(query, rows, model, workspace):
+    if model is WorkspaceMember:
+        return query.where(rows.c.workspace_id == workspace)
+    if model is WorkspaceRecord:
+        return query.where(rows.c.visible == 1)
+    return query
+
+
 def _extreme(tx, model, maximum, workspace=None, default=0):
-    params = {"workspace": workspace} if model == _MEMBER else {}
-    value = tx.one(_EXTREMES[model, maximum], params)["ordinal"]
-    return value if value is not None else default
+    rows = tx.relation(model)
+    extreme = (fn.MAX if maximum else fn.MIN)(rows.c.ordinal).alias("ordinal")
+    result = tx.one(_order_scope(rows.select_from(extreme), rows, model, workspace))["ordinal"]
+    return result if result is not None else default
+
+
+def _catalog_query(tx, kind, workspace, position, backwards):
+    if kind == "workspace":
+        rows = tx.relation(WorkspaceRecord)
+        identity = rows.c.id
+        fields = ("id", "path", "title", "created_at", "updated_at", "ordinal", "session_count")
+        query = rows.select_from(*(getattr(rows.c, field) for field in fields)).where(rows.c.visible == 1)
+    elif kind == "member":
+        _require_view(tx, workspace)
+        rows, archived = tx.relation(WorkspaceMember), tx.relation(WorkspaceArchive)
+        identity = rows.c.session_id
+        query = rows.select_from(rows.c.ordinal, identity).where(
+            (rows.c.workspace_id == workspace)
+            & ~fn.EXISTS(archived.select_from(archived.c.session_id).where(archived.c.session_id == identity))
+        )
+    else:
+        rows = tx.relation(WorkspaceArchive)
+        identity = rows.c.session_id
+        query = rows.select_from(rows.c.ordinal, identity)
+    if position is not None:
+        key, bound = Tuple(rows.c.ordinal, identity), Tuple(position[0], position[1])
+        lower = backwards
+        inclusive = position[2].endswith("_inclusive")
+        if lower:
+            query = query.where(key <= bound if inclusive else key < bound)
+        else:
+            query = query.where(key >= bound if inclusive else key > bound)
+    return query
 
 
 class WorkspaceStorage:
-    def __init__(self, store: ScopedStore) -> None:
+    def __init__(self, store: Repository) -> None:
         self._store = store
 
     async def view(self, identity: str) -> WorkspaceView:
@@ -216,20 +175,11 @@ class WorkspaceStorage:
     async def page(self, kind, limit, cursor=None, workspace_id=None):
         position = _decode(cursor) if cursor is not None else None
         backwards = bool(position and position[2].startswith("previous"))
-        query = _PAGES[kind, backwards]
         identity = "id" if kind == "workspace" else "session_id"
-        boundary = {
-            "ordinal": position[0] if position else -(2**63),
-            "id": position[1] if position else "",
-            "inclusive": bool(position and position[2].endswith("_inclusive")),
-        }
-        if kind == "member":
-            boundary["workspace"] = workspace_id
 
         def read(tx):
-            if kind == "member":
-                _require_view(tx, workspace_id)
-            page = tx.page(query, boundary, PageRequest(limit, _PAGE_BYTES))
+            query = _catalog_query(tx, kind, workspace_id, position, backwards)
+            page = tx.page(query, PageRequest(limit, _PAGE_BYTES), order=("ordinal", identity), descending=backwards)
             rows = page.rows[::-1] if backwards else page.rows
             if not rows:
                 if position:
@@ -255,31 +205,32 @@ class WorkspaceStorage:
 
     @staticmethod
     def _ensure_workspace(tx, path: str, now: str, *, show: bool = False) -> tuple[str, bool]:
-        row = tx.one(_BY_PATH, {"path": path})
+        rows = tx.relation(WorkspaceRecord)
+        row = tx.one(rows.select_from(rows.c.id, rows.c.visible).where(rows.c.path == path))
         if row is not None:
             identity = row["id"]
             restored = show and not row["visible"]
             if restored:
                 tx.update(
-                    _ITEM,
+                    WorkspaceRecord,
                     (identity,),
                     {
                         "visible": True,
                         "updated_at": now,
-                        "ordinal": _extreme(tx, _ITEM, True, default=-1) + 1,
+                        "ordinal": _extreme(tx, WorkspaceRecord, True, default=-1) + 1,
                     },
                 )
             return identity, restored
         identity = f"ws_{uuid4().hex[:12]}"
         tx.insert(
-            _ITEM,
+            WorkspaceRecord,
             {
                 "id": identity,
                 "path": path,
                 "title": Path(path).name or path,
                 "created_at": now,
                 "updated_at": now,
-                "ordinal": _extreme(tx, _ITEM, True, default=-1) + 1,
+                "ordinal": _extreme(tx, WorkspaceRecord, True, default=-1) + 1,
                 "session_count": 0,
                 "visible": True,
             },
@@ -295,7 +246,7 @@ class WorkspaceStorage:
 
     @staticmethod
     def _checkpoint(tx) -> int:
-        row = tx.get(_CHECKPOINT, _CHECKPOINT_KEY)
+        row = tx.get(CatalogCheckpoint, ())
         return row["revision"] if row is not None else 0
 
     async def catalog_revision(self) -> int:
@@ -310,14 +261,14 @@ class WorkspaceStorage:
             removed_archives = []
             for change in changes:
                 key = (change.session_id,)
-                member = tx.get(_MEMBER, key)
-                unarchived = tx.get(_ARCHIVE, key) is None
+                member = tx.get(WorkspaceMember, key)
+                unarchived = tx.get(WorkspaceArchive, key) is None
                 if change.workspace_root is None:
                     if member is not None:
-                        tx.delete(_MEMBER, key)
+                        tx.delete(WorkspaceMember, key)
                         touched.add(member["workspace_id"])
                         counts[member["workspace_id"]] -= int(unarchived)
-                    if tx.delete(_ARCHIVE, key) == "changed":
+                    if tx.delete(WorkspaceArchive, key) == "changed":
                         removed_archives.append(change.session_id)
                     continue
 
@@ -326,27 +277,24 @@ class WorkspaceStorage:
                     continue
                 values = {
                     "workspace_id": workspace_id,
-                    "ordinal": _extreme(tx, _MEMBER, False, workspace_id, 1) - 1,
+                    "ordinal": _extreme(tx, WorkspaceMember, False, workspace_id, 1) - 1,
                 }
                 if member is None:
-                    tx.insert(_MEMBER, {"session_id": change.session_id, **values})
+                    tx.insert(WorkspaceMember, {"session_id": change.session_id, **values})
                 else:
-                    tx.update(_MEMBER, key, values)
+                    tx.update(WorkspaceMember, key, values)
                     touched.add(member["workspace_id"])
                     counts[member["workspace_id"]] -= int(unarchived)
                 touched.add(workspace_id)
                 counts[workspace_id] += int(unarchived)
 
             revision = changes[-1].revision
-            if after:
-                tx.update(_CHECKPOINT, _CHECKPOINT_KEY, {"revision": revision})
-            else:
-                tx.insert(_CHECKPOINT, {"id": _CHECKPOINT_KEY[0], "revision": revision})
+            tx.put(CatalogCheckpoint, {"revision": revision})
             views = []
             for identity in sorted(touched):
-                row = tx.get(_ITEM, (identity,))
+                row = tx.get(WorkspaceRecord, (identity,))
                 tx.update(
-                    _ITEM,
+                    WorkspaceRecord,
                     (identity,),
                     {"updated_at": now, "session_count": row["session_count"] + counts[identity]},
                 )
@@ -358,11 +306,15 @@ class WorkspaceStorage:
 
     async def rename(self, identity: str, title: str, now: str) -> WorkspaceView:
         def write(tx):
-            if tx.one(_DUPLICATE_TITLE, {"title": title, "id": identity}) is not None:
+            rows = tx.relation(WorkspaceRecord)
+            conflict = rows.select_from(rows.c.id).where(
+                (rows.c.visible == 1) & (rows.c.title == title) & (rows.c.id != identity)
+            ).limit(1)
+            if tx.one(conflict) is not None:
                 raise ValueError(f"Workspace title {title!r} is already in use")
             if (
                 tx.update(
-                    _ITEM, (identity,), {"title": title, "updated_at": now}, {"visible": True}
+                    WorkspaceRecord, (identity,), {"title": title, "updated_at": now}, {"visible": True}
                 )
                 != "changed"
             ):
@@ -375,7 +327,7 @@ class WorkspaceStorage:
         return await run_file_io(
             self._store.write,
             lambda tx: (
-                tx.update(_ITEM, (identity,), {"visible": False}, {"visible": True}) == "changed"
+                tx.update(WorkspaceRecord, (identity,), {"visible": False}, {"visible": True}) == "changed"
             ),
         )
 
@@ -383,25 +335,25 @@ class WorkspaceStorage:
         def write(tx):
             if self._checkpoint(tx) != revision:
                 return None
-            member = tx.get(_MEMBER, (session_id,))
-            present = tx.get(_ARCHIVE, (session_id,)) is not None
+            member = tx.get(WorkspaceMember, (session_id,))
+            present = tx.get(WorkspaceArchive, (session_id,)) is not None
             if present == archived:
                 return False, None
             if archived:
                 tx.insert(
-                    _ARCHIVE,
+                    WorkspaceArchive,
                     {
                         "session_id": session_id,
-                        "ordinal": _extreme(tx, _ARCHIVE, True, default=-1) + 1,
+                        "ordinal": _extreme(tx, WorkspaceArchive, True, default=-1) + 1,
                     },
                 )
             else:
-                tx.delete(_ARCHIVE, (session_id,))
+                tx.delete(WorkspaceArchive, (session_id,))
             if member is None:
                 return True, None
             key = (member["workspace_id"],)
-            row = tx.get(_ITEM, key)
-            tx.update(_ITEM, key, {"session_count": row["session_count"] + (-1 if archived else 1)})
+            row = tx.get(WorkspaceRecord, key)
+            tx.update(WorkspaceRecord, key, {"session_count": row["session_count"] + (-1 if archived else 1)})
             return True, _require_view(tx, member["workspace_id"]) if row["visible"] else None
 
         return await run_file_io(self._store.write, write)
@@ -427,29 +379,25 @@ class WorkspaceStorage:
             if before == identity or target == source_pos:
                 return False, _require_view(tx, workspace) if workspace is not None else None
             backwards = target < source_pos
-            query = _SHIFT[model, backwards]
-            params = {"target": target, "source": source_pos}
-            if workspace is not None:
-                params["workspace"] = workspace
-            key = "id" if model == _ITEM else "session_id"
-            cursor = None
-            while True:
-                page = tx.page(query, params, PageRequest(128, _PAGE_BYTES, cursor))
-                for row in page.rows:
-                    tx.update(
-                        model, (row[key],), {"ordinal": row["ordinal"] + (1 if backwards else -1)}
-                    )
-                if page.next is None:
-                    break
-                cursor = page.next
+            key = "id" if model is WorkspaceRecord else "session_id"
+            rows = tx.relation(model)
+            query = _order_scope(rows.select_from(getattr(rows.c, key), rows.c.ordinal), rows, model, workspace)
+            if backwards:
+                query = query.where((rows.c.ordinal >= target) & (rows.c.ordinal < source_pos))
+            else:
+                query = query.where((rows.c.ordinal > source_pos) & (rows.c.ordinal <= target))
+            for row in tx.scan(
+                query, PageRequest(128, _PAGE_BYTES), order=("ordinal", key), descending=backwards,
+            ):
+                tx.update(model, (row[key],), {"ordinal": row["ordinal"] + (1 if backwards else -1)})
             tx.update(model, (identity,), {"ordinal": target})
             return True, _require_view(tx, workspace) if workspace is not None else None
 
         return await run_file_io(self._store.write, write)
 
     async def move_workspace(self, identity: str, before: str | None) -> bool:
-        changed, _ = await self.move(_ITEM, identity, before)
+        changed, _ = await self.move(WorkspaceRecord, identity, before)
         return changed
 
     async def move_session(self, workspace: str, identity: str, before: str | None):
-        return await self.move(_MEMBER, identity, before, workspace)
+        return await self.move(WorkspaceMember, identity, before, workspace)

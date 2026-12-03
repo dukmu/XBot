@@ -28,7 +28,7 @@ from XBotv2.core.api.parts import TextPart
 from XBotv2.core.api.providers import ProviderFailure
 from XBotv2.core.api.paths import RuntimePaths
 from XBotv2.goal.api.models import ActiveGoal, GoalState
-from XBotv2.goal.impl.plugin import GoalService, _GOAL_SCHEMA
+from XBotv2.goal.impl.plugin import GoalRecord, GoalService
 from XBotv2.llm.impl.mock import MockLLM
 
 
@@ -72,7 +72,7 @@ async def goal_storage(tmp_path):
     scope = await thread_scope(paths=RuntimePaths.from_data_dir(tmp_path / "data"),
                                session_id="goal-test", llm_override=MockLLM())
     try:
-        domain = scope.root.require(PERSISTENCE).bind(_GOAL_SCHEMA)
+        domain = scope.root.require(PERSISTENCE).bind("goal", GoalRecord)
         store = domain.at(ThreadScope("goal-test", "main"), scope.require(SESSION_LEASE))
         yield store, scope.require(THREAD_REPOSITORY)
     finally:

@@ -3,7 +3,7 @@
 from starlette.responses import JSONResponse
 
 from XBotv2.agentloop.api.storage import ARCHIVE
-from XBotv2.persistence.api.contracts import Domain
+from XBotv2.persistence.api.orm import Models
 from XBotv2.core.api.domain import OperationThreadScope
 from XBotv2.server.api.contracts import contribute_operations, operation
 from XBotv2.session.api.contracts import SESSIONS
@@ -18,7 +18,7 @@ from XBotv2.team.impl.service import TeamService
 from XBotv2.team.impl.storage import TeamFailure
 
 
-async def mount_operations(ctx, domain: Domain):
+async def mount_operations(ctx, domain: Models):
     sessions = ctx.require(SESSIONS)
     archive = ctx.require(ARCHIVE)
 

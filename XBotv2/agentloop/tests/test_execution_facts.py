@@ -111,7 +111,7 @@ async def test_execution_events_and_cold_archive(tmp_path):
         claim = sessions.claim("s")
         try:
             archive = root.require(ARCHIVE)
-            await archive._store("s", "main", lease=claim).executions.write(running)
+            await archive._store("s", "main", lease=claim).executions.start(running.turn_id, running.input_ids)
         finally:
             sessions.release("s", claim)
     finally:

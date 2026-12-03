@@ -8,7 +8,6 @@ from typing import Annotated, Literal, TypeAlias
 from pydantic import BaseModel, ConfigDict, Field
 
 from XBotv2.agentloop.api.contracts import InboxMutation
-from XBotv2.agentloop.api.storage import ExecutionRecord
 from XBotv2.core.api.domain import ResolvedModelSelection
 from XBotv2.agentloop.api.turns import LoopTurnEnded
 from XBotv2.core.api.history import DurableEvent
@@ -51,9 +50,23 @@ class InboxUpdated(_Event):
     change: Annotated[InboxMutation, Field(discriminator="kind")]
 
 
-class ExecutionUpdated(_Event):
-    kind: Literal["execution_updated"] = "execution_updated"
-    execution: ExecutionRecord
+class ExecutionStarted(_Event):
+    kind: Literal["execution_started"] = "execution_started"
+    turn_id: str
+    input_ids: tuple[str, ...]
+
+
+class ExecutionInputsAdded(_Event):
+    kind: Literal["execution_inputs_added"] = "execution_inputs_added"
+    turn_id: str
+    input_ids: tuple[str, ...] = Field(min_length=1)
+
+
+class ExecutionFinished(_Event):
+    kind: Literal["execution_finished"] = "execution_finished"
+    turn_id: str
+    status: Literal["completed", "failed", "cancelled", "interrupted"]
+    final_message_id: str | None = None
 
 
 class TurnEndedRecorded(_Event):
@@ -70,29 +83,9 @@ class ForkProjected(_Event):
     kind: Literal["fork_projected"] = "fork_projected"
 
 
-class HistoryContext(_Event):
-    kind: Literal["history"] = "history"
-    revision: int = Field(ge=0)
-    count: int = Field(gt=0)
-
-
 class LiteralContext(_Event):
     kind: Literal["literal"] = "literal"
     message: ProviderMessage
-
-
-class ModelRequested(_Event):
-    """Original request record written by the v1 rollout format."""
-
-    kind: Literal["model_requested"] = "model_requested"
-    turn: int = Field(ge=1)
-    step: int = Field(ge=1)
-    response_id: str
-    turn_id: str
-    selection: ResolvedModelSelection
-    context: tuple[Annotated[HistoryContext | LiteralContext, Field(discriminator="kind")], ...]
-    tools: tuple[ToolSchema, ...]
-    estimated_input_tokens: int = Field(ge=0)
 
 
 class RequestHeaderChanged(_Event):
@@ -114,7 +107,15 @@ class HistorySpan(_Event):
     stop: int = Field(gt=0)
 
 
-RequestComponent: TypeAlias = Annotated[HistorySpan | LiteralContext, Field(discriminator="kind")]
+class LiteralSpan(_Event):
+    """A half-open range of earlier literal context in definition order."""
+
+    kind: Literal["literal_span"] = "literal_span"
+    start: int = Field(ge=0)
+    stop: int = Field(gt=0)
+
+
+RequestComponent: TypeAlias = Annotated[HistorySpan | LiteralContext | LiteralSpan, Field(discriminator="kind")]
 
 
 class RequestStarted(_Event):
@@ -144,11 +145,12 @@ RolloutEvent: TypeAlias = Annotated[
     | HistoryEdited
     | TransactionRecorded
     | InboxUpdated
-    | ExecutionUpdated
+    | ExecutionStarted
+    | ExecutionInputsAdded
+    | ExecutionFinished
     | TurnEndedRecorded
     | ExecutionInterrupted
     | ForkProjected
-    | ModelRequested
     | RequestHeaderChanged
     | SystemPromptChanged
     | RequestStarted
@@ -158,7 +160,7 @@ RolloutEvent: TypeAlias = Annotated[
 
 
 class RolloutBatch(_Event):
-    version: Literal[1] = 1
+    version: Literal[2] = 2
     sequence: int = Field(gt=0)
     timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     events: tuple[RolloutEvent, ...] = Field(min_length=1)

@@ -2,19 +2,20 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Literal, Protocol, TypeAlias, TypeVar
+from typing import TYPE_CHECKING, Protocol, TypeAlias
 
 from xcore.api.services import ServiceKey
+
+if TYPE_CHECKING:
+    from XBotv2.persistence.api.orm import Models, Record
 
 
 Value: TypeAlias = None | bool | int | float | str | bytes
 Row: TypeAlias = dict[str, Value]
 Key: TypeAlias = tuple[Value, ...]
-Level: TypeAlias = Literal["global", "session", "thread"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,74 +35,6 @@ class ThreadScope:
 
 
 Scope: TypeAlias = Global | SessionScope | ThreadScope
-
-
-class ValueType(StrEnum):
-    BOOL = "bool"
-    INT = "int"
-    FLOAT = "float"
-    TEXT = "text"
-    BYTES = "bytes"
-
-
-@dataclass(frozen=True, slots=True)
-class Field:
-    name: str
-    type: ValueType
-    nullable: bool = False
-
-
-@dataclass(frozen=True, slots=True)
-class Index:
-    columns: tuple[str, ...]
-    unique: bool = False
-    across_scopes: bool = False
-
-
-@dataclass(frozen=True, slots=True)
-class Reference:
-    columns: tuple[str, ...]
-    model: str
-    on_delete: Literal["restrict", "cascade"] = "restrict"
-
-
-@dataclass(frozen=True, slots=True)
-class Model:
-    name: str
-    level: Level
-    fields: tuple[Field, ...]
-    primary_key: tuple[str, ...]
-    indexes: tuple[Index, ...] = ()
-    references: tuple[Reference, ...] = ()
-
-
-@dataclass(frozen=True, slots=True)
-class Query:
-    name: str
-    level: Level
-    sql: str
-    fields: tuple[Field, ...]
-    order: tuple[str, ...] = ()
-    descending: bool = False
-    all_scopes: bool = False
-
-
-@dataclass(frozen=True, slots=True)
-class Mutation:
-    name: str
-    model: str
-    where: tuple[str, ...]
-    set_fields: tuple[str, ...] = ()
-    match_any: bool = False
-
-
-@dataclass(frozen=True, slots=True)
-class OwnerSchema:
-    owner: str
-    version: int
-    models: tuple[Model, ...]
-    queries: tuple[Query, ...] = ()
-    mutations: tuple[Mutation, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,50 +80,18 @@ class Removal(StrEnum):
     MISSING = "missing"
 
 
-T = TypeVar("T")
-Params: TypeAlias = Mapping[str, Value]
-
-
-class ReadTx(Protocol):
-    """One read snapshot, valid for the enclosing callback."""
-
-    def get(self, model: Model, key: Key) -> Row | None: ...
-    def one(self, query: Query, params: Params) -> Row | None: ...
-    def page(self, query: Query, params: Params, request: PageRequest) -> Page: ...
-
-
-class WriteTx(ReadTx, Protocol):
-    """Atomic reads and mutations within one owner and scope."""
-
-    def insert(self, model: Model, row: Row) -> None: ...
-    def update(self, model: Model, key: Key, changes: Params, match: Params | None = None) -> Change: ...
-    def delete(self, model: Model, key: Key, match: Params | None = None) -> Change: ...
-    def execute(self, mutation: Mutation, params: Params) -> int: ...
-
-
 class WriteLease(Protocol):
     """Exclusive session writer ownership. Release is idempotent."""
 
     def release(self) -> None: ...
 
 
-class ScopedStore(Protocol):
-    """An owner store bound to one storage scope."""
-
-    def read(self, callback: Callable[[ReadTx], T]) -> T: ...
-    def write(self, callback: Callable[[WriteTx], T]) -> T: ...
-
-
-class Domain(Protocol):
-    """An owner's registration in one open store."""
-
-    def at(self, scope: Scope, lease: WriteLease | None = None) -> ScopedStore: ...
-
-
 class Store(Protocol):
-    """Process-owned access to a data root. Plugins consume a bound Domain."""
+    """Process-owned access to a data root. Plugins consume bound models."""
 
-    def bind(self, schema: OwnerSchema) -> Domain: ...
+    def bind(
+        self, owner: str, *models: type[Record], catalog: tuple[type[Record], ...] = (),
+    ) -> Models: ...
     def acquire(self, session: SessionScope) -> WriteLease: ...
     def owners(self, scope: SessionScope | ThreadScope) -> frozenset[str]: ...
     def remove_scope(self, scope: SessionScope | ThreadScope, lease: WriteLease) -> Removal: ...

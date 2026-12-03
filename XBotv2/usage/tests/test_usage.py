@@ -6,7 +6,7 @@ from XBotv2.persistence.api.contracts import ThreadScope
 from XBotv2.persistence.impl.store import Store
 from XBotv2.session.api.storage import ThreadFacts
 from XBotv2.session.impl.storage import SessionRepository
-from XBotv2.usage.impl.storage import SCHEMA, UsageArchive
+from XBotv2.usage.impl.storage import UsageArchive, UsageRecord
 from XBotv2.core.api.domain import (
     AuxiliaryRequest,
     GenerationSettings,
@@ -33,7 +33,7 @@ async def usage_storage(tmp_path):
         lease = sessions.claim(scope.session_id)
         thread = sessions.bind_thread(scope.session_id, scope.thread_id)
         await thread.remember(ThreadFacts(workspace_root=str(tmp_path)))
-        archive = UsageArchive(store.bind(SCHEMA))
+        archive = UsageArchive(store.bind("usage", UsageRecord))
         yield archive.repository(scope, lease, thread)
 
 

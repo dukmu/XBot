@@ -23,23 +23,24 @@ positions rather than reading every prior body.
 ## Storage ownership
 
 The Python backend uses `<data-root>/storage/state.sqlite3` in WAL mode.
-Persistence provides `Store`, `Domain`, `ScopedStore`, and transaction
-contracts in `XBotv2.persistence.api.contracts`. Session owns catalog and
-writer lifetime. AgentLoop owns conversation data, working sets, inbox and
-execution facts. The other plugins bind their own schemas and interpret their
-own rows. Physical table names and file layout are backend details.
+`XBotv2.persistence.api.contracts` exposes the store and scope types.
+`XBotv2.persistence.api.orm` provides scoped Peewee models and transactions.
+Session owns catalog and writer lifetime. AgentLoop owns conversation data,
+working sets, inbox and execution facts. Rollout holds their bodies. SQLite
+holds the positions and query metadata. Other plugins own their state.
 
-- Bind a typed `OwnerSchema` once to `PERSISTENCE` for a plugin's data.
-- Open that `Domain` at `Global()`, `SessionScope(...)`, or
+- Declare Peewee `Record` classes and bind them once with
+  `PERSISTENCE.bind(owner, *models)`.
+- Open the bound models at `Global()`, `SessionScope(...)`, or
   `ThreadScope(...)`. Use the session's existing `SESSION_LEASE` for
   writes in a live runtime.
 - Keep operations of a logical update inside one transaction. Use indexed
-  `Query` definitions, an ordered key, and bounded `PageRequest` values
-  for large reads. Run synchronous I/O through the runtime file I/O helper.
+  Peewee expressions over `tx.relation(Model)`, a unique order, and a
+  bounded `PageRequest` for large reads. Run synchronous I/O through the runtime file I/O helper.
 - Handle `COPY_SESSION` for any owner with stored session/thread rows. The
   handler must copy or intentionally reset the owner's data and add its
-  schema name to `event.completed`. An unhandled owner prevents publication
-  of the staged fork. The public `copy_records` helper copies declared
+  owner name to `event.completed`. An unhandled owner prevents publication
+  of the staged fork. The public `copy_models` helper copies declared
   records in bounded pages.
 - Use the owner archive or artifact contract for history, media, and
   large outputs. Use logical refs in persisted values. The active thread

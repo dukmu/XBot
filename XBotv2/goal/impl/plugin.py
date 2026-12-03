@@ -12,11 +12,12 @@ from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import Literal
 from uuid import uuid4
+from peewee import CompositeKey
 from pydantic import BaseModel, ConfigDict, JsonValue
 from xcore.api.context import Context
-from XBotv2.persistence.api.contracts import (
-    PERSISTENCE, Field, Model, OwnerSchema, ScopedStore, ThreadScope, ValueType,
-)
+from xcore.api.services import ServiceKey
+from XBotv2.persistence.api.contracts import PERSISTENCE, ThreadScope
+from XBotv2.persistence.api.orm import DocumentField, Models, Record, Repository
 from XBotv2.session.api.storage import SESSION_LEASE
 from XBotv2.session.api.contracts import THREAD_INFO, SessionKey
 from XBotv2.session.api.storage import THREAD_REPOSITORY
@@ -65,11 +66,7 @@ from XBotv2.goal.api.models import (
 from XBotv2.jobs.api.contracts import JOBS, JOB_COMPLETED, JobView, JobsCommandPort
 from XBotv2.loader.api.facets import facet
 
-_GOAL_SNAPSHOT = Model(
-    "snapshots", "thread", (Field("id", ValueType.TEXT), Field("document", ValueType.TEXT)), ("id",)
-)
-_GOAL_SCHEMA = OwnerSchema("goal", 1, (_GOAL_SNAPSHOT,))
-
+_DATA = ServiceKey[Models]("goal.data")
 _CLEAR_ALIASES = frozenset({"clear", "stop", "off", "reset", "none", "cancel"})
 
 
@@ -79,12 +76,21 @@ class _StoredGoal(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
+class GoalRecord(Record):
+    document = DocumentField(_StoredGoal)
+
+    class Meta:
+        table_name = "data:goal:snapshots"
+        without_rowid = True
+        primary_key = CompositeKey("scope")
+
+
 class GoalService:
     """Own one persisted goal and its process-local continuation authority."""
 
     def __init__(
         self,
-        store: ScopedStore,
+        store: Repository,
         engine: AgentLoopPort,
         *,
         events: Context,
@@ -120,23 +126,15 @@ class GoalService:
         return (await self._read_record()).state
 
     async def _read_record(self) -> _StoredGoal:
-        row = await run_file_io(self._store.read, lambda tx: tx.get(_GOAL_SNAPSHOT, ("snapshot",)))
+        row = await run_file_io(self._store.read, lambda tx: tx.get(GoalRecord, ()))
         if row is None:
             return _StoredGoal(state=NoGoal(), usage_baseline=TokenCounters())
-        return _StoredGoal.model_validate_json(row["document"])
+        return row["document"]
 
     async def _write(self, state: GoalState, *, usage_baseline: TokenCounters) -> None:
         record = _StoredGoal(state=state, usage_baseline=usage_baseline)
         await self._thread_repository.ensure()
-        document = record.model_dump_json()
-
-        def save(tx):
-            if tx.get(_GOAL_SNAPSHOT, ("snapshot",)) is None:
-                tx.insert(_GOAL_SNAPSHOT, {"id": "snapshot", "document": document})
-            else:
-                tx.update(_GOAL_SNAPSHOT, ("snapshot",), {"document": document})
-
-        await run_file_io(self._store.write, save)
+        await run_file_io(self._store.write, lambda tx: tx.put(GoalRecord, {"document": record}))
 
     async def goal(
         self,
@@ -798,7 +796,7 @@ class GoalPlugin:
         if config is not None and (not isinstance(config, Mapping) or bool(config)):
             raise ValueError("goal plugin does not accept configuration")
         info = ctx.require(THREAD_INFO)
-        store = ctx.require(PERSISTENCE).bind(_GOAL_SCHEMA).at(
+        store = ctx.require(_DATA).at(
             ThreadScope(info.session_id, info.thread_id), ctx.require(SESSION_LEASE)
         )
         service = GoalService(
@@ -860,7 +858,7 @@ class GoalPlugin:
 
 
 @facet(
-    inject=(AGENT_LOOP, PERSISTENCE, SESSION_LEASE, TOOLS, THREAD_REPOSITORY, THREAD_INFO),
+    inject=(AGENT_LOOP, _DATA, SESSION_LEASE, TOOLS, THREAD_REPOSITORY, THREAD_INFO),
     optional=(COMMANDS, JOBS, 'interactive'),
     provide=('goal',),
     supports_subagents=True,
@@ -869,8 +867,9 @@ def mount_thread(ctx, config):
     GoalPlugin().apply(ctx, config)
 
 
-@facet()
+@facet(inject=(PERSISTENCE,), provide=(_DATA,))
 def mount_process(ctx, config):
     from XBotv2.session.api.storage import COPY_SESSION
 
-    ctx.on(COPY_SESSION, lambda event: event.completed.add(_GOAL_SCHEMA.owner))
+    ctx.provide(_DATA, ctx.require(PERSISTENCE).bind("goal", GoalRecord))
+    ctx.on(COPY_SESSION, lambda event: event.completed.add("goal"))

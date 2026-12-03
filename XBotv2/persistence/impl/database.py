@@ -8,7 +8,8 @@ from tempfile import TemporaryDirectory
 
 from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.file_io import lock_file, sync_directory
-from XBotv2.persistence.impl.schema import APPLICATION_ID, CATALOG, FORMAT_VERSION
+from XBotv2.persistence.impl.catalog import initialize_catalog
+from XBotv2.persistence.impl.schema import APPLICATION_ID, FORMAT_VERSION
 
 
 DATABASE = Path("storage/state.sqlite3")
@@ -72,13 +73,11 @@ def _initialize(root: Path, path: Path, version: int) -> None:
         staged = Path(staging) / path.name
         with closing(connect(staged, "rwc")) as connection:
             connection.execute("PRAGMA journal_mode = WAL")
-            connection.executescript(
-                "BEGIN IMMEDIATE;\n"
-                f"PRAGMA application_id = {APPLICATION_ID};\n"
-                f"PRAGMA user_version = {version};\n"
-                + CATALOG
-                + "COMMIT;\n"
-            )
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(f"PRAGMA application_id = {APPLICATION_ID}")
+            connection.execute(f"PRAGMA user_version = {version}")
+            initialize_catalog(connection)
+            connection.commit()
         os.replace(staged, path)
         sync_directory(path.parent)
         sync_directory(root)

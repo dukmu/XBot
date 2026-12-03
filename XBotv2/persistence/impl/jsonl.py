@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from stat import S_ISREG
 
@@ -101,6 +102,32 @@ class Jsonl:
                 offset += len(line)
                 budget -= len(line)
         return LogPage(tuple(batches), offset, False)
+
+    @contextmanager
+    def indexed_reader(self, through_offset: int):
+        """Read exact, complete batches from one committed prefix."""
+        with ExitStack() as lifetime:
+            stream = None
+
+            def read(before: int, after: int) -> bytes:
+                nonlocal stream
+                size = after - before
+                if not 0 <= before < after <= through_offset or size > MAX_BATCH_BYTES:
+                    raise OperationError("rollout_corrupt", f"Invalid indexed log range at byte {before}.")
+                if stream is None:
+                    stream = lifetime.enter_context(self._open(os.O_RDONLY))
+                if before:
+                    stream.seek(before - 1)
+                    if stream.read(1) != b"\n":
+                        raise self._conflict(before)
+                else:
+                    stream.seek(0)
+                line = stream.readline(size)
+                if len(line) != size or not line.endswith(b"\n"):
+                    raise OperationError("rollout_corrupt", f"Incomplete indexed log batch at byte {before}.")
+                return line[:-1]
+
+            yield read
 
     def flush(self, *, discard_after: int | None = None) -> None:
         with self._open(os.O_RDWR) as stream:
