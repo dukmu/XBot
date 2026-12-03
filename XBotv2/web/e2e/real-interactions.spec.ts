@@ -15,9 +15,18 @@ test("restores approval and applies undo and clear against real history", async 
   await expect(accessMode).toHaveAccessibleName("Access mode, current: Readonly");
   const catalog = await (await page.request.get(`${base}/plugin-config?scope=session`)).json();
   const sandbox = catalog.plugins.find((plugin: { plugin_id: string }) => plugin.plugin_id === "sandbox");
-  expect(sandbox.scope_config).toMatchObject({ workspace_write: "readonly", network: false });
+  const savedPermission = catalog.plugins.find((plugin: { plugin_id: string }) => plugin.plugin_id === "permissions");
+  expect(sandbox.scope_config).toMatchObject({ enabled: true, network: false });
+  expect(savedPermission.scope_config).toMatchObject({ paths: { workspace_write: "readonly" } });
   const policy = await page.request.patch(`${base}/plugin-config/permissions?scope=session`, {
-    data: { revision: catalog.revision, config: { rules: [{ tool_pattern: "read", decision: "ask" }], default_decision: "allow" } },
+    data: {
+      revision: catalog.revision,
+      config: {
+        ...savedPermission.scope_config,
+        rules: [{ tool_pattern: "read", decision: "ask" }],
+        default_decision: "allow",
+      },
+    },
   });
   expect(policy.ok()).toBeTruthy();
   const permissions = (await policy.json()).plugins.find((plugin: { plugin_id: string }) => plugin.plugin_id === "permissions");

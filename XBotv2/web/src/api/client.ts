@@ -195,6 +195,20 @@ export class XBotApi {
     );
   }
 
+  updatePluginConfigs(
+    sessionId: string,
+    threadId: string,
+    scope: PluginConfigScope,
+    revision: string,
+    configs: Record<string, JsonObject>,
+  ): Promise<PluginConfigCatalog> {
+    return this.request(
+      "PATCH",
+      `${threadPath(sessionId, threadId)}/plugin-config?scope=${scope}`,
+      { revision, configs },
+    );
+  }
+
   getThread(sessionId: string, threadId: string): Promise<ThreadSummary> {
     return this.request("GET", `${threadPath(sessionId, threadId)}`);
   }

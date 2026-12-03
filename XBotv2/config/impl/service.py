@@ -107,7 +107,7 @@ class ConfigService(SettingsPort):
         draft = await run_file_io(edit_plugin_overrides, document, plugin_id, overrides)
         await save_overlay(
             self.paths, self.workspace_root, draft, self.session_id, self.thread_id,
-            self.events.require(SESSIONS), changed_plugin=plugin_id,
+            self.events.require(SESSIONS), changed_plugins=(plugin_id,),
         )
 
 

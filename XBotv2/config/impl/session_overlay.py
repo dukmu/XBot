@@ -30,7 +30,7 @@ async def save_overlay(
     thread_id: str,
     sessions: SessionsPort,
     *,
-    changed_plugin: str | None = None,
+    changed_plugins: tuple[str, ...] = (),
 ) -> PluginOverlayDocument:
     if document.scope != "session":
         return await run_file_io(write_overlay_document, paths, workspace, document, session_id)
@@ -41,19 +41,19 @@ async def save_overlay(
         if current.revision != document.revision:
             raise PluginConfigConflict("Plugin overlay changed on disk; reload before saving.")
         saved = current
-        if changed_plugin is None or document.text != current.text:
+        if not changed_plugins or document.text != current.text:
             # Ensure a saved file remains reachable after a crash or an immediate close.
             await thread.ensure()
             saved = await run_file_io(write_overlay_document, paths, workspace, document, session_id)
-        if changed_plugin is not None:
-            event = PluginConfigChanged(changed_plugin)
+        if changed_plugins:
             failed = False
             for scope in await sessions.scopes(session_id):
-                try:
-                    await scope.emit(PLUGIN_CONFIG_CHANGED, event)
-                except Exception:
-                    failed = True
-                    logger.exception("Could not refresh %s in %s", changed_plugin, scope.name)
+                for plugin in changed_plugins:
+                    try:
+                        await scope.emit(PLUGIN_CONFIG_CHANGED, PluginConfigChanged(plugin))
+                    except Exception:
+                        failed = True
+                        logger.exception("Could not refresh %s in %s", plugin, scope.name)
             if failed:
                 raise OperationError(
                     "configuration_refresh_failed",

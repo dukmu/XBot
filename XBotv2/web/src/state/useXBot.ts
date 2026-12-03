@@ -1259,7 +1259,7 @@ export function useXBot() {
     : state.windowAnchor > 1 ? String(state.windowAnchor) : null;
   const hasNewer = !state.atTail || state.pendingNewer > 0;
 
-  const updateSessionSandbox = useCallback(async (patch: JsonObject) => {
+  const updateSessionSandbox = useCallback(async (preset: { sandbox: JsonObject; paths: JsonObject }) => {
     const current = liveStateRef.current.current;
     if (!current?.status_slots.sandbox) return;
     const generation = navigationGeneration.current;
@@ -1268,10 +1268,15 @@ export function useXBot() {
       const config = await api.listPluginConfig(sessionId, threadId, "session");
       if (generation !== navigationGeneration.current) return;
       const sandbox = config.plugins.find((plugin) => plugin.plugin_id === "sandbox");
-      if (!sandbox?.editable) throw new Error("Sandbox settings are unavailable");
-      await api.updatePluginConfig(
-        sessionId, threadId, "sandbox", "session",
-        config.revision, { ...sandbox.scope_config, ...patch },
+      const permissions = config.plugins.find((plugin) => plugin.plugin_id === "permissions");
+      if (!sandbox?.editable || !permissions?.editable) throw new Error("Access settings are unavailable");
+      const paths = permissions.scope_config.paths;
+      const scopePaths = paths && typeof paths === "object" && !Array.isArray(paths) ? paths : {};
+      await api.updatePluginConfigs(
+        sessionId, threadId, "session", config.revision, {
+          sandbox: { ...sandbox.scope_config, ...preset.sandbox },
+          permissions: { ...permissions.scope_config, paths: { ...scopePaths, ...preset.paths } },
+        },
       );
       const thread = await api.getThread(sessionId, threadId);
       if (generation === navigationGeneration.current) dispatch({ type: "thread_observed", thread });

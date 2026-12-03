@@ -38,7 +38,7 @@ jobs:
           if-no-files-found: error
 
   browser:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-22.04
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -53,6 +53,8 @@ jobs:
           version: "0.11.7"
           enable-cache: true
       - run: uv sync --locked
+      - run: sudo apt-get update && sudo apt-get install -y bubblewrap
+      - run: bwrap --ro-bind / / /bin/true
       - working-directory: XBotv2/web
         run: |
           npm ci
@@ -68,7 +70,7 @@ jobs:
 
   python:
     needs: web
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-22.04
     timeout-minutes: 35
     strategy:
       fail-fast: false

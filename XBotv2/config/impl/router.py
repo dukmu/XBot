@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Query
 from XBotv2.config.api.contracts import (
-    PatchPluginConfig,
     PluginConfigCatalog,
     PluginConfigConflict,
     PluginConfigScope,
@@ -12,13 +11,14 @@ from XBotv2.config.api.contracts import (
 )
 from XBotv2.core.api.paths import RuntimePaths
 from XBotv2.loader.api.tree import OverlayYamlError
-from XBotv2.config.impl.plugin_catalog import plugin_config_catalog, prepare_plugin_config
+from XBotv2.config.impl.plugin_catalog import plugin_config_catalog, prepare_plugin_configs
 from XBotv2.config.impl.session_overlay import save_overlay
 from XBotv2.protocol.api.http_util import HttpServerError
 from XBotv2.session.api.contracts import SessionsPort
 from XBotv2.config.api.resources import ConfigurationCatalog, ConfigurationDocument, ConfigurationResourceNotFound
 from XBotv2.config.api.protocol import (
     PluginConfigPatchRequest,
+    PluginConfigsPatchRequest,
 )
 
 def build_router(*, sessions: SessionsPort, paths: RuntimePaths, loader, resources) -> APIRouter:
@@ -70,6 +70,37 @@ def build_router(*, sessions: SessionsPort, paths: RuntimePaths, loader, resourc
         except (ValueError, OverlayYamlError) as exc:
             raise HttpServerError("invalid_plugin_config", str(exc), status=400) from exc
 
+    async def patch_configuration(session_id, thread_id, scope, revision, configs):
+        thread = await sessions.thread_summary(session_id, thread_id)
+        try:
+            draft = prepare_plugin_configs(
+                paths, thread.workspace_root, scope, revision, configs,
+                session_id, loader=loader
+            )
+            await save_overlay(
+                paths, thread.workspace_root, draft, session_id, thread_id, sessions,
+                changed_plugins=tuple(configs),
+            )
+            return plugin_config_catalog(paths, thread.workspace_root, scope, session_id, loader=loader)
+        except PluginConfigConflict as exc:
+            raise HttpServerError("plugin_config_conflict", str(exc), status=409) from exc
+        except PluginConfigUnavailable as exc:
+            raise HttpServerError("plugin_config_unavailable", str(exc), status=400) from exc
+        except (ValueError, OverlayYamlError) as exc:
+            raise HttpServerError("invalid_plugin_config", str(exc), status=400) from exc
+
+    @router.patch(
+        "/sessions/{session_id}/threads/{thread_id}/plugin-config",
+        operation_id="update_plugin_configs",
+    )
+    async def patch_plugin_configs(
+        session_id: str,
+        thread_id: str,
+        payload: PluginConfigsPatchRequest,
+        scope: PluginConfigScope = Query(default="workspace"),
+    ) -> PluginConfigCatalog:
+        return await patch_configuration(session_id, thread_id, scope, payload.revision, payload.configs)
+
     @router.patch(
         "/sessions/{session_id}/threads/{thread_id}/plugin-config/{plugin_id}",
         operation_id="update_plugin_config",
@@ -81,29 +112,6 @@ def build_router(*, sessions: SessionsPort, paths: RuntimePaths, loader, resourc
         payload: PluginConfigPatchRequest,
         scope: PluginConfigScope = Query(default="workspace"),
     ) -> PluginConfigCatalog:
-        thread = await sessions.thread_summary(session_id, thread_id)
-        try:
-            draft = prepare_plugin_config(
-                paths,
-                thread.workspace_root,
-                plugin_id,
-                PatchPluginConfig(
-                    scope=scope,
-                    revision=payload.revision,
-                    config=payload.config,
-                ),
-                session_id, loader=loader
-            )
-            await save_overlay(
-                paths, thread.workspace_root, draft, session_id, thread_id, sessions,
-                changed_plugin=plugin_id,
-            )
-            return plugin_config_catalog(paths, thread.workspace_root, scope, session_id, loader=loader)
-        except PluginConfigConflict as exc:
-            raise HttpServerError("plugin_config_conflict", str(exc), status=409) from exc
-        except PluginConfigUnavailable as exc:
-            raise HttpServerError("plugin_config_unavailable", str(exc), status=400) from exc
-        except (ValueError, OverlayYamlError) as exc:
-            raise HttpServerError("invalid_plugin_config", str(exc), status=400) from exc
+        return await patch_configuration(session_id, thread_id, scope, payload.revision, {plugin_id: payload.config})
 
     return router

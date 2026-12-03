@@ -15,18 +15,16 @@ describe("access mode presets", () => {
     expect(displayAccessPreset("danger-full-access")).toBe("Full access");
   });
 
-  it("applies the matching sandbox patch", () => {
+  it("provides sandbox settings and filesystem permissions for each mode", () => {
     expect(patchForPreset("workspace-write")).toMatchObject({
-      workspace_write: "allow",
-      external_write: "deny",
+      paths: { workspace_write: "allow", external_write: "deny" },
     });
     expect(patchForPreset("danger-full-access")).toMatchObject({
-      external_write: "allow",
+      paths: { external_write: "allow" },
     });
-    expect(patchForPreset("readonly")).toMatchObject({
-      enabled: true,
-      workspace_write: "readonly",
-      network: false,
+    expect(patchForPreset("readonly")).toEqual({
+      sandbox: { enabled: true, network: false },
+      paths: { workspace_write: "readonly", external_write: "deny" },
     });
   });
 });

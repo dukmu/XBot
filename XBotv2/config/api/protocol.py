@@ -74,3 +74,8 @@ class DocumentReply(BaseModel):
 class PluginConfigPatchRequest(WireModel):
     revision: str = Field(min_length=1)
     config: dict[str, JsonValue] = Field(default_factory=dict)
+
+
+class PluginConfigsPatchRequest(WireModel):
+    revision: str = Field(min_length=1)
+    configs: dict[str, dict[str, JsonValue]] = Field(min_length=1)

@@ -3,7 +3,6 @@
  * sits behind an explicit confirmation. */
 import { ShieldCheck, TriangleAlert, X } from "lucide-react";
 import { useState } from "react";
-import type { JsonObject } from "../api/types";
 
 export type AccessPreset = "readonly" | "workspace-write" | "danger-full-access";
 
@@ -36,15 +35,15 @@ export const FULL_ACCESS_CONFIRM = {
 };
 
 
-export function patchForPreset(preset: AccessPreset): JsonObject {
-  switch (preset) {
-    case "danger-full-access":
-      return { enabled: true, workspace_write: "allow", external_write: "allow", network: true };
-    case "workspace-write":
-      return { enabled: true, workspace_write: "allow", external_write: "deny", network: true };
-    default:
-      return { enabled: true, workspace_write: "readonly", external_write: "deny", network: false };
-  }
+export function patchForPreset(preset: AccessPreset) {
+  const readonly = preset === "readonly";
+  return {
+    sandbox: { enabled: true, network: !readonly },
+    paths: {
+      workspace_write: readonly ? "readonly" : "allow",
+      external_write: preset === FULL_ACCESS_PRESET ? "allow" : "deny",
+    },
+  };
 }
 
 export function AccessModeButton({

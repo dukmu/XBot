@@ -220,6 +220,6 @@ class ConfigResources:
             raise ConfigurationResourceNotFound(f"Unknown configuration resource: {document.id}")
         await save_overlay(
             self.paths, workspace, draft, session_id, ctx.thread_info.thread_id,
-            ctx.require(SESSIONS), changed_plugin=changed_plugin,
+            ctx.require(SESSIONS), changed_plugins=(changed_plugin,) if changed_plugin else (),
         )
         return await self.read(ctx, document.id, document.scope)

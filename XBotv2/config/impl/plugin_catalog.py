@@ -95,25 +95,42 @@ def prepare_plugin_config(
     session_id: str | None,
     *, loader,
 ) -> PluginOverlayDocument:
-    """Resolve the schema and prepare a complete replacement document."""
+    return prepare_plugin_configs(
+        paths, workspace_root, patch.scope, patch.revision, {plugin_id: patch.config},
+        session_id, loader=loader,
+    )
+
+
+def prepare_plugin_configs(
+    paths: RuntimePaths,
+    workspace_root: Path | str,
+    scope: PluginConfigScope,
+    revision: str,
+    configs: dict[str, dict[str, JsonValue]],
+    session_id: str | None,
+    *, loader,
+) -> PluginOverlayDocument:
+    """Validate every change against the same overlay revision."""
     workspace = Path(workspace_root).resolve()
-    document = read_overlay_document(paths, workspace, patch.scope, session_id)
-    if patch.revision != document.revision:
+    document = read_overlay_document(paths, workspace, scope, session_id)
+    if revision != document.revision:
         raise PluginConfigConflict(
             "Plugin configuration changed on disk; reload before saving."
         )
 
     try:
-        layer = plugin_layer(paths, workspace, patch.scope, session_id, expand_env=True, target=document)
+        layer = plugin_layer(paths, workspace, scope, session_id, expand_env=True, target=document)
     except OverlayYamlError as error:
         raise PluginConfigUnavailable(str(error)) from error
-    inherited = layer.inherited.entry(plugin_id)
-    entry = layer.effective.entry(plugin_id)
-    if entry is None:
-        raise PluginConfigUnavailable(f"Unknown plugin id: {plugin_id}")
-    schema = declared_schema(entry, loader)
-    validate_plugin_config(schema, merge_json_objects(inherited.config if inherited else {}, patch.config))
-    return edit_plugin_overrides(document, plugin_id, patch.config)
+    for plugin_id, config in configs.items():
+        inherited = layer.inherited.entry(plugin_id)
+        entry = layer.effective.entry(plugin_id)
+        if entry is None:
+            raise PluginConfigUnavailable(f"Unknown plugin id: {plugin_id}")
+        schema = declared_schema(entry, loader)
+        validate_plugin_config(schema, merge_json_objects(inherited.config if inherited else {}, config))
+        document = edit_plugin_overrides(document, plugin_id, config)
+    return document
 
 
 def read_overlay_document(
