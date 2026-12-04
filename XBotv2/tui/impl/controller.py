@@ -426,13 +426,14 @@ class TuiController:
             if removed_after:
                 view.after_id = timeline.tail_id()
         self._history_state = view
+        moved = await (self._view.page_newer(view) if newer else self._view.page_older(view))
+        if generation != self._history_generation:
+            return False
         self._invalidate()
         await self.flush()
         if generation != self._history_generation:
             return False
-        if newer:
-            await self._view.page_newer(view)
-        elif not await self._view.page_older(view) and boundary_id is not None:
+        if not newer and not moved and boundary_id is not None:
             self._view.reveal_loaded_older(view, boundary_id)
         return True
 

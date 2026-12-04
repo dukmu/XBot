@@ -61,7 +61,7 @@ from XBotv2.tui.impl.view.settings import SettingsPanel
 from XBotv2.tui.impl.status import Connection, ServerTurn, derive, status_label
 from XBotv2.tui.api.service import LocalSessionNavigation, TerminalDraft, resolve_local_workspace
 from XBotv2.tui.impl.view.composer import Composer, ComposerModel, composer_can_submit
-from XBotv2.tui.impl.view.blocks import ClampedBlock
+from XBotv2.tui.impl.view.blocks import ClampedBlock, LazyBodyBlock
 from XBotv2.tui.impl.view.entries import block_choice, format_payload
 from XBotv2.tui.impl.view.jobs import JobPanel
 from XBotv2.tui.impl.view.interaction import InteractionInputPanel
@@ -1860,7 +1860,12 @@ class TuiApp(App[None]):
         with self.batch_update():
             for item in blocks:
                 if item.expanded != opening:
-                    item.toggle()
+                    if opening and container is not None and isinstance(item, LazyBodyBlock):
+                        item.toggle(defer_read=True)
+                    else:
+                        item.toggle()
+        if opening and container is not None:
+            container.load_visible_archive_after_refresh()
         if following and container is not None:
             if tool is None:
                 self.call_after_refresh(container.scroll_to_tail)

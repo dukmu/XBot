@@ -38,7 +38,7 @@ from XBotv2.tui.impl.state import (
 )
 from XBotv2.tui.impl.timeline import AssistantEntry, Entry, ToolEntry
 from XBotv2.tui.impl.config import DEFAULT_EXPANDED_BLOCK_LINES
-from XBotv2.tui.impl.view.blocks import ClampedBlock
+from XBotv2.tui.impl.view.blocks import ClampedBlock, LazyBodyBlock
 from XBotv2.tui.impl.view.entries import (
     ArchivedMessageBody,
     EntryWidget,
@@ -154,17 +154,21 @@ class TranscriptScroll(VerticalScroll):
 
     def arrange(self, size: Size, optimal: bool = False) -> DockArrangeResult:
         arrangement = super().arrange(size, optimal)
+        if optimal:
+            return arrangement
+        target = self.scroll_y
         anchor = self._reader_anchor
-        if anchor is None or optimal:
-            return arrangement
-        placement = next((item for item in arrangement.placements if item.widget is anchor), None)
-        if placement is None:
-            self.clear_reader_anchor()
-            return arrangement
+        if anchor is not None:
+            placement = next((item for item in arrangement.placements if item.widget is anchor), None)
+            if placement is None:
+                self.clear_reader_anchor()
+            else:
+                target = placement.region.y - self._reader_anchor_y
         bottom = max(0, arrangement.total_region.bottom - size.height)
-        y = min(bottom, max(0, placement.region.y - self._reader_anchor_y))
+        y = min(bottom, max(0, target))
         if y != self.scroll_y:
-            # Apply the offset before Textual paints the new placements.
+            # Page changes and rewrapping can shrink the scroll range before
+            # Textual updates max_scroll_y. Paint with the new range.
             self.set_reactive(Widget.scroll_y, y)
             self.set_reactive(Widget.scroll_target_y, y)
             if self.show_vertical_scrollbar:
@@ -190,22 +194,30 @@ class TranscriptScroll(VerticalScroll):
 
     def _load_visible_archive(self) -> None:
         self._archive_refresh_pending = False
-        viewport = self.content_region
-        for body in self.query(ArchivedMessageBody):
-            if body.region.overlaps(viewport):
-                body.load_preview()
+        # Looking up an offscreen widget's region forces Textual to rebuild
+        # the full screen layout. The compositor already knows what it drew.
+        for widget in self.screen._compositor.visible_widgets:
+            if (
+                isinstance(widget, (ArchivedMessageBody, LazyBodyBlock))
+                and isinstance(widget.parent, EntryWidget)
+                and widget.parent.parent is self
+            ):
+                widget.load_preview()
+
+    def visible_entry_rows(self) -> dict[EntryWidget, int]:
+        viewport = self.scrollable_content_region.size.region + self.scroll_offset
+        placements = super().arrange(viewport.size).get_visible_placements(viewport)
+        return {
+            item.widget: item.region.y - viewport.y
+            for item in placements
+            if isinstance(item.widget, EntryWidget) and item.region.height
+        }
 
     def _remember_reader_anchor(self) -> None:
-        top = self.scroll_offset.y
-        bottom = top + self.scrollable_content_region.height
-        for child in self.children:
-            if not isinstance(child, EntryWidget) or not child.display:
-                continue
-            region = child.virtual_region
-            if region.y < bottom and region.bottom > top:
-                self._reader_anchor = child
-                self._reader_anchor_y = region.y - top
-                return
+        rows = self.visible_entry_rows()
+        if rows:
+            self._reader_anchor = min(rows, key=rows.__getitem__)
+            self._reader_anchor_y = rows[self._reader_anchor]
 
     def preserve_reader_position(self) -> None:
         if self._reader_anchor is None or self._reader_anchor.parent is not self:
@@ -372,7 +384,7 @@ class TranscriptView:
 
     async def _render_locked(
         self, state: SessionState | HistoryWindow, *, thinking: bool | None = None,
-        paging: bool = False, page_position: tuple[EntryWidget, int] | None = None,
+        page_newer: bool | None = None,
     ) -> bool:
         identity = (state.session_id, state.thread_id)
         switching = self._identity != identity
@@ -412,6 +424,7 @@ class TranscriptView:
         if switching:
             self.container.cancel_tail_follow()
             self.container.clear_reader_anchor()
+        paging = page_newer is not None
         following = not paging and (switching or self.reader_at_end)
         if not paging and not following and (prepared or plan.remove):
             self.container.preserve_reader_position()
@@ -432,8 +445,13 @@ class TranscriptView:
             if paging:
                 self.container.cancel_tail_follow()
                 self.container.clear_reader_anchor()
-                if page_position is not None:
-                    self.container.position_reader(*page_position)
+                rows = self.container.visible_entry_rows()
+                identities = reversed(plan.mounted) if page_newer else iter(plan.mounted)
+                for identity in identities:
+                    widget = self._widgets.get(identity)
+                    if isinstance(widget, EntryWidget) and widget in rows:
+                        self.container.position_reader(widget, rows[widget])
+                        break
             if follow_in_layout:
                 self.container.cancel_tail_follow()
                 self.container.clear_reader_anchor()
@@ -648,23 +666,16 @@ class TranscriptView:
 
     async def _page(self, state: SessionState | HistoryWindow, *, newer: bool) -> bool:
         async with self._lock:
+            if self._anchor is not None and self._anchor not in state.timeline:
+                return False
             window = state.timeline.window(size=self.limit, end=self._anchor)
             if not window.ids or (newer and self._anchor is None):
                 return False
             anchor = state.timeline.page_anchor(window, size=self.limit, newer=newer)
             if not newer and anchor is None:
                 return False
-            target = state.timeline.window(size=self.limit, end=anchor)
-            direction = reversed(target.ids) if newer else iter(target.ids)
-            position = None
-            viewport = self.container.content_region
-            for identity in direction:
-                widget = self._widgets.get(identity)
-                if isinstance(widget, EntryWidget) and widget.display and widget.region.overlaps(viewport):
-                    position = (widget, widget.virtual_region.y - self.container.scroll_offset.y)
-                    break
             self._anchor = anchor
-            await self._render_locked(state, paging=True, page_position=position)
+            await self._render_locked(state, page_newer=newer)
         return True
 
     def reveal_loaded_older(self, state: SessionState | HistoryWindow, boundary_id: str) -> None:

@@ -496,29 +496,38 @@ class LazyBodyBlock(ClampedBlock):
         self._page_span = 0
         self._next_offset = None
         self._loading = False
+        self._preview_pending = False
 
     def on_mount(self) -> None:
         if self.expanded:
             self._load(0)
 
-    def toggle(self):
+    def toggle(self, *, defer_read: bool = False) -> None:
         super().toggle()
         self._load_generation += 1
+        self._preview_pending = self.expanded
         if self.expanded:
-            if not self.preview and self.length:
-                self.show("Loading…")
-            self._load(0)
+            if not defer_read:
+                self.load_preview()
         else:
             self._offset = self._page_span = 0
             self._next_offset = None
             self._loading = False
             self.show(self.preview)
 
+    def load_preview(self) -> None:
+        if self._preview_pending:
+            self._preview_pending = False
+            if not self.preview and self.length:
+                self.show("Loading…")
+            self._load(0)
+
     def update_source(self, preview, *, length, reader, unit, marker_style):
         """Keep the open page visible while a tool's result becomes available."""
         self.preview, self.length, self.reader, self.unit = preview, length, reader, unit
-        self.show(self._text if self.expanded else preview, marker_style=marker_style)
-        if self.expanded:
+        keep_current = self.expanded and not self._preview_pending
+        self.show(self._text if keep_current else preview, marker_style=marker_style)
+        if keep_current:
             self._load(self._offset, reset_scroll=False)
 
     def _load(self, offset, *, reset_scroll=True):

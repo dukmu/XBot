@@ -21,7 +21,7 @@ from textual.app import App, ComposeResult
 
 from XBotv2.agentloop.api.outputs import AssistantReasoningDelta, AssistantTextDelta
 from XBotv2.core.api.domain import CompletedStop, ModelTiming
-from XBotv2.session.api.records import AssistantRecord, HumanInputRecord
+from XBotv2.session.api.records import AssistantRecord, DisplayBody, DisplayBodyPage, HumanInputRecord
 from XBotv2.tui.impl.events import ConnectionChanged, LocalNotice
 from XBotv2.tui.impl.protocol import FrameTranslator
 from XBotv2.tui.impl.state import SessionState, reduce
@@ -706,6 +706,62 @@ async def test_paging_older_anchors_the_first_visible_overlapping_entry() -> Non
         await settle(pilot)
         assert scroll._reader_anchor is boundary
         assert boundary.region.y == row
+
+
+async def test_first_frame_of_a_shorter_window_keeps_messages_visible() -> None:
+    original = build_state(*(user(f"old-{i}", f"old {i}\n" * 12) for i in range(10)))
+    shorter = build_state(*(user(f"new-{i}", f"new {i}") for i in range(3)))
+    async with harness(limit=10, size=(44, 12)) as (app, pilot):
+        await app.view.render(original)
+        await settle(pilot)
+        scroll = app.view.container
+        scroll.scroll_history(older=True, rows=6)
+        await settle(pilot)
+        assert scroll.scroll_y > 12
+
+        painted = []
+
+        def capture_frame() -> None:
+            first = app.view.widget_for("new-0")
+            if first is not None and not app._batch_count and len(scroll.children) == 3:
+                painted.append(first in app.screen._compositor.visible_widgets)
+
+        app.post_display_hook = capture_frame
+        await app.view.render(shorter)
+        await settle(pilot)
+        assert painted and all(painted)
+
+
+async def test_bulk_expansion_loads_archived_bodies_only_when_visible() -> None:
+    from XBotv2.tui.impl.view.blocks import LazyBodyBlock
+
+    state = build_state()
+    body = DisplayBody(preview="saved", length=14)
+    state.timeline.upsert(AssistantEntry(id="first", reasoning=body.preview, reasoning_ref=body))
+    for index in range(20):
+        reduce(state, human_record(f"m{index}", "between"))
+    state.timeline.upsert(AssistantEntry(id="last", reasoning=body.preview, reasoning_ref=body))
+    reads = []
+
+    async def read(_session, _thread, entry_id, field, offset):
+        reads.append((entry_id, field))
+        return DisplayBodyPage(content="saved thinking", total=14, offset=offset, next_offset=None)
+
+    async with harness(limit=25, size=(44, 12)) as (app, pilot):
+        app.view.body_reader = read
+        await app.view.render(state)
+        await settle(pilot)
+        scroll = app.view.container
+        with app.batch_update():
+            for block in scroll.query(LazyBodyBlock):
+                block.toggle(defer_read=True)
+        scroll.load_visible_archive_after_refresh()
+        await settle(pilot)
+        assert reads == [("last", "reasoning")]
+
+        scroll.scroll_home(animate=False, immediate=True)
+        await settle(pilot)
+        assert reads == [("last", "reasoning"), ("first", "reasoning")]
 
 
 async def test_paging_newer_returns_towards_the_tail() -> None:

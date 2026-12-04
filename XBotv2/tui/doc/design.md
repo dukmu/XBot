@@ -66,9 +66,12 @@ boundary. Press Esc or click Jump to bottom to return to the latest output.
 The button floats in the lower-right corner while reading above the bottom.
 Ctrl+End also jumps directly to the bottom. At the bottom, Esc still handles
 review takeover and interruption. Open panels handle their own Esc first.
-The mounted window and archive residency are bounded. Adjacent pages reuse
-their common entries and keep a visible shared entry in place. The transcript
-reserves one column for the scrollbar so its appearance preserves text wrapping.
+The mounted window and archive residency are bounded. Each page change
+reuses the entries common to both pages and keeps a visible shared entry in
+place. Page changes and rewrapping constrain the scroll offset during layout,
+before the terminal receives the next frame. Scroll handling uses the visible
+placements to find the reading position and archived bodies to load. The
+transcript reserves one scrollbar column to preserve text wrapping.
 The estimated 8 MiB text budget keeps the reading boundary and an adjacent
 entry even when they are unusually large. The remaining entries are available
 through the archive.
@@ -77,8 +80,9 @@ Archived user and assistant messages display as normal chat. The TUI fetches
 the first body page when a message reaches the viewport and keeps at most one
 8,192-character page per mounted message. Longer messages offer Previous and
 Continue controls. Archived reasoning, tool fields, and text artifacts load on
-expansion and release their pages on collapse. A saved preview stays visible
-while the first expanded page loads. Live assistant text and reasoning
+expansion and release their pages on collapse. When Ctrl+O opens all mounted
+blocks, their bodies load as the reader reaches them. A saved preview stays
+visible while the first expanded page loads. Live assistant text and reasoning
 are retained in full. Use `/detail off` for just the streaming Think heading or
 `/detail on` to expand thinking as it arrives. A Think block opened or read by
 the user stays open when the model finishes that step.
