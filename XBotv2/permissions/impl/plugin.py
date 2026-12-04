@@ -27,6 +27,7 @@ from XBotv2.agents.api.events import AGENT_CONFIGURED, COLLECT_AGENT_PLUGIN_SETT
 from XBotv2.agents.api.contracts import AgentCatalogPort, AgentDefinition
 from XBotv2.agentloop.api.events import RUNTIME_EVENT, THREAD_INITIALIZED, RuntimeEvent, ThreadInitialized
 from XBotv2.config.api.events import PLUGIN_CONFIG_CHANGED, PluginConfigChanged
+from XBotv2.core.api.domain import merge_json_objects
 from XBotv2.core.api.tools import GuardDecision, ToolCall
 from XBotv2.core.api.variables import RuntimeVariables
 from XBotv2.coretools.api.execution import (
@@ -427,11 +428,14 @@ class PermissionHandlers:
 
     def _configure_agent(self, agent: AgentDefinition | None) -> None:
         self._agent_name = agent.name if agent is not None else ""
+        policy = self._config.agent_policies.get(
+            self._agent_name, AgentPermissionConfig(default_decision="allow")
+        )
         configured = agent.plugin_config.get("permissions") if agent is not None else None
         if configured is not None:
-            policy = AgentPermissionConfig.model_validate({"default_decision": "allow", **configured})
-        else:
-            policy = self._config.agent_policies.get(self._agent_name, AgentPermissionConfig(default_decision="allow"))
+            policy = AgentPermissionConfig.model_validate(merge_json_objects(
+                policy.model_dump(mode="json", exclude_unset=True), configured,
+            ))
         self._permissions.configure_agent(policy)
         if policy.paths is None:
             self._paths.config = self._config.paths

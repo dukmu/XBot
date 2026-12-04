@@ -38,7 +38,11 @@ layers are loaded in this order: built-in tree, global
 `<data-dir>/config/plugins.yaml`, workspace `<workspace>/.xbot/plugins.yaml`,
 then the active session's `<data-dir>/sessions/<session-id>/config.yaml`.
 Later layers patch earlier entries by plugin id and recursively merge config
-mappings; later scalar/list values replace earlier values. Agent frontmatter can declare its policy under `plugin_config.permissions`. The Permissions entry can also declare `agent_policies` by Agent name. The owner parses both after the loader expands variables.
+mappings. Later scalar and list values replace earlier values. Permissions
+applies `agent_policies` by agent name, then merges the fields defined in that
+role's `plugin_config.permissions` frontmatter. A role that only overrides
+`paths` inherits its configured tool rules and default decision. The loader
+expands variables before Permissions parses both layers.
 
 The resulting permission configuration is evaluated once. In particular, a
 later `rules` list replaces the earlier list completely, including any deny

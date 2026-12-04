@@ -157,6 +157,8 @@ def _copy_rows(connection, model, source):
         )
     elif table == "data:permissions:grants":
         projection = "_scope, id, CAST(rules AS TEXT)"
+    elif table == "data:teams:receipts":
+        projection = "_scope, id, action, digest, CAST(result AS TEXT)"
     else:
         projection = ", ".join(map(quoted, columns))
     connection.execute(f"{target} SELECT {projection} FROM {source}")

@@ -134,6 +134,48 @@ async def test_resolved_policy_and_agent_boundaries_through_loader(tmp_path, mon
         await root.close()
 
 
+async def test_subagent_path_override_preserves_its_configured_tool_policy(tmp_path):
+    paths = RuntimePaths.from_data_dir(tmp_path / "data")
+    paths.config_dir.mkdir(parents=True)
+    (paths.config_dir / "plugins.yaml").write_text(
+        """- id: permissions
+  config:
+    rules:
+    - {tool_pattern: shell, decision: allow}
+    agent_policies:
+      reviewer:
+        rules:
+        - {tool_pattern: shell, decision: deny}
+        paths:
+          workspace_write: deny
+""",
+        encoding="utf-8",
+    )
+    agents = tmp_path / ".agents"
+    agents.mkdir()
+    (agents / "reviewer.md").write_text(
+        "---\ndescription: Review the workspace\nmode: subagent\nplugin_config:\n  permissions:\n    paths:\n"
+        "      external_read: deny\n---\nReview.\n",
+        encoding="utf-8",
+    )
+    root = await open_runtime(paths=paths)
+    try:
+        manager = root.require(SESSIONS)
+        parent = await manager.open(OpenSession(
+            "permissions", "main", str(tmp_path), None, "new", False, model_override=MockLLM(),
+        ))
+        child = await manager.open_thread(OpenThread(
+            "permissions", "child", "main", str(tmp_path), None, "new", False,
+            selected_agent="reviewer", model_override=MockLLM(),
+        ))
+        assert parent.permissions.check("shell") == "allow"
+        assert child.permissions.check("shell") == "deny"
+        policy = child.require(PATH_PERMISSIONS).config
+        assert (policy.external_read, policy.workspace_write) == ("deny", "deny")
+    finally:
+        await root.close()
+
+
 async def test_session_policy_updates_each_live_thread_with_its_own_variables(
     tmp_path, monkeypatch
 ):

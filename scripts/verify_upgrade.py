@@ -28,6 +28,9 @@ from scripts.stress.server import _write_config
 
 _FIRST_RELEASE_SOURCE = "e827e802d43575017d1c1f240189fa3d2fb35aa8"
 _TAG = re.compile(r"v(\d+)\.(\d+)\.(\d+)\Z")
+_CHILD = "migration-reviewer"
+_PARENT = {"session_id": SESSION_ID, "thread_id": THREAD_ID}
+_CHILD_NOTE = "Keep this note for the next review."
 
 
 def _previous_ref() -> str:
@@ -63,6 +66,28 @@ def _previous_executable(root: Path, ref: str) -> Path:
     return source / ".venv" / "bin" / "xbot"
 
 
+async def _operation(client, name: str, /, **request):
+    response = await client._http.post("/operations", json={"operation": name, "request": request})
+    response.raise_for_status()
+    result = response.json()
+    assert "code" not in result, (name, result)
+    return result
+
+
+async def _child_reply(client):
+    result = await _operation(
+        client, "subagent.interact", sender=_PARENT, action="wait",
+        thread_ids=[_CHILD], timeout_seconds=10,
+    )
+    assert result["reason"] == "ready" and result["threads"][0]["task_status"] == "completed", result
+    reply = await _operation(client, "subagent.interact", sender=_PARENT, action="read", thread_id=_CHILD)
+    assert reply["status"] == "completed" and reply["content"] == "stress response", reply
+    history = (await client.list_messages(SESSION_ID, _CHILD)).items
+    tool = next(item for item in reversed(history) if item.kind == "tool")
+    assert tool.call.name == "shell" and tool.outcome.kind == "denied", tool
+    return history
+
+
 async def verify(root: Path, previous_executable: Path | None = None) -> None:
     root.mkdir(parents=True, exist_ok=True)
     if any(root.iterdir()):
@@ -82,15 +107,39 @@ async def verify(root: Path, previous_executable: Path | None = None) -> None:
     project_config = workspace / ".xbot" / "plugins.yaml"
     project_config.parent.mkdir()
     sandbox = {"enabled": True}
+    agent_settings = ""
     if ref == _FIRST_RELEASE_SOURCE:
         sandbox["workspace_write"] = "allow"
+        agent_settings = "plugin_config:\n  sandbox:\n    workspace_read: allow\n"
     project_config.write_text(
-        yaml.safe_dump([{"id": "sandbox", "config": sandbox}]), encoding="utf-8",
+        yaml.safe_dump([
+            {"id": "sandbox", "config": sandbox},
+            {"id": "teams"},
+            {"id": "permissions", "config": {"agent_policies": {
+                _CHILD: {"default_decision": "allow", "rules": [
+                    {"tool_pattern": "shell", "decision": "deny"},
+                ]},
+            }}},
+        ]), encoding="utf-8",
+    )
+    role = workspace / ".agents" / f"{_CHILD}.md"
+    role.parent.mkdir()
+    role.write_text(
+        f"---\ndescription: Review the migration fixture\nmode: subagent\n{agent_settings}---\nReview.\n",
+        encoding="utf-8",
     )
     data = root / "data"
-    rollout = data / "sessions" / SESSION_ID / "threads" / THREAD_ID / "rollout.jsonl"
+    paths = RuntimePaths.from_data_dir(data)
+    thread = paths.session(SESSION_ID).thread(THREAD_ID)
+    rollout = thread.rollout_file
+    child_rollout = paths.session(SESSION_ID).thread(_CHILD).rollout_file
     global_config = data / "config" / "plugins.yaml"
-    paths = (global_config, project_config)
+    team_request = {
+        "actor": _PARENT, "action": "create", "name": "Upgrade review",
+        "members": [THREAD_ID, _CHILD], "operation_id": "create-upgrade-review",
+    }
+    denied_file = workspace / "denied.txt"
+    denied_command = "printf unexpected > denied.txt"
 
     async with NetworkMockLLM(
         mock_tools=True, chunk_delay_ms=5,
@@ -107,8 +156,28 @@ async def verify(root: Path, previous_executable: Path | None = None) -> None:
             human = next(item for item in history if item.kind == "human_input")
             attachment = human.artifacts[0].id
             assert await client.read_artifact(SESSION_ID, THREAD_ID, attachment) == ATTACHMENT
+            provider.shell_command = denied_command
+            started = await _operation(
+                client, "subagent.spawn", session_id=SESSION_ID, parent_thread_id=THREAD_ID,
+                thread_id=_CHILD, agent=_CHILD, prompt="Review the original fixture.",
+                provider="default", model="stress-model",
+            )
+            assert started["thread_id"] == _CHILD
+            child_history = await _child_reply(client)
+            assert not denied_file.exists()
+            await _operation(
+                client, "subagent.interact", sender=_PARENT, action="send",
+                thread_id=_CHILD, message=_CHILD_NOTE, wake=False,
+            )
+            queue = await client.list_pending_inputs(SESSION_ID, _CHILD)
+            assert len(queue.items) == 1 and _CHILD_NOTE in queue.items[0].content
+            team = await _operation(client, "teams.manage", **team_request)
+            assert team["members"] == [THREAD_ID, _CHILD]
 
-        originals = {path: path.read_bytes() for path in (*paths, rollout)}
+        originals = {
+            path: path.read_bytes()
+            for path in (global_config, project_config, role, rollout, child_rollout)
+        }
         with closing(sqlite3.connect(data / "storage" / "state.sqlite3")) as connection:
             marker = connection.execute("PRAGMA user_version").fetchone()
         provider.shell_command = "cat source.txt >> generated.txt && cat generated.txt"
@@ -118,6 +187,13 @@ async def verify(root: Path, previous_executable: Path | None = None) -> None:
             )).data
             assert opened.history.items == history
             assert await client.read_artifact(SESSION_ID, THREAD_ID, attachment) == ATTACHMENT
+            child = await client.get_thread(SESSION_ID, _CHILD)
+            assert (child.parent_thread_id, child.kind, child.agent, child.status) == (
+                THREAD_ID, "subagent", _CHILD, "inactive",
+            )
+            assert (child.provider, child.model) == ("default", "stress-model")
+            assert (await client.list_messages(SESSION_ID, _CHILD)).items == child_history
+            assert (await _operation(client, "teams.manage", **team_request)) == team
             [backup] = (data / "migration-backups").iterdir()
             with closing(sqlite3.connect(backup / "state.sqlite3")) as snapshot:
                 assert snapshot.execute("PRAGMA user_version").fetchone() == marker
@@ -125,7 +201,6 @@ async def verify(root: Path, previous_executable: Path | None = None) -> None:
             for path, original in originals.items():
                 if path.read_bytes() != original:
                     assert (backup / "files" / path.relative_to(path.anchor)).read_bytes() == original
-            thread = RuntimePaths.from_data_dir(data).session(SESSION_ID).thread(THREAD_ID)
             with rollout.open("rb") as stream, Store.open(data, "read_only") as store:
                 repository = bind_agentloop(store).at(ThreadScope(SESSION_ID, THREAD_ID))
                 thread_store = ThreadRepository(SessionRepository(store), SESSION_ID, THREAD_ID)
@@ -139,6 +214,19 @@ async def verify(root: Path, previous_executable: Path | None = None) -> None:
             assert final[:len(history)] == history
             assert (workspace / "generated.txt").read_text() == original_source * 2
             assert (workspace / "source.txt").read_text() == original_source
+            provider.shell_command = denied_command
+            await _operation(
+                client, "subagent.interact", sender=_PARENT, action="send",
+                thread_id=_CHILD, message="Review the upgraded fixture.", reopen=True,
+            )
+            child_final = await _child_reply(client)
+            assert child_final[:len(child_history)] == child_history
+            assert sum(
+                item.kind == "runtime_notice" and _CHILD_NOTE in item.content
+                for item in child_final[len(child_history):]
+            ) == 1
+            assert not (await client.list_pending_inputs(SESSION_ID, _CHILD)).items
+            assert not denied_file.exists()
 
         async with _server(root, candidate, "reopened") as (client, _):
             reopened = (await client.open_session(
@@ -147,7 +235,8 @@ async def verify(root: Path, previous_executable: Path | None = None) -> None:
             assert reopened.history.items == final
             assert list((data / "migration-backups").iterdir()) == [backup]
             assert await client.read_artifact(SESSION_ID, THREAD_ID, attachment) == ATTACHMENT
-    print("Upgrade preserved the Git workspace, model requests, streamed history, attachment, and backups across restart.")
+            assert (await client.list_messages(SESSION_ID, _CHILD)).items == child_final
+    print("Upgrade preserved the workspace, history, attachment, child permissions and queue, team, and backups.")
 
 
 if __name__ == "__main__":
