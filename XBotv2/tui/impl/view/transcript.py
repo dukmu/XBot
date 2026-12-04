@@ -60,6 +60,7 @@ class TranscriptScroll(VerticalScroll):
     """
 
     can_focus = True
+    DEFAULT_CSS = "TranscriptScroll { scrollbar-gutter: stable; }"
 
     class HistoryEdge(Message):
         def __init__(self, *, older: bool) -> None:
@@ -190,15 +191,15 @@ class TranscriptScroll(VerticalScroll):
     def _load_visible_archive(self) -> None:
         self._archive_refresh_pending = False
         viewport = self.content_region
-        for child in self.query(ArchivedMessageBody):
-            if child.region.overlaps(viewport):
-                child.load_preview()
+        for body in self.query(ArchivedMessageBody):
+            if body.region.overlaps(viewport):
+                body.load_preview()
 
     def _remember_reader_anchor(self) -> None:
         top = self.scroll_offset.y
         bottom = top + self.scrollable_content_region.height
         for child in self.children:
-            if not isinstance(child, EntryWidget):
+            if not isinstance(child, EntryWidget) or not child.display:
                 continue
             region = child.virtual_region
             if region.y < bottom and region.bottom > top:
@@ -370,7 +371,8 @@ class TranscriptView:
             return await self._render_locked(state, thinking=thinking)
 
     async def _render_locked(
-        self, state: SessionState | HistoryWindow, *, thinking: bool | None = None
+        self, state: SessionState | HistoryWindow, *, thinking: bool | None = None,
+        paging: bool = False, page_position: tuple[EntryWidget, int] | None = None,
     ) -> bool:
         identity = (state.session_id, state.thread_id)
         switching = self._identity != identity
@@ -410,8 +412,8 @@ class TranscriptView:
         if switching:
             self.container.cancel_tail_follow()
             self.container.clear_reader_anchor()
-        following = switching or self.reader_at_end
-        if not following and (prepared or plan.remove):
+        following = not paging and (switching or self.reader_at_end)
+        if not paging and not following and (prepared or plan.remove):
             self.container.preserve_reader_position()
         # Textual places streamed rows at the new scroll offset during layout.
         # Waiting until after refresh would first draw at the old offset, then
@@ -427,6 +429,11 @@ class TranscriptView:
         # visible full-window flash. State and widget identity are already
         # diffed above -- this makes their presentation atomic as well.
         with self.container.app.batch_update():
+            if paging:
+                self.container.cancel_tail_follow()
+                self.container.clear_reader_anchor()
+                if page_position is not None:
+                    self.container.position_reader(*page_position)
             if follow_in_layout:
                 self.container.cancel_tail_follow()
                 self.container.clear_reader_anchor()
@@ -634,40 +641,30 @@ class TranscriptView:
     # --- paging -------------------------------------------------------
 
     async def page_older(self, state: SessionState | HistoryWindow) -> bool:
-        """Move the window one page towards the oldest entry."""
-        window = state.timeline.window(size=self.limit, end=self._anchor)
-        anchor = state.timeline.page_anchor(window, size=self.limit, newer=False)
-        if anchor is None:
-            return False
-        previous_first = window.ids[0]
-        widget = self._widgets.get(previous_first)
-        row = widget.virtual_region.y - self.container.scroll_offset.y if widget is not None else None
-        self.container.cancel_tail_follow()
-        self._anchor = anchor
-        async with self._lock:
-            await self._render_locked(state)
-        if isinstance(widget, EntryWidget) and widget.parent is self.container and row is not None:
-            self.container.position_reader(widget, row)
-        return True
+        return await self._page(state, newer=False)
 
     async def page_newer(self, state: SessionState | HistoryWindow) -> bool:
-        """Move the window one page towards the newest entry, or to the tail."""
-        window = state.timeline.window(size=self.limit, end=self._anchor)
-        if not window.ids or self._anchor is None:
-            return False
-        self._anchor = state.timeline.page_anchor(window, size=self.limit, newer=True)
-        previous_last = window.ids[-1]
-        self.container.cancel_tail_follow()
+        return await self._page(state, newer=True)
+
+    async def _page(self, state: SessionState | HistoryWindow, *, newer: bool) -> bool:
         async with self._lock:
-            await self._render_locked(state)
-        widget = self._widgets.get(previous_last)
-        if widget is not None:
-            self.container.cancel_tail_follow()
-            self.container.clear_reader_anchor()
-            self.container.app.call_after_refresh(lambda: self.container.scroll_to(
-                y=max(0, widget.virtual_region.bottom - self.container.size.height),
-                animate=False, immediate=True,
-            ))
+            window = state.timeline.window(size=self.limit, end=self._anchor)
+            if not window.ids or (newer and self._anchor is None):
+                return False
+            anchor = state.timeline.page_anchor(window, size=self.limit, newer=newer)
+            if not newer and anchor is None:
+                return False
+            target = state.timeline.window(size=self.limit, end=anchor)
+            direction = reversed(target.ids) if newer else iter(target.ids)
+            position = None
+            viewport = self.container.content_region
+            for identity in direction:
+                widget = self._widgets.get(identity)
+                if isinstance(widget, EntryWidget) and widget.display and widget.region.overlaps(viewport):
+                    position = (widget, widget.virtual_region.y - self.container.scroll_offset.y)
+                    break
+            self._anchor = anchor
+            await self._render_locked(state, paging=True, page_position=position)
         return True
 
     def reveal_loaded_older(self, state: SessionState | HistoryWindow, boundary_id: str) -> None:
@@ -685,10 +682,12 @@ class TranscriptView:
             return
         if boundary == 0:
             return
-        target = self._widgets.get(boundary_id)
-        if isinstance(target, EntryWidget):
-            self.container.cancel_tail_follow()
-            self.container.position_reader(target, 0)
+        for identity in ids[boundary:]:
+            target = self._widgets.get(identity)
+            if isinstance(target, EntryWidget) and target.display:
+                self.container.cancel_tail_follow()
+                self.container.position_reader(target, 0)
+                break
 
     async def go_to_tail(self, state: SessionState | HistoryWindow) -> None:
         self._anchor = None

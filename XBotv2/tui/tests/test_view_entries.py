@@ -497,6 +497,16 @@ async def test_tool_only_assistant_does_not_take_a_blank_row() -> None:
         assert entry.region.height == 0
 
 
+async def test_trailing_blank_lines_do_not_extend_a_transcript_reply() -> None:
+    raw = "First update\n\nSecond update\n \n\n\n\n\n"
+    entry = assistant(content=raw)
+    async with EntryHarness(entry).run_test(size=(88, 45)) as pilot:
+        body = pilot.app.query_one(".body", Static)
+        assert body.region.height == 3
+        assert str(body.content).splitlines() == ["● First update", "  ", "  Second update"]
+        assert entry.content == raw
+
+
 async def test_long_thinking_preview_uses_two_terminal_rows() -> None:
     app = EntryHarness(assistant(content="", reasoning="\n\n" + "检查结果 " * 80))
     async with app.run_test(size=(36, 18)) as pilot:

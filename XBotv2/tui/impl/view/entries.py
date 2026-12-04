@@ -636,6 +636,8 @@ async def prepare_entry_body(
     if not body:
         return None
     body = terminal_body(body)
+    if isinstance(entry, (UserEntry, AssistantEntry)):
+        body = body.rstrip()
     if not isinstance(entry, AssistantEntry) or not looks_like_markdown(body):
         return _plain_entry_body(entry, body)
     console = viewport.app.console

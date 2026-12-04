@@ -26,6 +26,7 @@ from XBotv2.tui.impl.events import ConnectionChanged, LocalNotice
 from XBotv2.tui.impl.protocol import FrameTranslator
 from XBotv2.tui.impl.state import SessionState, reduce
 from XBotv2.tui.impl.status import Connection
+from XBotv2.tui.impl.timeline import AssistantEntry
 from XBotv2.tui.impl.view.transcript import ThinkingActivity, TranscriptScroll, TranscriptView
 from XBotv2.tui.tests.factories import (
     assistant_record,
@@ -685,6 +686,26 @@ async def test_paging_older_stops_at_the_oldest_entry() -> None:
     async with harness(limit=3) as (app, _pilot):
         await app.view.render(state)
         assert await app.view.page_older(state) is False
+
+
+async def test_paging_older_anchors_the_first_visible_overlapping_entry() -> None:
+    state = build_state(user("old1", "first page"), user("old2", "first page"))
+    state.timeline.upsert(AssistantEntry(id="tool-calls-only"))
+    for name in ("boundary", "next", "last"):
+        reduce(state, human_record(name, "\n".join([name] * 12)))
+    async with harness(limit=4, size=(80, 8)) as (app, pilot):
+        await app.view.render(state)
+        await settle(pilot)
+        scroll = app.view.container
+        scroll.scroll_to(y=0, animate=False, immediate=True)
+        await settle(pilot)
+        boundary = app.view.widget_for("boundary")
+        row = boundary.region.y
+        assert not app.view.widget_for("tool-calls-only").display
+        assert await app.view.page_older(state)
+        await settle(pilot)
+        assert scroll._reader_anchor is boundary
+        assert boundary.region.y == row
 
 
 async def test_paging_newer_returns_towards_the_tail() -> None:

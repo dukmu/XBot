@@ -34,7 +34,7 @@ The implementation depends on the HTTP client capability, command registry, shar
 
 The TUI uses the full terminal by default and adapts when the terminal is resized. Set `fullscreen: false` in the client profile or pass `--inline` to retain the display in terminal scrollback. Textual’s inline driver is unavailable on Windows.
 
-Conversation turns use compact markers, tools and reasoning remain foldable, and the composer stays compact. Markdown code uses ANSI syntax colors without a contrasting background block.
+Conversation turns use compact markers, tools and reasoning remain foldable, and the composer stays compact. The TUI omits trailing blank rows from chat messages and preserves paragraph spacing within them. Markdown code uses ANSI syntax colors without a contrasting background block.
 
 Enter sends with the thread's configured `agentloop.default_delivery`. The bundled default is `steer`. During a turn, Ctrl+Enter or Alt+S explicitly steers, Alt+N delivers at the next step boundary, and Tab queues a new turn. Shift+Enter or Alt+J adds a line to the draft. If the session is disconnected or still opening, submitting preserves the draft.
 
@@ -67,7 +67,8 @@ The button floats in the lower-right corner while reading above the bottom.
 Ctrl+End also jumps directly to the bottom. At the bottom, Esc still handles
 review takeover and interruption. Open panels handle their own Esc first.
 The mounted window and archive residency are bounded. Adjacent pages reuse
-the text size of retained entries.
+their common entries and keep a visible shared entry in place. The transcript
+reserves one column for the scrollbar so its appearance preserves text wrapping.
 The estimated 8 MiB text budget keeps the reading boundary and an adjacent
 entry even when they are unusually large. The remaining entries are available
 through the archive.
@@ -76,7 +77,8 @@ Archived user and assistant messages display as normal chat. The TUI fetches
 the first body page when a message reaches the viewport and keeps at most one
 8,192-character page per mounted message. Longer messages offer Previous and
 Continue controls. Archived reasoning, tool fields, and text artifacts load on
-expansion and release their pages on collapse. Live assistant text and reasoning
+expansion and release their pages on collapse. A saved preview stays visible
+while the first expanded page loads. Live assistant text and reasoning
 are retained in full. Use `/detail off` for just the streaming Think heading or
 `/detail on` to expand thinking as it arrives. A Think block opened or read by
 the user stays open when the model finishes that step.

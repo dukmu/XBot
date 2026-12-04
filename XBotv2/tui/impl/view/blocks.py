@@ -343,7 +343,8 @@ class ClampedBlock(VerticalScroll):
         return False
 
     def on_click(self, event: Click) -> None:
-        if self.head_widget is not None and self.head_widget.region.contains(event.screen_x, event.screen_y):
+        if self.head_widget is not None and event.widget is self.head_widget:
+            event.stop()
             self.toggle()
             if self.limit_expanded and self.expanded:
                 self.call_after_refresh(self.scroll_visible, animate=False, immediate=True)
@@ -504,7 +505,7 @@ class LazyBodyBlock(ClampedBlock):
         super().toggle()
         self._load_generation += 1
         if self.expanded:
-            if self.length > len(self.preview):
+            if not self.preview and self.length:
                 self.show("Loading…")
             self._load(0)
         else:

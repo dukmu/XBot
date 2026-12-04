@@ -287,6 +287,31 @@ async def test_manual_think_expansion_survives_stream_completion() -> None:
         assert block.region.height > BLOCK_MAX_LINES
         assert "line 41" in block_text(block)
 
+async def test_lazy_body_keeps_preview_visible_until_the_first_page_arrives():
+    import asyncio
+    from XBotv2.session.api.records import DisplayBodyPage
+    from XBotv2.tui.impl.view.blocks import LazyBodyBlock
+
+    release = asyncio.Event()
+
+    async def read(offset):
+        await release.wait()
+        return DisplayBodyPage(content="saved thinking", offset=offset, total=14, next_offset=None)
+
+    class AppWithLazyBlock(App):
+        def compose(self):
+            yield LazyBodyBlock("saved", length=14, reader=read, label="Think")
+
+    async with AppWithLazyBlock().run_test() as pilot:
+        block = pilot.app.query_one(LazyBodyBlock)
+        await pilot.click(block.head_widget)
+        assert block.expanded
+        assert block.shown_text == "saved"
+        release.set()
+        await pilot.pause()
+        assert block.shown_text == "saved thinking"
+
+
 async def test_lazy_body_pages_collapse_and_discard_late_response():
     import asyncio
     from XBotv2.session.api.records import DisplayBodyPage
