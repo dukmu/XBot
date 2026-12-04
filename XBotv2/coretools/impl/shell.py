@@ -40,7 +40,7 @@ def shell_tool(*, default_cwd, artifacts, select_executor, max_timeout_seconds) 
         contains the exit code when the command fails.
 
         Args:
-            command: Complete shell command to execute.
+            command: Complete shell command. Use real line breaks and put a heredoc terminator on its own line.
             cwd: Working directory. Relative paths are resolved from the workspace.
             sandbox_permissions: Use the default executor. Select ``require_escalated`` only when
                 this command needs host execution and a sandbox is active.

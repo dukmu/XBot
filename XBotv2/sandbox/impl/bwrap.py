@@ -15,6 +15,7 @@ import subprocess
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+from XBotv2.core.api.process import process_input
 from typing import BinaryIO, Iterable, Literal
 
 
@@ -77,13 +78,13 @@ class BubblewrapBackend:
         ]
 
     async def run_to_file(
-        self, payload, mount_specs, output: Path, *, cwd=None,
+        self, payload, mount_specs, output: Path, *, cwd=None, stdin=None,
     ) -> int:
         """Capture bytes from process launch, without decoding or buffering output."""
-        with output.open("wb") as writer:
+        with output.open("wb") as writer, process_input(stdin) as source:
             proc = subprocess.Popen(
                 self.process_args(payload, mount_specs, cwd),
-                stdin=subprocess.DEVNULL, stdout=writer, stderr=subprocess.STDOUT,
+                stdin=source, stdout=writer, stderr=subprocess.STDOUT,
                 start_new_session=os.name == "posix",
             )
             try:

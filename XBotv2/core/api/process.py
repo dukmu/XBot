@@ -6,8 +6,9 @@ import asyncio
 import os
 import signal
 import subprocess
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
+from tempfile import TemporaryFile
 from typing import Protocol
 
 from XBotv2.core.api.artifacts import ArtifactKind
@@ -40,6 +41,27 @@ def sandbox_escape(args) -> SandboxEscape | None:
 
 def shell_cwd(workspace: str, cwd: str | None) -> str:
     return str(Path(workspace) / Path(cwd or ".").expanduser())
+
+
+def shell_invocation(shell: str, command: str) -> tuple[list[str], str | None]:
+    if os.name == "nt":
+        return [shell, "/c", command], None
+    # Linux limits the size of each argv element. Large scripts can carry a
+    # heredoc through stdin while the executed command still sees EOF on stdin.
+    if len(command.encode("utf-8")) >= 128 * 1024:
+        return [shell, "-lc", 'script=$(command cat && printf .) && eval "${script%.}"'], command
+    return [shell, "-lc", command], None
+
+
+@contextmanager
+def process_input(content: str | None):
+    if content is None:
+        yield subprocess.DEVNULL
+    else:
+        with TemporaryFile() as stream:
+            stream.write(content.encode("utf-8"))
+            stream.seek(0)
+            yield stream
 
 
 @asynccontextmanager
@@ -91,11 +113,12 @@ async def _run_shell_process(command, output, *, cwd, sandbox) -> int:
     shell = _default_shell()
     if sandbox is not None and sandbox.enabled:
         return await sandbox.run_shell_to_file(command, output, shell=shell, cwd=cwd)
-    with output.open("wb") as writer:
+    args, content = shell_invocation(shell, command)
+    with output.open("wb") as writer, process_input(content) as stdin:
         proc = subprocess.Popen(
-            [shell, "/c" if os.name == "nt" else "-lc", command],
+            args,
             cwd=cwd,
-            stdin=subprocess.DEVNULL,
+            stdin=stdin,
             stdout=writer,
             stderr=subprocess.STDOUT,
             start_new_session=os.name == "posix",

@@ -11,6 +11,7 @@ from pydantic import JsonValue
 from XBotv2.core.api.variables import RuntimeVariables
 from XBotv2.core.api.filesystem import PATH_ACCESS
 from XBotv2.core.api.filesystem_worker import WORKER_PATH
+from XBotv2.core.api.process import shell_invocation
 from XBotv2.permissions.api.paths import PathAccess, PathPermissionsPort, PathResource
 from XBotv2.sandbox.impl.bwrap import (
     BubblewrapBackend,
@@ -68,12 +69,13 @@ class SandboxExecutor(SandboxPort):
         shell = shell or os.environ.get("SHELL")
         if not shell:
             raise RuntimeError("SHELL is not set in the XBot process environment")
-        mounts = self._mount_specs()
+        args, stdin = shell_invocation(shell, command)
         return await self._backend.run_to_file(
-            [shell, "-lc", command],
-            mounts,
+            args,
+            self._mount_specs(),
             output,
             cwd=cwd,
+            stdin=stdin,
         )
 
     async def run_shell(
@@ -86,11 +88,12 @@ class SandboxExecutor(SandboxPort):
         shell = shell or os.environ.get("SHELL")
         if not shell:
             raise RuntimeError("SHELL is not set in the XBot process environment")
-        spec = self._mount_specs()
+        args, stdin = shell_invocation(shell, command)
         return await self._backend.run(
-            [shell, "-lc", command],
-            spec,
+            args,
+            self._mount_specs(),
             cwd=cwd,
+            stdin=stdin,
         )
 
     async def filesystem(self, operation: str, args: dict[str, JsonValue]) -> str | dict[str, JsonValue]:

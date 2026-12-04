@@ -95,6 +95,17 @@ async def test_large_foreground_keeps_original_bytes_with_bounded_preview(scope)
     assert digest.hexdigest() == ref.sha256
 
 
+async def test_large_heredoc_preserves_literal_text_and_leaves_stdin_at_eof(scope):
+    line = "$HOME `literal` \\path\t" + "界" * 100
+    body = (line + "\n") * 600
+    command = "cat <<'X_BOT_END'\n" + body + "X_BOT_END\ncat\nprintf 'done\\n'"
+    result = await approved_shell(scope, command=command)
+    assert isinstance(result, ToolSucceeded)
+    [output] = result.output.artifacts
+    recovered = b"".join([piece async for piece in scope.artifacts.read_chunks(output)])
+    assert recovered == (body + "done\n").encode()
+
+
 async def test_background_failed_output_and_byte_cursors(scope):
     source = "import os; os.write(1,b'begin'+bytes(range(256))*1000+b'end'); raise SystemExit(7)"
     result = await approved_shell(
