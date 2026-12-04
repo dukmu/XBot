@@ -700,13 +700,15 @@ def _start_tool_calls(state: SessionState, calls, now: float) -> None:
         args_text = json.dumps(call.args, ensure_ascii=False, indent=2)
         args_ref = _preview(args_text)
         long_args = args_ref.length > len(args_ref.preview)
+        text_args = _tool_text_args(call.name, call.args)
         existing = state.timeline.get(call.id)
         if not isinstance(existing, ToolEntry):
             existing = ToolEntry(id=call.id, status="running", started_at=now)
         state.timeline.upsert(replace(
             existing, name=call.name or existing.name, call_id=str(call.id),
             args={} if long_args else dict(call.args), args_ref=args_ref,
-            live_args=args_text if long_args else None,
+            live_args=(call.args[next(iter(text_args))] if text_args else args_text) if long_args else None,
+            text_args=text_args,
         ))
 
 
@@ -719,7 +721,10 @@ def _finish_tool_call(state: SessionState, record: ToolRecord, now: float) -> No
         args=existing.args if known else {},
         args_ref=existing.args_ref if known else DisplayBody(preview="", length=1),
     )
-    entry = replace(entry, started_at=existing.started_at if known else now, finished_at=now)
+    entry = replace(
+        entry, started_at=existing.started_at if known else now, finished_at=now,
+        text_args=existing.text_args if known else {},
+    )
     _upsert_durable_entry(state, entry, call_id if known else None)
 
 
@@ -748,6 +753,12 @@ def _tool_entry(record: ToolRecord, *, args, args_ref: DisplayBody | None) -> To
 
 def _tool_status(outcome: str) -> ToolStatus:
     return {"succeeded": "success", "failed": "error"}.get(outcome, outcome)
+
+
+def _tool_text_args(name: str, args) -> dict[str, DisplayBody]:
+    key = "command" if name in {"shell", "start_shell"} else "patch" if name == "edit" else ""
+    value = args.get(key)
+    return {key: _preview(value)} if isinstance(value, str) else {}
 
 
 def _preview(body: str) -> DisplayBody:
@@ -877,7 +888,8 @@ def display_timeline(items: Sequence[DisplayRecord]) -> Timeline:
             entry = AssistantEntry(id=item.id, content=body.preview, reasoning=reasoning.preview, body_ref=body, reasoning_ref=reasoning)
         elif item.kind == "tool":
             args, result = fields["args"], fields["result"]
-            entry = ToolEntry(id=item.id, name=item.tool_name, call_id=item.call_id, status=_tool_status(item.outcome), result=result.preview, args_ref=args, result_ref=result, artifacts=item.artifacts, media=item.media, finished_at=item.duration_ms / 1000)
+            text_args = {key.removeprefix("argument:"): value for key, value in fields.items() if key.startswith("argument:")}
+            entry = ToolEntry(id=item.id, name=item.tool_name, call_id=item.call_id, status=_tool_status(item.outcome), result=result.preview, args_ref=args, result_ref=result, artifacts=item.artifacts, media=item.media, finished_at=item.duration_ms / 1000, text_args=text_args)
         elif item.kind == "runtime_notice":
             entry = NoticeEntry(
                 id=item.id,
@@ -935,7 +947,8 @@ def _entry_from_history_item(item: ConversationRecord, tool_args: Mapping[str, M
         ref = DisplayBody(preview="", length=1) if args is None else _preview(
             json.dumps(args, ensure_ascii=False, indent=2)
         )
-        return _tool_entry(item, args=args if args is not None and ref.length <= 512 else {}, args_ref=ref)
+        entry = _tool_entry(item, args=args if args is not None and ref.length <= 512 else {}, args_ref=ref)
+        return replace(entry, text_args=_tool_text_args(item.call.name, args or {}))
     raise TypeError(f"Unsupported conversation record: {type(item).__name__}")
 
 

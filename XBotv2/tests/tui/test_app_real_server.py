@@ -48,7 +48,7 @@ from XBotv2.session.api.records import AssistantRecord, HumanInputRecord, ToolRe
 from XBotv2.tui.tests.factories import PNG_BYTES, tui_app
 from XBotv2.tui.impl.app import TuiApp
 from XBotv2.tui.impl.transport import TransportConfig
-from XBotv2.tui.impl.view.composer import Composer, ComposerInput, composer_can_submit
+from XBotv2.tui.impl.view.composer import Composer, composer_can_submit
 from XBotv2.tui.impl.view.status_bar import StatusBar
 from XBotv2.tui.impl.view.transcript import TranscriptScroll
 
@@ -1415,7 +1415,7 @@ async def test_real_cli_keeps_long_unicode_tool_payload_operable_at_80x24(
             lambda screen: (
                 "▾" in screen
                 and "漢字" in screen
-                and "IN" in screen
+                and "Command" in screen
                 and (not same_frame or "STDOUT / STDERR" in screen)
             ),
             description="the Unicode tool disclosure to expand",
@@ -1425,11 +1425,11 @@ async def test_real_cli_keeps_long_unicode_tool_payload_operable_at_80x24(
             expanded, encoding="utf-8"
         )
         if not same_frame:
-            for _ in range(10):
-                _tmux("send-keys", "-t", session_name, "-H", *map("{:02x}".format, b"\x1b[<65;22;7M"))
-                await asyncio.sleep(0.04)
+            for _ in range(24):
                 if "STDOUT / STDERR" in _capture_tmux_screen(session_name):
                     break
+                _tmux("send-keys", "-t", session_name, "-H", *map("{:02x}".format, b"\x1b[<65;22;7M"))
+                await asyncio.sleep(0.08)
             stdout = await _wait_for_tmux_screen(
                 session_name, lambda screen: "STDOUT / STDERR" in screen and "漢字" in screen,
                 description="mouse-wheel access to stdout in the same tool disclosure",
@@ -4070,6 +4070,7 @@ async def test_real_tui_can_open_long_tool_arguments_before_the_result(real_clie
         assert await pilot.click(block.head_widget)
         await wait_for(pilot, lambda: "-INPUT-END" in block.shown_text, description="the full live input")
         assert "Running" in block.head_text
+        assert block.shown_text.startswith("Command\nsleep 3")
         assert "STDOUT / STDERR" not in block.shown_text
         assert block.head_widget.tooltip is None
 
@@ -4080,6 +4081,10 @@ async def test_real_tui_can_open_long_tool_arguments_before_the_result(real_clie
         await wait_for(pilot, lambda: "STDOUT / STDERR\nshell-complete" in block.shown_text, description="the output in the open tool block")
         assert app.query_one(".tool-call", ClampedBlock) is block
         assert block.expanded
+        history = await real_client.list_display_messages(SESSION_ID, THREAD_ID)
+        shell = next(item for item in history.items if item.tool_name == "shell")
+        body = await real_client.read_display_body(SESSION_ID, THREAD_ID, shell.id, field="argument:command")
+        assert body.content.startswith("sleep 3") and "-INPUT-END" in body.content
 
 
 @pytest.mark.parametrize("base_url", ["transcript_product"], indirect=True)

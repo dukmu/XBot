@@ -18,11 +18,12 @@ const tool: ToolEntry = {
 };
 
 describe("ToolCall selection", () => {
-  it("reports the row it belongs to when the reader picks it", () => {
-    // The details column follows this callback.
+  it("expands the row and opens the details column only through Inspect", async () => {
     const onSelect = vi.fn();
-    const { getByTestId } = render(<ToolCall tool={tool} onSelect={onSelect} />);
+    const { getByTestId, findByRole } = render(<ToolCall tool={tool} onSelect={onSelect} />);
     getByTestId("tool-row-call-1").click();
+    expect(onSelect).not.toHaveBeenCalled();
+    fireEvent.click(await findByRole("button", { name: "Inspect" }));
     expect(onSelect).toHaveBeenCalledWith(tool);
   });
 

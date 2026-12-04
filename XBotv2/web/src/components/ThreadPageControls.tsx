@@ -11,9 +11,10 @@ export function ThreadPageControls({
 }) {
   return (
     <div className="catalog-pager" aria-label="Thread pages">
-      <span>Thread list snapshot</span>
-      <button className="text-button" type="button" disabled={loading || !previousCursor} onClick={() => onPage("previous")}>Previous threads</button>
-      <button className="text-button" type="button" disabled={loading || !nextCursor} onClick={() => onPage("next")}>Next threads</button>
+      {(previousCursor || nextCursor) && <>
+        <button className="text-button" type="button" disabled={loading || !previousCursor} onClick={() => onPage("previous")}>Previous threads</button>
+        <button className="text-button" type="button" disabled={loading || !nextCursor} onClick={() => onPage("next")}>Next threads</button>
+      </>}
       <button className="text-button" type="button" disabled={loading} onClick={() => onPage("refresh")}>Refresh threads</button>
     </div>
   );

@@ -16,6 +16,7 @@ change?" guessing.
 from __future__ import annotations
 
 import asyncio
+from difflib import unified_diff
 import json
 import re
 from collections.abc import Awaitable, Callable, Mapping
@@ -891,7 +892,9 @@ def _tool_call_label(entry: ToolEntry) -> str:
             verb = "Running" if entry.status == "running" else "Preparing"
         else:
             verb = "Started" if entry.name == "start_shell" and entry.status == "success" else "Ran"
-        return f"● {verb} {clip_cells(terminal_label(command).strip(), 48)}"
+        first, separator, _ = command.lstrip().partition("\n")
+        preview = terminal_label(first).strip() + (" …" if separator else "")
+        return f"● {verb} {clip_cells(preview, 48)}"
     call = terminal_label(entry.name)
     arguments = _tool_arguments(entry.args)
     if arguments:
@@ -904,6 +907,8 @@ def _tool_call_label(entry: ToolEntry) -> str:
 
 
 def _archived_command(entry: ToolEntry) -> str:
+    if ref := entry.text_args.get("command"):
+        return ref.preview
     if entry.name not in {"shell", "start_shell"} or entry.args_ref is None:
         return ""
     preview = entry.args_ref.preview
@@ -919,6 +924,17 @@ def _archived_command(entry: ToolEntry) -> str:
 def _tool_outcome_label(entry: ToolEntry, result: str) -> str:
     if entry.status in OPEN_TOOL_STATUSES:
         return ""
+    if entry.name == "edit" and entry.status == "success":
+        try:
+            edit = json.loads(result)
+        except ValueError:
+            edit = None
+        if isinstance(edit, dict):
+            if edit.get("changed") is False:
+                return "  ⎿ No changes"
+            if count := edit.get("replacements"):
+                return f"  ⎿ {count} {'replacement' if count == 1 else 'replacements'}"
+        return "  ⎿ Done"
     preview = clip_cells(terminal_label(result.lstrip().partition("\n")[0]), 36)
     if entry.status == "success":
         summary = preview or "Done"
@@ -943,6 +959,53 @@ def _tool_arguments(args: Mapping[str, Any]) -> str:
 
 
 _BODY_PAGE_SIZE = 4096
+
+
+def _tool_input(entry: ToolEntry) -> tuple[str, str] | None:
+    args = entry.args
+    ref = entry.args_ref
+    if not args and ref is not None and ref.length == len(ref.preview):
+        try:
+            decoded = json.loads(ref.preview)
+        except ValueError:
+            return None
+        if isinstance(decoded, dict):
+            args = decoded
+    command = args.get("command")
+    if entry.name in {"shell", "start_shell"} and isinstance(command, str):
+        metadata = [f"{key}: {format_payload(value)}" for key, value in args.items() if key != "command" and value is not None]
+        return "Command", command + ("\n\n" + "\n".join(metadata) if metadata else "")
+    if entry.name == "edit" and isinstance(args.get("path"), str):
+        path = args["path"]
+        if args.get("mode") == "patch" and isinstance(args.get("patch"), str):
+            return "Patch", args["patch"]
+        if args.get("mode") == "replace" and all(isinstance(args.get(key), str) for key in ("old_text", "new_text")):
+            diff = list(unified_diff(
+                args["old_text"].splitlines(keepends=True),
+                args["new_text"].splitlines(keepends=True),
+                lineterm="",
+            ))
+            return f"Changes · {path}", "\n".join(line.removesuffix("\n") for line in diff[2:] if not line.startswith("@@ "))
+        if isinstance(args.get("content"), str):
+            return f"Contents · {path}", args["content"]
+    return None
+
+
+def _tool_renderable(text: str, *, diff: bool) -> Text:
+    rendered = Text()
+    for index, line in enumerate(terminal_body(text).split("\n")):
+        if index:
+            rendered.append("\n")
+        if line in {"Command", "Patch"} or line.startswith(("Changes · ", "Contents · ")):
+            style = "bold"
+        elif line.startswith(("@@", "--- ", "+++ ")) and diff:
+            style = "dim"
+        elif line.startswith(("+", "-")) and diff:
+            style = "green" if line.startswith("+") else "red"
+        else:
+            style = ""
+        rendered.append(line, style=style)
+    return rendered
 
 
 def _shell_output_artifact(entry: ToolEntry):
@@ -995,7 +1058,17 @@ def _tool_block(
     shell = entry.name == "shell"
     artifact = _shell_output_artifact(entry) if body_reader else None
     sections = []
-    if args:
+    presentation = _tool_input(entry)
+    if presentation is not None:
+        label, value = presentation
+        heading = f"{label}\n"
+        sections.extend(((heading, None, len(heading)), (value, None, len(value))))
+    elif entry.text_args:
+        key, ref = next(iter(entry.text_args.items()))
+        heading = f"{key.title()}\n"
+        value = entry.live_args if entry.live_args is not None else ref.preview
+        sections.extend(((heading, None, len(heading)), (value, f"argument:{key}", ref.length)))
+    elif args:
         sections.append(("IN\n", None, 3))
         sections.append((args, "args", entry.args_ref.length if entry.args_ref else len(args)))
     if result or artifact:
@@ -1022,13 +1095,16 @@ def _tool_block(
         length == len(value) for value, _, length in sections
     )):
         text = "".join(value for value, _, _ in sections)
+        renderable = None if presentation is None else _tool_renderable(
+            text, diff=presentation[0] == "Patch" or presentation[0].startswith("Changes · "),
+        )
         if type(existing) is ClampedBlock:
             existing.label = options["label"]
             existing.always_collapsible = bool(text)
             existing.collapsed_preview = options["collapsed_preview"]
-            existing.show(text, marker_style=options["marker_style"])
+            existing.show(text, renderable=renderable, marker_style=options["marker_style"])
             return existing
-        return ClampedBlock(text, always_collapsible=bool(text), **options)
+        return ClampedBlock(text, renderable=renderable, always_collapsible=bool(text), **options)
 
     async def read(offset: int) -> DisplayBodyPage:
         end = min(offset + _BODY_PAGE_SIZE, total)

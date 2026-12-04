@@ -275,7 +275,7 @@ class ArchiveService:
         generation = await run_file_io(_thread_generation, thread_root)
         history = None
         version = None
-        if field == "args":
+        if field == "args" or field.startswith("argument:"):
             # Arguments belong to the preceding call in the current transcript.
             history = (await self._read_store(session_id, thread_id)).history
             version = await history.transcript_version()
@@ -320,7 +320,7 @@ class ArchiveService:
             return ref
         args = (
             await history.tool_arguments(message)
-            if field == "args" and isinstance(message, ToolMessage) else None
+            if (field == "args" or field.startswith("argument:")) and isinstance(message, ToolMessage) else None
         )
         chunks = _body_chunks(message, field, args)
         if field == "args":
@@ -416,6 +416,10 @@ def _body_chunks(message, field, args) -> Iterable[str]:
     if isinstance(message, ToolMessage):
         if field == "args":
             return JSONEncoder(ensure_ascii=False, indent=2).iterencode(args)
+        if field.startswith("argument:"):
+            value = (args or {}).get(field.removeprefix("argument:"))
+            if isinstance(value, str):
+                return (value,)
         if field == "result":
             outcome = message.outcome
             if isinstance(outcome, (ToolSucceeded, ToolFailed)):
@@ -443,7 +447,8 @@ def _display_record(message, args=None, turn_end=None):
     notice = message if isinstance(message, RuntimeNoticeMessage) else None
     body = message if isinstance(message, (HumanInputMessage, RuntimeNoticeMessage)) else None
     if tool is not None:
-        fields = ("args", "result")
+        text_fields = tuple(f"argument:{key}" for key in ("command", "patch") if isinstance((args or {}).get(key), str))
+        fields = ("args", "result", *text_fields)
         if isinstance(tool.outcome, (ToolSucceeded, ToolFailed)):
             body = tool.outcome.output
     elif isinstance(message, AssistantMessage):

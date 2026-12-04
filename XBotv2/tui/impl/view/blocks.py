@@ -141,7 +141,9 @@ def _head(
 ) -> str:
     """Mark the disclosure state and keep the summary on one line."""
     marker = "▾" if expanded else "▸"
-    prefix = f"{label}  {marker}" if inline_label else f"{marker} {label}"
+    if inline_label and not streaming:
+        return f"{label}  {marker}"
+    prefix = f"{marker} {label}"
     count = f"{lines} {'line' if lines == 1 else 'lines'}"
     if streaming:
         return f"{prefix} · {count} streaming"
@@ -442,7 +444,7 @@ class ClampedBlock(VerticalScroll):
         self.styles.max_height = self._viewport_lines if self.limit_expanded or not self._expanded else None
 
     def _render_head(self, head: str) -> Text:
-        text = Text(head)
+        text = Text(head, no_wrap=True, overflow="ellipsis")
         if self.marker_style and head.startswith("● "):
             text.stylize(self.marker_style, 0, 1)
         return text
@@ -494,6 +496,8 @@ class LazyBodyBlock(ClampedBlock):
         super().toggle()
         self._load_generation += 1
         if self.expanded:
+            if self.length > len(self.preview):
+                self.show("Loading…")
             self._load(0)
         else:
             self._offset = self._page_span = 0

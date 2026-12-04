@@ -2,6 +2,8 @@ import { expect, test, type Page, type Route } from "@playwright/test";
 import type { ArtifactRef, JsonObject, SessionStatsData } from "../src/api/types";
 import type { ConversationRecord, ServerEvent, ToolCall } from "../src/api/wire";
 
+const exampleHeredoc = "cat <<'END'\n  $HOME \\ path [literal]\nEND";
+
 test.beforeEach(async ({ page }) => {
   await mockProtocol(page);
   await page.goto("/");
@@ -101,6 +103,8 @@ test("renders an active workbench without overflow", async ({ page }, testInfo) 
   await argumentsDisclosure.getByText("Arguments", { exact: true }).click();
   await expect(argumentsDisclosure.getByText("path", { exact: true })).toBeVisible();
   await expect(argumentsDisclosure.getByText("docs/sdk.md", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Close details" })).toHaveCount(0);
+  await page.getByRole("button", { name: "Inspect", exact: true }).click();
   await page.getByRole("button", { name: "Close details" }).click();
   const jobDock = page.getByRole("button", { name: "1 active background job" });
   await jobDock.click();
@@ -163,7 +167,7 @@ test("renders task state as a checklist", async ({ page }) => {
   await expect(page.getByRole("region", { name: "Task list" })).toContainText("1 completed");
 });
 
-test("renders an applied file edit as a bounded DSh diff", async ({ page }) => {
+test("renders an applied file edit as a bounded diff", async ({ page }, testInfo) => {
   await openDemoSession(page);
   const composer = page.getByRole("textbox", { name: "Message XBot" });
   await composer.fill("Edit file with a long replacement");
@@ -171,11 +175,11 @@ test("renders an applied file edit as a bounded DSh diff", async ({ page }) => {
 
   await expect(page.getByText("edit", { exact: true })).toBeVisible();
   await page.getByText("edit", { exact: true }).click();
-  await page.getByRole("button", { name: "Close details" }).click();
   const diff = page.locator("[data-diff]");
   await expect(diff.getByText("src/app.py", { exact: true })).toBeVisible();
   await expect(diff.getByText("old implementation", { exact: true })).toBeVisible();
   await expect(diff.getByText("replacement-10", { exact: true })).toHaveCount(0);
+  await diff.screenshot({ path: testInfo.outputPath("edit-diff.png") });
   await diff.getByRole("button", { name: /Show \d+ hidden diff lines/ }).click();
   await expect(diff.getByText("replacement-10", { exact: true })).toBeVisible();
   await expect(diff).toContainText("└ +20 -1 · 1 file");
@@ -477,7 +481,7 @@ test("contains long command output in a collapsible result panel", async ({ page
   await expect(page.locator(".notice-row")).toHaveCount(0);
 });
 
-test("keeps the complete long tool output in a scrollable block", async ({ page }) => {
+test("keeps the complete long tool output in a scrollable block", async ({ page }, testInfo) => {
   await openDemoSession(page);
   const composer = page.getByRole("textbox", { name: "Message XBot" });
   await composer.fill("Long tool output");
@@ -485,10 +489,15 @@ test("keeps the complete long tool output in a scrollable block", async ({ page 
 
   await page.getByText("shell", { exact: true }).click();
   const details = page.locator(".tool-details");
+  await expect(page.getByRole("button", { name: "Close details" })).toHaveCount(0);
+  const command = details.locator(".tool-command-argument pre");
+  await expect(command).toBeVisible();
+  expect(await command.textContent()).toBe(exampleHeredoc);
   await expect(details).toContainText("line-20");
   const output = details.locator("pre").last();
   await expect(output).toBeVisible();
   expect(await output.evaluate((element) => element.scrollHeight > element.clientHeight)).toBe(true);
+  await details.screenshot({ path: testInfo.outputPath("shell-tool.png") });
 });
 
 test("submits discovered prompt commands through the message stream", async ({ page }) => {
@@ -1083,7 +1092,7 @@ async function mockProtocol(page: Page) {
         );
       } else if (content.startsWith("Long tool")) {
         const output = Array.from({ length: 40 }, (_, index) => `line-${index}`).join("\n");
-        const call = toolCall("shell-long", "shell", { command: "emit-lines" });
+        const call = toolCall("shell-long", "shell", { command: exampleHeredoc });
         publish(
           startedTool(call), completedTool(call, output),
           completedAssistant("shell-answer", "Long output inspected."),

@@ -350,12 +350,6 @@ body {
   padding: 4px 10px;
 }
 
-.catalog-pager > span {
-  flex-basis: 100%;
-  color: var(--dsw-alias-label-tertiary);
-  font-size: 11px;
-}
-
 .catalog-pager > button {
   max-width: 100%;
   white-space: normal;
@@ -640,17 +634,6 @@ body {
   background: var(--dsw-alias-label-caption);
 }
 
-.tool-block[data-state="running"] > summary::after {
-  position: absolute;
-  inset-block: 0;
-  left: -300px;
-  width: 300px;
-  background: linear-gradient(90deg, transparent, rgb(255 255 255 / 62%), transparent);
-  animation: dsh-reasoning-sweep 2.6s ease-out infinite;
-  content: "";
-  pointer-events: none;
-}
-
 .tool-block > summary { position: relative; overflow: hidden; }
 .tool-specialized-card { margin: 4px 0; overflow: hidden; border: 1px solid var(--dsw-alias-border-l1); border-radius: 12px; background: var(--dsw-alias-markdown-code-block); }
 .tool-specialized-card .tool-detail-section { margin: 0; padding: 10px 12px; border-top: 1px solid var(--dsw-alias-border-l1); }
@@ -690,33 +673,11 @@ body {
 .tool-argument-card > div { margin: 0; }
 .tool-arguments-empty { color: var(--dsw-alias-label-tertiary); font-size: 12px; }
 
-.tool-command-argument {
-  overflow: hidden;
-  border: 1px solid var(--dsw-alias-border-l1);
-  border-radius: 9px;
-  background: var(--dsw-alias-markdown-code-block);
-}
-
-.tool-argument-label {
-  display: block;
-  padding: 5px 9px;
-  border-bottom: 1px solid var(--dsw-alias-border-l1);
-  color: var(--dsw-alias-label-tertiary);
-  font: 11px/1.2 ui-monospace, SFMono-Regular, Menlo, monospace;
-}
-
+.tool-terminal-result .tool-detail-section { padding: 0; }
+.tool-terminal-result .tool-detail-section > div { border: 0; border-radius: 0; }
 .tool-command-argument pre {
   max-height: min(260px, 36vh);
-  margin: 0;
-  padding: 9px;
-  overflow: auto;
-  color: var(--dsw-alias-label-primary);
-  font: var(--dsw-font-markdown-code-block);
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
 }
-
-.tool-command-prompt { color: var(--dsw-alias-state-business-primary); }
 
 .tool-details {
   margin-left: 22px;

@@ -1026,7 +1026,7 @@ details[open] > summary .summary-chevron {
   color: var(--dsw-alias-label-secondary);
 }
 
-.skill-inspect {
+.tool-inspect {
   display: inline-flex;
   align-self: flex-start;
   align-items: center;
@@ -1042,9 +1042,14 @@ details[open] > summary .summary-chevron {
   cursor: pointer;
 }
 
-.skill-inspect:hover {
+.tool-inspect:hover {
   background: var(--dsw-alias-interactive-bg-hover-solid);
   color: var(--dsw-alias-label-primary);
+}
+
+.tool-inspect:focus-visible {
+  outline: 2px solid var(--dsw-alias-state-business-primary);
+  outline-offset: 2px;
 }
 
 /* Ported search card: banner summary, per-file groups, head/tail cap. */

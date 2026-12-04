@@ -16,7 +16,7 @@ import pytest
 from rich.console import Console
 from rich.markdown import Markdown
 from rich.text import Text
-from textual.app import App, ComposeResult
+from textual.app import App
 from textual.css.query import NoMatches
 from textual.geometry import Offset
 from textual.selection import SELECT_ALL, Selection
@@ -430,6 +430,21 @@ def blocks_of(entry_widget) -> list:
     return [child for child in entry_widget.children if isinstance(child, ClampedBlock)]
 
 
+async def test_edit_disclosure_shows_colored_changes_without_json_escapes() -> None:
+    app = EntryHarness(tool(
+        name="edit", args={"path": "file.py", "mode": "replace", "old_text": "old()\n", "new_text": "new()\n"},
+        result='{"changed":true}',
+    ))
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.pause()
+        (block,) = blocks_of(app.query_one(EntryWidget))
+        block.toggle()
+        await pilot.pause()
+        assert "Changes · file.py\n-old()\n+new()" in block.shown_text
+        assert block.body_widget is not None
+        assert {str(span.style) for span in block.body_widget.content.spans} >= {"red", "green"}
+
+
 @pytest.mark.parametrize("height", [6, 12])
 async def test_a_long_tool_result_is_hidden_until_expanded_inside_a_block(height: int) -> None:
     huge = "\n".join(f"output {index}" for index in range(500))
@@ -450,7 +465,6 @@ async def test_a_long_tool_result_is_hidden_until_expanded_inside_a_block(height
 
 async def test_an_answer_is_never_a_folded_diagnostic_block() -> None:
     """The final response is transcript content, however long it is."""
-    from XBotv2.tui.impl.view.entries import entry_widget
 
     long = EntryHarness(
         assistant(content="\n".join(f"para {i}" for i in range(80)))
@@ -463,7 +477,6 @@ async def test_an_answer_is_never_a_folded_diagnostic_block() -> None:
 
 
 async def test_reasoning_is_its_own_clamped_block() -> None:
-    from XBotv2.tui.impl.view.entries import entry_widget
 
     app = EntryHarness(
         assistant(reasoning="\n".join(f"thought {i}" for i in range(60)))
@@ -540,7 +553,6 @@ async def test_short_tool_output_remains_collapsible() -> None:
 
 async def test_an_error_is_never_folded_away() -> None:
     """I4: the reason a turn failed has to be readable, however long it is."""
-    from XBotv2.tui.impl.view.entries import entry_widget
 
     message = "\n".join(f"failure line {index}" for index in range(80))
     app = EntryHarness(ErrorEntry(id="e1", message=message))
@@ -559,7 +571,6 @@ async def test_help_is_never_folded() -> None:
     Everything else may fold; a help listing that says "… 12 more lines" is a
     command that does not work.
     """
-    from XBotv2.tui.impl.view.entries import entry_widget
 
     listing = "\n".join(f"/command-{index}  does something" for index in range(15))
     app = EntryHarness(NoticeEntry(id="n1", notice_kind="help", text=listing))

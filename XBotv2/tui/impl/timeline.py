@@ -116,6 +116,7 @@ class ToolEntry(Entry):
     finished_at: float = 0.0
     args_ref: DisplayBody | None = None
     live_args: str | None = None
+    text_args: Mapping[str, DisplayBody] = field(default_factory=dict, hash=False)
     result_ref: DisplayBody | None = None
     artifacts: tuple[ArtifactRef, ...] = ()
     media: tuple[ArtifactRef, ...] = ()
