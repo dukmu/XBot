@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 from dataclasses import replace
+from hashlib import sha256
 
 from peewee import CompositeKey, Select, SQL, Tuple
 
@@ -11,6 +12,7 @@ from XBotv2.core.api.errors import OperationError
 from XBotv2.persistence.api.contracts import Change, Cursor, Global, Page, SessionScope
 from XBotv2.persistence.api.orm import Record, ScopeRecord
 from XBotv2.persistence.impl.catalog import ddl, execute
+from XBotv2.persistence.impl.schema import name, owner_triggers
 from XBotv2.persistence.impl.store import scope_id, scope_key
 
 
@@ -43,6 +45,17 @@ def schema_statements(model: type[Record]):
         if params:
             raise ValueError("Storage schema declarations cannot have unbound parameters")
         yield statement
+
+
+def owner_schema(owner, models):
+    statements = []
+    for model in models:
+        table = name(model._meta.table_name.removeprefix(f"data:{owner}:"))
+        statements.extend(schema_statements(model))
+        statements.extend(owner_triggers(owner, table))
+    levels = (f"{model._meta.table_name}:{model._meta.scope_level}" for model in models)
+    definition = "\n".join(sorted((*levels, *statements))).encode()
+    return sha256(definition).digest(), statements
 
 
 class Domain:

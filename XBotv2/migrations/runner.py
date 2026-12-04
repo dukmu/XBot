@@ -4,16 +4,17 @@ from contextlib import closing
 import logging
 import os
 from pathlib import Path
+from shutil import copyfileobj
 from stat import S_IMODE
-from tempfile import mkdtemp
+from tempfile import NamedTemporaryFile, mkdtemp
 
 from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.file_io import lock_text_document, read_text_document, sync_directory, write_bytes_atomic
-from XBotv2.migrations import v0_0_1
+from XBotv2.migrations import v0_0_1, v0_0_2
 from XBotv2.persistence.impl import database
 
 
-_RELEASES = (v0_0_1,)
+_RELEASES = (v0_0_1, v0_0_2)
 _log = logging.getLogger("xbotv2.migrations")
 
 
@@ -23,6 +24,7 @@ class _Backups:
         self._release = release
         self._directory: Path | None = None
         self._changed: dict[Path, tuple[Path, bytes, bytes, int]] = {}
+        self._rewritten: dict[Path, Path] = {}
 
     @property
     def directory(self) -> Path:
@@ -70,7 +72,33 @@ class _Backups:
             write_bytes_atomic(path, updated)
             os.chmod(path, mode)
 
+    __call__ = replace
+
+    def rewrite(self, path: Path, build) -> None:
+        """Stage a large file and retain the original for rollback."""
+        with lock_text_document(path):
+            if path.is_symlink() or not path.is_file():
+                raise OperationError("migration_file", f"Expected a regular file at {path}")
+            with NamedTemporaryFile(dir=path.parent, prefix=".migration-", delete=False) as stream:
+                staged = Path(stream.name)
+                try:
+                    changed = build(staged)
+                    if changed:
+                        backup = self.directory / "files" / path.relative_to(path.anchor)
+                        _copy_file(path, backup)
+                        self._rewritten[path] = backup
+                        os.chmod(staged, S_IMODE(path.stat().st_mode))
+                        with staged.open("rb") as target:
+                            os.fsync(target.fileno())
+                        os.replace(staged, path)
+                        sync_directory(path.parent)
+                finally:
+                    staged.unlink(missing_ok=True)
+
     def restore(self) -> None:
+        for path, backup in reversed(self._rewritten.items()):
+            with lock_text_document(path):
+                _copy_file(backup, path)
         conflicts = []
         for path, (backup, previous, updated, mode) in reversed(self._changed.items()):
             with lock_text_document(path):
@@ -89,6 +117,22 @@ class _Backups:
                 "Configuration changed during migration. Recover from the backup for: "
                 + ", ".join(conflicts),
             )
+
+
+def _copy_file(source: Path, destination: Path) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=destination.parent, prefix=".migration-", delete=False) as target:
+        staged = Path(target.name)
+        try:
+            with source.open("rb") as original:
+                copyfileobj(original, target, 256 * 1024)
+            os.fchmod(target.fileno(), S_IMODE(source.stat().st_mode))
+            target.flush()
+            os.fsync(target.fileno())
+            os.replace(staged, destination)
+            sync_directory(destination.parent)
+        finally:
+            staged.unlink(missing_ok=True)
 
 
 def migrate_startup(paths, version: str, workspace: str | None = None) -> None:
@@ -123,7 +167,7 @@ def migrate_startup(paths, version: str, workspace: str | None = None) -> None:
             if not fresh:
                 backups.database(database_path)
             for release in plan:
-                release.upgrade(writer, paths, workspace, backups.replace)
+                release.upgrade(writer, paths, workspace, backups)
                 writer.execute(f"PRAGMA user_version = {release.STORAGE_TO}")
             writer.commit()
         except BaseException:

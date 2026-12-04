@@ -79,3 +79,31 @@ def test_a_newer_marker_changes_neither_database_nor_configuration(installation)
         assert database.format_version(connection) == 99
     assert config.read_bytes() == b"original\n"
     assert not (paths.data_dir / "migration-backups").exists()
+
+
+def test_failure_restores_a_streamed_rollout_before_retry(installation):
+    paths, state, _, second = installation
+    rollout = paths.data_dir / "rollout.jsonl"
+    rollout.write_bytes(b'previous-session-record\n')
+    upgrade = second.upgrade
+
+    def replace_rollout(_connection, _paths, _workspace, backups):
+        def convert(staged):
+            staged.write_bytes(b'upgraded-session-record\n')
+            return True
+
+        backups.rewrite(rollout, convert)
+        raise RuntimeError("simulated failure after rollout publication")
+
+    second.upgrade = replace_rollout
+    with pytest.raises(RuntimeError, match="after rollout publication"):
+        runner.migrate_startup(paths, "1.1.0")
+
+    assert rollout.read_bytes() == b'previous-session-record\n'
+    with closing(database.connect(state, "ro")) as connection:
+        assert database.format_version(connection) == 10
+    [backup] = (paths.data_dir / "migration-backups").iterdir()
+    assert (backup / "files" / rollout.relative_to(rollout.anchor)).read_bytes() == rollout.read_bytes()
+
+    second.upgrade = upgrade
+    runner.migrate_startup(paths, "1.1.0")

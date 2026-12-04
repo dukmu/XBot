@@ -184,7 +184,7 @@ class Store:
                 connection.rollback()
 
     def bind(self, owner, *models, catalog=()):
-        from XBotv2.persistence.impl.orm import Domain, schema_statements
+        from XBotv2.persistence.impl.orm import Domain, owner_schema
 
         schema.name(owner)
         names = {model._meta.table_name for model in models}
@@ -193,16 +193,8 @@ class Store:
             raise ValueError("Storage models must have distinct names in the owner's namespace")
         if any(model not in models or model._meta.scope_level == "global" for model in catalog):
             raise ValueError("Catalog access must name an owner model with session or thread scope")
-        statements = []
-        for model in models:
-            table = schema.name(model._meta.table_name.removeprefix(prefix))
-            statements.extend(schema_statements(model))
-            statements.extend(schema.owner_triggers(owner, table))
-        levels = [
-            f"{model._meta.table_name}:{model._meta.scope_level}" for model in models
-        ]
-        definition = "\n".join(sorted((*levels, *statements))).encode()
-        self._register(owner, sha256(definition).digest(), statements)
+        digest, statements = owner_schema(owner, models)
+        self._register(owner, digest, statements)
         return Domain(self, owner, models, catalog)
 
     def _register(self, owner, digest, statements):

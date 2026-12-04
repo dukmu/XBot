@@ -47,5 +47,8 @@ objects it references. An import replays the package and then publishes
 the staged session. Artifacts and saved shell output support byte-range
 reads through the owner's API.
 
-The ORM storage format requires a new data root during development.
-Upgrading a 0.0.1 data root to this format requires a future release migration.
+Tool display records expose bounded previews for command and patch arguments.
+The display body endpoint accepts `argument:<name>` to page a string argument
+with its original line breaks and whitespace.
+
+On startup, the 0.0.2 release migration upgrades a 0.0.1 data root to this format.
