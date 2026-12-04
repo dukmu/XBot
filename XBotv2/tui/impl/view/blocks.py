@@ -245,7 +245,7 @@ class ClampedBlock(VerticalScroll):
         return _plain(self.head_widget)
 
     def compose(self) -> ComposeResult:
-        self.set_class(self._expanded and self._plan.collapsible, "expanded")
+        self._apply_disclosure_classes()
         head = self._head_text()
         if head:
             self.head_widget = Static(self._render_head(head), classes="block-head")
@@ -436,9 +436,13 @@ class ClampedBlock(VerticalScroll):
             if self.body_widget.content != body_text:
                 self.body_widget.update(body_text)
             self.body_widget.display = bool(self._plan.body)
-        self.set_class(self._plan.collapsible, "collapsible")
-        self.set_class(self._expanded and self._plan.collapsible, "expanded")
+        self._apply_disclosure_classes()
         self._apply_height()
+
+    def _apply_disclosure_classes(self) -> None:
+        self.set_class(self._plan.collapsible, "collapsible")
+        self.set_class(self._plan.collapsible and self._expanded, "expanded")
+        self.set_class(self._plan.collapsible and not self._expanded, "collapsed")
 
     def _apply_height(self) -> None:
         self.styles.max_height = self._viewport_lines if self.limit_expanded or not self._expanded else None
@@ -491,6 +495,10 @@ class LazyBodyBlock(ClampedBlock):
         self._page_span = 0
         self._next_offset = None
         self._loading = False
+
+    def on_mount(self) -> None:
+        if self.expanded:
+            self._load(0)
 
     def toggle(self):
         super().toggle()

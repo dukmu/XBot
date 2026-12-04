@@ -33,6 +33,7 @@ from XBotv2.tui.impl.timeline import (
     ToolEntry,
     UserEntry,
 )
+from XBotv2.tui.impl.view.blocks import ClampedBlock
 from XBotv2.tui.impl.view.entries import (
     _TranscriptMarkdown,
     EntryWidget,
@@ -486,6 +487,26 @@ async def test_reasoning_is_its_own_clamped_block() -> None:
         blocks = [b for b in blocks_of(app.query_one(EntryWidget)) if b.label == "Think"]
         assert len(blocks) == 1, "reasoning is its own block, beside the body"
         assert "60 lines" in str(blocks[0].head_widget.content.plain)
+
+
+async def test_tool_only_assistant_does_not_take_a_blank_row() -> None:
+    app = EntryHarness(assistant(content="", reasoning=" \n\n"))
+    async with app.run_test(size=(36, 18)):
+        entry = app.query_one(EntryWidget)
+        assert not entry.display
+        assert entry.region.height == 0
+
+
+async def test_long_thinking_preview_uses_two_terminal_rows() -> None:
+    app = EntryHarness(assistant(content="", reasoning="\n\n" + "检查结果 " * 80))
+    async with app.run_test(size=(36, 18)) as pilot:
+        block = app.query_one(".reasoning", ClampedBlock)
+        assert block.body_widget.region.height == 2
+        await pilot.click(block.head_widget)
+        await pilot.pause()
+        assert block.expanded
+        assert block.body_widget.region.height > 2
+        assert block.shown_text.startswith("检查结果")
 
 
 async def test_context_injection_is_one_collapsed_row_with_exact_inspectable_content() -> None:

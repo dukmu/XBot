@@ -3276,7 +3276,65 @@ async def screen_text(app: TuiApp) -> str:
     return "\n".join(parts)
 
 
-# --- /thread over the real HTTP contract ----------------------------------
+# --- Session and thread pickers over HTTP -------------------------------
+
+
+async def test_the_real_session_picker_archives_restores_and_deletes(real_client: XBotClient) -> None:
+    from XBotv2.tui.impl.view.selection import SelectionPanel
+
+    app = tui(real_client)
+    async with app.run_test(size=(49, 22)) as pilot:
+        await wait_for(pilot, lambda: connected_and_idle(app), description="Connected")
+        composer = app.query_one("#composer", Composer)
+        target = "saved-session"
+        opened = await real_client.open_session(session_id=target, thread_id=THREAD_ID, mode="new")
+        await real_client.send_message(target, THREAD_ID, "Save a recoverable conversation")
+        async with aclosing(real_client.stream_events(target, THREAD_ID, after=opened.data.event_cursor)) as events:
+            async for event in events:
+                if event.kind == "turn_ended":
+                    break
+
+        async def choose(value: str) -> None:
+            await wait_for(
+                pilot,
+                lambda: any(option.value == value for panel in app.query(SelectionPanel) for option in panel.model.options),
+                description=f"Picker containing {value!r}",
+            )
+            panel = app.query_one(SelectionPanel)
+            options = panel.model.options
+            index = next(i for i, option in enumerate(options) if option.value == value)
+            await pilot.press(*(["down"] * ((index - panel.model.index) % len(options))), "enter")
+
+        async def command(text: str) -> None:
+            composer.load_text(text)
+            await pilot.press("enter")
+
+        await command("/session")
+        await choose("\0manage")
+        await choose(target)
+        await choose("archive")
+        await wait_for(pilot, lambda: f"Archived {target}" in transcript_text(app), description="Archive confirmation")
+        assert (await real_client.list_archived_sessions()).archived_session_ids == [target]
+
+        await command("/session")
+        await choose("\0archived")
+        await choose(target)
+        await choose("restore")
+        await wait_for(pilot, lambda: f"Restored {target}" in transcript_text(app), description="Restore confirmation")
+        assert not (await real_client.list_archived_sessions()).sessions
+
+        await command(f"/session {target}")
+        await wait_for(pilot, lambda: app.controller.state.session_id == target, description="Resume the restored session")
+        await command("/session delete")
+        await choose("cancel")
+        assert (await real_client.get_session(target)).session_id == target
+        await command("/session delete")
+        await choose("delete")
+        await wait_for(pilot, lambda: f"Deleted {target}" in transcript_text(app), description="Delete confirmation")
+        assert app.controller.state.session_id != target
+        with pytest.raises(XBotClientError) as missing:
+            await real_client.get_session(target)
+        assert missing.value.status_code == 404
 
 
 async def test_the_real_thread_picker_lists_the_sessions_threads(

@@ -43,11 +43,13 @@ from XBotv2.agentloop.api.protocol import ImportedConversation
 from pathlib import Path
 from XBotv2.session.api.contracts import SessionMode, SessionSummary, ThreadSummary
 from XBotv2.session.api.protocol import (
+    DeleteSessionResponse,
     OpenSessionResponse,
     SessionListResponse,
     ThreadListResponse,
     InterruptResponse,
 )
+from XBotv2.workspaces.api.protocol import ArchivedSessionsResponse, WorkspaceSessionPageResponse
 from XBotv2.session.api.records import ConversationRecord, DisplayBodyPage, DisplayHistoryPage
 from XBotv2.tui.impl.events import (
     ArchivedThreadOpened,
@@ -165,6 +167,12 @@ class SessionBackend(Protocol):
     ) -> SessionSummary: ...
 
     async def list_sessions(self, *, limit: int = 100, cursor: str | None = None, workspace_root: str | None = None) -> SessionListResponse: ...
+
+    async def list_archived_sessions(self, *, limit: int = 100, cursor: str | None = None) -> WorkspaceSessionPageResponse: ...
+
+    async def set_session_archived(self, session_id: str, archived: bool) -> ArchivedSessionsResponse: ...
+
+    async def delete_session(self, session_id: str) -> DeleteSessionResponse: ...
 
     async def list_threads(self, session_id: str, *, limit: int = 100, cursor: str | None = None, parent_thread_id: str | None = None, kind: Literal["main", "subagent"] | None = None) -> ThreadListResponse: ...
 

@@ -56,8 +56,8 @@ def register_client_commands(commands: CommandsPort, app) -> None:
         _client_command("debug", "Show client diagnostics", "/debug", app._cmd_debug),
         _client_command(
             "session",
-            "Switch to another session; with no argument, choose from a list",
-            "/session [session-id]",
+            "Resume, archive, restore or delete a session",
+            "/session [session-id | archived | (archive|restore|delete) [session-id]]",
             app._cmd_session,
         ),
         _client_command(

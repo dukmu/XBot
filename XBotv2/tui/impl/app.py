@@ -985,20 +985,103 @@ class TuiApp(App[None]):
             self.run_worker(apply(value), exclusive=False, name="tui-choose")
 
     async def _cmd_session(self, args: str) -> None:
-        """Switch sessions by name, or offer the ones the server holds."""
-        target = args.strip()
-        if target:
-            await self._switch_session(target)
+        assert self.controller is not None
+        current = self.controller.state.session_id
+        command, _, target = args.strip().partition(" ")
+        target = target.strip()
+        if command in {"archive", "restore", "delete"}:
+            await self._change_session(command, target or current)
+        elif command == "archived" and not target:
+            await self._choose_sessions("archived")
+        elif command and not target:
+            await self._switch_session(command)
+        elif command:
+            self._notify("session", "Usage: /session [session-id | archived | (archive|restore|delete) [session-id]]")
+        else:
+            await self._choose_sessions()
+
+    async def _choose_sessions(self, mode: Literal["resume", "manage", "archived"] = "resume") -> None:
+        assert self.controller is not None
+        archived = mode == "archived"
+        title = {"resume": "Sessions", "manage": "Manage sessions", "archived": "Archived sessions"}[mode]
+        targets = (
+            Option("\0manage", "Manage sessions"),
+            Option("\0archived", "Archived sessions"),
+        ) if mode == "resume" else ()
+
+        async def select(value: str) -> None:
+            if value == "\0manage":
+                await self._choose_sessions("manage")
+            elif value == "\0archived":
+                await self._choose_sessions("archived")
+            elif mode != "resume":
+                await self._choose_session_action(value, archived=archived)
+            else:
+                await self._switch_session(value)
+
+        await self._choose_catalog(
+            title=title,
+            load=self._backend.list_archived_sessions if archived else self.controller.transport.list_sessions,
+            rows=lambda page, *, current: (
+                *session_options(page.sessions, current=current),
+                *(targets if page.previous_cursor is None else ()),
+            ),
+            select=select, current=self.controller.state.session_id,
+            filters=("Filter by title, ID or workspace", "Filter this page by title, ID or workspace"),
+            resource=title.lower(), notice_kind="session",
+        )
+
+    async def _choose_session_action(self, session_id: str, *, archived: bool) -> None:
+        change = Option("restore", "Restore to workspace") if archived else Option("archive", "Archive")
+        await self._show_panel(
+            self._selection_screen(
+                session_id, (change, Option("delete", "Delete permanently")),
+                searchable=False, compact=True,
+            ),
+            callback=lambda value: self._chosen(value, lambda action: self._change_session(action, session_id)),
+            inline=True,
+        )
+
+    async def _change_session(self, action: str, session_id: str) -> None:
+        if not session_id:
+            self._notify("session", "Choose a saved session first.", level="warning")
             return
         assert self.controller is not None
-        await self._choose_catalog(
-            title="Resume a session",
-            load=self.controller.transport.list_sessions,
-            rows=lambda page, *, current: session_options(page.sessions, current=current),
-            select=self._switch_session, current=self.controller.state.session_id,
-            filters=("Filter by title, ID or workspace", "Filter this page by title, ID or workspace"),
-            resource="sessions", notice_kind="sessions",
-        )
+        if action == "delete":
+            await self._show_panel(
+                self._selection_screen(
+                    f"Delete {session_id} permanently?",
+                    (Option("cancel", "Cancel"), Option("delete", "Delete session and all its threads")),
+                    initial_value="cancel", searchable=False, compact=True,
+                ),
+                callback=lambda value: self._chosen(value, partial(self._confirm_session_delete, session_id)),
+                inline=True,
+            )
+            return
+        try:
+            await self._backend.set_session_archived(session_id, action == "archive")
+        except Exception as exc:  # noqa: BLE001 — surface server and transport failures
+            self._notify("session", f"Could not {action} {session_id}: {exc}", level="warning")
+            return
+        verb = "Archived" if action == "archive" else "Restored"
+        self._notify("session", f"{verb} {session_id}")
+
+    async def _confirm_session_delete(self, session_id: str, choice: str) -> None:
+        if choice != "delete":
+            return
+        assert self.controller is not None
+        if self.controller.state.session_id == session_id:
+            await self._switch_session("", workspace=Path(self.workspace or Path.cwd()))
+            if self.controller.state.session_id == session_id:
+                return
+        try:
+            await self._backend.delete_session(session_id)
+        except Exception as exc:  # noqa: BLE001 — surface server and transport failures
+            self._notify("session", f"Could not delete {session_id}: {exc}", level="warning")
+            return
+        for key in [key for key in self._native_drafts if key[0] == session_id]:
+            del self._native_drafts[key]
+        self._notify("session", f"Deleted {session_id}")
 
     async def _choose_resume_workspace(self, current: Path, summary: ThreadSummary) -> str:
         saved = summary.workspace_root

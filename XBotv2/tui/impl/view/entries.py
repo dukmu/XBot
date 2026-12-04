@@ -39,7 +39,7 @@ from textual.strip import Strip
 from textual.widget import Widget
 from textual.widgets import Button, Static
 
-from XBotv2.session.api.records import DisplayBodyPage
+from XBotv2.session.api.records import DisplayBody, DisplayBodyPage
 from XBotv2.tui.impl.view.blocks import (
     BLOCK_MAX_LINES,
     BLOCK_PREVIEW_LINES,
@@ -64,7 +64,7 @@ EntryWidget {
     width: 1fr;
     margin-bottom: 0;
 }
-EntryWidget.user, EntryWidget.assistant {
+EntryWidget.user, EntryWidget.assistant-reply {
     margin-bottom: 1;
 }
 EntryWidget.notice, EntryWidget.error {
@@ -93,7 +93,9 @@ EntryWidget ClampedBlock:focus {
 }
 EntryWidget > .reasoning {
     color: ansi_default;
-    text-style: dim;
+}
+EntryWidget > .reasoning.collapsed > .block-body {
+    max-height: 2;
 }
 EntryWidget > .tool-call > .block-head { color: ansi_default; }
 EntryWidget > .tool-call > .block-body { text-style: dim; }
@@ -358,7 +360,11 @@ def entry_header(entry: Entry, *, assistant_label: str = "Assistant") -> str:
 
 def entry_body(entry: Entry) -> str:
     """The entry's body text, with structured payloads rendered readably."""
-    if isinstance(entry, (UserEntry, AssistantEntry)):
+    if isinstance(entry, AssistantEntry):
+        if entry.body_ref and entry.body_ref.length > len(entry.content):
+            return entry.content
+        return entry.content if entry.content.strip() else ""
+    if isinstance(entry, UserEntry):
         return entry.content
     if isinstance(entry, ToolEntry):
         parts: list[str] = []
@@ -601,7 +607,7 @@ def entry_widget(
     else:
         if not isinstance(entry, (UserEntry, AssistantEntry)):
             children.append(Static(_header(entry, assistant_label), classes="meta"))
-        if isinstance(entry, AssistantEntry) and entry.reasoning:
+        if isinstance(entry, AssistantEntry) and _has_reasoning(entry, body_reader):
             children.append(_reasoning_block(entry, live_reasoning, expanded_block_lines, body_reader))
         if body := entry_body(entry):
             children.append(_body_block(
@@ -612,7 +618,11 @@ def entry_widget(
         children.append(attachments)
     if entry.turn_footer:
         children.append(Static(_turn_summary(entry.turn_footer), classes="turn-footer"))
-    return EntryWidget(*children, name=entry.id, classes=entry_classes(entry))
+    widget = EntryWidget(*children, name=entry.id, classes=entry_classes(entry))
+    if isinstance(entry, AssistantEntry):
+        widget.set_class(bool(entry_body(entry) or entry.turn_footer), "assistant-reply")
+        widget.display = bool(children)
+    return widget
 
 
 async def prepare_entry_body(
@@ -743,6 +753,7 @@ async def update_entry_widget(
         not isinstance(previous, AssistantEntry)
         or entry.streaming != previous.streaming
         or entry.reasoning != previous.reasoning
+        or entry.reasoning_ref != previous.reasoning_ref
     ):
         await _sync_reasoning(widget, entry, live_reasoning, expanded_block_lines, body_reader)
     if entry_body_changed(entry, previous):
@@ -751,6 +762,10 @@ async def update_entry_widget(
             renderable=body_renderable, max_lines=expanded_block_lines,
             body_reader=body_reader, before_body_layout=before_body_layout,
         )
+    if isinstance(entry, AssistantEntry):
+        reply = bool(entry_body(entry) or entry.turn_footer)
+        widget.set_class(reply, "assistant-reply")
+        widget.display = reply or _has_reasoning(entry, body_reader)
     return True
 
 
@@ -763,22 +778,33 @@ def entry_body_changed(entry: Entry, previous: Entry | None) -> bool:
     )
 
 
-def _reasoning_block(entry: AssistantEntry, live_reasoning: bool, max_lines: int, body_reader) -> ClampedBlock:
+def _reasoning_source(entry: AssistantEntry, body_reader) -> DisplayBody | None:
     ref = entry.reasoning_ref
-    if ref and ref.length > len(ref.preview) and body_reader:
+    return ref if body_reader is not None and ref and ref.length > len(entry.reasoning) else None
+
+
+def _has_reasoning(entry: AssistantEntry, body_reader) -> bool:
+    return bool(entry.reasoning.strip()) or _reasoning_source(entry, body_reader) is not None
+
+
+def _reasoning_block(
+    entry: AssistantEntry, live_reasoning: bool, max_lines: int, body_reader, *, expanded: bool = False,
+) -> ClampedBlock:
+    if ref := _reasoning_source(entry, body_reader):
         return LazyBodyBlock(
-            ref.preview, length=ref.length,
+            entry.reasoning.strip(), length=ref.length,
             reader=lambda offset: body_reader(entry.id, "reasoning", offset),
             label="Think", classes="reasoning", always_show_label=True,
-            max_lines=max_lines, limit_expanded=True,
+            max_lines=max_lines, limit_expanded=True, expanded=expanded,
         )
     return ClampedBlock(
-        entry.reasoning,
+        entry.reasoning.strip(),
         label="Think",
         classes="reasoning",
         always_show_label=True,
         always_collapsible=True,
         collapse_after_streaming=True,
+        expanded=expanded,
         streaming=entry.streaming,
         auto_expand_streaming=live_reasoning,
         preview_lines=0 if entry.streaming and not live_reasoning else BLOCK_PREVIEW_LINES,
@@ -790,17 +816,31 @@ async def _sync_reasoning(
     widget: EntryWidget, entry: AssistantEntry, live_reasoning: bool, max_lines: int, body_reader,
 ) -> None:
     existing = _child(widget, ".reasoning")
-    if not entry.reasoning:
+    if not _has_reasoning(entry, body_reader):
         if existing is not None:
             await existing.remove()
         return
-    if type(existing) is ClampedBlock:
+    ref = _reasoning_source(entry, body_reader)
+    if isinstance(existing, LazyBodyBlock) and ref is not None:
+        existing.update_source(
+            entry.reasoning.strip(), length=ref.length,
+            reader=lambda offset: body_reader(entry.id, "reasoning", offset),
+            unit=existing.unit, marker_style=existing.marker_style,
+        )
+        return
+    if isinstance(existing, ClampedBlock) and not isinstance(existing, LazyBodyBlock) and ref is None:
         existing.auto_expand_streaming = live_reasoning
         existing.preview_lines = 0 if entry.streaming and not live_reasoning else BLOCK_PREVIEW_LINES
-        existing.show(entry.reasoning, streaming=entry.streaming)
+        existing.show(entry.reasoning.strip(), streaming=entry.streaming)
         return
-    if existing is None:
-        await widget.mount(_reasoning_block(entry, live_reasoning, max_lines, body_reader), before=0)
+    expanded = False
+    if isinstance(existing, ClampedBlock):
+        existing.show(entry.reasoning.strip(), streaming=entry.streaming)
+        expanded = existing.expanded
+        await existing.remove()
+    await widget.mount(
+        _reasoning_block(entry, live_reasoning, max_lines, body_reader, expanded=expanded), before=0,
+    )
 
 
 async def _sync_body(

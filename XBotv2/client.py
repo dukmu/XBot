@@ -35,7 +35,7 @@ from XBotv2.session.api.contracts import SessionMode, SessionSummary, ThreadSumm
 from XBotv2.session.api.protocol import ScopeFound, ScopeInfo, SessionWorkspaceRequest
 from XBotv2.session.api.protocol import CloseResponse, DeleteSessionResponse, ForkResponse, InterruptResponse, MessageRequest, OpenSessionRequest, OpenSessionResponse, OpenThreadRequest, PendingInputListResponse, PendingInputUpdateRequest, RegenerateRequest, SessionListResponse, ThreadListResponse, UndoRequest
 from XBotv2.commands.api.protocol import CommandListResponse, CommandRequest, CommandResponse
-from XBotv2.workspaces.api.protocol import WorkspaceListResponse, WorkspaceSessionPageResponse
+from XBotv2.workspaces.api.protocol import ArchivedSessionsResponse, WorkspaceListResponse, WorkspaceSessionPageResponse
 from XBotv2.protocol.api.sse import SSE_KEEPALIVE_SECONDS, SseDecoder, decode_server_event
 from XBotv2.protocol.api.version import PROTOCOL_VERSION
 from XBotv2.core.api.domain import Cursor, InputDelivery
@@ -221,6 +221,14 @@ class XBotClient:
         return await self._request(
             "GET", "/workspaces/archived-sessions", WorkspaceSessionPageResponse,
             params={"limit": limit, "cursor": cursor},
+        )
+
+    async def set_session_archived(
+        self, session_id: str, archived: bool,
+    ) -> ArchivedSessionsResponse:
+        return await self._request(
+            "PUT" if archived else "DELETE", f"/sessions/{_segment(session_id)}/archive",
+            ArchivedSessionsResponse,
         )
 
     async def open_session(

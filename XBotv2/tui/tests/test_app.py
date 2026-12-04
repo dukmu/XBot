@@ -1290,7 +1290,7 @@ async def test_slash_session_without_an_argument_opens_a_picker() -> None:
         await settle(pilot)
         assert bool(app.query(SelectionPanel))
         values = [option.value for option in app.query_one(SelectionPanel).model.options]
-        assert values == ["one", "two"]
+        assert values == ["one", "two", "\0manage", "\0archived"]
 
 
 async def test_slash_session_starts_on_the_current_session_in_a_long_catalog() -> None:
@@ -2509,7 +2509,8 @@ async def test_session_picker_navigates_pages_and_selects_session() -> None:
         composer.load_text("/session")
         await pilot.press("enter")
         await settle(pilot)
-        assert len(app.query_one(SelectionPanel).model.options) == 101
+        options = app.query_one(SelectionPanel).model.options
+        assert sum(not option.value.startswith("\0") for option in options) == 100
         await pilot.press("up", "enter")
         await settle(pilot)
         assert [option.label for option in app.query_one(SelectionPanel).model.options] == ["← Previous page", "item-100"]
