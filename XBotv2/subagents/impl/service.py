@@ -342,10 +342,17 @@ class SubagentLauncher:
         finally:
             await subscription.aclose()
             try:
-                await self.submit(self.parent_thread_id, InboxItem(
-                    target=InboxTarget.NEXT_STEP,
-                    input=RuntimeInput(source=thread_id, event="subagent/completed", content=f"Subagent {thread_id} {turn.status}"),
-                ), wake=False)
+                if turn.status not in {"accepted", "started"}:
+                    notice = InboxItem(
+                        id=f"subagent-completed-{turn.input_id}",
+                        target=InboxTarget.NEXT_STEP,
+                        input=RuntimeInput(
+                            source=thread_id,
+                            event="subagent/completed",
+                            content=f"Subagent {thread_id} {turn.status}",
+                        ),
+                    )
+                    await self.submit(self.parent_thread_id, notice, wake=True)
             except (SessionNotFound, ThreadNotActive):
                 logging.getLogger("xbotv2.subagents").debug("Parent closed before child completion notice", exc_info=True)
             except OperationError as exc:

@@ -1,12 +1,15 @@
 """Subagent collaboration uses session-owned threads and ordinary jobs."""
 
+import asyncio
+from contextlib import aclosing
+
 import pytest
 
 from XBotv2.agents.api.contracts import AgentDefinition, AgentSelection
 from XBotv2.session.api.contracts import ThreadSummary
 from XBotv2.subagents.api.contracts import SubagentAgentError, SubagentsConfig
 from XBotv2.subagents.impl.control import ChildControl
-from XBotv2.subagents.impl.service import SubagentLauncher, SubagentCoordinator
+from XBotv2.subagents.impl.service import SubagentCoordinator, SubagentLauncher
 
 
 def test_max_live_threads_defaults_to_unlimited_and_accepts_none():
@@ -131,7 +134,6 @@ async def test_launcher_resumes_only_a_direct_inactive_child():
 
 @pytest.mark.asyncio
 async def test_wait_freezes_the_current_child_turn():
-    import asyncio
     from XBotv2.subagents.impl.service import _Turn
 
     child = ThreadSummary(session_id="parent-session", thread_id="child", status="active", kind="subagent", parent_thread_id="parent-thread", agent="explorer")
@@ -250,8 +252,56 @@ async def test_expired_event_window_uses_frozen_execution():
     turn = _Turn("first", claimed=True, turn_id="first-turn", status="started")
     await launcher._observe("child", turn, subscription)
     assert turn.done.is_set() and turn.status == "completed"
-    assert notices == [("parent-thread", "subagent/completed", False)]
+    assert notices == [("parent-thread", "subagent/completed", True)]
     assert stream.subscriber_count == 0
+
+
+@pytest.mark.asyncio
+async def test_child_completion_wakes_idle_parent_once(tmp_path):
+    from XBotv2.agentloop.api.contracts import AGENT_LOOP
+    from XBotv2.core.api.paths import RuntimePaths
+    from XBotv2.llm.impl.mock import MockLLM
+    from XBotv2.session.api.contracts import SESSIONS, THREAD_EVENTS, OpenThread
+    from XBotv2.subagents.api.contracts import SUBAGENT_CONTROL, ChildInteraction, ChildState
+    from XBotv2.tests.runtime import engine_of, thread_scope
+
+    workspace = tmp_path / "workspace"
+    agents = workspace / ".agents"
+    agents.mkdir(parents=True)
+    (agents / "reviewer.md").write_text(
+        "---\ndescription: Review the fixture\nmode: subagent\n---\nReview.", encoding="utf-8",
+    )
+    parent_model = MockLLM([{"content": "I received the child result."}])
+    parent = await thread_scope(
+        paths=RuntimePaths.from_data_dir(tmp_path / "data"), session_id="parent-wakeup",
+        workspace_root=workspace, provider_name="mock", llm_override=parent_model,
+    )
+    try:
+        await parent.root.require(SESSIONS).open_thread(OpenThread(
+            session_id="parent-wakeup", thread_id="child", parent_thread_id="main",
+            mode="new", workspace_root=None, provider_name=None, no_plugins=False,
+            selected_agent="reviewer",
+            model_override=MockLLM([{"content": "Child result."}]),
+        ))
+        control = parent.require(SUBAGENT_CONTROL)
+        async with asyncio.timeout(5), aclosing(parent.require(THREAD_EVENTS).subscribe()) as events:
+            result = await control.interact(ChildInteraction(
+                sender={"session_id": "parent-wakeup", "thread_id": "main"},
+                action="send", thread_id="child", message="Do the child task.",
+            ))
+            assert isinstance(result, ChildState), result
+            async for frame in events:
+                if frame.event.kind == "turn_ended":
+                    break
+        notices = [message for message in engine_of(parent).messages
+                   if message.kind == "runtime_notice" and message.event == "subagent/completed"]
+        assert [(notice.source, notice.parts[0].text) for notice in notices] == [
+            ("child", "Subagent child completed"),
+        ]
+        assert parent_model.call_count == 1
+        assert not await parent.require(AGENT_LOOP).resume_pending_inputs()
+    finally:
+        await parent.root.close()
 
 
 @pytest.mark.asyncio

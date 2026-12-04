@@ -23,7 +23,7 @@ import asyncio
 import json
 import re
 import xml.etree.ElementTree as ET
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, AsyncIterator, Literal
@@ -5986,32 +5986,14 @@ async def test_general_message_uses_session_event_stream(http_app) -> None:
         no_plugins=True,
         llm_override=llm,
     )
-    events = ctx.require(THREAD_EVENTS).subscribe()
-    job_id = await _start_background_shell(
-        ctx,
-        "printf done",
-    )
-    await ctx.jobs.wait([job_id], timeout=1)
-
-    # The completion is broadcast as a notice and staged in the inbox; it
-    # must NOT start a turn on its own.
     observed = []
-    async with asyncio.timeout(1):
-        while not {
-            QueueReplacedEvent,
-            JobCompletedEvent,
-        }.issubset({type(event) for event in observed}):
+    async with asyncio.timeout(5), aclosing(ctx.require(THREAD_EVENTS).subscribe()) as events:
+        job_id = await _start_background_shell(ctx, "printf done")
+        expected = {QueueReplacedEvent, JobCompletedEvent, LoopTurnEnded}
+        while not expected.issubset({type(event) for event in observed}):
             observed.append((await anext(events)).event)
-    await asyncio.sleep(0.05)
-    assert llm.call_count == 0, "general message must not wake a turn"
-    assert len(ctx.require(INBOX)) == 1
-
-    # The next user turn consumes it into the model context.
-    await asyncio.wait_for(
-        asyncio.create_task(_drain_stream(_runtime_command(ctx, "continue", "req-2"))),
-        timeout=3,
-    )
     assert llm.call_count == 1
+    assert len(ctx.require(INBOX)) == 0
     runtime_msgs = [
         "".join(part.text for part in message.parts if isinstance(part, TextPart))
         for message in llm.request_history[0].messages
@@ -6038,10 +6020,7 @@ async def test_background_task_updates_and_completion_use_session_stream(
     monkeypatch.setattr(
         "XBotv2.jobs.impl.shell.run_shell_command", run
     )
-    llm = MockLLM(responses=[
-        {"content": "session title"},
-        {"content": "task acknowledged"},
-    ])
+    llm = MockLLM(responses=[{"content": "task acknowledged"}])
     http_app.state.test_context.require(LLM).unregister("openai")
     http_app.state.test_context.require(LLM).register("openai", lambda *_: llm)
     ctx = await http_app.state.manager.open_session(
@@ -6052,28 +6031,17 @@ async def test_background_task_updates_and_completion_use_session_stream(
         no_plugins=True,
         llm_override=llm,
     )
-    events = ctx.require(THREAD_EVENTS).subscribe()
-
-    job_id = await _start_background_shell(ctx, "printf result")
-
-    # Completion is broadcast as a notice and staged in the agent inbox, but
-    # must NOT wake a turn on its own.
     notice = None
-    while notice is None:
-        event = (await asyncio.wait_for(anext(events), timeout=5)).event
-        if isinstance(event, JobCompletedEvent):
-            notice = event
+    ended = False
+    async with asyncio.timeout(5), aclosing(ctx.require(THREAD_EVENTS).subscribe()) as events:
+        job_id = await _start_background_shell(ctx, "printf result")
+        while notice is None or not ended:
+            event = (await anext(events)).event
+            if isinstance(event, JobCompletedEvent):
+                notice = event
+            ended |= isinstance(event, LoopTurnEnded)
     assert notice.view.id == job_id
     assert notice.view.state == "succeeded"
-    await asyncio.sleep(0.05)
-    assert llm.call_count == 0, "completion must not wake an LLM turn"
-    assert len(ctx.require(INBOX)) == 1
-
-    # The next user turn consumes the staged completion all at once.
-    await asyncio.wait_for(
-        asyncio.create_task(_drain_stream(_runtime_command(ctx, "continue", "req-2"))),
-        timeout=3,
-    )
     assert llm.call_count == 1
     runtime_msgs = [
         message
@@ -6083,7 +6051,6 @@ async def test_background_task_updates_and_completion_use_session_stream(
             part.text for part in message.parts if isinstance(part, TextPart)
         )
     ]
-    assert len(runtime_msgs) == 1
     assert len(runtime_msgs) == 1
     runtime_text = "".join(
         part.text for part in runtime_msgs[0].parts if isinstance(part, TextPart)
@@ -6096,7 +6063,7 @@ async def test_background_task_updates_and_completion_use_session_stream(
     assert payload["view"]["state"] == "succeeded"
     assert len(ctx.require(INBOX)) == 0
     assert [message.kind for message in ctx.require(LOOP_STATE).history.snapshot()] == [
-        "runtime_notice", "human_input", "assistant",
+        "runtime_notice", "assistant",
     ]
 
 @pytest.mark.asyncio
@@ -6104,6 +6071,8 @@ async def test_multiple_completions_keep_distinct_inbox_messages(
     http_app, monkeypatch
 ) -> None:
     release_first = asyncio.Event()
+    first_request = asyncio.Event()
+    release_model = asyncio.Event()
 
     async def run(command, **kwargs):
         if command == "printf one":
@@ -6114,10 +6083,15 @@ async def test_multiple_completions_keep_distinct_inbox_messages(
     monkeypatch.setattr(
         "XBotv2.jobs.impl.shell.run_shell_command", run
     )
-    llm = MockLLM(responses=[
-        {"content": "session title"},
-        {"content": "ok"},
-    ])
+    class GatedModel(MockLLM):
+        async def _astream_once(self, request):
+            if not first_request.is_set():
+                first_request.set()
+                await release_model.wait()
+            async for chunk in super()._astream_once(request):
+                yield chunk
+
+    llm = GatedModel(responses=[{"content": "first completion"}, {"content": "both complete"}])
     http_app.state.test_context.require(LLM).unregister("openai")
     http_app.state.test_context.require(LLM).register("openai", lambda *_: llm)
     ctx = await http_app.state.manager.open_session(
@@ -6128,32 +6102,24 @@ async def test_multiple_completions_keep_distinct_inbox_messages(
         no_plugins=True,
         llm_override=llm,
     )
-    await _start_background_shell(ctx, "printf one")
-    await _start_background_shell(ctx, "printf two")
     try:
-        async with asyncio.timeout(5):
-            while len(ctx.require(INBOX)) != 1:
+        async with asyncio.timeout(5), aclosing(ctx.require(THREAD_EVENTS).subscribe()) as events:
+            one = await _start_background_shell(ctx, "printf one")
+            two = await _start_background_shell(ctx, "printf two")
+            await first_request.wait()
+            release_first.set()
+            while not ctx.require(INBOX).pending:
                 await asyncio.sleep(0.01)
-        first = ctx.require(INBOX).pending[0]
-        assert json.loads(ET.fromstring(first.input.content).findtext("payload"))["view"]["label"] == "printf two"
+            assert [item.id for item in ctx.require(INBOX).pending] == [f"job-completed-{one}"]
+            release_model.set()
+            async for frame in events:
+                if isinstance(frame.event, LoopTurnEnded):
+                    assert frame.event.turn == 1
+                    break
     finally:
         release_first.set()
-    async with asyncio.timeout(5):
-        while len(ctx.require(INBOX)) != 2:
-            await asyncio.sleep(0.01)
-    pending = ctx.require(INBOX).pending
-    assert len({item.id for item in pending}) == 2
-    # Completions stage into the inbox without waking a turn.
-    assert llm.call_count == 0, "completions must not wake an LLM turn"
-    assert len(ctx.require(INBOX)) == 2
-
-    # The next user turn atomically claims all staged inputs while preserving
-    # their individual message identities and order.
-    await asyncio.wait_for(
-        asyncio.create_task(_drain_stream(_runtime_command(ctx, "go", "req-2"))),
-        timeout=3,
-    )
-    assert llm.call_count == 1
+        release_model.set()
+    assert llm.call_count == 2
     runtime_msgs = [
         "".join(part.text for part in message.parts if isinstance(part, TextPart))
         for message in llm.request_history[-1].messages
@@ -6169,8 +6135,9 @@ async def test_multiple_completions_keep_distinct_inbox_messages(
     ]
     assert commands == ["printf two", "printf one"]
     assert len(ctx.require(INBOX)) == 0
-    assert [message.kind for message in ctx.require(LOOP_STATE).history.snapshot()] == [
-        "runtime_notice", "runtime_notice", "human_input", "assistant",
+    history = ctx.require(LOOP_STATE).history.snapshot()
+    assert [message.id for message in history if message.kind == "runtime_notice"] == [
+        f"job-completed-{two}", f"job-completed-{one}",
     ]
 
 @pytest.mark.asyncio

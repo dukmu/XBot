@@ -45,8 +45,10 @@ interrupt, close, and resume require a direct child. Wait supports any or all
 of the selected children, and returns when the selected work is ready, the
 wait times out, or a new instruction steers the caller. Read returns the
 latest completed task reply with a character cursor for long replies.
-Completion notices report the child thread and its status. Read the reply
-with that thread ID before integrating the result.
+Each completed child task adds one notice to the parent thread. It reports
+the child thread and its status. An ongoing parent turn reads it at the next
+step. An idle parent starts a turn to read it. Read the reply with that child
+thread ID before integrating the result.
 Closing a child releases its live slot and preserves its history.
 
 Clients use `subagent.spawn`, `subagent.list`, and `subagent.interact` through

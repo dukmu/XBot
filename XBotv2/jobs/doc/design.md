@@ -12,11 +12,11 @@ Tree `jobs` mounts process registry and child-compatible thread endpoints in Age
 
 ### Events and failure behavior
 
-The registry awaits `JOB_UPDATED` and `JOB_COMPLETED` in the owner scope. The handler sends the latter to the active client's event stream and submits one passive completion to AgentLoop.
+The registry awaits `JOB_UPDATED` and `JOB_COMPLETED` in the owner scope. The handler publishes job status to the client and submits one completion notice to AgentLoop.
 
 ### Model context and cache
 
-Completion is a bounded attributed `RuntimeInput` submitted to `NEXT_STEP` with `wake=False`. The prior history can retain it without repeated injection. Job progress is a client event. Possible Tool discovery changes the model schema set.
+Completion adds one attributed `RuntimeInput` keyed by the job ID. An ongoing turn reads it at the next step. An idle thread starts a turn to read it. The notice stays in conversation history after consumption. Job progress is a client event. Tool discovery can change the model schema set.
 
 ### State and lifecycle
 

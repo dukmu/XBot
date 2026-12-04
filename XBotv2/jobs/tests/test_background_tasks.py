@@ -2,6 +2,7 @@
 
 import asyncio
 import sys
+from contextlib import aclosing
 from dataclasses import dataclass
 
 import pytest
@@ -87,7 +88,7 @@ async def test_job_completion_event_survives_an_unavailable_agent_inbox():
 
     class UnavailableAgent:
         async def submit_input(self, item, *, wake):
-            assert item.input.event == "job/completed" and not wake
+            assert item.input.event == "job/completed" and wake
             raise OperationError("busy", "The inbox is temporarily unavailable.")
 
     context = Context()
@@ -537,13 +538,20 @@ async def test_shell_job_details_survive_runtime_restart(tmp_path):
         await reopened.close()
 
 
-async def test_idle_unload_defers_for_child_job_and_reopen_keeps_its_passive_notice(tmp_path):
+async def test_job_completion_wakes_idle_child_once_and_persists_the_notice(tmp_path):
     from XBotv2.agentloop.api.contracts import AGENT_LOOP
     from XBotv2.core.api.paths import RuntimePaths
     from XBotv2.jobs.api.contracts import JOBS
     from XBotv2.llm.impl.mock import MockLLM
     from XBotv2.runtime import open_runtime
-    from XBotv2.session.api.contracts import SESSIONS, OpenSession, OpenThread, ThreadNotActive
+    from XBotv2.session.api.contracts import (
+        SESSIONS,
+        THREAD_EVENTS,
+        OpenSession,
+        OpenThread,
+        ThreadNotActive,
+    )
+    from XBotv2.tests.runtime import engine_of
 
     paths = RuntimePaths.from_data_dir(tmp_path / "data")
     root = await open_runtime(paths=paths)
@@ -552,9 +560,11 @@ async def test_idle_unload_defers_for_child_job_and_reopen_keeps_its_passive_not
         await sessions.open(OpenSession(
             "idle-child", "main", str(tmp_path), "mock", "new", True, interactive=False,
         ))
+        model = MockLLM([{"content": "Ready."}])
         child = await sessions.open_thread(OpenThread(
             session_id="idle-child", thread_id="child", parent_thread_id="main",
             mode="new", workspace_root=None, provider_name="mock", no_plugins=True,
+            model_override=model,
         ))
         jobs = child.require(JOBS)
         job = await jobs.create(spec=_Spec(), owner="test")
@@ -567,31 +577,29 @@ async def test_idle_unload_defers_for_child_job_and_reopen_keeps_its_passive_not
         assert await sessions.locate("idle-child", "child") is child
         await sessions.locate("idle-child", "main")
 
-        runner.release.set()
-        await jobs.wait([job.id], timeout=5)
-        async with asyncio.timeout(5):
-            while not child.require(AGENT_LOOP).pending_input_count:
-                await asyncio.sleep(0.01)
-            await asyncio.sleep(0.01)
-            await sessions._reap_idle()
+        async with asyncio.timeout(5), aclosing(child.require(THREAD_EVENTS).subscribe()) as events:
+            runner.release.set()
+            await jobs.wait([job.id], timeout=5)
+            async for frame in events:
+                if frame.event.kind == "turn_ended":
+                    break
+        assert model.call_count == 1
+        await asyncio.sleep(0.01)
+        await sessions._reap_idle()
         with pytest.raises(ThreadNotActive):
             await sessions.locate("idle-child", "child")
 
-        model = MockLLM([{"content": "Ready."}])
         reopened = await sessions.open_thread(OpenThread(
             session_id="idle-child", thread_id="child", parent_thread_id="main",
             mode="resume", workspace_root=None, provider_name=None,
             no_plugins=True, model_override=model,
         ))
         loop = reopened.require(AGENT_LOOP)
-        assert loop.pending_input_count == 1
-        assert not loop.wakeup_pending
-        assert model.call_count == 0
-        await loop.send_message("Continue", "continue-input")
-        async with asyncio.timeout(5):
-            while loop.busy:
-                await asyncio.sleep(0.01)
+        assert not loop.pending_input_count
+        assert not await loop.resume_pending_inputs()
+        notices = [message for message in engine_of(reopened).messages
+                   if message.kind == "runtime_notice" and message.event == "job/completed"]
+        assert [message.id for message in notices] == [f"job-completed-{job.id}"]
         assert model.call_count == 1
-        assert loop.pending_input_count == 0
     finally:
         await root.close()

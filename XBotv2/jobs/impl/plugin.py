@@ -140,6 +140,7 @@ class JobHandlers:
         try:
             await self._engine.submit_input(
                 InboxItem(
+                    id=f"job-completed-{view.id}",
                     target=InboxTarget.NEXT_STEP,
                     input=RuntimeInput(
                         source=view.id,
@@ -153,7 +154,7 @@ class JobHandlers:
                         ),
                     ),
                 ),
-                wake=False,
+                wake=True,
             )
         except OperationError as error:
             _log.warning("job completion input was not queued job_id=%s code=%s", view.id, error.code)
