@@ -10,8 +10,9 @@ standard tool service so the permission guard evaluates them.
 - **Resource requests:** Interactive Agents use `request_access`.
   Ordinary Tool and host-shell approvals open when the Agent calls the Tool.
 - **Commands:** `/permission` inspects and updates session policy/grants.
-- **Routes:** Permissions owns
-  `POST /sessions/{session_id}/threads/{thread_id}/interactions/permission-response`.
+- **Routes:** Permissions owns `permission-response` and
+  `permission-review/takeover` under
+  `/sessions/{session_id}/threads/{thread_id}/interactions`. Both use `POST`.
 
 ## Policy contracts
 

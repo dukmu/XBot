@@ -62,6 +62,23 @@ frontmatter. It can set `tool_policy`, `model_policy`, and execution `limits`.
 Active plugins validate any `plugin_config` entries they own. Permissions and
 Sandbox consume their own role settings.
 
+Use `permissions.agent_policies` in the Permissions plugin YAML for role defaults.
+The role's Markdown `plugin_config.permissions` overlays the fields it declares.
+For example, the following role disables network access and narrows file reads
+while inheriting the existing tool rules.
+
+```yaml
+plugin_config:
+  sandbox:
+    network: false
+  permissions:
+    paths:
+      external_read: deny
+```
+
+File access remains under Permissions. The role's Sandbox settings apply to
+process isolation and network access. Parent restrictions still apply.
+
 Use the `subagent` Tool to discover eligible roles, start a child, or list
 direct children. Use `interact` to send a follow-up, wait, interrupt, close,
 or resume. Keep a child's thread ID across follow-ups. Prefer a background
@@ -82,7 +99,12 @@ thread and keeps the grant scoped to that thread. [Subagents](../../../../subage
 | Run one shell command on the host with an active sandbox | `shell` or `start_shell` with `sandbox_permissions=require_escalated` and a reason. |
 
 An automatic approval is one-use. A human session grant for host execution
-matches the approved tool, command, and working directory. [Approval rules](../../../../permissions/doc/configuration.md#typed-approval-interaction)
+matches the approved tool, command, and working directory. Set `review.mode`
+to `auto_review` under `config` in the Permissions plugin entry. With
+`model_route: null`, the reviewer uses
+the main thread's current provider and model, including for child requests.
+Esc during review opens ordinary manual approval. Read a denial's reason
+before choosing another action. [Approval rules](../../../../permissions/doc/configuration.md#typed-approval-interaction)
 
 ## Choose the Agent capability
 

@@ -86,9 +86,25 @@ permission-response endpoint. Per-thread snapshots and SSE continue to carry
 the current thread's own requests. Reconnecting the TUI can recover a live
 child approval while viewing the main thread.
 
-Ordinary tool grants authorize tool calls. A sandbox resource grant is applied
-by the sandbox owner. User-input answers supply data to the waiting tool and
-carry no permission grant.
+Permissions owns both tool approvals and path grants. Its path service supplies
+the effective restrictions used by file tools and Sandbox. A user-input answer
+supplies data to the waiting tool and carries no grant.
+
+### Automatic review and manual takeover
+
+The `permission_review` SSE payload carries `interaction_id`, the requesting
+`thread_id`, `subject`, `status` and `reason`. Render `reviewing` as live
+activity and show the reason when the reviewer approves or denies an action.
+The display event carries no authority and does not add to the model's history.
+Automatic approvals apply once.
+
+During a review, send `POST /sessions/{session_id}/threads/{thread_id}/interactions/permission-review/takeover`
+with `{"request_id":"<interaction-id>"}`. The server returns a boolean. A false
+response can mean the verdict already arrived. Textual consumes the Esc that
+targeted the review even in this race. Once the server publishes
+`status="needs_human"`, wait for the normal permission request and render its
+`review_reason`. For a delegated request, refresh the session pending list and
+send the decision to the originating thread. [Permission configuration](../../../../permissions/doc/configuration.md)
 
 ## History, resume, status, and usage
 
