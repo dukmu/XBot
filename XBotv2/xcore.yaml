@@ -338,6 +338,7 @@
         rules:
           - {tool_pattern: '(?:edit|path|shell|start_shell|.*subagent.*)', decision: deny}
     rules:
+      - {tool_pattern: caption, decision: allow}
       - {tool_pattern: goal, decision: allow}
       - {tool_pattern: compact, decision: allow}
       - {tool_pattern: 'job', decision: allow}

@@ -33,7 +33,7 @@ thread model. Set `model_route: {provider: opencode-go, model: deepseek-v4.1-fla
 to borrow a specific route for title generation. The title output budget is
 capped by that model's configured output limit.
 
-The default enables `auto` and `allow_access`, uses a 60-character title, and reserves 96 output tokens when model captions are enabled. Set `auto: false` to keep only manual captioning. The `caption` tool accepts `action: "get"` or `"set"` when access is enabled on the main Agent. Retry bookkeeping is runtime-local.
+The default enables `auto` and `allow_access`, uses a 60-character title, and caps automatic model captions at 4096 output tokens within the selected model's limit. The default permission policy allows the main Agent to call `caption` with `action: "get"` or `"set"` without prompting the user. Set `auto: false` to keep only manual captioning, or `allow_access: false` to remove the tool from the main Agent. Retry bookkeeping is runtime-local.
 
 ## Complete configuration example
 
