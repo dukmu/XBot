@@ -1503,8 +1503,20 @@ mount_thread.Config = getattr(ConfiguredPlugin, "Config", None)
                     {"content": "first child reply"}, {"content": "second child reply"},
                 ])
                 self.requests = []
+                self.parent = MockLLM(responses=[
+                    {"content": "Received the first result."},
+                    {"content": "Received the second result."},
+                ])
 
             async def _astream_once(self, request):
+                last = request.messages[-1]
+                if isinstance(last, ProviderUser) and any(
+                    isinstance(part, TextPart) and part.text.startswith("Subagent ")
+                    for part in last.parts
+                ):
+                    async for event in self.parent._astream_once(request):
+                        yield event
+                    return
                 self.requests.append(request)
                 async for event in super()._astream_once(request):
                     yield event

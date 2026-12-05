@@ -375,9 +375,11 @@ test("shows help as a searchable command directory", async ({ page }, testInfo) 
 test("pastes a clipboard image directly into the composer", async ({ page }) => {
   await openDemoSession(page);
   const composer = page.getByRole("textbox", { name: "Message XBot" });
+  await expect(composer).toBeEnabled();
   await composer.evaluate((element) => {
     const transfer = new DataTransfer();
-    transfer.items.add(new File([new Uint8Array([137, 80, 78, 71])], "clipboard.png", { type: "image/png" }));
+    const bytes = Uint8Array.from(atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="), (character) => character.charCodeAt(0));
+    transfer.items.add(new File([bytes], "clipboard.png", { type: "image/png" }));
     element.dispatchEvent(new ClipboardEvent("paste", {
       bubbles: true,
       cancelable: true,
@@ -399,6 +401,7 @@ test("pastes a clipboard image directly into the composer", async ({ page }) => 
 
 test("accepts a file through the DSh whole-window drop surface", async ({ page }) => {
   await openDemoSession(page);
+  await expect(page.getByRole("textbox", { name: "Message XBot" })).toBeEnabled();
   await page.evaluate(() => {
     const transfer = new DataTransfer();
     transfer.items.add(new File(["report"], "drop.txt", { type: "text/plain" }));

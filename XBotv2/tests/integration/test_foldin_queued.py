@@ -599,7 +599,10 @@ async def test_background_job_failure_and_cancel_notices_are_consumed_once(
     foldin_app,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    llm = MockLLM(responses=[{"content": "acknowledged"}, {"content": "done"}])
+    llm = MockLLM(responses=[
+        {"content": "Failure acknowledged"}, {"content": "Cancellation acknowledged"},
+        {"content": "Reviewed"}, {"content": "Done"},
+    ])
     ctx = await _open(foldin_app.state.manager,
         session_id="job-terminal-states",
         thread_id="t",
@@ -628,53 +631,48 @@ async def test_background_job_failure_and_cancel_notices_are_consumed_once(
         result = await invoke_tool_function(start_shell, {"command": command})
         return result.output.parts[0].text.removeprefix("Started ")
 
+    async def wait_for_idle_turn(job_id: str):
+        states = []
+        completion = None
+        ended = False
+        async with asyncio.timeout(3):
+            while not ended or completion is None:
+                event = (await anext(events)).event
+                if isinstance(event, JobUpdatedEvent) and event.view.id == job_id:
+                    states.append(event.view.state)
+                elif isinstance(event, JobCompletedEvent) and event.view.id == job_id:
+                    completion = event.view.state
+                elif isinstance(event, LoopTurnEnded):
+                    ended = True
+        return states, completion
+
     failed_id = await start("fail")
+    failed, failure = await wait_for_idle_turn(failed_id)
     cancelled_id = await start("block")
-    await blocked_started.wait()
+    await asyncio.wait_for(blocked_started.wait(), timeout=3)
     await ctx.require(JOBS).cancel(cancelled_id)
-    await ctx.require(JOBS).wait([failed_id, cancelled_id], timeout=1)
+    cancelled, cancellation = await wait_for_idle_turn(cancelled_id)
 
-    updates: dict[str, list[str]] = {failed_id: [], cancelled_id: []}
-    completions: list[JobCompletedEvent] = []
-    async with asyncio.timeout(1):
-        while any(not states or states[-1] not in {
-            "failed_running", "cancelled_running",
-        } for states in updates.values()) or len(completions) < 2:
-            event = (await anext(events)).event
-            if isinstance(event, JobUpdatedEvent) and event.view.id in updates:
-                updates[event.view.id].append(event.view.state)
-            elif isinstance(event, JobCompletedEvent):
-                completions.append(event)
-
-    assert updates[failed_id][0] == "queued"
-    assert updates[failed_id][-1] == "failed_running"
-    assert updates[cancelled_id][0] == "queued"
-    assert updates[cancelled_id][-1] == "cancelled_running"
-    assert updates[failed_id].count("failed_running") == 1
-    assert updates[cancelled_id].count("cancelled_running") == 1
-    assert {
-        item.view.id: item.view.state for item in completions
-    } == {
-        failed_id: "failed_running",
-        cancelled_id: "cancelled_running",
-    }
-    assert len(ctx.require(INBOX)) == 2
-    assert llm.call_count == 0
+    assert failed[0] == cancelled[0] == "queued"
+    assert failed[-1] == failure == "failed_running"
+    assert cancelled[-1] == cancellation == "cancelled_running"
+    assert failed.count("failed_running") == cancelled.count("cancelled_running") == 1
+    assert len(ctx.require(INBOX)) == 0
+    assert llm.call_count == 2
+    assert [message.kind for message in ctx.require(LOOP_STATE).messages] == [
+        "runtime_notice", "assistant", "runtime_notice", "assistant",
+    ]
 
     await asyncio.wait_for(
         _collect(_runtime_command(ctx, "review jobs", "review-jobs")),
         timeout=3,
     )
-    assert llm.call_count == 1
-    assert len(ctx.require(INBOX)) == 0
-    assert [message.kind for message in ctx.require(LOOP_STATE).messages] == [
-        "runtime_notice", "runtime_notice", "human_input", "assistant",
-    ]
+    assert llm.call_count == 3
     await asyncio.wait_for(
         _collect(_runtime_command(ctx, "next turn", "next-turn")),
         timeout=3,
     )
-    first, second = llm.request_history
+    first, second = llm.request_history[-2:]
     assert second.messages[:len(first.messages)] == first.messages
     assert len(ctx.require(INBOX)) == 0
     assert [
