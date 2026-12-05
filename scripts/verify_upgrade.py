@@ -2,7 +2,7 @@
 
 import argparse
 import asyncio
-from contextlib import closing
+from contextlib import aclosing, closing
 from importlib import import_module
 from pathlib import Path
 import re
@@ -31,6 +31,23 @@ _TAG = re.compile(r"v(\d+)\.(\d+)\.(\d+)\Z")
 _CHILD = "migration-reviewer"
 _PARENT = {"session_id": SESSION_ID, "thread_id": THREAD_ID}
 _CHILD_NOTE = "Keep this note for the next review."
+_CHILD_COMPLETED = f"Subagent {_CHILD} completed"
+_PARENT_ACKNOWLEDGEMENT = "The parent received the review."
+
+
+class _UpgradeModel(NetworkMockLLM):
+    async def stream(self, payload, request_id, fault):
+        last = payload["messages"][-1]
+        if last["role"] == "user" and _CHILD_COMPLETED in str(last.get("content", "")):
+            yield self.encode(payload, request_id, [{
+                "index": 0,
+                "delta": {"role": "assistant", "content": _PARENT_ACKNOWLEDGEMENT},
+                "finish_reason": "stop",
+            }])
+            yield b"data: [DONE]\n\n"
+            return
+        async for chunk in super().stream(payload, request_id, fault):
+            yield chunk
 
 
 def _previous_ref() -> str:
@@ -141,7 +158,7 @@ async def verify(root: Path, previous_executable: Path | None = None) -> None:
     denied_file = workspace / "denied.txt"
     denied_command = "printf unexpected > denied.txt"
 
-    async with NetworkMockLLM(
+    async with _UpgradeModel(
         mock_tools=True, chunk_delay_ms=5,
         shell_command="cat source.txt > generated.txt && cat generated.txt",
     ) as provider:
@@ -210,10 +227,11 @@ async def verify(root: Path, previous_executable: Path | None = None) -> None:
             assert len(requests) == 2
             assert all(request.messages and request.tools for _, request in requests)
             assert any("acceptance input 1" in message.model_dump_json() for message in requests[0][1].messages)
-            final, _ = await _turn(client, cursor=opened.event_cursor, number=2)
-            assert final[:len(history)] == history
+            parent_history, _ = await _turn(client, cursor=opened.event_cursor, number=2)
+            assert parent_history[:len(history)] == history
             assert (workspace / "generated.txt").read_text() == original_source * 2
             assert (workspace / "source.txt").read_text() == original_source
+            parent = (await client.open_session(**_PARENT, mode="resume", include_history=False)).data
             provider.shell_command = denied_command
             await _operation(
                 client, "subagent.interact", sender=_PARENT, action="send",
@@ -226,16 +244,36 @@ async def verify(root: Path, previous_executable: Path | None = None) -> None:
                 for item in child_final[len(child_history):]
             ) == 1
             assert not (await client.list_pending_inputs(SESSION_ID, _CHILD)).items
+
+            async with asyncio.timeout(15), aclosing(
+                client.stream_events(SESSION_ID, THREAD_ID, after=parent.event_cursor)
+            ) as events:
+                async for event in events:
+                    if event.kind == "turn_ended":
+                        assert event.payload["outcome"]["kind"] == "finished", event.payload
+                        break
+                else:
+                    raise AssertionError("The child's completion did not wake the parent")
+            final = (await client.list_messages(SESSION_ID, THREAD_ID)).items
+            assert final[:len(parent_history)] == parent_history
+            notice, reply = final[len(parent_history):]
+            assert notice.kind == "runtime_notice" and (notice.source, notice.event) == (
+                _CHILD, "subagent/completed",
+            )
+            assert reply.kind == "assistant" and reply.content == _PARENT_ACKNOWLEDGEMENT
             assert not denied_file.exists()
 
+        requests_before_reopen = provider.request_count
         async with _server(root, candidate, "reopened") as (client, _):
             reopened = (await client.open_session(
                 session_id=SESSION_ID, thread_id=THREAD_ID, mode="resume",
             )).data
             assert reopened.history.items == final
+            assert not (await client.list_pending_inputs(SESSION_ID, THREAD_ID)).items
             assert list((data / "migration-backups").iterdir()) == [backup]
             assert await client.read_artifact(SESSION_ID, THREAD_ID, attachment) == ATTACHMENT
             assert (await client.list_messages(SESSION_ID, _CHILD)).items == child_final
+        assert provider.request_count == requests_before_reopen
     print("Upgrade preserved the workspace, history, attachment, child permissions and queue, team, and backups.")
 
 
