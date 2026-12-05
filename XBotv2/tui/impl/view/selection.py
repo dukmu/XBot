@@ -11,7 +11,7 @@ from typing import ClassVar, Callable, Sequence
 
 from rich.cells import cell_len
 from rich.text import Text
-from textual.binding import BindingType
+from textual.binding import Binding, BindingType
 
 from textual.app import ComposeResult
 from textual.containers import VerticalScroll
@@ -148,6 +148,7 @@ class SelectionPanel(Panel[str]):
     BINDINGS: ClassVar[list[BindingType]] = [
         ("pageup", "page_body(-1)", "Page up"),
         ("pagedown", "page_body(1)", "Page down"),
+        Binding("delete", "option_action", show=False, priority=True),
     ]
 
     def __init__(
@@ -165,6 +166,7 @@ class SelectionPanel(Panel[str]):
         close_label: str = "Close",
         initial_value: str | None = None,
         show_selected_detail: bool = False,
+        option_action: Callable[[str], None] | None = None,
     ) -> None:
         super().__init__()
         self.title_text = title
@@ -187,6 +189,7 @@ class SelectionPanel(Panel[str]):
         self.cancel_value = cancel_value
         self.close_label = close_label
         self.show_selected_detail = show_selected_detail
+        self.option_action = option_action
         self._rows: list[Static] = []
         self._window_start = 0
         self._query = ""
@@ -236,6 +239,15 @@ class SelectionPanel(Panel[str]):
             self.call_after_refresh(self._render_options)
 
     # --- input --------------------------------------------------------
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        if action == "option_action":
+            return self.option_action is not None and self.model.current is not None
+        return super().check_action(action, parameters)
+
+    def action_option_action(self) -> None:
+        if self.option_action is not None and self.model.current is not None:
+            self.option_action(self.model.current.value)
 
     def on_key(self, event: Key) -> None:
         if event.key == "up":

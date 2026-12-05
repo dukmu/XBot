@@ -1290,7 +1290,48 @@ async def test_slash_session_without_an_argument_opens_a_picker() -> None:
         await settle(pilot)
         assert bool(app.query(SelectionPanel))
         values = [option.value for option in app.query_one(SelectionPanel).model.options]
-        assert values == ["one", "two", "\0manage", "\0archived"]
+        assert values == ["one", "two", "\0archived"]
+
+
+@pytest.mark.parametrize("action", ["archive", "restore", "delete"])
+async def test_delete_key_offers_actions_for_the_highlighted_session(action, monkeypatch) -> None:
+    backend = ScriptedBackend(session_catalog=[summary("first"), summary("selected")])
+    changes = []
+
+    async def set_archived(session_id, archived):
+        changes.append(("archive" if archived else "restore", session_id))
+
+    async def delete(session_id):
+        changes.append(("delete", session_id))
+
+    monkeypatch.setattr(backend, "set_session_archived", set_archived, raising=False)
+    monkeypatch.setattr(backend, "delete_session", delete, raising=False)
+    monkeypatch.setattr(backend, "list_archived_sessions", backend.list_sessions, raising=False)
+    app = app_for(backend)
+    async with app.run_test(size=(100, 24)) as pilot:
+        await settle(pilot)
+        composer = app.query_one("#composer", Composer)
+        composer.load_text("/session archived" if action == "restore" else "/session")
+        await pilot.press("enter")
+        await settle(pilot)
+        await pilot.press("down", "delete")
+        await settle(pilot)
+        panel = app.query_one(SelectionPanel)
+        assert panel.title_text == "selected"
+        assert [option.value for option in panel.model.options] == [
+            "restore" if action == "restore" else "archive", "delete",
+        ]
+        assert changes == []
+
+        if action == "delete":
+            await pilot.press("down", "enter")
+            await settle(pilot)
+            assert app.query_one(SelectionPanel).model.current.value == "cancel"
+            assert changes == []
+            await pilot.press("down")
+        await pilot.press("enter")
+        await settle(pilot)
+        assert changes == [(action, "selected")]
 
 
 async def test_slash_session_starts_on_the_current_session_in_a_long_catalog() -> None:

@@ -675,6 +675,7 @@ class TuiApp(App[None]):
         initial_value: str | None = None,
         placeholder: str = "Filter",
         show_selected_detail: bool = False,
+        option_action: Callable[[str], None] | None = None,
     ) -> SelectionPanel:
         choices = tuple(options)
         return SelectionPanel(
@@ -688,6 +689,7 @@ class TuiApp(App[None]):
             cancel_value=cancel_value,
             initial_value=initial_value,
             show_selected_detail=show_selected_detail,
+            option_action=option_action,
         )
 
     async def _close_panel(self, panel) -> None:
@@ -942,6 +944,7 @@ class TuiApp(App[None]):
     async def _choose_catalog(
         self, *, title: str, load, rows, select, current: str,
         filters: tuple[str, str], resource: str, notice_kind: str,
+        option_action: Callable[[str], Awaitable[None]] | None = None,
     ) -> None:
         default_filter, paged_filter = filters
 
@@ -969,11 +972,19 @@ class TuiApp(App[None]):
                 else:
                     await select(value)
 
+            def act(value: str) -> None:
+                if option_action is not None and not value.startswith("\0"):
+                    self._chosen(value, option_action)
+
+            hint = "↑↓ move · Enter select · Esc close"
+            if option_action is not None:
+                hint = "↑↓ move · Enter select · Del actions · Esc close"
             await self._show_panel(
                 self._selection_screen(
                     title, options, initial_value=current,
                     placeholder=paged_filter if navigation else default_filter,
-                    show_selected_detail=True, hint="↑↓ move · Enter select · Esc close",
+                    show_selected_detail=True, hint=hint,
+                    option_action=act if option_action is not None else None,
                 ),
                 callback=lambda value: self._chosen(value, apply),
             )
@@ -992,7 +1003,7 @@ class TuiApp(App[None]):
         if command in {"archive", "restore", "delete"}:
             await self._change_session(command, target or current)
         elif command == "archived" and not target:
-            await self._choose_sessions("archived")
+            await self._choose_sessions(archived=True)
         elif command and not target:
             await self._switch_session(command)
         elif command:
@@ -1000,22 +1011,19 @@ class TuiApp(App[None]):
         else:
             await self._choose_sessions()
 
-    async def _choose_sessions(self, mode: Literal["resume", "manage", "archived"] = "resume") -> None:
+    async def _choose_sessions(self, *, archived: bool = False) -> None:
         assert self.controller is not None
-        archived = mode == "archived"
-        title = {"resume": "Sessions", "manage": "Manage sessions", "archived": "Archived sessions"}[mode]
-        targets = (
-            Option("\0manage", "Manage sessions"),
-            Option("\0archived", "Archived sessions"),
-        ) if mode == "resume" else ()
+        title = "Archived sessions" if archived else "Sessions"
+        targets = () if archived else (Option("\0archived", "Archived sessions"),)
+
+        async def actions(value: str) -> None:
+            await self._choose_session_action(value, archived=archived)
 
         async def select(value: str) -> None:
-            if value == "\0manage":
-                await self._choose_sessions("manage")
-            elif value == "\0archived":
-                await self._choose_sessions("archived")
-            elif mode != "resume":
-                await self._choose_session_action(value, archived=archived)
+            if value == "\0archived":
+                await self._choose_sessions(archived=True)
+            elif archived:
+                await actions(value)
             else:
                 await self._switch_session(value)
 
@@ -1028,7 +1036,7 @@ class TuiApp(App[None]):
             ),
             select=select, current=self.controller.state.session_id,
             filters=("Filter by title, ID or workspace", "Filter this page by title, ID or workspace"),
-            resource=title.lower(), notice_kind="session",
+            resource=title.lower(), notice_kind="session", option_action=actions,
         )
 
     async def _choose_session_action(self, session_id: str, *, archived: bool) -> None:
