@@ -3294,7 +3294,7 @@ async def test_the_real_session_picker_archives_restores_and_deletes(real_client
                 if event.kind == "turn_ended":
                     break
 
-        async def choose(value: str) -> None:
+        async def choose(value: str, *, key: str = "enter") -> None:
             await wait_for(
                 pilot,
                 lambda: any(option.value == value for panel in app.query(SelectionPanel) for option in panel.model.options),
@@ -3303,32 +3303,40 @@ async def test_the_real_session_picker_archives_restores_and_deletes(real_client
             panel = app.query_one(SelectionPanel)
             options = panel.model.options
             index = next(i for i, option in enumerate(options) if option.value == value)
-            await pilot.press(*(["down"] * ((index - panel.model.index) % len(options))), "enter")
+            await pilot.press(*(["down"] * ((index - panel.model.index) % len(options))), key)
 
         async def command(text: str) -> None:
             composer.load_text(text)
             await pilot.press("enter")
 
         await command("/session")
-        await choose("\0manage")
-        await choose(target)
+        await choose(target, key="delete")
         await choose("archive")
         await wait_for(pilot, lambda: f"Archived {target}" in transcript_text(app), description="Archive confirmation")
         assert (await real_client.list_archived_sessions()).archived_session_ids == [target]
 
         await command("/session")
         await choose("\0archived")
-        await choose(target)
+        await choose(target, key="delete")
         await choose("restore")
         await wait_for(pilot, lambda: f"Restored {target}" in transcript_text(app), description="Restore confirmation")
         assert not (await real_client.list_archived_sessions()).sessions
 
         await command(f"/session {target}")
         await wait_for(pilot, lambda: app.controller.state.session_id == target, description="Resume the restored session")
-        await command("/session delete")
+        await command("/session")
+        await choose(target, key="delete")
+        await choose("delete")
         await choose("cancel")
         assert (await real_client.get_session(target)).session_id == target
-        await command("/session delete")
+        await command("/session")
+        await choose(target, key="delete")
+        await choose("delete")
+        await wait_for(
+            pilot,
+            lambda: any(option.value == "cancel" for panel in app.query(SelectionPanel) for option in panel.model.options),
+            description="Permanent delete confirmation",
+        )
         await choose("delete")
         await wait_for(pilot, lambda: f"Deleted {target}" in transcript_text(app), description="Delete confirmation")
         assert app.controller.state.session_id != target
