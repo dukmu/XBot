@@ -142,7 +142,7 @@ plugins:
         models:
         - model: MiniMax-M3
           temperature: null
-          max_context_tokens: 1000000
+          max_context_tokens: 480000
           max_output_tokens: 32768
           output_token_parameter: max_tokens
           reasoning_effort: null
@@ -155,7 +155,7 @@ plugins:
           mock_responses: []
         - model: MiniMax-M3.1-Flash
           temperature: null
-          max_context_tokens: 1000000
+          max_context_tokens: 480000
           max_output_tokens: 32768
           output_token_parameter: max_tokens
           thinking: adaptive
@@ -182,7 +182,7 @@ plugins:
         models:
         - model: deepseek-flash
           temperature: null
-          max_context_tokens: 1048576
+          max_context_tokens: 480000
           max_output_tokens: 393216
           output_token_parameter: max_tokens
           reasoning_effort: high
@@ -199,7 +199,7 @@ plugins:
           mock_responses: []
         - model: deepseek-v4-pro
           temperature: null
-          max_context_tokens: 1048576
+          max_context_tokens: 480000
           max_output_tokens: 393216
           output_token_parameter: max_tokens
           reasoning_effort: high
@@ -225,7 +225,7 @@ plugins:
         models:
         - model: deepseek-v4.1-flash
           temperature: null
-          max_context_tokens: 1000000
+          max_context_tokens: 480000
           max_output_tokens: 32768
           output_token_parameter: max_tokens
           reasoning_effort: high
@@ -251,7 +251,7 @@ plugins:
         models:
         - model: gpt-6.2-sol
           temperature: null
-          max_context_tokens: 1050000
+          max_context_tokens: 480000
           max_output_tokens: 128000
           output_token_parameter: max_completion_tokens
           reasoning_effort: medium
@@ -269,7 +269,7 @@ plugins:
           mock_responses: []
         - model: gpt-6.2-astra
           temperature: null
-          max_context_tokens: 1050000
+          max_context_tokens: 480000
           max_output_tokens: 128000
           output_token_parameter: max_completion_tokens
           reasoning_effort: medium
@@ -287,7 +287,7 @@ plugins:
           mock_responses: []
         - model: gpt-6.1-terra
           temperature: null
-          max_context_tokens: 1050000
+          max_context_tokens: 480000
           max_output_tokens: 128000
           output_token_parameter: max_completion_tokens
           reasoning_effort: medium
@@ -306,7 +306,7 @@ plugins:
           mock_responses: []
         - model: gpt-5.6-luna
           temperature: null
-          max_context_tokens: 1050000
+          max_context_tokens: 480000
           max_output_tokens: 128000
           output_token_parameter: max_completion_tokens
           reasoning_effort: high
@@ -325,7 +325,7 @@ plugins:
           mock_responses: []
         - model: gpt-5.6-sol
           temperature: null
-          max_context_tokens: 1050000
+          max_context_tokens: 480000
           max_output_tokens: 128000
           output_token_parameter: max_completion_tokens
           reasoning_effort: high
@@ -344,7 +344,7 @@ plugins:
           mock_responses: []
         - model: gpt-5.6-terra
           temperature: null
-          max_context_tokens: 1050000
+          max_context_tokens: 480000
           max_output_tokens: 128000
           output_token_parameter: max_completion_tokens
           reasoning_effort: high
@@ -372,7 +372,7 @@ plugins:
         models:
         - model: claude-sonnet-5-5
           temperature: null
-          max_context_tokens: 1000000
+          max_context_tokens: 480000
           max_output_tokens: 128000
           output_token_parameter: max_tokens
           reasoning_effort: high

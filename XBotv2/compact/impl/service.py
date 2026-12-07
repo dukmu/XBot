@@ -16,6 +16,7 @@ from XBotv2.core.api.tokens import (
     estimate_messages_tokens,
 )
 from XBotv2.core.api.messages import ConversationMessage
+from XBotv2.core.api.provider import ModelRequest, ProviderSystem
 from XBotv2.core.api.runtime_logging import DEFAULT_RUNTIME_LOG
 from XBotv2.core.api.domain import (
     ResolvedModelSelection,
@@ -101,12 +102,14 @@ class CompactService:
         self._compactions = 0
         self._last_reason = ""
         self._last_compaction: CompactionMetrics | None = None
+        self._request_prefix: ModelRequest | None = None
 
     async def _dispose(self) -> None:
         self._manual_requested = False
         self._compactions = 0
         self._last_reason = ""
         self._last_compaction = None
+        self._request_prefix = None
         self._overflow_retries = 0
         self._overflow_owner = None
 
@@ -171,9 +174,13 @@ class CompactService:
         )
 
     async def _on_model_request_ready(self, event: ModelRequestReady):
+        request = event.request
+        previous = self._request_prefix
+        self._request_prefix = request.model_copy(update={
+            "messages": tuple(message for message in request.messages if isinstance(message, ProviderSystem)),
+        })
         if not self._automatic:
             return None
-        request = event.request
         selection = request.selection
         context_tokens = event.estimated_input_tokens
         output_reservation = (
@@ -188,6 +195,8 @@ class CompactService:
         )
         if context_tokens < context_limit:
             return None
+        if previous is not None and previous.selection.route != selection.route:
+            previous = None
         await self._compact(
             list(self.state.messages),
             reason="automatic",
@@ -198,6 +207,7 @@ class CompactService:
             context_limit=context_limit,
             max_context_tokens=selection.context_window,
             output_reservation=output_reservation,
+            request_prefix=previous,
         )
         # The engine observes the changed history revision after observers and
         # rebuilds this candidate request from the compacted surface.
@@ -351,6 +361,7 @@ class CompactService:
         max_context_tokens: int | None = None,
         output_reservation: int | None = None,
         raise_on_error: bool = False,
+        request_prefix: ModelRequest | None = None,
     ) -> CompactionPlan | None:
         if self._compacting:
             raise RuntimeError("Compaction is already in progress.")
@@ -365,6 +376,12 @@ class CompactService:
             if context_tokens_before is None:
                 context_tokens_before = estimate_messages_tokens(messages)
             source_ids = self.state.history.ids()
+            if (
+                request_prefix is None
+                and self._request_prefix is not None
+                and self._request_prefix.selection.route == selection.route
+            ):
+                request_prefix = self._request_prefix
             async with AsyncExitStack() as resources, auxiliary_model(
                 self._providers, self.model, selection, self._model_route,
             ) as (model, summary_selection):
@@ -390,6 +407,7 @@ class CompactService:
                     output_reservation=output_reservation,
                     artifacts=self._artifacts,
                     compiler=self._compiler,
+                    request_prefix=request_prefix,
                     record_trajectory=lambda event: self.state.history.record(event, durable=True),
                 )
             if proposal is not None:
@@ -453,6 +471,9 @@ class CompactService:
             context_tokens_before=metrics.context_tokens_before,
             context_tokens_after=metrics.context_tokens_after_estimate,
             summary_chars=metrics.summary_chars, input_tokens=usage.input, output_tokens=usage.output,
+            cache_read_input_tokens=usage.cache_read,
+            cache_creation_input_tokens=usage.cache_create,
+            prompt_cache_write_tokens=usage.prompt_cache_write,
         )
 
     def diagnostics(self) -> dict[str, JsonValue]:

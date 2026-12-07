@@ -91,10 +91,7 @@ class ContextCompiler(Protocol):
         artifacts: ArtifactStorePort | None = None,
     ) -> None: ...
 
-    def messages_from_components(
-        self, built_context: BuiltContext, *,
-        artifacts: ArtifactStorePort | None = None,
-    ) -> list[ProviderMessage]: ...
+    def compile_history(self, message: ConversationMessage) -> ProviderMessage: ...
 
 
 CONTEXT_BUILDER: ServiceKey[ContextCompiler] = ServiceKey("context_builder")

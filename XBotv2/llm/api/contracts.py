@@ -96,7 +96,7 @@ class ProviderConfig(BaseModel):
 
     protocol: str = "openai"
     base_url: str | None = None
-    api_key: str | None = None
+    api_key: str | None = Field(default=None, json_schema_extra={"writeOnly": True})
     api_key_env: str | None = Field(
         default=None, pattern=r"^[A-Za-z_][A-Za-z0-9_]*$",
         description="Read this environment variable when the provider is used",

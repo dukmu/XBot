@@ -22,7 +22,11 @@ changes the working set while the TUI keeps the current transcript viewport.
 
 ### Model context and cache
 
-Compaction intentionally replaces old working-set content with an attributed summary and keeps recent linked turns. The old request prefix changes. Post-compact requests stabilize on the new working set. The summary call has separate usage.
+The summary request reuses the active route's observed system prompt and tool
+schemas when available. It reuses compiled history up to a complete turn or
+tool boundary and appends the summary instruction. Usage records the summary
+call's cache reads and writes. After the summary is committed, normal requests
+use the new working set.
 
 ### State and lifecycle
 
@@ -41,7 +45,7 @@ and the same bounded body reader as other archived transcript blocks.
 
 The plugin observes context-build, model-request-ready, model-request-error, model-response-observed and turn-end events. It emits before/after compact hooks and started/completed/failed runtime events. The `compact` Agent tool schedules compaction at the next context build; the human `/compact` command runs it immediately while idle. Neither path synthesizes a tool call. A provider-classified context overflow can trigger a bounded retry.
 
-The bundled `xcore.yaml` enables automatic compaction at `trigger_ratio: 0.8` and keeps four recent turns. With `output_reservation: null`, the active request's maximum output is reserved. The trigger is the smaller of 80% of the context window and the context window minus that reservation. For OpenCode Go's default preset, the trigger is 800,000 estimated input tokens. `summary_max_chars: 8000` is the summarizer's length target. Values are resolved when the plugin is applied.
+The bundled `xcore.yaml` enables automatic compaction at `trigger_ratio: 0.8` and keeps four recent turns. With `output_reservation: null`, the active request's maximum output is reserved. The trigger is the smaller of 80% of the context window and the context window minus that reservation. For OpenCode Go's default preset, the trigger is 384,000 estimated input tokens. `summary_max_chars: 8000` is the summarizer's length target. Values are resolved when the plugin is applied.
 
 `model_route: null` uses the active conversation route. A
 `model_route: {provider: opencode-go, model: deepseek-v4.1-flash}` selects a fixed

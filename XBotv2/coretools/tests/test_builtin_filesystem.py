@@ -9,6 +9,7 @@ import json
 import pytest
 from XBotv2.coretools.impl import filesystem as filesystem_module
 from XBotv2.coretools.impl.filesystem import edit, path as manage_path, read, search
+from XBotv2.coretools.api.filesystem import resolve_operation
 from XBotv2.tests.runtime import sandbox_executor
 from XBotv2.core.api import filesystem_worker as filesystem_operations
 from XBotv2.core.api.parts import MediaPart, TextPart
@@ -478,6 +479,19 @@ class TestFilesystemRead:
 
 
 class TestFilesystemMutation:
+    async def test_edit_infers_the_operation_from_deepseek_arguments(self, tmp_path):
+        policy = sandbox_executor(workspace_root=tmp_path, enabled=False)
+        args = {"path": "code.py", "content": "original\n"}
+        assert resolve_operation("edit", args) == "write"
+        _success(await edit(**args, sandbox=policy))
+        patch = "--- a/code.py\n+++ b/code.py\n@@ -1 +1 @@\n-original\n+updated\n"
+        assert resolve_operation("edit", {"patch": patch}) == "patch"
+        _success(await edit("code.py", patch=patch, sandbox=policy))
+        _success(await edit("code.py", old_text="updated", new_text="final", sandbox=policy))
+        result = await edit("code.py", content="", patch=patch, sandbox=policy)
+        assert _failure(result).error.code == "invalid_arguments"
+        assert (tmp_path / "code.py").read_text() == "final\n"
+
     @pytest.mark.asyncio
     async def test_runtime_guards_files_read_before_mutation(self, tmp_path):
         import inspect
@@ -489,6 +503,8 @@ class TestFilesystemMutation:
         assert "expected_sha256" not in inspect.signature(edit).parameters
         await read_file("code.py", sandbox=policy)
         path.write_text("value = external\n", encoding="utf-8")
+        metadata = await stat_path("code.py", sandbox=policy)
+        assert json.loads(_text(metadata))["changed_since_last_observation"] is True
 
         rejected = await write_file(
             "code.py", "value = agent\n", sandbox=policy

@@ -84,7 +84,7 @@ class ContextBuilder:
         active = {id(message) for message in event.messages}
         self._history = {key: value for key, value in self._history.items() if key in active}
 
-    def _render_history(self, message: ConversationMessage) -> ProviderMessage:
+    def compile_history(self, message: ConversationMessage) -> ProviderMessage:
         projection = self._history.get(id(message))
         if projection is None:
             return _compile_message(message, artifacts=self._artifacts)
@@ -93,7 +93,7 @@ class ContextBuilder:
         return projection.rendered
 
     def compile_components(self, context: BuiltContext) -> list[ProviderMessage]:
-        return self.messages_from_components(context, render_history=self._render_history)
+        return self.messages_from_components(context, render_history=self.compile_history)
 
     @property
     def artifacts(self) -> ArtifactStorePort | None:

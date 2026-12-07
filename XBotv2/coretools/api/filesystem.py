@@ -1,6 +1,17 @@
 """Resolve coretools filesystem calls to physical operations."""
 
+from typing import Literal
+
 from pydantic import JsonValue
+
+EditMode = Literal["write", "replace", "patch"]
+
+
+def infer_edit_mode(*, content: JsonValue, patch: JsonValue) -> EditMode:
+    if patch is not None:
+        return "patch"
+    return "write" if content is not None else "replace"
+
 
 _MERGED_TOOL_OPERATIONS = {
     "read": {
@@ -45,8 +56,11 @@ def resolve_operation(tool_name: str, args: dict[str, JsonValue]) -> str | None:
     modes = _MERGED_TOOL_OPERATIONS.get(tool_name)
     if modes is not None:
         selector = "operation" if tool_name == "path" else "mode"
+        mode = args.get(selector)
+        if tool_name == "edit" and mode is None:
+            mode = infer_edit_mode(content=args.get("content"), patch=args.get("patch"))
         return modes.get(
-            str(args.get(selector) or ""),
+            str(mode or ""),
             modes[_MERGED_TOOL_DEFAULTS[tool_name]],
         )
     return None

@@ -152,8 +152,11 @@ custom provider.
 
 The Settings sidebar lists plugin forms, a read-only Runtime variables page,
 and the YAML overlay. Each form shows inherited values for the selected scope.
-Override opens a control ready for input and Reset returns the field to
-inheritance. Source locations appear when hovering over the document name.
+Use Override to set a value at this scope and Reset to inherit it again.
+Open a group to edit its fields. Use Add key for a mapping entry such as a
+provider, or Add item for a list entry such as a model. Back and Esc return to
+the parent while keeping the draft. The JSON button opens the source for a
+plugin form. Choose Plugin overlay to edit the YAML file.
 Click Review or press Ctrl+G to see changes. Ctrl+S saves. Close keeps a draft
 for the next `/settings`. A save conflict preserves the draft. Choose Discard or
 press Ctrl+D to load the current saved version.
@@ -175,7 +178,11 @@ a bounded selection from the current thread's canonical JSONL records.
 
 Images can be attached to a draft via `/attach <path>`; recall restores text only. The client does not provide an external-editor command or an atomic operation to replace a message that may already have been consumed. Queue edits remain subject to the server's current queue state.
 
-The settings panel discovers configuration resources and available scopes from the server. JSON resources with object schemas use field controls. Opening a complex field such as Providers uses the full right pane, with the resource list still visible. Form or Esc returns to the form with the draft. The full document editor remains available for other shapes and unknown fields. YAML and Markdown resources use a source editor. The resource description explains when changes take effect. Saves use the server's revision and validation. On conflict the draft remains visible until the user explicitly discards it and reloads. Read-only thread views cannot save.
+The panel uses the server's resource catalog and field schemas. Groups occupy
+the full right pane with the resource list still visible. Fields with multiple
+JSON shapes use a source editor. YAML and Markdown resources also use source
+editors. The server validates the draft against the resource revision when it
+saves. Read-only thread views disable editing.
 
 After saving local plugin settings or an Agent definition, close Settings and run `/reload` in the same terminal. The current workspace and session stay available. Wait for the current session's turn, queue, approvals and background work to settle before reloading.
 

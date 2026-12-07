@@ -43,7 +43,7 @@ from XBotv2.core.api.messages import (
     ToolMessage,
 )
 from XBotv2.core.api.parts import TextPart
-from XBotv2.core.api.provider import ProviderSystem, ProviderTool, ProviderUser
+from XBotv2.core.api.provider import ProviderTool, ProviderUser
 from XBotv2.core.api.stream import ModelFailed
 from XBotv2.core.api.paths import RuntimePaths
 from XBotv2.core.api.tools import ToolCall, ToolCallRef, ToolOutput, ToolSucceeded
@@ -61,6 +61,13 @@ async def _trajectory(scope):
     return (await scope.root.require(ARCHIVE).trajectory_page(
         session.session_id, session.thread_id, limit=100
     )).page.items
+
+
+def _is_summary_request(request):
+    return any(
+        isinstance(part, TextPart) and part.text.startswith("<summary_request>")
+        for part in request.messages[-1].parts
+    )
 
 
 def _human(index: int, text: str) -> HumanInputMessage:
@@ -124,10 +131,29 @@ def test_summary_normalization_removes_heading_and_keeps_full_text():
 def test_summary_request_is_provider_typed_and_does_not_mutate_history():
     message = _human(1, "important decision")
     request = summary_request((message,), max_chars=500, compiler=ContextBuilder())
-    assert isinstance(request[0], ProviderSystem)
-    assert isinstance(request[1], ProviderUser)
+    assert isinstance(request[0], ProviderUser)
     assert isinstance(request[-1], ProviderUser)
+    assert request[-1].parts[0].text.startswith("<summary_request>")
     assert message.parts[0].text == "important decision"
+
+
+def test_summary_request_compiles_only_the_prefix_that_can_fit(monkeypatch):
+    compiler = ContextBuilder()
+    compile_history = compiler.compile_history
+    compiled = []
+
+    def observe(message):
+        compiled.append(message.id)
+        return compile_history(message)
+
+    monkeypatch.setattr(compiler, "compile_history", observe)
+    entry = "a" * 30_000
+    history = [_human(index, entry) for index in range(100)]
+    request = summary_request(history, max_chars=500, compiler=compiler, max_input_tokens=447_232)
+
+    assert 400_000 < estimate_messages_tokens(request) <= 447_232
+    assert len(compiled) == len(request)
+    assert len(compiled) < len(history) // 2
 
 
 async def test_summary_request_resolves_tool_artifacts_through_the_store(artifact_store):
@@ -136,8 +162,7 @@ async def test_summary_request_resolves_tool_artifacts_through_the_store(artifac
     request = summary_request(
         (message,),
         max_chars=500,
-        artifacts=artifact_store,
-        compiler=ContextBuilder(),
+        compiler=ContextBuilder(artifact_store),
     )
 
     tool = next(item for item in request if isinstance(item, ProviderTool))
@@ -263,6 +288,12 @@ async def test_compact_command_runs_through_application_and_persists_summary(
             "Remember decision Y",
         ]
         assert provider.call_count == 3
+        previous, summary_request = provider.request_history[-2:]
+        assert _is_summary_request(summary_request)
+        assert summary_request.tools == previous.tools and previous.tools
+        prefix = summary_request.messages[:-1]
+        assert prefix == previous.messages[:len(prefix)]
+        assert all(actual is expected for actual, expected in zip(prefix, previous.messages))
         assert [item.observation.purpose.owner for item in observations] == ["compact"]
         if with_usage:
             assert application.usage.snapshot().total_counters.input == 17
@@ -515,7 +546,7 @@ async def test_cancelled_agent_compact_tool_preserves_history_and_aborts_transac
     summary_started = asyncio.Event()
 
     async def wait_on_summary(request):
-        if not request.tools:
+        if _is_summary_request(request):
             summary_started.set()
             await asyncio.Event().wait()
         async for event in original_astream(request):
@@ -610,7 +641,7 @@ async def test_cancelled_automatic_compaction_preserves_history_and_aborts_trans
                         "default_model": "mock",
                         "models": [{
                             "model": "mock",
-                            "max_context_tokens": 512,
+                            "max_context_tokens": 8192,
                             "max_output_tokens": 16,
                         }],
                     },
@@ -650,7 +681,7 @@ async def test_cancelled_automatic_compaction_preserves_history_and_aborts_trans
         original_astream = provider.astream
 
         async def wait_on_automatic_summary(request):
-            if not request.tools:
+            if _is_summary_request(request):
                 summary_started.set()
                 await asyncio.Event().wait()
             async for event in original_astream(request):
@@ -718,7 +749,7 @@ async def test_cancelled_context_overflow_compaction_preserves_history_and_abort
             }
 
         async def _astream_once(self, request):
-            if request.tools:
+            if not _is_summary_request(request):
                 self.probe["agent_requests"] += 1
                 if self.probe["agent_requests"] == 3:
                     yield ModelFailed(error=ProviderError(
@@ -994,7 +1025,7 @@ async def test_automatic_compaction_uses_final_request_budget_not_history_only(
                             "default_model": "mock",
                             "models": [{
                                 "model": "mock",
-                                "max_context_tokens": 4096,
+                                "max_context_tokens": 32768,
                                 "max_output_tokens": 1024,
                             }],
                         },
@@ -1097,7 +1128,7 @@ async def test_automatic_compaction_is_triggered_before_request_and_survives_res
                         "default_model": "mock",
                         "models": [{
                             "model": "mock",
-                            "max_context_tokens": 512,
+                            "max_context_tokens": 8192,
                             "max_output_tokens": 16,
                         }],
                     },
@@ -1195,7 +1226,7 @@ async def test_automatic_summary_failure_preserves_the_full_live_and_durable_his
                             "default_model": "mock",
                             "models": [{
                                 "model": "mock",
-                                "max_context_tokens": 512,
+                                "max_context_tokens": 8192,
                                 "max_output_tokens": 16,
                             }],
                         },
@@ -1257,7 +1288,7 @@ async def test_provider_context_overflow_recovery_retries_at_most_once(
             self.probe = {"agent_request_count": 0, "overflow_request": None}
 
         async def _astream_once(self, request):
-            if request.tools:
+            if not _is_summary_request(request):
                 self.probe["agent_request_count"] += 1
                 if 3 <= self.probe["agent_request_count"] < 3 + overflow_count:
                     if self.probe["overflow_request"] is None:
@@ -1390,7 +1421,7 @@ async def test_automatic_summary_provider_failure_continues_with_original_reques
             self.probe = {"fail_next_summary": False, "summary_failure": None}
 
         async def _astream_once(self, request):
-            if not request.tools and self.probe["fail_next_summary"]:
+            if _is_summary_request(request) and self.probe["fail_next_summary"]:
                 self.probe["fail_next_summary"] = False
                 self.probe["summary_failure"] = request
                 yield ModelFailed(error=ProviderError(
@@ -1423,7 +1454,7 @@ async def test_automatic_summary_provider_failure_continues_with_original_reques
                             "default_model": "mock",
                             "models": [{
                                 "model": "mock",
-                                "max_context_tokens": 512,
+                                "max_context_tokens": 8192,
                                 "max_output_tokens": 16,
                             }],
                         },
@@ -1634,7 +1665,7 @@ async def test_compact_command_resolves_externalized_tool_artifacts(
         summary_requests = [
             request
             for request in provider.request_history
-            if not request.tools
+            if _is_summary_request(request)
         ]
         assert summary_requests
         tool_parts = [
@@ -1697,7 +1728,7 @@ async def test_automatic_compaction_commits_over_artifact_bearing_history(
                             "default_model": "mock",
                             "models": [{
                                 "model": "mock",
-                                "max_context_tokens": 4096,
+                                "max_context_tokens": 32768,
                                 "max_output_tokens": 1024,
                             }],
                         },
@@ -1810,7 +1841,7 @@ async def test_compaction_summary_keeps_the_model_output_budget(
         assert "empty summary" in result.message
 
         # The auxiliary request reuses the runtime output budget unchanged.
-        summary_requests = [r for r in provider.request_history if not r.tools]
+        summary_requests = [r for r in provider.request_history if _is_summary_request(r)]
         assert summary_requests
         runtime_output = (
             application.loop_state.metadata.value

@@ -5,11 +5,12 @@ from __future__ import annotations
 from collections.abc import Sequence
 from uuid import uuid4
 from XBotv2.core.api.prompts import prompt_element
-from XBotv2.core.api.artifacts import ArtifactStorePort
 from XBotv2.core.api.messages import CompactionSummaryMessage, ConversationMessage
 from XBotv2.core.api.parts import TextPart
-from XBotv2.core.api.provider import ProviderMessage, ProviderSystem, ProviderUser
-from XBotv2.agentloop.api.context import ContextCompiler, BuiltContext, HistoryComponent
+from XBotv2.core.api.provider import ModelRequest, ProviderMessage, ProviderUser
+from XBotv2.core.api.tokens import estimate_message_tokens, estimate_request_tokens
+from XBotv2.agentloop.api.context import ContextCompiler
+from XBotv2.compact.impl.history import tool_pairing_boundaries
 
 
 _SUMMARY_HEADING = "## Conversation Summary"
@@ -20,7 +21,8 @@ def summary_request(
     max_chars: int,
     *,
     compiler: ContextCompiler,
-    artifacts: ArtifactStorePort | None = None,
+    prefix: ModelRequest | None = None,
+    max_input_tokens: int | None = None,
 ) -> list[ProviderMessage]:
     instruction = (
         "Summarize the supplied older conversation for future continuation. "
@@ -34,14 +36,29 @@ def summary_request(
         "task or call tools. Return only concise Markdown using no more than "
         f"{max_chars} characters."
     )
-    return [
-        ProviderSystem(parts=(TextPart(text=prompt_element("summary_instructions", instruction)),)),
-        *compiler.messages_from_components(
-            BuiltContext([HistoryComponent(message) for message in messages]),
-            artifacts=artifacts,
-        ),
-        ProviderUser(parts=(TextPart(text=prompt_element("summary_request", "Produce the conversation summary now.")),)),
-    ]
+    system = prefix.messages if prefix is not None else ()
+    tools = prefix.tools if prefix is not None else ()
+    end = ProviderUser(parts=(TextPart(text=prompt_element("summary_request", instruction)),))
+    if max_input_tokens is None:
+        return [*system, *(compiler.compile_history(message) for message in messages), end]
+
+    used = estimate_request_tokens((*system, end), tools)
+    if used > max_input_tokens:
+        raise RuntimeError("Compaction instructions exceed the summary model's input budget")
+    boundaries = tool_pairing_boundaries(messages)
+    request: list[ProviderMessage] = list(system)
+    last_complete = len(request)
+    for index, message in enumerate(messages, start=1):
+        compiled = compiler.compile_history(message)
+        used += estimate_message_tokens(compiled)
+        if used > max_input_tokens:
+            break
+        request.append(compiled)
+        if boundaries[index]:
+            last_complete = len(request)
+    del request[last_complete:]
+    request.append(end)
+    return request
 
 
 def normalize_summary(summary: str) -> str:

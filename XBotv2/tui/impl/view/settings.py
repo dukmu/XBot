@@ -25,7 +25,7 @@ from XBotv2.config.api.protocol import ListEditRequest, MappingEditRequest
 from XBotv2.config.api.collection_edit import edit_outline_list, edit_outline_mapping
 from XBotv2.tui.impl.view.display import terminal_body, terminal_label
 from XBotv2.tui.impl.view.panel import Panel, panel_heading
-from XBotv2.tui.impl.view.plugin_config import SchemaField, schema_fields
+from XBotv2.tui.impl.view.plugin_config import FieldKey, SchemaField, collection_item, schema_field, schema_fields
 
 if TYPE_CHECKING:
     from XBotv2.config.api.resources import ConfigurationCatalog, ConfigurationDocument
@@ -60,6 +60,8 @@ SettingsPanel { width: 100%; height: 1fr; }
 .settings-field-value { height: 1; color: $text-muted; }
 .settings-field-action { height: 1; min-width: 5; border: none !important; }
 .settings-field-open { height: 1; width: auto; border: none !important; }
+#settings-add-row { height: 3; }
+#settings-add-key { width: 1fr; }
 #settings-message { height: auto; }
 #settings-actions { height: 1; align-horizontal: right; }
 #settings-actions Button { height: 1; min-width: 5; margin-left: 1; border: none !important; }
@@ -119,14 +121,13 @@ class SettingsPanel(Panel[None]):
         self.content: Any = None
         self._filtered = self._resources.copy()
         self._raw_mode = False
-        self._edited_field: SchemaField | None = None
+        self._form_path: list[SchemaField] = []
         self._outline: tuple[OutlineNode, ...] = ()
         self._scalar_index: int | None = None
         self._pending_edit = "value"
-        self._invalid: set[str] = set()
-        self._fields: dict[str, SchemaField] = {}
+        self._invalid: set[FieldKey] = set()
         self._controls: dict[str, SchemaField] = {}
-        self._actions: dict[str, tuple[str, str]] = {}
+        self._actions: dict[str, SchemaField] = {}
         self._busy = False
         self._conflict = False
         self._preview_focus: Widget | None = None
@@ -226,7 +227,7 @@ class SettingsPanel(Panel[None]):
         self.content = copy.deepcopy(document.content)
         self._invalid.clear()
         self._raw_mode = False
-        self._edited_field = None
+        self._form_path.clear()
         self._outline = ()
         self._scalar_index = None
         self._pending_edit = "value"
@@ -247,7 +248,6 @@ class SettingsPanel(Panel[None]):
         self._refresh_actions()
 
     async def _render_editor(self) -> None:
-        self._fields.clear()
         self._controls.clear()
         self._actions.clear()
         editor = self.query_one("#settings-editor", VerticalScroll)
@@ -257,8 +257,8 @@ class SettingsPanel(Panel[None]):
         if self.document is None:
             return
         heading = self.query_one("#settings-heading", Static)
-        field = self._edited_field
-        title = f"{self.resource.title} / {field.label}" if field else self.resource.title
+        field = self._form_path[-1] if self._form_path else None
+        title = " / ".join([self.resource.title, *(part.label for part in self._form_path)])
         heading.update(terminal_label(title))
         heading.tooltip = Text(terminal_label(self.document.source)) if self.document.source else None
         description = str(field.schema.get("description") or "") if field else self.resource.description
@@ -270,20 +270,36 @@ class SettingsPanel(Panel[None]):
         if self.resource.format == "table":
             description = f"{description} · ←/→ scroll values"
         self.query_one("#settings-description", Static).update(terminal_body(description))
-        fields = schema_fields(self.document.config_schema)
         if self.resource.format == "table" and isinstance(self.content, dict):
             table = DataTable(id="settings-table", cursor_type="row", zebra_stripes=True)
             await editor.mount(table)
             table.add_columns("Variable", "Value")
             for name, value in self.content.items():
                 table.add_row(Text(terminal_label(name), style="bold"), Text(terminal_label(str(value))))
-        elif field is not None:
+        elif field is not None and field.kind == "json":
             await editor.mount(TextArea(
-                json.dumps(self.content[field.name], ensure_ascii=False, indent=2),
-                id="settings-text", read_only=self.read_only or field.schema.get("readOnly") is True,
+                json.dumps(self._form_value(), ensure_ascii=False, indent=2),
+                id="settings-text", read_only=self._form_read_only(),
             ))
-        elif self.resource.format == "json" and isinstance(self.content, dict) and fields and not self._raw_mode:
-            await editor.mount(*(self._field_row(index, field) for index, field in enumerate(fields)))
+        elif self.resource.format == "json" and self._has_form() and not self._raw_mode:
+            schema = self._form_schema()
+            values = self._form_value()
+            if isinstance(values, dict):
+                values = self._form_inherited() | values
+            fields = schema_fields(schema, values, root=self.document.config_schema)
+            if collection_item(schema) is not None and not self._form_read_only():
+                if schema.get("type") == "array":
+                    await editor.mount(Button("Add item", id="settings-add", classes="settings-field-open", compact=True))
+                else:
+                    await editor.mount(Horizontal(
+                        Input(placeholder="New key", id="settings-add-key"),
+                        Button("Add key", id="settings-add", compact=True),
+                        id="settings-add-row",
+                    ))
+            if fields:
+                await editor.mount(*(self._field_row(index, entry) for index, entry in enumerate(fields)))
+            else:
+                await editor.mount(Static("No entries.", classes="settings-field-value"))
         else:
             text = json.dumps(self.content, ensure_ascii=False, indent=2) if self.resource.format == "json" else str(self.content)
             await editor.mount(TextArea(text, id="settings-text", read_only=self.read_only))
@@ -293,18 +309,40 @@ class SettingsPanel(Panel[None]):
     def read_only(self) -> bool:
         return self._read_only or (self.resource is not None and self.resource.read_only)
 
+    def _has_form(self) -> bool:
+        return isinstance(self.content, dict) and bool(self.document.config_schema)
+
+    def _form_schema(self) -> dict:
+        return self._form_path[-1].schema if self._form_path else self.document.config_schema
+
+    def _form_value(self, *, parent: bool = False) -> Any:
+        value = self.content
+        for field in self._form_path[:-1] if parent else self._form_path:
+            value = value[field.name]
+        return value
+
+    def _form_read_only(self) -> bool:
+        return self.read_only or any(field.schema.get("readOnly") is True for field in self._form_path)
+
+    def _form_inherited(self) -> dict:
+        values = self.document.inherited_config
+        for entry in self._form_path:
+            values = values.get(entry.name) if isinstance(values, dict) else None
+        return values if isinstance(values, dict) else {}
+
     def _inherited(self, field: SchemaField) -> Any:
-        values = self.document.inherited_config or {}
-        return values.get(field.name, field.schema.get("default", _default_value(field)))
+        return self._form_inherited().get(field.name, field.schema.get("default", _default_value(field)))
 
     def _field_row(self, index: int, field: SchemaField) -> Vertical:
-        self._fields[field.name] = field
-        present = field.name in self.content
-        disabled = self.read_only or field.schema.get("readOnly") is True
+        values = self._form_value()
+        present = isinstance(values, list) or field.name in values
+        declared = field.name in (self._form_schema().get("properties") or {})
+        disabled = self._form_read_only() or field.schema.get("readOnly") is True
         title = Static(terminal_label(field.label), classes="settings-field-label", markup=False)
         action_id = f"settings-field-action-{index}"
-        self._actions[action_id] = (field.name, "remove" if present else "add")
-        action = Button("Reset" if present else "Override", id=action_id, classes="settings-field-action",
+        self._actions[action_id] = field
+        label = ("Reset" if declared else "Remove") if present else "Override"
+        action = Button(label, id=action_id, classes="settings-field-action",
                         disabled=disabled, compact=True)
         children: list[Widget] = [Horizontal(title, action, classes="settings-field-header")]
         if description := field.schema.get("description"):
@@ -312,9 +350,9 @@ class SettingsPanel(Panel[None]):
         if present:
             control_id = f"settings-field-{index}"
             self._controls[control_id] = field
-            value = self.content[field.name]
-            if field.kind == "json":
-                label = "View" if disabled else "Edit"
+            value = values[field.name]
+            if field.kind in {"object", "array", "json"}:
+                label = "Edit" if field.kind == "json" else "Open"
                 children.append(Button(
                     f"{label} · {terminal_label(_inherited_label(field, value))}",
                     id=control_id, classes="settings-field-open", compact=True,
@@ -349,40 +387,93 @@ class SettingsPanel(Panel[None]):
             if self._invalid:
                 self._message("Correct the invalid value before switching editor.")
                 return
-            if self._edited_field is not None:
+            if self._form_path:
                 await self._close_field_editor()
             else:
                 self._raw_mode = not self._raw_mode
                 await self._render_editor()
                 self._focus_source()
+        elif name == "settings-add":
+            await self._add_form_entry()
         elif name in self._actions:
-            field_name, operation = self._actions[name]
-            field = self._fields[field_name]
-            if operation == "remove":
-                self.content.pop(field_name, None)
+            field = self._actions[name]
+            if self._invalid - {field.name}:
+                return
+            values = self._form_value()
+            present = isinstance(values, list) or field.name in values
+            if present:
+                del values[field.name]
             else:
                 value = self._inherited(field)
-                self.content[field_name] = {} if isinstance(value, dict) else copy.deepcopy(value)
-            self._invalid.discard(field_name)
+                values[field.name] = {} if isinstance(value, dict) else copy.deepcopy(value)
+                if value is None and field.kind in {"object", "array"}:
+                    values[field.name] = _default_value(field)
+            self._invalid.discard(field.name)
+            self._message("")
             await self._render_editor()
-            target = name.replace("-action", "") if operation == "add" else name
-            self.query_one(f"#{target}", Widget).focus()
-        elif name in self._controls and self._controls[name].kind == "json":
-            self._edited_field = self._controls[name]
+            target = name if present else name.replace("-action", "")
+            if control := self.query_one_optional(f"#{target}", Widget):
+                control.focus()
+        elif name in self._controls and self._controls[name].kind in {"object", "array", "json"}:
+            if self._invalid:
+                self._message("Correct the invalid value before opening another field.")
+                return
+            field = self._controls[name]
+            values = self._form_value()
+            if field.kind in {"object", "array"} and not isinstance(values[field.name], (dict, list)):
+                if self._form_read_only() or field.schema.get("readOnly") is True:
+                    return
+                values[field.name] = _default_value(field)
+            self._form_path.append(field)
             await self._render_editor()
             self._focus_source()
+            if not self.query_one_optional("#settings-text", TextArea):
+                self.query_one("#settings-mode", Button).focus()
+
+    @on(Input.Submitted, "#settings-add-key")
+    async def add_key_submitted(self) -> None:
+        await self._add_form_entry()
+
+    async def _add_form_entry(self) -> None:
+        if self._invalid:
+            self._message("Correct the invalid value before adding an entry.")
+            return
+        schema = self._form_schema()
+        item = collection_item(schema)
+        if item is None or self._form_read_only():
+            return
+        values = self._form_value()
+        if isinstance(values, list):
+            key = len(values)
+        else:
+            key = self.query_one("#settings-add-key", Input).value.strip()
+            if not key or key in values or key in self._form_inherited() or key in (schema.get("properties") or {}):
+                self._message("Enter a new, unique key.")
+                return
+        field = schema_field(key, item, self.document.config_schema)
+        value = copy.deepcopy(field.schema.get("default", _default_value(field)))
+        if isinstance(values, list):
+            values.append(value)
+        else:
+            values[key] = value
+        self._message("")
+        await self._render_editor()
+        for control, entry in self._controls.items():
+            if entry.name == key:
+                self.query_one(f"#{control}", Widget).focus()
+                break
 
     async def _close_field_editor(self) -> None:
-        field, self._edited_field = self._edited_field, None
+        field = self._form_path.pop()
         await self._render_editor()
-        if target := next((control for control, entry in self._controls.items() if entry == field), None):
+        if target := next((control for control, entry in self._controls.items() if entry.name == field.name), None):
             self.query_one(f"#{target}", Button).focus()
 
     @on(Input.Changed, ".settings-field-input")
     def field_input_changed(self, event: Input.Changed) -> None:
         self._edit_field(self._controls.get(event.input.id or ""), event.value)
 
-    def _edit_field(self, field: SchemaField | None, raw: str) -> None:
+    def _edit_field(self, field: SchemaField | None, raw: str, *, parent: bool = False) -> None:
         if field is None or self._busy:
             return
         try:
@@ -392,7 +483,7 @@ class SettingsPanel(Panel[None]):
             self._message(str(exc))
         else:
             self._invalid.discard(field.name)
-            self.content[field.name] = value
+            self._form_value(parent=parent)[field.name] = value
             if not self._invalid:
                 self._message("")
         self._refresh_actions()
@@ -401,7 +492,7 @@ class SettingsPanel(Panel[None]):
     def field_checkbox_changed(self, event: Checkbox.Changed) -> None:
         field = self._controls.get(event.checkbox.id or "")
         if field is not None and not self._busy:
-            self.content[field.name] = event.value
+            self._form_value()[field.name] = event.value
             self._refresh_actions()
 
     @on(Select.Changed, ".settings-field-enum")
@@ -410,7 +501,7 @@ class SettingsPanel(Panel[None]):
         if field is not None and not self._busy and isinstance(event.value, str) and event.value.isdigit():
             index = int(event.value)
             if index < len(field.options):
-                self.content[field.name] = field.options[index]
+                self._form_value()[field.name] = field.options[index]
                 self._refresh_actions()
 
     @on(TextArea.Changed, "#settings-text")
@@ -418,8 +509,8 @@ class SettingsPanel(Panel[None]):
         if self._busy or self.document is None:
             return
         text = event.text_area.text
-        if self._edited_field is not None:
-            self._edit_field(self._edited_field, text)
+        if self._form_path:
+            self._edit_field(self._form_path[-1], text, parent=True)
             return
         if self.resource.format == "json":
             try:
@@ -576,8 +667,8 @@ class SettingsPanel(Panel[None]):
             mode.disabled = self._busy or self._scalar_index is not None
             mode.label = "YAML" if self._outline else "Nodes"
             return
-        mode.disabled = self._busy or self.document is None or self.resource.format != "json" or not schema_fields(self.document.config_schema) or not isinstance(self.content, dict)
-        mode.label = "Form" if self._raw_mode or self._edited_field is not None else "JSON"
+        mode.disabled = self._busy or self.document is None or self.resource.format != "json" or not self._has_form()
+        mode.label = "Back" if self._form_path else "Form" if self._raw_mode else "JSON"
 
     async def action_outline(self) -> None:
         if (
@@ -652,7 +743,7 @@ class SettingsPanel(Panel[None]):
         self.content = None
         self._invalid.clear()
         self._raw_mode = True
-        self._edited_field = None
+        self._form_path.clear()
         await self._render_editor()
         self._message("Restore inheritance draft. Ctrl+S applies.")
 
@@ -875,7 +966,7 @@ class SettingsPanel(Panel[None]):
         if self._outline:
             await self._open_yaml()
             return
-        if self._edited_field is not None:
+        if self._form_path:
             if not self._invalid:
                 await self._close_field_editor()
             return
@@ -939,6 +1030,10 @@ def _inherited_label(field: SchemaField, value: Any) -> str:
 
 
 def _default_value(field: SchemaField) -> Any:
+    if field.kind == "object":
+        return {}
+    if field.kind == "array":
+        return []
     if field.nullable:
         return None
     if field.kind == "boolean":

@@ -4,7 +4,7 @@ from __future__ import annotations
 from contextlib import AsyncExitStack
 from XBotv2.agentloop.api.context import BuiltContext, HistoryComponent
 from XBotv2.agentloop.api.context import ContextCompiler
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable
 from XBotv2.core.api.tokens import (
     estimate_messages_tokens,
     estimate_model_request_tokens,
@@ -24,7 +24,7 @@ from XBotv2.core.api.domain import (
     MessageId,
 )
 from XBotv2.core.api.parts import TextPart
-from XBotv2.core.api.provider import ModelRequest, ProviderMessage
+from XBotv2.core.api.provider import ModelRequest
 from XBotv2.core.api.runtime_logging import DEFAULT_RUNTIME_LOG
 from XBotv2.core.api.tools import ToolCall
 from XBotv2.llm.api.contracts import ModelPort, ProviderUse
@@ -32,7 +32,6 @@ from XBotv2.agentloop.api.state import ThreadExecution
 from XBotv2.compact.impl.history import (
     compact_prefix_end,
     history_chars,
-    tool_pairing_boundaries,
 )
 from XBotv2.compact.api.contracts import CompactionPlan, CompactionSelection
 from XBotv2.compact.api.protocol import (
@@ -56,44 +55,10 @@ UsageRecorder = Callable[[RequestObservation, UsageDelta], Awaitable[None]]
 TrajectoryRecorder = Callable[[TransactionStarted | TransactionEnded], Awaitable[None]]
 
 
-def _fit_summary_prefix(
-    messages: list[ConversationMessage],
-    request: Sequence[ProviderMessage],
-    *,
-    max_context_tokens: int,
-    output_reservation: int,
-) -> int:
-    """Fit the complete auxiliary request envelope at a safe surface cut."""
-    reserve = max(0, int(output_reservation))
-    available = max_context_tokens - reserve
-    if available < 1:
-        raise RuntimeError(
-            "Compaction auxiliary request has no context available after "
-            "the configured output reservation"
-        )
-    # The envelope is a fixed prefix plus a monotonic contribution from each
-    # selected message.  Fold it once and remember the largest safe cut that
-    # fits; repeatedly estimating every candidate made large histories O(n²).
-    boundaries = tool_pairing_boundaries(messages)
-    estimate = estimate_messages_tokens((request[0], request[-1]))
-    best = 0 if estimate <= available else None
-    for index, message in enumerate(request[1:-1], start=1):
-        estimate += estimate_messages_tokens((message,))
-        if estimate > available:
-            break
-        if boundaries[index]:
-            best = index
-    if best is not None:
-        return best
-    raise RuntimeError(
-        "Compaction auxiliary request exceeds the model context window even "
-        "with an empty removable history prefix"
-    )
-
-
 async def build_compaction_plan(
     *,
     compiler: ContextCompiler,
+    request_prefix: ModelRequest | None,
     compaction_id: str,
     model: ModelPort | ProviderUse,
     selection: ResolvedModelSelection,
@@ -126,25 +91,21 @@ async def build_compaction_plan(
     )
     if split == 0:
         return None
-    await compiler.pin_components(
-        BuiltContext([HistoryComponent(message) for message in messages[:split]]),
-        resources, artifacts=artifacts,
-    )
     candidate = summary_request(
-        messages[:split], summary_max_chars, artifacts=artifacts, compiler=compiler,
+        messages[:split], summary_max_chars, compiler=compiler, prefix=request_prefix,
+        max_input_tokens=selection.context_window - selection.generation.max_output_tokens,
     )
-    split = _fit_summary_prefix(
-        messages,
-        candidate,
-        max_context_tokens=selection.context_window,
-        output_reservation=selection.generation.max_output_tokens,
-    )
+    split = len(candidate) - 1 - (len(request_prefix.messages) if request_prefix is not None else 0)
     if split == 0:
         raise RuntimeError("The summary model cannot fit a complete history segment in its context window")
 
     transaction = TransactionRef(kind="compaction", id=compaction_id)
 
     prefix_messages = messages[:split]
+    await compiler.pin_components(
+        BuiltContext([HistoryComponent(message) for message in prefix_messages]),
+        resources, artifacts=artifacts,
+    )
     removed_estimate = estimate_messages_tokens(prefix_messages)
 
     # Threshold compaction may be pointless; manual and context-overflow
@@ -180,7 +141,9 @@ async def build_compaction_plan(
         await record_trajectory(TransactionStarted(transaction=transaction))
 
     model_request = ModelRequest(
-        messages=(*candidate[:split + 1], candidate[-1]), tools=(), selection=selection,
+        messages=tuple(candidate),
+        tools=request_prefix.tools if request_prefix is not None else (),
+        selection=selection,
     )
     response = await invoke_llm(model, model_request)
     await record_usage(

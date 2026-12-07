@@ -360,26 +360,55 @@ async def test_review_shows_form_changes_and_saves_only_on_request():
 async def test_complex_field_uses_the_entire_right_editor_and_keeps_its_draft():
     backend = Backend()
     document = backend.documents[("new:one", "global")]
-    document.content["items"] = [f"model-{i}" for i in range(12)]
+    document.inherited_config = {"providers": {"example": {"models": [{"name": "original"}]}}}
+    del document.config_schema["properties"]["items"]
+    document.config_schema["properties"]["providers"] = {
+        "type": "object", "additionalProperties": {"$ref": "#/$defs/Provider"},
+    }
+    document.config_schema["$defs"] = {
+        "Provider": {"type": "object", "properties": {
+            "models": {"type": "array", "items": {"$ref": "#/$defs/Model"}},
+        }},
+        "Model": {"type": "object", "properties": {"name": {"type": "string"}}},
+    }
     app = Harness(backend)
     async with app.run_test(size=(120, 36)) as pilot:
-        control = app.query_one("#settings-field-2", Button)
-        control.focus()
-        await pilot.press("enter")
-        editor = app.query_one("#settings-text", TextArea)
-        pane = app.query_one("#settings-editor")
-        assert app.focused is editor
-        assert editor.region == pane.content_region
-        assert editor.region.height >= 24
-        assert app.query_one("#settings-list", OptionList).region.width > 0
+        async def press_button(id):
+            app.query_one(f"#{id}", Button).focus()
+            await pilot.press("enter")
 
-        editor.load_text('["new-model"]')
+        await press_button("settings-field-action-2")
+        await press_button("settings-field-2")
+        await press_button("settings-field-action-0")
+        await press_button("settings-field-0")
+        await press_button("settings-field-action-0")
+        await press_button("settings-field-0")
+        pane = app.query_one("#settings-editor")
+        assert pane.region.height >= 24
+        assert app.query_one("#settings-list", OptionList).region.width > 0
+        await press_button("settings-field-0")
+        name = app.query_one("#settings-field-0", Input)
+        assert name.value == "original"
+        name.value = "updated"
+        await pilot.press("escape")
+        await press_button("settings-add")
+        await press_button("settings-field-1")
+        await press_button("settings-field-action-0")
+        app.query_one("#settings-field-0", Input).value = "added"
+        await pilot.press("escape", "escape", "escape")
+        key = app.query_one("#settings-add-key", Input)
+        key.value = "new-provider"
+        key.focus()
+        await pilot.press("enter")
+        await press_button("settings-field-action-1")
         await pilot.press("escape")
         assert app.focused.id == "settings-field-2"
         assert not app.query("#settings-text")
         assert app.panel.has_draft
         await pilot.press("ctrl+s")
-        assert backend.documents[("new:one", "global")].content["items"] == ["new-model"]
+        assert backend.documents[("new:one", "global")].content["providers"] == {
+            "example": {"models": [{"name": "updated"}, {"name": "added"}]},
+        }
 
 
 @pytest.mark.parametrize("read_only", [False, True])

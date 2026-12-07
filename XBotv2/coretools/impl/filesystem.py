@@ -39,6 +39,7 @@ from XBotv2.core.api.tools import (
 from XBotv2.core.api.filesystem import resolve_operation_paths
 from XBotv2.core.api.filesystem_worker import ABSENT_FILE_VERSION, execute
 from XBotv2.coretools.api.execution import FilesystemExecutor as SandboxPort
+from XBotv2.coretools.api.filesystem import EditMode, infer_edit_mode
 
 _FILE_VERSIONS: WeakKeyDictionary[SandboxPort, dict[str, str]] = WeakKeyDictionary()
 _TEXT_MUTATIONS = {"write", "edit", "patch"}
@@ -435,7 +436,7 @@ def _infer_image_type(payload: bytes) -> str | None:
 
 async def edit(
     path: str,
-    mode: Literal["write", "replace", "patch"] = "replace",
+    mode: EditMode | None = None,
     content: str | None = None,
     old_text: str | None = None,
     new_text: str | None = None,
@@ -446,12 +447,13 @@ async def edit(
 ) -> ToolSucceeded | ToolFailed:
     """Edit one UTF-8 file: write whole content, replace text, or apply a diff.
 
-    ``mode`` selects the operation:
+    If mode is omitted, content selects write, patch selects patch, and
+    old_text and new_text select replace. Supply one operation's fields.
 
     - ``write``: atomically create or completely replace the file with
       ``content``. Parent directories are created; existing non-UTF-8 files
       are rejected.
-    - ``replace`` (default): atomically replace exact ``old_text`` with
+    - ``replace``: atomically replace exact ``old_text`` with
       ``new_text``; fails when the match is absent or ambiguous unless
       ``replace_all`` is set.
     - ``patch``: apply a validated single-file unified diff in ``patch``.
@@ -462,7 +464,7 @@ async def edit(
 
     Args:
         path: Existing text file to edit.
-        mode: Operation to perform.
+        mode: Optional explicit operation.
         content: Complete UTF-8 file content (write).
         old_text: Exact non-empty text expected in the file (replace).
         new_text: Replacement text (replace).
@@ -471,6 +473,16 @@ async def edit(
         patch: Complete unified diff with file headers and at least one hunk
             (patch).
     """
+    mode = mode if mode is not None else infer_edit_mode(content=content, patch=patch)
+    if (
+        (content is not None and mode != "write")
+        or (patch is not None and mode != "patch")
+        or ((old_text is not None or new_text is not None or replace_all) and mode != "replace")
+    ):
+        return failed_text(
+            "invalid_arguments",
+            "Use content for write, old_text and new_text for replace, or patch for patch.",
+        )
     if mode == "write":
         if content is None:
             return failed_text(
@@ -483,7 +495,7 @@ async def edit(
         if old_text is None or new_text is None:
             return failed_text(
                 "invalid_arguments",
-                "replace mode requires old_text and new_text. To write a whole file, set mode to write and pass content.",
+                "replace mode requires old_text and new_text. Pass content to write a whole file.",
             )
         return await _structured_operation(
             "edit",
@@ -760,7 +772,7 @@ async def _operation(
                     if Path(observed).is_relative_to(removed):
                         removal_versions[observed] = ABSENT_FILE_VERSION
 
-    if versions is not None and previous is not None and operation in {"read", "stat"} and not result.get("ok"):
+    if versions is not None and previous is not None and operation == "read" and not result.get("ok"):
         error = result.get("error") or {}
         if error.get("code") in {"file_not_found", "path_not_found"}:
             versions[path] = ABSENT_FILE_VERSION
@@ -775,6 +787,8 @@ async def _operation(
     current = result.pop("sha256", None)
     if operation in {"read", "stat"} and previous is not None and previous != current:
         result["changed_since_last_observation"] = True
+    if operation == "stat":
+        return result
     if isinstance(current, str):
         versions[path] = current
     elif operation == "patch" and result.get("deleted"):

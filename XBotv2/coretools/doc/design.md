@@ -55,12 +55,15 @@ URL reads require authorization through the thread's
 request and each redirect, and a denial takes precedence. Sandbox can
 contribute its network decision through this Hook.
 `edit` supports `write`, exact-text `replace`, and unified-diff `patch`.
+When `mode` is omitted, use `content` for write, `old_text` and `new_text`
+for replace, or `patch` for a unified diff. Use fields for one operation.
 `path` supports `move`, `copy`, `delete`, and `mkdir`. `search` supports
 content and filename search.
 
 `edit` in `write` mode checks the content version last observed by the thread.
 If another writer changed the file, the whole-file write returns
 `content_changed`. Read the current file and revise the edit before retrying.
+Metadata from `read(mode="stat")` leaves the content version unchanged.
 Replace and patch validate their expected text against the current file.
 The warning on a fresh `read`
 appears above the returned text and its line numbers. A successful deletion

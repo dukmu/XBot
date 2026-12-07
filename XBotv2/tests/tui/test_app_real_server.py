@@ -204,7 +204,7 @@ async def base_url(
                     "default_model": "test",
                     "models": [{
                         "model": "test",
-                        "max_context_tokens": 32768 if scenario == "transcript_product" else 4096,
+                        "max_context_tokens": 32768 if scenario in {"transcript_product", "compact"} else 4096,
                         "max_output_tokens": 1024,
                     }],
                 }
