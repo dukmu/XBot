@@ -60,9 +60,11 @@ def provider_api_key(provider_config: ProviderConfig, model: str, *, required: b
 def _provider_arguments(
     provider_config: ProviderConfig,
     model_config: ModelConfig,
+    *,
+    api_key_required: bool = True,
 ) -> dict[str, JsonValue]:
     """Resolve configuration shared by concrete remote adapters."""
-    api_key = provider_api_key(provider_config, model_config.model)
+    api_key = provider_api_key(provider_config, model_config.model, required=api_key_required)
     max_retries, retry_backoff_factor = _retry_settings()
     derived_extra_body: dict[str, JsonValue] = {}
     if model_config.thinking is not None:

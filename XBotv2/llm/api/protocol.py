@@ -28,3 +28,9 @@ class EffortSelectionResponse(WireModel):
     reasoning_effort: str = ""
     model_mode: str = ""
     available: list[str] = Field(default_factory=list)
+
+
+class ProviderSetupRequest(WireModel):
+    content: str
+    provider: str
+    api_key_env: str | None = None

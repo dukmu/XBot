@@ -114,11 +114,16 @@ whose capacity is unavailable. The first discovered model is the default unless
 `default_model` names another entry. Set `api_key_env` if the server requires
 authentication. `/reload` refreshes the catalog after changing servers or models.
 
-The adapter formats history with `/apply-template`, then streams `/completion`.
-Standard mode disables thinking for templates that support it. In reasoning
-mode the native endpoint may return reasoning inline. This adapter supports
-text conversations. The native completion payload does not carry structured
-XBot tool calls or separate reasoning events.
+Conversation requests use the Anthropic Messages adapter at `/v1/messages`.
+The same streaming decoder handles text, reasoning and structured tool calls.
+Tool use requires a chat template with tool support and llama-server's Jinja
+templating. Image input is selected from the server's advertised capabilities.
+Standard mode disables thinking for templates that support it. Put additional
+llama.cpp generation options in a model's `extra_body.extra_params` mapping.
+
+The `configuration.setup_provider` operation belongs to LLM and returns an
+updated YAML draft. It uses the configuration layer's generic YAML editing
+helpers. It preserves the existing operation name and does not write files.
 
 ```yaml
 plugins:

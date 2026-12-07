@@ -32,13 +32,19 @@ logger = logging.getLogger("xbotv2.llm")
 
 
 async def mount_http(ctx: Context) -> None:
+    from XBotv2.llm.api.protocol import ProviderSetupRequest
+    from XBotv2.llm.impl.provider_setup import setup_provider
     from XBotv2.llm.impl.router import build_router
-    from XBotv2.server.api.contracts import contribute_router
+    from XBotv2.server.api.contracts import contribute_operations, contribute_router, operation
 
     await contribute_router(
         ctx,
         owner="xbot.llm.http",
         router=build_router(events=ctx, sessions=ctx.sessions),
+    )
+    await contribute_operations(
+        ctx, operation("llm", "configuration.setup_provider", "llm.provider_setup", 1,
+                       ProviderSetupRequest, setup_provider),
     )
 
 
@@ -61,9 +67,9 @@ def _create_anthropic(provider_config, model_config):
 
 
 def _create_llama_server(provider_config, model_config):
-    from XBotv2.llm.impl.llama_server import LlamaServerProvider
+    from XBotv2.llm.impl.llama_server import create_provider
 
-    return LlamaServerProvider(provider_config, model_config)
+    return create_provider(provider_config, model_config)
 
 
 async def _discover_llama_server(provider_config):

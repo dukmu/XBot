@@ -7,10 +7,8 @@ import yaml
 
 from XBotv2.config.api.collection_edit import YamlOverlayDraft
 from XBotv2.config.api.outline import OutlineEdit
-from XBotv2.config.api.protocol import (
-    ConfigurationProblem,
-    ProviderSetupRequest,
-)
+from XBotv2.config.api.protocol import ConfigurationProblem
+from XBotv2.llm.api.protocol import ProviderSetupRequest
 from XBotv2.loader.api.contracts import load_plugin_yaml
 
 
@@ -108,3 +106,7 @@ def _prepare(request: ProviderSetupRequest) -> str:
         elif entry.get("api_key_env") != env:
             draft.put((*path, provider), "api_key_env", env)
     return draft.text
+
+
+async def setup_provider(request: ProviderSetupRequest) -> OutlineEdit:
+    return provider_setup(request)

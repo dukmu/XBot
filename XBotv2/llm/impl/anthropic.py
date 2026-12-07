@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from typing import AsyncIterator
+from anthropic import Omit
 from anthropic.types import MessageDeltaUsage, Usage
 from pydantic import JsonValue
 from XBotv2.core.api.provider import (
@@ -31,6 +32,7 @@ from XBotv2.core.api.stream import (
 )
 from XBotv2.core.api.domain import (
     CompletedStop,
+    GenerationSettings,
     LengthLimitedStop,
     ModelStop,
     ProviderExtensions,
@@ -112,7 +114,7 @@ class AnthropicProvider(BaseProvider):
         api_key: str,
         base_url: str | None,
         extra_body: dict[str, JsonValue] | None = None,
-        extra_headers: dict[str, str] | None = None,
+        extra_headers: dict[str, str | Omit] | None = None,
         max_retries: int | None = None,
         retry_backoff_factor: float = 0.5,
         request_timeout_seconds: float | None = 60.0,
@@ -126,15 +128,14 @@ class AnthropicProvider(BaseProvider):
             request_timeout_seconds=request_timeout_seconds,
             input_modalities=input_modalities,
         )
-        kwargs: dict[str, JsonValue] = {
+        kwargs = {
             "api_key": api_key, "max_retries": 0,
             "timeout": request_timeout_seconds,
         }
         if base_url:
             kwargs["base_url"] = base_url
         self._extra_body = {} if extra_body is None else dict(extra_body)
-        if extra_headers:
-            kwargs["default_headers"] = dict(extra_headers)
+        self._extra_headers = dict(extra_headers) if extra_headers else None
         self.client = AsyncAnthropic(**kwargs)
 
     # Anthropic reports an oversized prompt as a 400 invalid_request_error
@@ -163,6 +164,11 @@ class AnthropicProvider(BaseProvider):
         )
         return overflow if overflow is not None else normalize_sdk_provider_error(error)
 
+    def _generation_options(self, settings: GenerationSettings) -> dict[str, JsonValue]:
+        if settings.mode.kind == "reasoning":
+            return {"output_config": {"effort": settings.mode.effort}}
+        return {}
+
     async def _astream_once(
         self,
         request: ModelRequest,
@@ -184,11 +190,8 @@ class AnthropicProvider(BaseProvider):
             api_kwargs["tools"] = [
                 anthropic_tool_schema(tool) for tool in request.tools
             ]
-        derived_extra_body: dict[str, JsonValue] = {}
-        if selection.generation.mode.kind == "reasoning":
-            derived_extra_body["output_config"] = {"effort": selection.generation.mode.effort}
         extra_body = merge_json_objects(
-            derived_extra_body,
+            self._generation_options(selection.generation),
             self._extra_body,
         )
         if extra_body:
@@ -199,7 +202,9 @@ class AnthropicProvider(BaseProvider):
         response_model = selection.route.model
         stop_reason = ""
 
-        stream = await self.client.messages.create(stream=True, **api_kwargs)
+        stream = await self.client.messages.create(
+            stream=True, extra_headers=self._extra_headers, **api_kwargs,
+        )
         try:
             async for event in stream:
                 event_type = event.type

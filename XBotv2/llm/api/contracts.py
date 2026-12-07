@@ -119,8 +119,6 @@ class ProviderConfig(BaseModel):
                 raise ValueError("llama-server requires a base_url")
             if not self.models:
                 return self
-            if any(model.input_modalities != ["text"] for model in self.models):
-                raise ValueError("llama-server supports text input")
             if not self.default_model:
                 self.default_model = self.models[0].model
         if not self.models:

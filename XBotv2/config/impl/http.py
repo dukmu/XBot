@@ -20,7 +20,6 @@ from XBotv2.config.api.outline import (
     document_outline,
     edit_outline_value,
 )
-from XBotv2.config.api.provider_setup import provider_setup
 from XBotv2.config.api.protocol import (
     OVERLAY_RESOURCE,
     ConfigurationProblem,
@@ -32,7 +31,6 @@ from XBotv2.config.api.protocol import (
     OutlineEditRequest,
     OutlineRequest,
     OverlayDocument,
-    ProviderSetupRequest,
 )
 from XBotv2.config.api.resources import (
     CONFIG_RESOURCES,
@@ -73,10 +71,6 @@ async def edit_list(request: ListEditRequest) -> OutlineEdit:
 
 async def edit_mapping(request: MappingEditRequest) -> OutlineEdit:
     return edit_outline_mapping(request)
-
-
-async def setup_provider(request: ProviderSetupRequest) -> OutlineEdit:
-    return provider_setup(request)
 
 
 def reply(document: PluginOverlayDocument) -> DocumentReply:
@@ -275,10 +269,6 @@ async def mount_operations(ctx: Context) -> None:
             1,
             MappingEditRequest,
             edit_mapping,
-        ),
-        operation(
-            "config", "configuration.setup_provider", "configuration.resources", 1,
-            ProviderSetupRequest, setup_provider,
         ),
         operation(
             "config",
