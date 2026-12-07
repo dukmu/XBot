@@ -77,3 +77,28 @@ def test_overlay_saves_exact_yaml_and_rejects_a_stale_draft(tmp_path: Path) -> N
     with pytest.raises(PluginConfigConflict):
         write_overlay_document(paths, tmp_path, document, None)
     assert read_overlay_document(paths, tmp_path, "global", None).text == raw
+
+
+def test_structured_overlay_uses_four_space_block_yaml_and_preserves_values(tmp_path: Path) -> None:
+    from XBotv2.config.api.overlay import edit_plugin_overrides
+
+    paths = RuntimePaths.from_data_dir(tmp_path / "data")
+    current = read_overlay_document(paths, tmp_path, "global", None)
+    raw = ("# Global configuration\nplugins:\n"
+           "  - id: llm\n    config: {default_provider: mock}\n"
+           "  - id: caption\n    config: {max_chars: 60}\n")
+    source = write_overlay_document(paths, tmp_path, replace(current, text=raw), None)
+    overrides = {
+        "default_provider": "local",
+        "providers": {"local": {"headers": {"X-Session": "$${session_id}"},
+                                "models": [{"model": "one", "max_output_tokens": 4096}]}},
+    }
+    edited = edit_plugin_overrides(source, "llm", overrides)
+    saved = write_overlay_document(paths, tmp_path, edited, None)
+    assert saved.text.startswith("# Global configuration\nplugins:\n")
+    assert "            default_provider: local\n" in saved.text
+    assert "            providers:\n                local:\n" in saved.text
+    assert "max_output_tokens: 4096\n" in saved.text
+    assert load_plugin_yaml(saved.text)["plugins"] == [
+        {"id": "llm", "config": overrides}, {"id": "caption", "config": {"max_chars": 60}},
+    ]

@@ -6,7 +6,7 @@ from textual.widgets import Static
 from XBotv2.tui.impl.theme import TUI_CSS
 from XBotv2.tui.impl.view.composer import Composer, ComposerInput
 from XBotv2.tui.impl.view.entries import _TranscriptMarkdown
-from XBotv2.tui.impl.view.status_bar import StatusBar, expand_hint
+from XBotv2.tui.impl.view.status_bar import StatusBar, shortcut_hint
 
 
 class LayoutApp(App):
@@ -17,7 +17,7 @@ class LayoutApp(App):
         yield Composer(on_submit=lambda *_: None, id="composer")
         with Horizontal(id="bottom-bar"):
             yield StatusBar(id="status")
-            yield Static(expand_hint(), id="expand-hint")
+            yield Static(shortcut_hint(), id="shortcut-hint")
 
 
 async def test_compact_composer_and_terminal_background():

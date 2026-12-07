@@ -122,7 +122,7 @@ Screen {
     padding: 0 1 0 3;
     background: ansi_default;
 }
-#expand-hint {
+#shortcut-hint {
     height: 1;
     width: auto;
     margin-left: 2;

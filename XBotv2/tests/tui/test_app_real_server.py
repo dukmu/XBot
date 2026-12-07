@@ -1031,7 +1031,7 @@ async def test_real_cli_tui_pty_completes_permission_and_user_input_round_trip(
                 and "Tool: ask_user" in screen
                 and "Allow for this session" in screen
                 and "Enter confirm · Esc deny" in screen
-                and "Ctrl+O details" in screen
+                and "? Shortcuts" in screen
             ),
             description="the permission card after an 80x24 resize",
         )
@@ -3310,14 +3310,14 @@ async def test_the_real_session_picker_archives_restores_and_deletes(real_client
             await pilot.press("enter")
 
         await command("/session")
-        await choose(target, key="delete")
+        await choose(target, key="d")
         await choose("archive")
         await wait_for(pilot, lambda: f"Archived {target}" in transcript_text(app), description="Archive confirmation")
         assert (await real_client.list_archived_sessions()).archived_session_ids == [target]
 
         await command("/session")
         await choose("\0archived")
-        await choose(target, key="delete")
+        await choose(target, key="d")
         await choose("restore")
         await wait_for(pilot, lambda: f"Restored {target}" in transcript_text(app), description="Restore confirmation")
         assert not (await real_client.list_archived_sessions()).sessions
@@ -3325,12 +3325,12 @@ async def test_the_real_session_picker_archives_restores_and_deletes(real_client
         await command(f"/session {target}")
         await wait_for(pilot, lambda: app.controller.state.session_id == target, description="Resume the restored session")
         await command("/session")
-        await choose(target, key="delete")
+        await choose(target, key="d")
         await choose("delete")
         await choose("cancel")
         assert (await real_client.get_session(target)).session_id == target
         await command("/session")
-        await choose(target, key="delete")
+        await choose(target, key="d")
         await choose("delete")
         await wait_for(
             pilot,
@@ -4233,7 +4233,7 @@ async def test_real_cli_fullscreen_transcript_stream_and_tool_progress(base_url,
         )
         assert len(resized.splitlines()) == 45
         assert "default/test" in resized.splitlines()[-1]
-        assert resized.splitlines()[-1].rstrip().endswith("Ctrl+O details")
+        assert resized.splitlines()[-1].rstrip().endswith("? Shortcuts")
         (captures / "resized.txt").write_text(resized, encoding="utf-8")
     finally:
         try:

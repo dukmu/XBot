@@ -7,7 +7,6 @@ from pathlib import Path
 import yaml
 from xcore.api.context import Context
 
-from XBotv2.agents.api.protocol import WORKSPACE_AGENT_RESOURCE
 from XBotv2.config.api.collection_edit import edit_outline_list, edit_outline_mapping
 from XBotv2.config.api.contracts import PluginConfigConflict, PluginConfigScope
 from XBotv2.config.api.overlay import (
@@ -153,8 +152,8 @@ class OverlayOperations:
         return runtime.require(THREAD_INFO).workspace_root
 
     async def read(self, key: DocumentKey) -> DocumentReply:
-        if key.id.startswith(WORKSPACE_AGENT_RESOURCE):
-            return await self._agent_document(key)
+        if key.id != OVERLAY_RESOURCE:
+            return await self._managed_text(key)
         try:
             source = await self._source(key)
             return reply(read_overlay_document(self.paths, *source))
@@ -168,8 +167,8 @@ class OverlayOperations:
         return await self._change(change, apply=True)
 
     async def _change(self, change: DocumentChange, *, apply: bool) -> DocumentReply:
-        if change.key.id.startswith(WORKSPACE_AGENT_RESOURCE):
-            return await self._agent_document(change.key, change=change, apply=apply)
+        if change.key.id != OVERLAY_RESOURCE:
+            return await self._managed_text(change.key, change=change, apply=apply)
         try:
             workspace, scope, session_id = await self._source(change.key)
             if apply:
@@ -199,11 +198,9 @@ class OverlayOperations:
         except (OSError, ValueError, SessionNotFound) as exc:
             return problem("configuration_io", str(exc))
 
-    async def _agent_document(
+    async def _managed_text(
         self, key: DocumentKey, *, change: DocumentChange | None = None, apply: bool = False
     ) -> DocumentReply:
-        if key.scope != "workspace":
-            return problem("resource_unavailable", "Select a workspace Agent resource.")
         try:
             thread = await self.sessions.locate(key.thread.session_id, key.thread.thread_id)
             if change is None:
@@ -222,10 +219,12 @@ class OverlayOperations:
             return problem("invalid_document", str(error))
         except OSError as error:
             return problem("configuration_io", str(error))
+        if not isinstance(document.content, str):
+            return problem("unsupported_format", "Use the structured editor for this resource.")
         return DocumentReply(
             document=OverlayDocument(
                 id=document.id, scope=document.scope, revision=document.revision,
-                content=document.content, source=document.source,
+                content=document.content, source=document.source, inherited=bool(document.inherited),
             )
         )
 

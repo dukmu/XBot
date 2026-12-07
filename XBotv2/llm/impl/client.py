@@ -45,14 +45,15 @@ def _retry_settings() -> tuple[int | None, float]:
     return max_retries, backoff
 
 
-def provider_api_key(provider_config: ProviderConfig, model: str) -> str:
+def provider_api_key(provider_config: ProviderConfig, model: str, *, required: bool = True) -> str:
     api_key = provider_config.api_key or ""
     if not api_key and provider_config.api_key_env:
         name = provider_config.api_key_env
         api_key = os.environ.get(name, "")
         if not api_key:
             raise InvalidProviderConfig(f"Set {name} to use model {model!r}.")
-    _require_api_key(provider_config.protocol, model, api_key)
+    if required:
+        _require_api_key(provider_config.protocol, model, api_key)
     return api_key
 
 

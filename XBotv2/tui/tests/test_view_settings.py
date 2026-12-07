@@ -357,6 +357,31 @@ async def test_review_shows_form_changes_and_saves_only_on_request():
         assert backend.calls[-1][-1] == "r1"
 
 
+async def test_complex_field_uses_the_entire_right_editor_and_keeps_its_draft():
+    backend = Backend()
+    document = backend.documents[("new:one", "global")]
+    document.content["items"] = [f"model-{i}" for i in range(12)]
+    app = Harness(backend)
+    async with app.run_test(size=(120, 36)) as pilot:
+        control = app.query_one("#settings-field-2", Button)
+        control.focus()
+        await pilot.press("enter")
+        editor = app.query_one("#settings-text", TextArea)
+        pane = app.query_one("#settings-editor")
+        assert app.focused is editor
+        assert editor.region == pane.content_region
+        assert editor.region.height >= 24
+        assert app.query_one("#settings-list", OptionList).region.width > 0
+
+        editor.load_text('["new-model"]')
+        await pilot.press("escape")
+        assert app.focused.id == "settings-field-2"
+        assert not app.query("#settings-text")
+        assert app.panel.has_draft
+        await pilot.press("ctrl+s")
+        assert backend.documents[("new:one", "global")].content["items"] == ["new-model"]
+
+
 @pytest.mark.parametrize("read_only", [False, True])
 async def test_narrow_view_supports_keyboard_and_read_only(read_only):
     backend = Backend()

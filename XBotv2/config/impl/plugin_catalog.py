@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
+
 from pydantic import BaseModel, JsonValue
-from XBotv2.loader.api.configuration import plugin_config_json_schema, validate_plugin_config
-from XBotv2.loader.api.tree import DEFAULT_TREE, OverlayYamlError, parse_overlay_yaml
-from XBotv2.config.api.collection_edit import YamlOverlayDraft
+
 from XBotv2.config.api.contracts import (
     PatchPluginConfig,
     PluginConfigCatalog,
@@ -18,13 +17,19 @@ from XBotv2.config.api.contracts import (
 )
 from XBotv2.config.api.overlay import (
     PluginOverlayDocument,
+    edit_plugin_overrides,
     read_overlay_file,
     write_overlay_file,
 )
-from XBotv2.core.api.paths import RuntimePaths
 from XBotv2.core.api.domain import merge_json_objects
-from XBotv2.loader.api.contracts import PluginEntry, PluginOverlay, PluginTree, load_plugin_yaml, plugin_document_entries
-
+from XBotv2.core.api.paths import RuntimePaths
+from XBotv2.loader.api.configuration import plugin_config_json_schema, validate_plugin_config
+from XBotv2.loader.api.contracts import (
+    PluginEntry,
+    PluginOverlay,
+    PluginTree,
+)
+from XBotv2.loader.api.tree import DEFAULT_TREE, OverlayYamlError, parse_overlay_yaml
 
 SCOPES: tuple[PluginConfigScope, ...] = ("global", "workspace", "session")
 
@@ -201,53 +206,6 @@ def _overlay_path(
     if not session_id:
         raise ValueError("session scope requires a session id")
     return paths.session(session_id).config_file
-
-
-def _source_entry(text, plugin_id):
-    document = load_plugin_yaml(text)
-    if document is None:
-        return ("plugins",), (), None
-    rows = plugin_document_entries(document)
-    if not all(isinstance(row, dict) for row in rows):
-        raise ValueError("Plugin overlay entries must be mappings.")
-    prefix = tuple(document) if isinstance(document, dict) else ()
-    index = next(
-        (i for i, row in enumerate(rows) if row.get("id", row.get("name")) == plugin_id),
-        None,
-    )
-    return prefix, rows, index
-
-
-def overrides_from(document: PluginOverlayDocument, plugin_id: str) -> dict:
-    _, rows, index = _source_entry(document.text, plugin_id)
-    return dict(rows[index].get("config", {})) if index is not None else {}
-
-
-def edit_plugin_overrides(
-    document: PluginOverlayDocument,
-    plugin_id: str,
-    overrides: dict,
-) -> PluginOverlayDocument:
-    prefix, rows, index = _source_entry(document.text, plugin_id)
-    if (rows[index].get("config", {}) if index is not None else {}) == overrides:
-        return document
-    draft = YamlOverlayDraft(document.text)
-    if index is not None:
-        target = (*prefix, f"[{index}]")
-        draft.remove((*target, "config"))
-        if overrides:
-            draft.put(target, "config", overrides)
-    else:
-        if load_plugin_yaml(draft.text) is None:
-            newline = "\r\n" if "\r\n" in draft.text else "\n"
-            if draft.text and not draft.text.endswith("\n"):
-                draft.text += newline
-            draft.text += "plugins: []" + newline
-        draft.add_plugin(prefix, rows, {"id": plugin_id, "config": overrides})
-    _, saved_rows, saved_index = _source_entry(draft.text, plugin_id)
-    if saved_index is None or saved_rows[saved_index].get("config", {}) != overrides:
-        raise ValueError("Plugin configuration edit could not be applied")
-    return replace(document, text=draft.text)
 
 
 __all__ = [

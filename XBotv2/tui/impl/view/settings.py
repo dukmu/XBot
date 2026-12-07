@@ -47,7 +47,7 @@ SettingsPanel { width: 100%; height: 1fr; }
 #settings-scope-label { width: auto; height: 1; color: $text-muted; }
 #settings-description { height: auto; max-height: 2; color: $text-muted; }
 #settings-editor { height: 1fr; }
-#settings-editor TextArea { height: 1fr; min-height: 6; border: none; padding: 0 1; }
+#settings-editor TextArea { width: 100%; height: 1fr; min-height: 6; border: none; padding: 0 1; }
 #settings-editor TextArea:focus { border: none; }
 #settings-table { height: 1fr; }
 #settings-find { height: 3; }
@@ -59,7 +59,7 @@ SettingsPanel { width: 100%; height: 1fr; }
 .settings-field-help { height: auto; max-height: 2; color: $text-muted; }
 .settings-field-value { height: 1; color: $text-muted; }
 .settings-field-action { height: 1; min-width: 5; border: none !important; }
-#settings-editor .settings-field-json { height: 5; min-height: 4; }
+.settings-field-open { height: 1; width: auto; border: none !important; }
 #settings-message { height: auto; }
 #settings-actions { height: 1; align-horizontal: right; }
 #settings-actions Button { height: 1; min-width: 5; margin-left: 1; border: none !important; }
@@ -119,6 +119,7 @@ class SettingsPanel(Panel[None]):
         self.content: Any = None
         self._filtered = self._resources.copy()
         self._raw_mode = False
+        self._edited_field: SchemaField | None = None
         self._outline: tuple[OutlineNode, ...] = ()
         self._scalar_index: int | None = None
         self._pending_edit = "value"
@@ -225,6 +226,7 @@ class SettingsPanel(Panel[None]):
         self.content = copy.deepcopy(document.content)
         self._invalid.clear()
         self._raw_mode = False
+        self._edited_field = None
         self._outline = ()
         self._scalar_index = None
         self._pending_edit = "value"
@@ -255,9 +257,11 @@ class SettingsPanel(Panel[None]):
         if self.document is None:
             return
         heading = self.query_one("#settings-heading", Static)
-        heading.update(terminal_label(self.resource.title))
+        field = self._edited_field
+        title = f"{self.resource.title} / {field.label}" if field else self.resource.title
+        heading.update(terminal_label(title))
         heading.tooltip = Text(terminal_label(self.document.source)) if self.document.source else None
-        description = self.resource.description
+        description = str(field.schema.get("description") or "") if field else self.resource.description
         if self.resource.read_only:
             description = f"Read-only · {description}"
         if self.document.inherited is not None:
@@ -273,6 +277,11 @@ class SettingsPanel(Panel[None]):
             table.add_columns("Variable", "Value")
             for name, value in self.content.items():
                 table.add_row(Text(terminal_label(name), style="bold"), Text(terminal_label(str(value))))
+        elif field is not None:
+            await editor.mount(TextArea(
+                json.dumps(self.content[field.name], ensure_ascii=False, indent=2),
+                id="settings-text", read_only=self.read_only or field.schema.get("readOnly") is True,
+            ))
         elif self.resource.format == "json" and isinstance(self.content, dict) and fields and not self._raw_mode:
             await editor.mount(*(self._field_row(index, field) for index, field in enumerate(fields)))
         else:
@@ -303,7 +312,15 @@ class SettingsPanel(Panel[None]):
         if present:
             control_id = f"settings-field-{index}"
             self._controls[control_id] = field
-            children.append(_field_control(field, self.content[field.name], control_id, disabled=disabled))
+            value = self.content[field.name]
+            if field.kind == "json":
+                label = "View" if disabled else "Edit"
+                children.append(Button(
+                    f"{label} · {terminal_label(_inherited_label(field, value))}",
+                    id=control_id, classes="settings-field-open", compact=True,
+                ))
+            else:
+                children.append(_field_control(field, value, control_id, disabled=disabled))
         else:
             value = _inherited_label(field, self._inherited(field))
             children.append(Static(f"Inherited  {terminal_label(value)}", classes="settings-field-value", markup=False))
@@ -332,9 +349,12 @@ class SettingsPanel(Panel[None]):
             if self._invalid:
                 self._message("Correct the invalid value before switching editor.")
                 return
-            self._raw_mode = not self._raw_mode
-            await self._render_editor()
-            self._focus_source()
+            if self._edited_field is not None:
+                await self._close_field_editor()
+            else:
+                self._raw_mode = not self._raw_mode
+                await self._render_editor()
+                self._focus_source()
         elif name in self._actions:
             field_name, operation = self._actions[name]
             field = self._fields[field_name]
@@ -347,17 +367,22 @@ class SettingsPanel(Panel[None]):
             await self._render_editor()
             target = name.replace("-action", "") if operation == "add" else name
             self.query_one(f"#{target}", Widget).focus()
+        elif name in self._controls and self._controls[name].kind == "json":
+            self._edited_field = self._controls[name]
+            await self._render_editor()
+            self._focus_source()
+
+    async def _close_field_editor(self) -> None:
+        field, self._edited_field = self._edited_field, None
+        await self._render_editor()
+        if target := next((control for control, entry in self._controls.items() if entry == field), None):
+            self.query_one(f"#{target}", Button).focus()
 
     @on(Input.Changed, ".settings-field-input")
     def field_input_changed(self, event: Input.Changed) -> None:
-        self._edit_field(event.input.id, event.value)
+        self._edit_field(self._controls.get(event.input.id or ""), event.value)
 
-    @on(TextArea.Changed, ".settings-field-json")
-    def field_json_changed(self, event: TextArea.Changed) -> None:
-        self._edit_field(event.text_area.id, event.text_area.text)
-
-    def _edit_field(self, control_id: str | None, raw: str) -> None:
-        field = self._controls.get(control_id or "")
+    def _edit_field(self, field: SchemaField | None, raw: str) -> None:
         if field is None or self._busy:
             return
         try:
@@ -393,6 +418,9 @@ class SettingsPanel(Panel[None]):
         if self._busy or self.document is None:
             return
         text = event.text_area.text
+        if self._edited_field is not None:
+            self._edit_field(self._edited_field, text)
+            return
         if self.resource.format == "json":
             try:
                 self.content = json.loads(text, parse_constant=_reject_constant)
@@ -504,7 +532,9 @@ class SettingsPanel(Panel[None]):
             self._refresh_actions()
 
     def _message(self, message: str) -> None:
-        self.query_one("#settings-message", Static).update(message)
+        widget = self.query_one("#settings-message", Static)
+        widget.update(message)
+        widget.display = bool(message)
 
     def _refresh_actions(self) -> None:
         table_view = self.resource is not None and self.resource.format == "table"
@@ -547,7 +577,7 @@ class SettingsPanel(Panel[None]):
             mode.label = "YAML" if self._outline else "Nodes"
             return
         mode.disabled = self._busy or self.document is None or self.resource.format != "json" or not schema_fields(self.document.config_schema) or not isinstance(self.content, dict)
-        mode.label = "Form" if self._raw_mode else "JSON"
+        mode.label = "Form" if self._raw_mode or self._edited_field is not None else "JSON"
 
     async def action_outline(self) -> None:
         if (
@@ -622,6 +652,7 @@ class SettingsPanel(Panel[None]):
         self.content = None
         self._invalid.clear()
         self._raw_mode = True
+        self._edited_field = None
         await self._render_editor()
         self._message("Restore inheritance draft. Ctrl+S applies.")
 
@@ -844,6 +875,10 @@ class SettingsPanel(Panel[None]):
         if self._outline:
             await self._open_yaml()
             return
+        if self._edited_field is not None:
+            if not self._invalid:
+                await self._close_field_editor()
+            return
         self._dismiss()
 
     def request_close(self) -> None:
@@ -883,9 +918,6 @@ def _field_control(field: SchemaField, value: Any, control_id: str, *, disabled:
         options = [(Text("Unset" if option is None else terminal_label(str(option))), str(n)) for n, option in enumerate(field.options)]
         selected = next((str(n) for n, option in enumerate(field.options) if type(value) is type(option) and value == option), Select.BLANK)
         return Select(options, value=selected, id=control_id, classes="settings-field-enum", disabled=disabled)
-    if field.kind == "json":
-        return TextArea(json.dumps(value, ensure_ascii=False, indent=2), id=control_id,
-                        classes="settings-field-json", read_only=disabled)
     return Input(value="" if value is None else str(value), id=control_id, classes="settings-field-input",
                  disabled=disabled, password=_private_field(field))
 

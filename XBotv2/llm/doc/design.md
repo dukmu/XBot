@@ -89,8 +89,36 @@ An Agent can call `discover_tools(group="models")` and then `list_models()`
 for provider names and default models. Use `list_models(provider="opencode-go")`
 to see the model names and their reasoning tiers. Entries with
 `unavailable_reason` have a local configuration problem such as missing
-credentials or an unknown adapter. The catalog reads configuration and
-environment variables without making provider requests.
+credentials or an unknown adapter. The model picker and catalog tool use the
+same runtime directory.
+
+### Native llama-server
+
+```yaml
+plugins:
+    - id: llm
+      config:
+          default_provider: local-llama
+          providers:
+              local-llama:
+                  protocol: llama-server
+                  base_url: http://127.0.0.1:8080
+                  models: []
+```
+
+An empty `models` list enables discovery when the provider is mounted. XBot
+reads `/models` and checks capacity with `/props`. Router models stay unloaded
+during discovery. Only text models with a server-reported context capacity are
+registered automatically. Set `models` explicitly to select an unloaded model
+whose capacity is unavailable. The first discovered model is the default unless
+`default_model` names another entry. Set `api_key_env` if the server requires
+authentication. `/reload` refreshes the catalog after changing servers or models.
+
+The adapter formats history with `/apply-template`, then streams `/completion`.
+Standard mode disables thinking for templates that support it. In reasoning
+mode the native endpoint may return reasoning inline. This adapter supports
+text conversations. The native completion payload does not carry structured
+XBot tool calls or separate reasoning events.
 
 ```yaml
 plugins:

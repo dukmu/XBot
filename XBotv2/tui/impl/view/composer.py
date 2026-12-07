@@ -10,8 +10,9 @@ be checked without a terminal. Two things it must get right:
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
-from typing import Any, Awaitable, Callable
+from typing import Any
 
 from textual.containers import Horizontal, Vertical
 from textual.events import Key
@@ -103,7 +104,7 @@ def _attachment_note(count: int) -> str:
     return f"{count} image{'s' if count != 1 else ''} attached"
 
 
-def composer_hint(model: ComposerModel) -> str:
+def composer_hint(model: ComposerModel, *, draft: str = "") -> str:
     facts = model.facts
     if model.queue_editing:
         return "Editing queued input · Enter save · Esc cancel · Shift+Enter newline"
@@ -117,9 +118,14 @@ def composer_hint(model: ComposerModel) -> str:
         return "Sending…"
     if facts.compaction:
         return "Compacting conversation…"
-    if model.pending_images > 0:
-        return _attachment_note(model.pending_images)
-    return ""
+    hint = _attachment_note(model.pending_images) if model.pending_images else ""
+    content = draft.lstrip()
+    if not content or content.startswith("/"):
+        return hint
+    keys = "Enter send · Shift+Enter newline"
+    if facts.server_turn is ServerTurn.RUNNING or facts.turn_open:
+        keys = "Enter send · Ctrl+Enter steer · Alt+N next step · Tab queue"
+    return f"{hint} · {keys}" if hint else keys
 
 
 def composer_placeholder(model: ComposerModel) -> str:
@@ -166,6 +172,11 @@ class ComposerInput(TextArea):
         if accepted is not None:
             self.load_text(accepted)
             self.cursor_location = (0, len(accepted))
+
+    def check_consume_key(self, key: str, character: str | None = None) -> bool:
+        if character == "?" and not self.text and not self.may_submit_empty:
+            return False
+        return super().check_consume_key(key, character)
 
     async def _on_key(self, event: Key) -> None:
         completion = self.completion
@@ -286,15 +297,23 @@ class Composer(Vertical):
         """Apply a model: hint, placeholder, and whether input is accepted."""
         self._model = model
         model = replace(model, queue_editing=self._queue_editing)
-        self._hint_text = composer_hint(model)
-        if str(self._hint.content) != self._hint_text:
-            self._hint.update(self._hint_text)
-        self._hint.display = bool(self._hint_text)
+        self._update_hint(model)
         self._input.placeholder = composer_placeholder(model)
         self._input.may_submit_empty = model.pending_images > 0 and not model.queue_editing
         self._input.turn_running = not model.queue_editing and (
             model.facts.server_turn is ServerTurn.RUNNING or model.facts.turn_open
         )
+
+    def on_text_area_changed(self, event: TextArea.Changed) -> None:
+        if self._model is not None and event.text_area is self._input:
+            self._update_hint(replace(self._model, queue_editing=self._queue_editing))
+
+    def _update_hint(self, model: ComposerModel) -> None:
+        hint = composer_hint(model, draft=self.text)
+        if hint != self._hint_text:
+            self._hint_text = hint
+            self._hint.update(hint)
+        self._hint.display = bool(hint)
 
 
 __all__ = [

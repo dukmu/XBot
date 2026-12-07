@@ -19,8 +19,7 @@ from XBotv2.config.api.contracts import (
     SessionPluginConfig,
     SettingsPort,
 )
-from XBotv2.config.api.overlay import read_overlay_file
-from XBotv2.config.impl.plugin_catalog import edit_plugin_overrides, overrides_from
+from XBotv2.config.api.overlay import edit_plugin_overrides, overrides_from, read_overlay_file
 from XBotv2.config.impl.session_overlay import save_overlay
 from XBotv2.core.api.file_io import run_file_io
 from XBotv2.loader.api.contracts import PluginOverlay, PluginTree

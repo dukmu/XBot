@@ -13,7 +13,7 @@ import pytest
 from textual.events import Paste
 from textual.screen import Screen
 from textual.scrollbar import ScrollTo
-from textual.widgets import Button, Static
+from textual.widgets import Button, Input, Static
 
 from XBotv2.client import XBotClientError
 from XBotv2.interactions.api.models import Answered, UserInputRecorded, UserInputRequest
@@ -205,11 +205,11 @@ async def test_single_bottom_bar_preserves_draft_and_status_on_resize() -> None:
         await settle(pilot)
         composer = app.query_one("#composer", Composer)
         status = app.query_one("#status", StatusBar)
-        hint = app.query_one("#expand-hint", Static)
+        hint = app.query_one("#shortcut-hint", Static)
         composer.load_text("draft survives resize")
 
         assert status.region.y == hint.region.y == 23
-        assert hint.content.plain == "Ctrl+O details"
+        assert hint.content.plain == "? Shortcuts"
         assert cell_len(status_text(app)) <= status.region.width
 
         await pilot.resize_terminal(60, 28)
@@ -1294,7 +1294,7 @@ async def test_slash_session_without_an_argument_opens_a_picker() -> None:
 
 
 @pytest.mark.parametrize("action", ["archive", "restore", "delete"])
-async def test_delete_key_offers_actions_for_the_highlighted_session(action, monkeypatch) -> None:
+async def test_d_offers_actions_for_the_highlighted_session(action, monkeypatch) -> None:
     backend = ScriptedBackend(session_catalog=[summary("first"), summary("selected")])
     changes = []
 
@@ -1314,7 +1314,7 @@ async def test_delete_key_offers_actions_for_the_highlighted_session(action, mon
         composer.load_text("/session archived" if action == "restore" else "/session")
         await pilot.press("enter")
         await settle(pilot)
-        await pilot.press("down", "delete")
+        await pilot.press("down", "d")
         await settle(pilot)
         panel = app.query_one(SelectionPanel)
         assert panel.title_text == "selected"
@@ -1332,6 +1332,54 @@ async def test_delete_key_offers_actions_for_the_highlighted_session(action, mon
         await pilot.press("enter")
         await settle(pilot)
         assert changes == [(action, "selected")]
+
+
+async def test_session_filter_accepts_d_and_thread_picker_stops_the_selected_scope(monkeypatch) -> None:
+    backend = ScriptedBackend(
+        session_catalog=[summary("document")],
+        threads=(thread(), thread(thread_id="worker", kind="subagent", agent="reviewer")),
+    )
+    stopped = []
+    interrupt = backend.interrupt
+
+    async def stop(session_id, thread_id):
+        stopped.append((session_id, thread_id))
+        return await interrupt(session_id, thread_id)
+
+    monkeypatch.setattr(backend, "interrupt", stop)
+    app = app_for(backend)
+    async with app.run_test(size=(100, 26)) as pilot:
+        await settle(pilot)
+        composer = app.query_one("#composer", Composer)
+        composer.load_text("/session")
+        await pilot.press("enter", "slash", "d")
+        await settle(pilot)
+        panel = app.query_one(SelectionPanel)
+        assert panel.title_text == "Sessions"
+        assert panel.query_one("#selection-input", Input).value == "d"
+        await pilot.press("escape", "escape", "ctrl+t")
+        await settle(pilot)
+        assert app.query_one(SelectionPanel).title_text == "Threads"
+        await pilot.press("down", "s")
+        await settle(pilot)
+        assert stopped == [(app.controller.state.session_id, "worker")]
+
+
+async def test_question_mark_opens_shortcuts_and_stays_literal_in_a_draft() -> None:
+    app = app_for(ScriptedBackend())
+    async with app.run_test(size=(100, 30)) as pilot:
+        await settle(pilot)
+        composer = app.query_one("#composer", Composer)
+        assert composer.hint_text == ""
+        await pilot.press("question_mark")
+        await settle(pilot)
+        panel = app.query_one(SelectionPanel)
+        assert panel.title_text == "Keyboard shortcuts"
+        assert "Ctrl+O expands" in panel.description_text
+        await pilot.press("escape")
+        await pilot.press("q", "question_mark")
+        assert composer.text == "q?"
+        assert "Enter send" in composer.hint_text
 
 
 async def test_slash_session_starts_on_the_current_session_in_a_long_catalog() -> None:
@@ -1880,7 +1928,7 @@ async def test_detail_off_only_shows_the_streaming_think_heading() -> None:
         await settle(pilot)
         assert "⎿ visible preview" in transcript_text(app)
         assert "SECRET-OUTPUT" not in transcript_text(app)
-        await pilot.click("#expand-hint")
+        await pilot.press("ctrl+o")
         await settle(pilot)
         assert "SECRET-OUTPUT" in transcript_text(app)
         composer = app.query_one("#composer", Composer)
@@ -2082,7 +2130,7 @@ async def test_the_status_and_disclosure_share_a_row_below_the_composer() -> Non
     async with app.run_test(size=(100, 24)) as pilot:
         await settle(pilot)
         status = app.query_one("#status", StatusBar)
-        hint = app.query_one("#expand-hint", Static)
+        hint = app.query_one("#shortcut-hint", Static)
         composer = app.query_one("#composer", Composer)
         transcript = app.query_one("#transcript", TranscriptScroll)
         assert status.region.y > composer.region.y, "the status line goes under the input"
@@ -2129,7 +2177,7 @@ async def test_a_huge_tool_result_leaves_the_input_on_screen() -> None:
         await settle(pilot)
         composer = app.query_one("#composer", Composer)
         status = app.query_one("#status", StatusBar)
-        hint = app.query_one("#expand-hint", Static)
+        hint = app.query_one("#shortcut-hint", Static)
         assert composer.region.height > 0 and composer.region.y < 24
         assert status.region.y == hint.region.y
         assert hint.region.bottom == app.size.height

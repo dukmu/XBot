@@ -99,6 +99,12 @@ Page Up and Page Down within its body. Esc or Ctrl+End resumes live output.
 Ctrl+O toggles disclosures. The bundled
 `textual-tui.config.expanded_block_lines` limit is 12 rows including the heading.
 
+Press `?` in the empty chat composer or click **? Shortcuts** to open keyboard
+help. Send keys appear beside the composer once you type a message. In the
+session list, `d` opens management for the selected session. In the
+thread list, `s` stops the selected thread. Press `/` to filter either list and
+Esc to return to the list with the filter still applied.
+
 In slash completion, Tab fills the selected
 command and Enter runs it. Up and Down move within the visible list.
 Multiline paste edits the composer or the active queue editor. Ctrl+C copies the
@@ -169,7 +175,7 @@ a bounded selection from the current thread's canonical JSONL records.
 
 Images can be attached to a draft via `/attach <path>`; recall restores text only. The client does not provide an external-editor command or an atomic operation to replace a message that may already have been consumed. Queue edits remain subject to the server's current queue state.
 
-The settings panel discovers configuration resources and available scopes from the server. JSON resources with object schemas use field controls, with a full JSON editor available for other shapes and unknown fields; YAML and Markdown resources use a text editor. The resource description explains when changes take effect. Saves use the server's revision and validation; on conflict the draft remains visible until the user explicitly discards it and reloads. Read-only thread views cannot save.
+The settings panel discovers configuration resources and available scopes from the server. JSON resources with object schemas use field controls. Opening a complex field such as Providers uses the full right pane, with the resource list still visible. Form or Esc returns to the form with the draft. The full document editor remains available for other shapes and unknown fields. YAML and Markdown resources use a source editor. The resource description explains when changes take effect. Saves use the server's revision and validation. On conflict the draft remains visible until the user explicitly discards it and reloads. Read-only thread views cannot save.
 
 After saving local plugin settings or an Agent definition, close Settings and run `/reload` in the same terminal. The current workspace and session stay available. Wait for the current session's turn, queue, approvals and background work to settle before reloading.
 

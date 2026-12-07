@@ -6,18 +6,19 @@ The screen only renders it and reports the chosen value.
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
-from typing import ClassVar, Callable, Sequence
+from typing import ClassVar
 
 from rich.cells import cell_len
 from rich.text import Text
-from textual.binding import Binding, BindingType
-
 from textual.app import ComposeResult
+from textual.binding import BindingType
 from textual.containers import VerticalScroll
 from textual.events import Click, Key, MouseScrollDown, MouseScrollUp, Resize
 from textual.widget import Widget
 from textual.widgets import Input, Static
+
 from XBotv2.tui.impl.view.display import clip_cells, terminal_body, terminal_label
 from XBotv2.tui.impl.view.panel import Panel, panel_heading
 
@@ -114,13 +115,13 @@ class SelectionModel:
             for position, option in enumerate(self.options)
         )
 
-    def move(self, delta: int) -> "SelectionModel":
+    def move(self, delta: int) -> SelectionModel:
         """Move the highlight, wrapping at either end."""
         if not self.options:
             return self
         return replace(self, index=(self.index + delta) % len(self.options))
 
-    def with_options(self, options: Sequence[Option]) -> "SelectionModel":
+    def with_options(self, options: Sequence[Option]) -> SelectionModel:
         """Replace the list, highlighting its best row.
 
         ``options`` arrives ranked best-first -- the registry puts a name prefix
@@ -148,7 +149,6 @@ class SelectionPanel(Panel[str]):
     BINDINGS: ClassVar[list[BindingType]] = [
         ("pageup", "page_body(-1)", "Page up"),
         ("pagedown", "page_body(1)", "Page down"),
-        Binding("delete", "option_action", show=False, priority=True),
     ]
 
     def __init__(
@@ -166,7 +166,7 @@ class SelectionPanel(Panel[str]):
         close_label: str = "Close",
         initial_value: str | None = None,
         show_selected_detail: bool = False,
-        option_action: Callable[[str], None] | None = None,
+        option_action: tuple[str, Callable[[str], None]] | None = None,
     ) -> None:
         super().__init__()
         self.title_text = title
@@ -229,7 +229,7 @@ class SelectionPanel(Panel[str]):
     def on_mount(self) -> None:
         self._rows = [node for node in self.query(".selection-row")]
         self._render_options()
-        if self.search is not None:
+        if self.search is not None and self.option_action is None:
             self.query_one("#selection-input", Input).focus()
         else:
             self.focus()
@@ -240,15 +240,6 @@ class SelectionPanel(Panel[str]):
 
     # --- input --------------------------------------------------------
 
-    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
-        if action == "option_action":
-            return self.option_action is not None and self.model.current is not None
-        return super().check_action(action, parameters)
-
-    def action_option_action(self) -> None:
-        if self.option_action is not None and self.model.current is not None:
-            self.option_action(self.model.current.value)
-
     def on_key(self, event: Key) -> None:
         if event.key == "up":
             event.stop()
@@ -258,9 +249,20 @@ class SelectionPanel(Panel[str]):
             event.stop()
             self.model = self.model.move(1)
             self._render_options()
-        elif event.key == "enter" and self.search is None:
+        elif event.key == "enter" and self.has_focus:
             event.stop()
             self._choose()
+        elif self.option_action is not None and self.has_focus and event.is_printable:
+            key, action = self.option_action
+            if event.character == key:
+                if self.model.current is not None:
+                    action(self.model.current.value)
+            elif self.search is not None and event.character is not None:
+                field = self.query_one("#selection-input", Input)
+                field.focus()
+                if event.character != "/":
+                    field.insert_text_at_cursor(event.character)
+            event.stop()
 
     def on_input_changed(self, event: Input.Changed) -> None:
         if self.search is None:
@@ -299,6 +301,11 @@ class SelectionPanel(Panel[str]):
         self._render_options()
 
     def action_cancel(self) -> None:
+        if self.option_action is not None and self.search is not None:
+            field = self.query_one("#selection-input", Input)
+            if field.has_focus:
+                self.focus()
+                return
         self._finish(self.cancel_value)
 
     def action_page_body(self, direction: int) -> None:

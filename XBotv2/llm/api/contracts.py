@@ -101,7 +101,7 @@ class ProviderConfig(BaseModel):
         default=None, pattern=r"^[A-Za-z_][A-Za-z0-9_]*$",
         description="Read this environment variable when the provider is used",
     )
-    default_model: str
+    default_model: str = ""
     models: list[ModelConfig] = Field(default_factory=list)
     request_timeout_seconds: float | None = Field(
         default=60.0, gt=0,
@@ -114,6 +114,15 @@ class ProviderConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_catalog(self) -> "ProviderConfig":
+        if self.protocol == "llama-server":
+            if not self.base_url:
+                raise ValueError("llama-server requires a base_url")
+            if not self.models:
+                return self
+            if any(model.input_modalities != ["text"] for model in self.models):
+                raise ValueError("llama-server supports text input")
+            if not self.default_model:
+                self.default_model = self.models[0].model
         if not self.models:
             raise ValueError("models must list at least one model")
         names = {model.model for model in self.models}

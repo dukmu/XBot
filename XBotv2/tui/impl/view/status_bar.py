@@ -414,18 +414,15 @@ class StatusBar(Static):
             self.update(content)
 
 
-def expand_hint() -> Text:
-    hint = Text("Ctrl+O details", style=Style(meta={"@click": "app.expand_blocks"}))
-    hint.stylize("bold", 0, len("Ctrl+O"))
-    hint.stylize("dim", len("Ctrl+O"))
-    return hint
+def shortcut_hint() -> Text:
+    return Text("? Shortcuts", style=Style(dim=True, meta={"@click": "app.shortcuts"}))
 
 
 __all__ = [
     "STATUS_BAR_CSS",
     "StatusBar",
     "StatusLine",
-    "expand_hint",
+    "shortcut_hint",
     "render_status_line",
     "status_line_for",
 ]

@@ -20,7 +20,7 @@ Effective user identity and instructions reach the context builder through `SETT
 
 ### State and lifecycle
 
-The raw YAML overlay is the persisted source. The write barrier and revision check serialize updates; JSON schema and Runtime variables are projections of the mounted owner and thread.
+The raw YAML overlay is the persisted source. The write barrier and revision check serialize updates. Plugin forms write block-style YAML with four spaces per nesting level and retain the file's opening comments. The YAML source editor preserves text as entered, including other comments and manual formatting. JSON schema and Runtime variables are projections of the mounted owner and thread.
 
 ### Verification
 

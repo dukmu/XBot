@@ -11,6 +11,7 @@ provider-neutral port to the loop.
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
 import json
 import logging
@@ -24,7 +25,7 @@ from XBotv2.llm.impl.service import LlmService, ModelService, ProviderPool
 from XBotv2.llm.impl.config import MountLlmConfig
 from XBotv2.core.api.operations import EmptyRequest
 from XBotv2.core.api.tools import Tool, ToolOutcome, failed_text, succeeded_text
-from XBotv2.llm.api.contracts import LlmConfig, LIST_PROVIDERS, ProviderCatalog, LLM, MODEL
+from XBotv2.llm.api.contracts import InvalidProviderConfig, LlmConfig, LIST_PROVIDERS, ProviderCatalog, LLM, MODEL
 from XBotv2.loader.api.facets import facet
 
 logger = logging.getLogger("xbotv2.llm")
@@ -59,6 +60,18 @@ def _create_anthropic(provider_config, model_config):
     return create_anthropic_provider(provider_config, model_config)
 
 
+def _create_llama_server(provider_config, model_config):
+    from XBotv2.llm.impl.llama_server import LlamaServerProvider
+
+    return LlamaServerProvider(provider_config, model_config)
+
+
+async def _discover_llama_server(provider_config):
+    from XBotv2.llm.impl.llama_server import discover
+
+    return await discover(provider_config)
+
+
 class ProviderDirectories:
     def __init__(self):
         from XBotv2.llm.impl.mock import create_mock_provider
@@ -69,8 +82,11 @@ class ProviderDirectories:
             "openai": _create_openai,
             "openai-responses": _create_responses,
             "anthropic": _create_anthropic,
+            "llama-server": _create_llama_server,
         }
         self._pool = ProviderPool()
+        self._discoverers = {"llama-server": _discover_llama_server}
+        self._discovery = {}
 
     @staticmethod
     def _catalog_config(config: LlmConfig):
@@ -80,10 +96,10 @@ class ProviderDirectories:
         key = (valid.model_dump_json(), tuple(sorted(invalid.items())), problem)
         return key, valid, invalid, problem
 
-    def acquire(self, config):
+    def acquire(self, config, *, prepared=None):
         if self._pool.closing:
             raise RuntimeError("provider directories are closed")
-        key, valid, invalid, catalog_error = self._catalog_config(config)
+        key, valid, invalid, catalog_error = prepared or self._catalog_config(config)
         item = self._catalogs.get(key)
         if item is None:
             for name, problem in invalid.items():
@@ -102,6 +118,36 @@ class ProviderDirectories:
         item[1] += 1
         return item[0]
 
+    async def acquire_live(self, config):
+        key, valid, invalid, problem = self._catalog_config(config)
+        pending = {name: provider for name, provider in valid.providers.items()
+                   if provider.protocol in self._discoverers and not provider.models}
+        if not pending or key in self._catalogs:
+            return self.acquire(config, prepared=(key, valid, invalid, problem))
+        async def resolve(provider):
+            try:
+                return await self._discoverers[provider.protocol](provider)
+            except InvalidProviderConfig as error:
+                return str(error)
+
+        def probe(provider):
+            identifier = provider.model_dump_json()
+            if identifier not in self._discovery:
+                task = asyncio.create_task(resolve(provider))
+                self._discovery[identifier] = task
+                task.add_done_callback(lambda _: self._discovery.pop(identifier, None))
+            return self._discovery[identifier]
+
+        results = await asyncio.gather(*(asyncio.shield(probe(provider)) for provider in pending.values()))
+        providers, invalid = dict(valid.providers), dict(invalid)
+        for name, result in zip(pending, results, strict=True):
+            if isinstance(result, str):
+                invalid[name] = result
+                del providers[name]
+            else:
+                providers[name] = result
+        return self.acquire(config, prepared=(key, valid.model_copy(update={"providers": providers}), invalid, problem))
+
     def release(self, config, service):
         key, _, _, _ = self._catalog_config(config)
         item = self._catalogs.get(key)
@@ -113,6 +159,11 @@ class ProviderDirectories:
 
     async def close(self):
         self._catalogs.clear()
+        tasks = tuple(self._discovery.values())
+        self._discovery.clear()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         await self._pool.close()
 
 
@@ -120,11 +171,11 @@ PROVIDER_DIRECTORY = ServiceKey[ProviderDirectories]("llm.directory")
 
 
 @facet(inject=('runtime_log',), provide=(LLM, PROVIDER_DIRECTORY), config=MountLlmConfig)
-def mount_process(ctx, config):
+async def mount_process(ctx, config):
     directory = ProviderDirectories()
     ctx.dispose(directory.close)
     ctx.provide(PROVIDER_DIRECTORY, directory)
-    service = directory.acquire(config)
+    service = await directory.acquire_live(config)
     ctx.provide(LLM, service)
     ctx.on(LIST_PROVIDERS.name, ProviderCatalogHandler(service).list_providers)
     ctx.inject(["server", "sessions"], mount_http)
@@ -136,9 +187,9 @@ def mount_process(ctx, config):
     config=MountLlmConfig,
     supports_subagents=True,
 )
-def mount_thread(ctx, config):
+async def mount_thread(ctx, config):
     directory = ctx.require(PROVIDER_DIRECTORY)
-    service = directory.acquire(config)
+    service = await directory.acquire_live(config)
     model = ModelService()
 
     async def close():

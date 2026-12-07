@@ -1,15 +1,16 @@
 """Document operations for raw plugin overlays, including startup repair."""
 
+import hashlib
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-import hashlib
+from itertools import takewhile
 from pathlib import Path
 
 import yaml
 
 from XBotv2.config.api.contracts import PluginConfigConflict, PluginConfigScope
-from XBotv2.loader.api.contracts import load_plugin_yaml, plugin_document_entries
 from XBotv2.core.api.file_io import lock_text_document, read_text_document, write_text_atomic
+from XBotv2.loader.api.contracts import load_plugin_yaml, plugin_document_entries
 
 
 @dataclass(frozen=True)
@@ -39,6 +40,61 @@ def write_overlay_file(path: Path, document: PluginOverlayDocument) -> PluginOve
         validate_overlay_document(document.text)
         write_text_atomic(path, document.text)
         return replace(document, revision=_revision(document.text.encode("utf-8")), source=path)
+
+
+def _source_entry(text, plugin_id):
+    document = load_plugin_yaml(text)
+    if document is None:
+        return ("plugins",), (), None
+    rows = plugin_document_entries(document)
+    if not all(isinstance(row, dict) for row in rows):
+        raise ValueError("Plugin overlay entries must be mappings.")
+    prefix = tuple(document) if isinstance(document, dict) else ()
+    index = next(
+        (i for i, row in enumerate(rows) if (row.get("id") or row.get("name")) == plugin_id),
+        None,
+    )
+    return prefix, rows, index
+
+
+def overrides_from(document: PluginOverlayDocument, plugin_id: str) -> dict:
+    _, rows, index = _source_entry(document.text, plugin_id)
+    return dict(rows[index].get("config", {})) if index is not None else {}
+
+
+class _BlockYaml(yaml.SafeDumper):
+    def increase_indent(self, flow=False, indentless=False):
+        return super().increase_indent(flow, indentless=False)
+
+
+def edit_plugin_overrides(
+    document: PluginOverlayDocument,
+    plugin_id: str,
+    overrides: dict,
+) -> PluginOverlayDocument:
+    prefix, rows, index = _source_entry(document.text, plugin_id)
+    if (rows[index].get("config", {}) if index is not None else {}) == overrides:
+        return document
+    rows = list(rows)
+    if index is None:
+        rows.append({"id": plugin_id, "config": overrides})
+    else:
+        entry = rows[index] = dict(rows[index])
+        if overrides:
+            entry["config"] = overrides
+        else:
+            entry.pop("config", None)
+    data = {prefix[0]: rows} if prefix else rows
+    text = yaml.dump(data, Dumper=_BlockYaml, indent=4, allow_unicode=True,
+                     default_flow_style=False, sort_keys=False)
+    newline = "\r\n" if "\r\n" in document.text else "\n"
+    preamble = "".join(takewhile(
+        lambda line: not line.strip() or line.lstrip().startswith("#"),
+        document.text.splitlines(keepends=True),
+    ))
+    if preamble and not preamble.endswith("\n"):
+        preamble += newline
+    return replace(document, text=preamble + text.replace("\n", newline))
 
 
 def validate_overlay_document(text: str) -> None:

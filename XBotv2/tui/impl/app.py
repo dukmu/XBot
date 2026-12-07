@@ -66,7 +66,7 @@ from XBotv2.tui.impl.view.entries import block_choice, format_payload
 from XBotv2.tui.impl.view.jobs import JobPanel
 from XBotv2.tui.impl.view.interaction import InteractionInputPanel
 from XBotv2.tui.impl.view.queue import QueuePanel
-from XBotv2.tui.impl.view.status_bar import StatusBar, StatusLine, expand_hint, status_report
+from XBotv2.tui.impl.view.status_bar import StatusBar, StatusLine, shortcut_hint, status_report
 from XBotv2.tui.impl.view.status_setup import StatusLineSetup
 from XBotv2.tui.impl.config import (
     DEFAULT_EXPANDED_BLOCK_LINES, DEFAULT_RENDER_INTERVAL, DEFAULT_STATUS_LINE, StatusLineItem,
@@ -209,6 +209,7 @@ class TuiApp(App[None]):
         Binding("ctrl+t", "agents", "Agent threads"),
         Binding("ctrl+q", "queue_editor", "Edit queue", priority=True),
         Binding("ctrl+o", "expand_blocks", "Expand folded content", priority=True),
+        Binding("question_mark", "shortcut_key", "Keyboard shortcuts", show=False, priority=True),
     ]
 
     def __init__(
@@ -279,6 +280,10 @@ class TuiApp(App[None]):
         return super()._build_driver(headless, inline, mouse, size)
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        if action == "shortcut_key":
+            composer = self.query_one_optional("#composer", Composer)
+            return (self._active_panel is None and self._queue_edit is None
+                    and composer is not None and not composer.text)
         if self._active_panel is not None:
             if action == "expand_blocks":
                 return self._active_panel is self._active_interaction_screen
@@ -324,7 +329,7 @@ class TuiApp(App[None]):
         )
         with Horizontal(id="bottom-bar"):
             yield StatusBar(items=self._status_line, id="status")
-            yield Static(expand_hint(), id="expand-hint")
+            yield Static(shortcut_hint(), id="shortcut-hint")
 
     async def on_mount(self) -> None:
         transcript = self.query_one("#transcript", TranscriptScroll)
@@ -675,7 +680,7 @@ class TuiApp(App[None]):
         initial_value: str | None = None,
         placeholder: str = "Filter",
         show_selected_detail: bool = False,
-        option_action: Callable[[str], None] | None = None,
+        option_action: tuple[str, Callable[[str], None]] | None = None,
     ) -> SelectionPanel:
         choices = tuple(options)
         return SelectionPanel(
@@ -941,10 +946,48 @@ class TuiApp(App[None]):
         ]
         self._notify("help", "\n".join(lines))
 
+    async def action_shortcut_key(self) -> None:
+        await self.action_shortcuts()
+
+    async def action_shortcuts(self) -> None:
+        if self._active_panel is not None:
+            return
+        await self._show_panel(
+            self._selection_screen(
+                "Keyboard shortcuts", (), searchable=False,
+                description=(
+                    "Compose\n"
+                    "Enter sends · Shift+Enter or Alt+J adds a line\n"
+                    "Ctrl+Enter or Alt+S steers · Alt+N sends at the next step\n"
+                    "Tab queues while running · ↑↓ recalls inputs at the editor edge\n"
+                    "Type / for command suggestions · ↑↓ choose · Tab insert · Enter run\n\n"
+                    "Conversation\n"
+                    "Esc jumps to the bottom or interrupts · Ctrl+End returns to live output\n"
+                    "PgUp/PgDn scroll · Ctrl+O expands or folds details\n"
+                    "Ctrl+P commands · Ctrl+T threads · Ctrl+Q input queue\n"
+                    "Alt+P opens a pending request · Esc takes over automatic review\n"
+                    "Ctrl+C copies selected text or quits · Ctrl+D quits\n\n"
+                    "Sessions and threads\n"
+                    "/session opens sessions · d manages the selected session\n"
+                    "/thread opens threads · s stops the selected thread\n"
+                    "↑↓ move · Enter selects · / filters · Esc leaves the filter or closes\n\n"
+                    "Input queue and approvals\n"
+                    "Enter opens actions for a queued input or confirms an approval\n"
+                    "Esc cancels the edit or closes the menu\n\n"
+                    "Settings\n"
+                    "Ctrl+O YAML nodes · Ctrl+F find · Ctrl+G review\n"
+                    "Ctrl+S save · Ctrl+D discard · Esc returns to the previous view\n"
+                    "In YAML nodes: e edit · a add item · m add key · M add sibling\n"
+                    "d removes a node · Alt+↑/↓ moves list items"
+                ),
+                hint="PgUp/PgDn scroll · Esc close",
+            ), callback=lambda _: None,
+        )
+
     async def _choose_catalog(
         self, *, title: str, load, rows, select, current: str,
         filters: tuple[str, str], resource: str, notice_kind: str,
-        option_action: Callable[[str], Awaitable[None]] | None = None,
+        option_action: tuple[str, str, Callable[[str], Awaitable[None]]] | None = None,
     ) -> None:
         default_filter, paged_filter = filters
 
@@ -974,17 +1017,18 @@ class TuiApp(App[None]):
 
             def act(value: str) -> None:
                 if option_action is not None and not value.startswith("\0"):
-                    self._chosen(value, option_action)
+                    self._chosen(value, option_action[2])
 
             hint = "↑↓ move · Enter select · Esc close"
             if option_action is not None:
-                hint = "↑↓ move · Enter select · Del actions · Esc close"
+                key, label, _ = option_action
+                hint = f"↑↓ move · Enter select · {key} {label} · / filter · Esc close"
             await self._show_panel(
                 self._selection_screen(
                     title, options, initial_value=current,
                     placeholder=paged_filter if navigation else default_filter,
                     show_selected_detail=True, hint=hint,
-                    option_action=act if option_action is not None else None,
+                    option_action=(option_action[0], act) if option_action is not None else None,
                 ),
                 callback=lambda value: self._chosen(value, apply),
             )
@@ -1036,7 +1080,7 @@ class TuiApp(App[None]):
             ),
             select=select, current=self.controller.state.session_id,
             filters=("Filter by title, ID or workspace", "Filter this page by title, ID or workspace"),
-            resource=title.lower(), notice_kind="session", option_action=actions,
+            resource=title.lower(), notice_kind="session", option_action=("d", "manage", actions),
         )
 
     async def _choose_session_action(self, session_id: str, *, archived: bool) -> None:
@@ -1383,12 +1427,27 @@ class TuiApp(App[None]):
 
     async def _choose_threads(self) -> None:
         assert self.controller is not None
+        session_id = self.controller.state.session_id
+
+        async def stop(thread_id: str) -> None:
+            panel = self._active_panel
+            try:
+                result = await self._backend.interrupt(session_id, thread_id)
+            except Exception as exc:
+                self._notify("thread", f"Could not stop {thread_id}: {exc}", level="warning")
+            else:
+                message = f"Stopping {thread_id}." if result.cancelled else f"{thread_id} is already idle."
+                self._notify("thread", message)
+            if panel is not None:
+                await self._close_panel(panel)
+
         await self._choose_catalog(
             title="Threads",
             load=self.controller.transport.list_threads,
             rows=lambda page, *, current: thread_options(page.threads, current=current),
             select=self._switch_thread, current=self.controller.state.thread_id,
             filters=("Filter threads", "Filter this page"), resource="threads", notice_kind="subagents",
+            option_action=("s", "stop", stop),
         )
 
     async def _switch_thread(self, thread_id: str) -> None:
