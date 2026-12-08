@@ -85,7 +85,7 @@ def edit_plugin_overrides(
         else:
             entry.pop("config", None)
     data = {prefix[0]: rows} if prefix else rows
-    text = yaml.dump(data, Dumper=_BlockYaml, indent=4, allow_unicode=True,
+    text = yaml.dump(data, Dumper=_BlockYaml, indent=2, allow_unicode=True,
                      default_flow_style=False, sort_keys=False)
     newline = "\r\n" if "\r\n" in document.text else "\n"
     preamble = "".join(takewhile(
