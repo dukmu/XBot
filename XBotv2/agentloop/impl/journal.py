@@ -17,6 +17,7 @@ from XBotv2.agentloop.api.rollout import (
 from XBotv2.agentloop.impl.request_trace import RequestTrace, reuse_literals
 from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.file_io import run_file_io
+from XBotv2.core.api.provider import ModelRequest
 from XBotv2.persistence.api.orm import Read, Record, Repository, Write
 from XBotv2.persistence.api.log import MAX_BATCH_BYTES, OrderedLog
 from XBotv2.session.api.storage import ThreadRepository
@@ -191,6 +192,17 @@ class ThreadJournal:
                         self._request_state[event_type] = (offset, event)
                         return event
         raise OperationError("rollout_corrupt", f"Invalid {event_type.__name__} at byte {offset}.")
+
+    def request_prefix(self, tx: Read) -> ModelRequest | None:
+        through, _ = self.checkpoint(tx)
+        header = self._latest_request_state(tx, RequestHeaderChanged, through)
+        if header is None:
+            return None
+        system = self._latest_request_state(tx, SystemPromptChanged, through)
+        return ModelRequest(
+            selection=header.selection, tools=header.tools,
+            messages=(system.message,) if system is not None and system.message is not None else (),
+        )
 
     def _recover_page(self, tx: Write, offset: int, sequence: int, end: int) -> bool:
         if offset > end:

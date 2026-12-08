@@ -13,7 +13,7 @@ from XBotv2.agentloop.api.events import Events, ModelRequestReady
 from XBotv2.tests.runtime import thread_scope
 from XBotv2.agentloop.api.events import RUNTIME_EVENT
 from XBotv2.commands.api.contracts import EXECUTE_COMMAND, ExecuteCommand
-from XBotv2.compact.impl.history import compact_prefix_end, history_chars
+from XBotv2.compact.impl.history import compact_prefix_ends, history_chars
 from XBotv2.compact.api.events import PRE_COMPACT
 from XBotv2.compact.api.protocol import COMPACTION_STATUS_SLOT, CompactionCompleted, CompactionFailed
 from XBotv2.compact.impl.summary import compacted_message, normalize_summary, strip_summary_heading, summary_request
@@ -108,8 +108,9 @@ async def _externalized_tool_message(store, text: str = "bounded provider previe
 
 def test_compaction_prefix_retains_requested_recent_turns():
     messages = tuple(_human(index, f"turn {index}") for index in range(4))
-    assert compact_prefix_end(messages, keep_recent_turns=2) == 2
-    assert compact_prefix_end(messages, keep_recent_turns=4) == 0
+    starts = tuple(message.id for message in messages)
+    assert compact_prefix_ends(messages, starts, keep_recent_turns=2) == {1, 2}
+    assert not compact_prefix_ends(messages, starts, keep_recent_turns=4)
     assert history_chars(messages) == sum(len(f"turn {index}") for index in range(4))
 
 
@@ -119,12 +120,27 @@ def test_in_turn_steering_keeps_the_recent_turn_boundary():
         _human(1, "review the release"),
         _human(2, "exclude unknown owners").model_copy(update={"steering": True}),
     )
-    assert compact_prefix_end(messages, keep_recent_turns=1) == 1
+    assert compact_prefix_ends(messages, (messages[0].id, messages[1].id), keep_recent_turns=1) == {1}
+
+
+def test_assistant_steps_do_not_count_as_user_turns():
+    def assistant(step):
+        return AssistantMessage.model_construct(id=MessageId(f"step-{step}"), parts=())
+
+    messages = (
+        _human(0, "first turn"),
+        *(assistant(step) for step in range(4)),
+        _human(1, "second turn"),
+        assistant(4),
+    )
+    starts = (messages[0].id, messages[5].id)
+    assert not compact_prefix_ends(messages, starts, keep_recent_turns=4)
+    assert compact_prefix_ends(messages, starts, keep_recent_turns=1) == {5}
 
 
 def test_compaction_prefix_requires_at_least_one_recent_turn():
     with pytest.raises(ValueError, match=">= 1"):
-        compact_prefix_end((_human(1, "one"),), keep_recent_turns=0)
+        compact_prefix_ends((_human(1, "one"),), (), keep_recent_turns=0)
 
 
 def test_summary_normalization_removes_heading_and_keeps_full_text():
@@ -315,6 +331,40 @@ async def test_compact_command_runs_through_application_and_persists_summary(
     assert compact_service.diagnostics()["compactions"] == 0
     assert commands.get("compact") is None
     assert "compact" not in tools.names()
+
+
+@pytest.mark.asyncio
+async def test_resumed_compact_reuses_the_committed_request_prefix(temp_data_dir, temp_workspace):
+    options = dict(
+        paths=RuntimePaths.from_data_dir(temp_data_dir), session_id="compact-reopened",
+        workspace_root=temp_workspace, extra_plugins=[
+            {"id": "compact", "config": {"automatic": False, "keep_recent_turns": 1}},
+        ],
+    )
+    provider = MockLLM(responses=[{"content": "First"}, {"content": "Second"}])
+    application = await thread_scope(**options, llm_override=provider)
+    try:
+        await _run_turn(engine_of(application), "Older decision and evidence")
+        await _run_turn(engine_of(application), "Keep this recent turn")
+        previous = provider.request_history[-1]
+        assert previous.tools
+    finally:
+        await application.root.close()
+
+    summary_model = MockLLM(responses=[{"content": "Keep the older decision."}])
+    reopened = await thread_scope(**options, llm_override=summary_model, mode="resume")
+    try:
+        result = await reopened.serial(
+            EXECUTE_COMMAND.name, ExecuteCommand(command="compact", kind="server", raw_args=""),
+        )
+        assert result.status == "ok", result.message
+        assert result.message.startswith("Replaced 2 messages")
+        summary_request = summary_model.request_history[0]
+        assert _is_summary_request(summary_request)
+        assert summary_request.tools == previous.tools
+        assert summary_request.messages[:-1] == previous.messages[:len(summary_request.messages) - 1]
+    finally:
+        await reopened.root.close()
 
 
 @pytest.mark.asyncio
@@ -1642,6 +1692,7 @@ async def test_compact_command_resolves_externalized_tool_artifacts(
             }],
         },
         {"content": "First answer"},
+        {"content": "Second answer"},
         {"content": "The user inspected notes.txt and chose decision Y."},
     ])
     application = await thread_scope(
@@ -1680,6 +1731,7 @@ async def test_compact_command_resolves_externalized_tool_artifacts(
             and item.outcome.output.artifacts
         ]
         assert externalized, "the tool result was not externalized into an artifact"
+        await _run_turn(engine_of(application), "Keep this turn")
 
         result = await application.serial(
             EXECUTE_COMMAND.name,

@@ -1004,6 +1004,17 @@ async def test_queued_user_and_explicit_runtime_wakes_drain_in_order(foldin_app)
         assert completed == [("first",), ("q1",), ("q2",), ("runtime-1",), ("runtime-2",)]
         assert llm.call_count == 6
         assert loop.pending_input_count == 0
+        boundaries = ("first", "q1", "q2", "runtime-1", "runtime-2")
+        assert ctx.require(LOOP_STATE).history.turn_starts() == boundaries
     finally:
         release.set()
         await stream.aclose()
+
+    manager = foldin_app.state.manager
+    await manager.close_session("queue-wakes", reason="client_disconnected")
+    reopened = await _open(
+        manager, mode="resume", session_id="queue-wakes", thread_id="t",
+        provider_name="default", workspace_root=str(foldin_app.state.paths.data_dir),
+        no_plugins=True, llm_override=MockLLM(responses=[]),
+    )
+    assert reopened.require(LOOP_STATE).history.turn_starts() == boundaries

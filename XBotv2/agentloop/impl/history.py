@@ -24,9 +24,11 @@ class ConversationHistory(Sequence[ConversationMessage]):
         *,
         sink: HistorySink | None = None,
         committed_version: int | None = None,
+        turn_starts: Iterable[str] = (),
     ) -> None:
         self._surface = list(messages)
         self._surface_by_id = {message.id: message for message in self._surface}
+        self._turn_starts = dict.fromkeys(turn_starts)
         if len(self._surface_by_id) != len(self._surface):
             raise ValueError("Conversation message identities must be unique")
         self._sink = sink
@@ -45,6 +47,17 @@ class ConversationHistory(Sequence[ConversationMessage]):
     def get(self, message_id: str) -> ConversationMessage | None:
         return self._surface_by_id.get(message_id)
 
+    def turn_starts(self) -> tuple[str, ...]:
+        return tuple(self._turn_starts)
+
+    async def last_request_prefix(self):
+        return await self._sink.last_request_prefix() if self._sink is not None else None
+
+    def start_turn_at(self, first: int) -> None:
+        """Include the inputs already accepted for this turn before the primary input."""
+        self._turn_starts.pop(self._surface[-1].id)
+        self._turn_starts[self._surface[first].id] = None
+
     @property
     def surface_revision(self) -> HistoryRevision:
         return HistoryRevision(self._surface_revision)
@@ -58,9 +71,10 @@ class ConversationHistory(Sequence[ConversationMessage]):
             return
         state = await self._sink.surface_state(self._storage_version)
         if state is not None:
-            self._storage_version, messages = state
+            self._storage_version, messages, turn_starts = state
             self._surface = list(messages)
             self._surface_by_id = {message.id: message for message in messages}
+            self._turn_starts = dict.fromkeys(turn_starts)
             self._surface_revision = uuid4().hex
 
     async def append(
@@ -93,6 +107,8 @@ class ConversationHistory(Sequence[ConversationMessage]):
                     raise
             self._surface.extend(added)
             self._surface_by_id.update(additions)
+            if starts_turn:
+                self._turn_starts[added[0].id] = None
             self._surface_revision = uuid4().hex
             return turns
 
@@ -152,6 +168,7 @@ class ConversationHistory(Sequence[ConversationMessage]):
             self._surface[start:end] = replacement
             for identity in source_ids:
                 del self._surface_by_id[identity]
+                self._turn_starts.pop(identity, None)
             self._surface_by_id.update(additions)
             self._surface_revision = uuid4().hex
 

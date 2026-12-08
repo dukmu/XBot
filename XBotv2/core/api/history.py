@@ -8,7 +8,7 @@ import json
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Generic, Literal, Protocol, TypeAlias, TypeVar, overload
+from typing import TYPE_CHECKING, Generic, Literal, Protocol, TypeAlias, TypeVar, overload
 from XBotv2.core.api.domain import (
     Cursor,
     HistoryRevision,
@@ -18,6 +18,9 @@ from XBotv2.core.api.domain import (
 )
 from XBotv2.core.api.messages import ConversationMessage
 from pydantic import BaseModel, ConfigDict, Field
+
+if TYPE_CHECKING:
+    from XBotv2.core.api.provider import ModelRequest
 
 
 class HistoryRevisionConflict(ValueError):
@@ -82,7 +85,9 @@ class HistorySink(Protocol):
 
     async def surface_state(
         self, after_version: int | None = None
-    ) -> tuple[int, tuple[ConversationMessage, ...]] | None: ...
+    ) -> tuple[int, tuple[ConversationMessage, ...], tuple[str, ...]] | None: ...
+
+    async def last_request_prefix(self) -> ModelRequest | None: ...
     async def page_transcript(
         self, *, limit: int, cursor: Cursor | None = None
     ) -> HistoryPage[ConversationMessage]: ...
@@ -123,6 +128,14 @@ class History(Protocol):
     def snapshot(self) -> tuple[ConversationMessage, ...]: ...
 
     def ids(self) -> tuple[str, ...]: ...
+
+    def turn_starts(self) -> tuple[str, ...]:
+        """First effective message of each recorded turn, in history order."""
+        ...
+
+    async def last_request_prefix(self) -> ModelRequest | None:
+        """The last committed leading system message, tool schemas and model selection."""
+        ...
 
     def get(self, message_id: str) -> ConversationMessage | None: ...
 

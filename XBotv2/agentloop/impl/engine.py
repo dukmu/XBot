@@ -796,6 +796,7 @@ class Engine:
 
     async def _start_claimed_turn(self, claimed: list[InboxItem], interactive: bool) -> LoopEvent | None:
         """Start a turn from one atomic inbox claim."""
+        first = len(self.messages)
         primary_index = next(
             (index for index, item in enumerate(claimed) if item.target is InboxTarget.NEXT_TURN),
             len(claimed) - 1,
@@ -808,6 +809,7 @@ class Engine:
 
         stopped = await self._accept_user_message(claimed[primary_index], new_turn=True)
         if stopped is None:
+            self.messages.start_turn_at(first)
             await self._events.emit(Events.TURN_START, TurnStarted(tuple(self.messages), interactive=interactive))
         await self.inbox.commit([item.id for item in claimed])
         return stopped

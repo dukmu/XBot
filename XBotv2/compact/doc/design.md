@@ -10,6 +10,10 @@ Tree `compact` is optional and thread scoped. `CompactConfig` enables automatic 
 
 The `compact` Tool schedules compaction at a build boundary. `/compact` runs the idle operation. The owner reuses the context compiler for summarization.
 
+AgentLoop records the beginning of each turn. Compaction keeps the configured number of recent turns and selects the older prefix at a recorded boundary. Inputs delivered within a turn and intermediate tool steps stay together. The boundary is restored with the working history when the thread reopens.
+
+The idle command reports how many messages were replaced, the summary length and the token usage returned by the provider for that summary request. On a reopened thread, it can reuse the leading system message and tool schemas from the last committed model request on the same route. Cache reads depend on the provider and are reported from its response.
+
 ### Events and failure behavior
 
 `BEFORE_CONTEXT_BUILD` and `MODEL_REQUEST_READY` handle scheduled and threshold work. `PRE_COMPACT` can intercept; `POST_COMPACT` and `HISTORY_CHANGED` follow commit. One provider-classified overflow retry is allowed.

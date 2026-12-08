@@ -579,25 +579,43 @@ def project_history(tx: Write, event, position: EventPosition, read_event):
 class HistoryRepository:
     """An indexed working set with immutable message bodies and history records."""
 
-    def __init__(self, data: Repository, scope: ThreadScope, journal: ThreadJournal) -> None:
+    def __init__(self, data: Repository, scope: ThreadScope, journal: ThreadJournal, execution_inputs: type[Record]) -> None:
         self._data = data
         self._journal = journal
         self._scope = scope
+        self._execution_inputs = execution_inputs
 
     def _revision(self, name: str, generation: int = 0) -> HistoryRevision:
         return HistoryRevision(
             json.dumps((self._scope.session_id, self._scope.thread_id, name, generation))
         )
 
-    def _surface(self, tx: Read) -> tuple[ConversationMessage, ...]:
-        _, query = _ordered_messages(tx, SurfaceRow)
+    def _surface(self, tx: Read) -> tuple[tuple[ConversationMessage, ...], tuple[str, ...]]:
+        order, query = _ordered_messages(tx, SurfaceRow)
+        messages: list[ConversationMessage] = []
+        first_inputs: dict[int, str] = {}
+        starts: list[str] = []
+        inputs = tx.relation(self._execution_inputs)
+        execution = inputs.select_from(inputs.c.execution).where(
+            inputs.c.input_id == order.c.id,
+        ).order_by(inputs.c.execution.desc()).limit(1)
+        query = query.select_extend(execution.alias("execution"))
         with self._journal.reader(tx) as read_event:
-            return tuple(_read_message_row(tx, row, read_event) for row in tx.scan(query, _SCAN, order=("position",)))
+            for row in tx.scan(query, _SCAN, order=("position",)):
+                message = _read_message_row(tx, row, read_event)
+                messages.append(message)
+                ordinal = row["execution"]
+                first = first_inputs.setdefault(ordinal, message.id) if ordinal is not None else message.id
+                if row["message_index"] <= 0 and isinstance(
+                    event := read_event(EventPosition.from_row(row)), (InputPromoted, MessagesCommitted),
+                ) and event.starts_turn:
+                    starts.append(first)
+        return tuple(messages), tuple(starts)
 
-    async def load_working_set(self) -> tuple[int, int, tuple[ConversationMessage, ...]]:
+    async def load_working_set(self) -> tuple[int, int, tuple[ConversationMessage, ...], tuple[str, ...]]:
         def read(tx):
             head = _head(tx)
-            return head[_VERSION], head[_TURNS], self._surface(tx)
+            return head[_VERSION], head[_TURNS], *self._surface(tx)
 
         return await run_file_io(self._data.read, read)
 
@@ -606,12 +624,15 @@ class HistoryRepository:
             version = _head(tx)[_VERSION]
             if version == after_version:
                 return None
-            return version, self._surface(tx)
+            return version, *self._surface(tx)
 
         return await run_file_io(self._data.read, read)
 
     async def load_surface(self):
         return (await self.surface_state())[1]
+
+    async def last_request_prefix(self):
+        return await run_file_io(self._data.read, self._journal.request_prefix)
 
     async def message(self, message_id: str) -> ConversationMessage:
         def read(tx):

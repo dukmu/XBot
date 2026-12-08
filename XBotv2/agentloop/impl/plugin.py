@@ -47,11 +47,13 @@ async def mount_state(ctx: Context) -> None:
     repository = ctx.require(THREAD_REPOSITORY)
     store = ctx.require(THREAD_STORE)
     await store.journal.recover()
-    version, turns, messages = await store.history.load_working_set()
+    version, turns, messages, turn_starts = await store.history.load_working_set()
     LoopRuntimeState(
         ctx,
         key=SessionKey(launch.session_id, launch.thread_id),
-        history=ConversationHistory(messages, sink=store.history, committed_version=version),
+        history=ConversationHistory(
+            messages, sink=store.history, committed_version=version, turn_starts=turn_starts,
+        ),
         turn_count=turns,
         resumed=await repository.persisted(),
         variables=ctx.variables,

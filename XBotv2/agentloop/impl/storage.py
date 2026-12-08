@@ -256,7 +256,7 @@ class ConversationStore:
                     return project_history(tx, event, position, read_event)
 
         self.journal = ThreadJournal(self.data, thread, log, project)
-        self.history = HistoryRepository(self.data, scope, self.journal)
+        self.history = HistoryRepository(self.data, scope, self.journal, ExecutionInputRow)
         self.inbox = InputRepository(self.data, self.journal)
         self.executions = ExecutionRepository(self.data, self.journal)
 

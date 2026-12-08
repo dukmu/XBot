@@ -55,6 +55,7 @@ def summary_request(
     prefix: ModelRequest | None = None,
     max_input_tokens: int | None = None,
     omit_results: bool = False,
+    cuts: frozenset[int] | None = None,
 ) -> list[ProviderMessage]:
     instruction = (
         "Summarize the supplied older conversation for future continuation. "
@@ -88,7 +89,7 @@ def summary_request(
         if used > max_input_tokens:
             break
         request.append(compiled)
-        if boundaries[index]:
+        if boundaries[index] and (cuts is None or index in cuts):
             last_complete = len(request)
     del request[last_complete:]
     request.append(end)

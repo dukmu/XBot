@@ -35,7 +35,7 @@ async def test_request_rollout_records_changes_and_replays_actual_requests(tmp_p
     )
     model = MockLLM([
         *({"content": "done"} for _ in range(4)),
-        {"tool_calls": [{"id": "disclose", "name": "discover_tools", "args": {"query": "rollout-probe"}}]},
+        {"tool_calls": [{"id": "disclose", "name": "discover_tools", "args": {"query": "skill"}}]},
         {"content": "skill disclosed"},
         {"content": "changed request"},
         {"content": "reused request context"},
@@ -65,8 +65,8 @@ async def test_request_rollout_records_changes_and_replays_actual_requests(tmp_p
         )
 
         await send(scope, "Find the rollout probe")
-        assert "rollout-probe" not in {tool.name for tool in model.request_history[4].tools}
-        assert "rollout-probe" in {tool.name for tool in model.request_history[5].tools}
+        assert "skill" not in {tool.name for tool in model.request_history[4].tools}
+        assert "skill" in {tool.name for tool in model.request_history[5].tools}
 
         async def replace_request(event):
             request = event.request

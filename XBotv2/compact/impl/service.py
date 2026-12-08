@@ -50,7 +50,7 @@ from XBotv2.llm.api.invoke import auxiliary_model
 from XBotv2.session.api.contracts import HISTORY_CHANGED, HistoryChanged
 from XBotv2.session.api.events import StatusSlots
 from XBotv2.compact.impl.compactor import build_compaction_plan
-from XBotv2.compact.impl.history import compact_prefix_end
+from XBotv2.compact.impl.history import compact_prefix_ends
 from XBotv2.compact.api.contracts import CompactConfig, CompactionPlan
 from XBotv2.compact.api.protocol import (
     COMPACTION_STATUS_SLOT,
@@ -150,12 +150,17 @@ class CompactService:
         if proposal is None:
             return CommandResult("Conversation history is too short to compact.")
         metrics = proposal.metrics
+        usage = metrics.model_usage
+        usage_text = "Summary request token usage was unavailable."
+        if usage.input or usage.cache_read or usage.cache_create or usage.output:
+            usage_text = (
+                f"Summary request usage (tokens): {usage.input} input, {usage.cache_read} cache read, "
+                f"{usage.cache_create} cache creation, {usage.output} output."
+            )
         return CommandResult(
-            "Conversation history compacted "
-            f"from about {metrics.context_tokens_before} to "
-            f"{metrics.context_tokens_after_estimate} history tokens. The "
-            f"summary model used {metrics.model_usage.input} input and "
-            f"{metrics.model_usage.output} output tokens.",
+            f"Replaced {len(proposal.selection.source_ids)} messages with a summary "
+            f"({metrics.summary_chars} characters). Kept {metrics.messages_after - 1} recent messages. "
+            + usage_text,
             effects=("history", "thread"),
         )
 
@@ -206,9 +211,10 @@ class CompactService:
         if context_tokens < context_limit:
             return
         history = self.state.messages
-        split = compact_prefix_end(history, self._keep_recent_turns)
-        if not split:
+        cuts = compact_prefix_ends(history, self.state.history.turn_starts(), self._keep_recent_turns)
+        if not cuts:
             return
+        split = max(cuts)
         prefix = (selection.route, history[0].id, history[split - 1].id, split)
         if prefix == self._automatic_prefix:
             return
@@ -226,7 +232,7 @@ class CompactService:
             max_context_tokens=selection.context_window,
             output_reservation=output_reservation,
             request_prefix=previous,
-            prefix_end=split,
+            cuts=cuts,
         )
         # The engine observes the changed history revision after observers and
         # rebuilds this candidate request from the compacted surface.
@@ -389,11 +395,12 @@ class CompactService:
         output_reservation: int | None = None,
         raise_on_error: bool = False,
         request_prefix: ModelRequest | None = None,
-        prefix_end: int | None = None,
+        cuts: frozenset[int] | None = None,
     ) -> CompactionPlan | None:
         if self._compacting:
             raise RuntimeError("Compaction is already in progress.")
         self._compacting = True
+        history_revision = self.state.history.surface_revision
         compaction_id = uuid4().hex
         self._log.info("compaction.attempt", compaction_id=compaction_id, reason=reason)
         try:
@@ -401,18 +408,25 @@ class CompactService:
             if messages is None:
                 await self.state.history.synchronize()
                 messages = list(self.state.messages)
+                history_revision = self.state.history.surface_revision
+            if cuts is None:
+                cuts = compact_prefix_ends(
+                    messages, self.state.history.turn_starts(),
+                    1 if reason == "context-overflow" else self._keep_recent_turns,
+                )
+            if not cuts:
+                return None
             if context_tokens_before is None:
                 context_tokens_before = estimate_messages_tokens(messages)
-            source_ids = self.state.history.ids()
-            if (
-                request_prefix is None
-                and self._request_prefix is not None
-                and self._request_prefix.selection.route == selection.route
-            ):
-                request_prefix = self._request_prefix
+            source_ids = tuple(message.id for message in messages)
             async with AsyncExitStack() as resources, auxiliary_model(
                 self._providers, self.model, selection, self._model_route,
             ) as (model, summary_selection):
+                candidate = request_prefix or self._request_prefix
+                if candidate is None and reason == "manual" and summary_selection.route == selection.route:
+                    candidate = await self.state.history.last_request_prefix()
+                if candidate is not None and candidate.selection.route != summary_selection.route:
+                    candidate = None
                 proposal = await build_compaction_plan(
                     compaction_id=compaction_id,
                     model=model,
@@ -422,10 +436,9 @@ class CompactService:
                     session=self.state.session,
                     resources=resources,
                     messages=messages,
-                    history_revision=self.state.history.surface_revision,
+                    history_revision=history_revision,
                     source_ids=source_ids,
                     reason=reason,
-                    keep_recent_turns=self._keep_recent_turns,
                     summary_max_chars=self._summary_max_chars,
                     context_tokens_before=context_tokens_before,
                     estimate_source=estimate_source,
@@ -435,8 +448,8 @@ class CompactService:
                     output_reservation=output_reservation,
                     artifacts=self._artifacts,
                     compiler=self._compiler,
-                    request_prefix=request_prefix,
-                    prefix_end=prefix_end,
+                    request_prefix=candidate,
+                    cuts=cuts,
                     record_trajectory=lambda event: self.state.history.record(event, durable=True),
                 )
             if proposal is not None:
@@ -497,8 +510,6 @@ class CompactService:
         self._log.info(
             "compaction.completed", compaction_id=proposal.id, reason=reason, turn=int(session.turn_count or 0),
             messages_before=metrics.messages_before, messages_after=metrics.messages_after,
-            context_tokens_before=metrics.context_tokens_before,
-            context_tokens_after=metrics.context_tokens_after_estimate,
             summary_chars=metrics.summary_chars, input_tokens=usage.input, output_tokens=usage.output,
             cache_read_input_tokens=usage.cache_read,
             cache_creation_input_tokens=usage.cache_create,

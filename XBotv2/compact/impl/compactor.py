@@ -31,7 +31,6 @@ from XBotv2.core.api.tools import ToolCall
 from XBotv2.llm.api.contracts import ModelPort, ProviderUse
 from XBotv2.agentloop.api.state import ThreadExecution
 from XBotv2.compact.impl.history import (
-    compact_prefix_end,
     history_chars,
 )
 from XBotv2.compact.api.contracts import CompactionPlan, CompactionSelection
@@ -61,7 +60,7 @@ async def build_compaction_plan(
     *,
     compiler: ContextCompiler,
     request_prefix: ModelRequest | None,
-    prefix_end: int | None,
+    cuts: frozenset[int],
     compaction_id: str,
     model: ModelPort | ProviderUse,
     selection: ResolvedModelSelection,
@@ -73,7 +72,6 @@ async def build_compaction_plan(
     history_revision: HistoryRevision,
     source_ids: tuple[MessageId, ...],
     reason: CompactionReason,
-    keep_recent_turns: int,
     summary_max_chars: int,
     context_tokens_before: int,
     estimate_source: str,
@@ -88,22 +86,17 @@ async def build_compaction_plan(
         raise ValueError("Compaction source identities must match the input history")
     # An overflow recovery must keep only the newest turn; that also relaxes the
     # "must shrink" guards below, so the reason alone drives both decisions.
-    split = prefix_end if prefix_end is not None else compact_prefix_end(
-        messages,
-        1 if reason == "context-overflow" else keep_recent_turns,
-    )
-    if split == 0:
-        return None
+    split = max(cuts)
     prefix_size = len(request_prefix.messages) if request_prefix is not None else 0
     input_budget = selection.context_window - selection.generation.max_output_tokens
     candidate = summary_request(
         messages[:split], summary_max_chars, compiler=compiler, prefix=request_prefix,
-        max_input_tokens=input_budget,
+        max_input_tokens=input_budget, cuts=cuts,
     )
     if len(candidate) == prefix_size + 1:
         candidate = summary_request(
             messages[:split], summary_max_chars, compiler=compiler, prefix=request_prefix,
-            max_input_tokens=input_budget, omit_results=True,
+            max_input_tokens=input_budget, omit_results=True, cuts=cuts,
         )
     split = len(candidate) - 1 - prefix_size
     if split == 0:
@@ -134,8 +127,9 @@ async def build_compaction_plan(
     log.info(
         "compaction.started", compaction_id=compaction_id, reason=reason, turn=turn,
         session_id=session.session_id, thread_id=session.thread_id,
-        messages=len(messages), history_chars=chars_before, context_tokens=context_tokens_before,
-        context_limit=context_limit, estimate_source=estimate_source,
+        messages=len(messages), history_chars=chars_before,
+        provider_context_tokens=context_tokens_before if estimate_source == "provider_measured" else None,
+        context_limit=context_limit,
         provider=selection.route.provider, model=selection.route.model,
     )
     await publish_runtime_event(
