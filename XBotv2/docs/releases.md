@@ -38,7 +38,7 @@ Register it in the ordered release list in `runner.py`. The startup runner
 reads the current version marker from SQLite and executes only the successive
 steps needed to reach the running version. The context exposes the executable
 version as `ctx.version`.
-The shared CI scenario finds the previous stable tag from Git. A release
+The upgrade verification script finds the previous stable tag from Git. A release
 without a previous tag can declare its verified source commit in its migration
 module. The first release uses a fixed preview commit.
 
@@ -51,14 +51,14 @@ Third-party plugins own their migrations.
 
 ## Prepare the distribution
 
-Push the release candidate and wait for the Verify XBot workflow. It runs the
-Python suite on 3.11 and 3.13 with Chromium and a real terminal, runs the Web
-unit and browser tests, and builds and verifies the installed wheel. The wheel
-check creates a Git workspace and data directory with the previous runtime,
-then upgrades, replays model requests, resumes and reopens that fixture with
-the candidate.
+Run the Python suite and the Web unit and browser tests locally. Build the Web
+assets into `XBotv2/web_dist`, then run `uv build --no-sources` at the repository
+root. Install the wheel in a separate environment and verify its version and
+bundled assets. Use `scripts.accept_runtime` to exercise the installed command
+and `scripts.verify_upgrade` to upgrade a Git workspace and data directory
+created with the previous runtime.
 
 Merge the verified candidate into `main` and tag that commit with the version,
-for example `v0.0.2`. The tag workflow repeats verification and creates a
-GitHub release draft with the wheel and source distribution. Review the
-artifacts and notes before publishing the draft.
+for example `v0.0.2`. Create a GitHub release draft manually and attach the
+verified wheel and source distribution. Review the artifacts and release notes
+before publishing.
