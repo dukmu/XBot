@@ -640,6 +640,43 @@ class TestFilesystemMutation:
         assert path.read_bytes() == b"extra\r\nONE\r\n"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "old_header,new_header",
+        [
+            ("--- code.py", "+++ code.py"),
+            ("--- a/code.py", "+++ b/code.py"),
+            ("--- a/repo/src/code.py", "+++ b/repo/src/code.py"),
+            ('--- "a/code.py"', '+++ "b/code.py"'),
+            ("--- a\\repo\\code.py", "+++ b\\repo\\code.py"),
+        ],
+    )
+    async def test_patch_accepts_standard_header_forms(
+        self, tmp_path, old_header, new_header
+    ):
+        path = tmp_path / "code.py"
+        path.write_text("one\ntwo\n", encoding="utf-8")
+        result = await patch_file(
+            str(path),
+            f"{old_header}\n{new_header}\n@@ -1,2 +1,2 @@\n one\n-two\n+TWO\n",
+        )
+        _success(result)
+        assert path.read_text(encoding="utf-8") == "one\nTWO\n"
+
+    @pytest.mark.asyncio
+    async def test_patch_reports_the_offending_header_when_names_disagree(self, tmp_path):
+        path = tmp_path / "code.py"
+        original = "one\ntwo\n"
+        path.write_text(original, encoding="utf-8")
+        rejected = await patch_file(
+            str(path), "--- a/code.py\n+++ b/other.py\n@@ -1 +0,0 @@\n-one\n"
+        )
+        error = _failure(rejected).error
+        assert error.code == "patch_path_mismatch"
+        assert "other.py" in error.message
+        assert "code.py" in error.message
+        assert path.read_text(encoding="utf-8") == original
+
+    @pytest.mark.asyncio
     async def test_patch_creates_and_deletes_a_file_without_a_trailing_newline(self, tmp_path):
         path = tmp_path / "notes.txt"
         no_newline = "\\ No newline at end of file\n"

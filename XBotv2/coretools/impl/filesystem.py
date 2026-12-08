@@ -471,7 +471,10 @@ async def edit(
         replace_all: Replace every occurrence instead of requiring one match
             (replace).
         patch: Complete unified diff with file headers and at least one hunk
-            (patch).
+            (patch). Both headers must name the target file; a bare name, a
+            ``a/``/``b/`` prefix, or a longer path prefix is accepted and only
+            the final segment is compared. ``/dev/null`` marks a create or
+            delete.
     """
     mode = mode if mode is not None else infer_edit_mode(content=content, patch=patch)
     if (

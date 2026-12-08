@@ -57,6 +57,11 @@ contribute its network decision through this Hook.
 `edit` supports `write`, exact-text `replace`, and unified-diff `patch`.
 When `mode` is omitted, use `content` for write, `old_text` and `new_text`
 for replace, or `patch` for a unified diff. Use fields for one operation.
+A `patch` carries one file. Both of its `---`/`+++` headers must name the
+target file: a bare name, an `a/`/`b/` prefix, or a longer path prefix are
+all accepted because only the final segment is compared. `/dev/null` marks a
+create or delete. A header naming a different file returns
+`patch_path_mismatch` and reports the offending header with the accepted form.
 `path` supports `move`, `copy`, `delete`, and `mkdir`. `search` supports
 content and filename search.
 

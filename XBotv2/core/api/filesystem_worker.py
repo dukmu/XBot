@@ -760,7 +760,31 @@ def _patch_control(line: str) -> str:
     return line.removesuffix("\n").removesuffix("\r")
 
 
-def _patch_null_path(line: str, marker: str, target: Path) -> bool:
+def _patch_header_name(name: str, target: Path, side: str, line: str) -> bool:
+    """Check one ``---``/``+++`` header against the target file name.
+
+    ``/dev/null`` marks a create/delete side. Otherwise only the header's
+    final path segment is compared, so bare names, ``a/``/``b/`` prefixes,
+    and longer paths are accepted. Backslashes can delimit directory names
+    in diffs produced on Windows.
+    """
+    if name == "/dev/null":
+        return True
+    candidates = {Path(name).name}
+    if "\\" in name:
+        candidates.add(Path(name.replace("\\", "/")).name)
+    if target.name in candidates:
+        return False
+    raise FilesystemError(
+        "patch_path_mismatch",
+        f"Patch {side} header {line.strip()!r} does not name the target file "
+        f"{target.name!r}. Name the file in both headers, for example "
+        f"'--- a/{target.name}' and '+++ b/{target.name}'.",
+        path=str(target),
+    )
+
+
+def _patch_null_path(line: str, marker: str, target: Path, side: str) -> bool:
     if not line.startswith(marker):
         raise FilesystemError(
             "invalid_patch", "Expected a single old/new file header pair", path=str(target)
@@ -775,13 +799,7 @@ def _patch_null_path(line: str, marker: str, target: Path) -> bool:
             raise FilesystemError(
                 "invalid_patch", "Invalid quoted patch path", path=str(target)
             ) from exc
-    if name == "/dev/null":
-        return True
-    if Path(name).name != target.name:
-        raise FilesystemError(
-            "patch_path_mismatch", f"Patch headers do not target {target.name}", path=str(target)
-        )
-    return False
+    return _patch_header_name(name, target, side, line)
 
 
 def _patch_range(text: str) -> tuple[int, int]:
@@ -799,8 +817,8 @@ def _apply_file_patch(target: Path, before: str | None, diff: str) -> str | None
         raise FilesystemError(
             "invalid_patch", "Patch requires file headers and a unified diff hunk", path=str(target)
         )
-    creates = _patch_null_path(patch[i], "--- ", target)
-    deletes = _patch_null_path(patch[i + 1], "+++ ", target)
+    creates = _patch_null_path(patch[i], "--- ", target, "old")
+    deletes = _patch_null_path(patch[i + 1], "+++ ", target, "new")
     if creates == (before is not None) or (creates and deletes):
         raise FilesystemError(
             "invalid_patch", "Patch headers do not match whether the file exists", path=str(target)
