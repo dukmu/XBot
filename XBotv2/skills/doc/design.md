@@ -9,7 +9,7 @@ with XBot C++.
 ```yaml
 global_dirs:
   - ~/.agents/skills
-  - \$${data_dir}/.agents/skills
+  - $${data_dir}/.agents/skills
 ```
 
 `global_dirs` is an ordered list of additional skill roots. Use an absolute

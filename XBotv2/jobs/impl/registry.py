@@ -72,8 +72,8 @@ class JobRegistry(JobsPort):
         completed_limit: int = 100,
         completed_bytes: int = 8 * 1024 * 1024,
     ) -> None:
-        if completed_limit < 1 or completed_bytes < 1:
-            raise ValueError("completed job budgets must be positive")
+        if completed_limit < 0 or completed_bytes < 0:
+            raise ValueError("completed job budgets must be nonnegative")
         self._jobs: dict[JobId, Job] = {}
         self._completion_events: dict[JobId, asyncio.Event] = {}
         self._completed: OrderedDict[JobId, int] = OrderedDict()

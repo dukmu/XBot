@@ -14,8 +14,8 @@ from xcore.api.events import EventKey
 
 class JobsConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    completed_limit: int = Field(default=100, ge=1)
-    completed_bytes: int = Field(default=8 * 1024 * 1024, ge=1)
+    completed_limit: int = Field(default=100, ge=0)
+    completed_bytes: int = Field(default=8 * 1024 * 1024, ge=0)
 
 
 JobId = str

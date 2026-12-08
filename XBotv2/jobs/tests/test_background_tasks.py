@@ -383,6 +383,20 @@ async def test_completed_byte_budget_uses_lru_and_accounts_for_result_sizes():
     assert registry._completed_size == 0
 
 
+@pytest.mark.parametrize("limits", [{"completed_limit": 0}, {"completed_bytes": 0}])
+async def test_zero_completed_budget_releases_results_after_wait(limits):
+    registry = JobRegistry(**limits)
+    job = await registry.create(spec=_Spec(), owner="test")
+    runner = _Runner(_Result("finished"))
+    registry.start(job.id, runner)
+    waiter = asyncio.create_task(registry.wait([job.id], timeout=1))
+    await asyncio.sleep(0)
+    runner.release.set()
+    assert (await waiter).results == ((job.id, runner.result),)
+    assert registry.get_or_none(job.id) is None
+    await registry.shutdown()
+
+
 async def test_byte_budget_pins_existing_waiters_and_keeps_active_jobs():
     registry = JobRegistry(completed_bytes=3_000)
     first = await registry.create(spec=_Spec(), owner="test")
