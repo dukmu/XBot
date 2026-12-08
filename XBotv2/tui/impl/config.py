@@ -62,7 +62,7 @@ class TextualTuiConfig(BaseModel):
     session_id: str = ""
     thread_id: str = "main"
     agent: str | None = None
-    history_window: int = Field(default=DEFAULT_HISTORY_WINDOW, gt=0)
+    history_window: int = Field(default=DEFAULT_HISTORY_WINDOW, ge=1, le=500)
     history_retention: int = Field(default=DEFAULT_HISTORY_RETENTION, gt=0)
     fullscreen: bool = True
     startup_notice: str = ""
