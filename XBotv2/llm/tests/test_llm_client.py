@@ -109,6 +109,8 @@ def test_openai_projection_preserves_roles_reasoning_and_tool_calls():
     assert [item["role"] for item in projected] == ["system", "user", "assistant", "tool"]
     assert projected[2]["tool_calls"] == [openai_tool_call(call)]
     assert projected[3]["tool_call_id"] == "call-1"
+    assert "reasoning_content" not in projected[2]
+    assert openai_messages(messages, replay_reasoning=True)[2]["reasoning_content"] == "think"
 
 
 def test_anthropic_projection_separates_system_and_groups_user_tool_messages():

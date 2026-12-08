@@ -51,6 +51,7 @@ response = await invoke_llm(ctx.require(MODEL), request)
 Here `request` is a `ModelRequest`; the helper returns the completed auxiliary response.
 
 Chat Completions adapters send the output budget using `output_token_parameter`.
+`compatibility.replay_reasoning` sends the reasoning text saved on prior assistant messages as `reasoning_content`. The bundled DeepSeek and OpenCode Go routes enable it so continuation requests can carry the reasoning from earlier tool steps.
 Use `max_tokens` for DeepSeek. The Responses adapter sends its budget as
 `max_output_tokens`. Configure context size, output budget, input modalities,
 and effort tiers for the endpoint and model. For LM Studio these depend on

@@ -89,6 +89,13 @@ class ModelConfig(BaseModel):
         return effort in (self.effort or ()) or effort == self.reasoning_effort
 
 
+class ChatCompatibility(BaseModel):
+    """Optional wire behavior for providers implementing Chat Completions."""
+
+    model_config = ConfigDict(extra="forbid")
+    replay_reasoning: bool = False
+
+
 class ProviderConfig(BaseModel):
     """One provider endpoint and its model catalog."""
 
@@ -111,6 +118,7 @@ class ProviderConfig(BaseModel):
     # ``x-opencode-session: "$${session_id}"`` (expanded automatically with the
     # session's runtime variables by the config-load boundary).
     headers: dict[str, str] = Field(default_factory=dict)
+    compatibility: ChatCompatibility = Field(default_factory=ChatCompatibility)
 
     @model_validator(mode="after")
     def _validate_catalog(self) -> "ProviderConfig":

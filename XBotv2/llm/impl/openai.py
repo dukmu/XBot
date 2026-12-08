@@ -68,6 +68,7 @@ class OpenAICompatibleProvider(BaseProvider):
         request_timeout_seconds: float | None = 60.0,
         input_modalities: list[str] | None = None,
         output_token_parameter: str = "max_tokens",
+        replay_reasoning: bool = False,
     ) -> None:
         from openai import AsyncOpenAI
 
@@ -84,6 +85,7 @@ class OpenAICompatibleProvider(BaseProvider):
         if base_url:
             kwargs["base_url"] = base_url
         self._output_token_parameter = output_token_parameter
+        self._replay_reasoning = replay_reasoning
         self._extra_body = {} if extra_body is None else dict(extra_body)
         if extra_headers:
             kwargs["default_headers"] = dict(extra_headers)
@@ -122,6 +124,7 @@ class OpenAICompatibleProvider(BaseProvider):
             "model": selection.route.model,
             "messages": openai_messages(
                 request.messages,
+                replay_reasoning=self._replay_reasoning,
             ),
             "tools": [openai_tool_schema(tool) for tool in request.tools] or None,
             "stream": True,
@@ -273,6 +276,8 @@ def _openai_reasoning(delta: ChoiceDelta) -> str:
 
 def openai_messages(
     messages: tuple[ProviderMessage, ...],
+    *,
+    replay_reasoning: bool = False,
 ) -> list[dict[str, JsonValue]]:
     result: list[dict[str, JsonValue]] = []
     for message in messages:
@@ -297,6 +302,10 @@ def openai_messages(
                 attachment_prompt(message),
             ),
         }
+        if replay_reasoning and role == "assistant":
+            reasoning = "".join(part.text for part in parts if isinstance(part, ReasoningPart))
+            if reasoning:
+                item["reasoning_content"] = reasoning
         tool_calls = [part for part in parts if isinstance(part, ToolCall)]
         if tool_calls:
             item["tool_calls"] = [
@@ -431,6 +440,7 @@ def create_openai_provider(provider_config, model_config):
         **_provider_arguments(provider_config, model_config),
         extra_headers=provider_config.headers or None,
         output_token_parameter=model_config.output_token_parameter,
+        replay_reasoning=provider_config.compatibility.replay_reasoning,
     )
 
 

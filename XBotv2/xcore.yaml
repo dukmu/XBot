@@ -121,6 +121,7 @@
         api_key_env: DEEPSEEK_API_KEY
         request_timeout_seconds: 60
         headers: {}
+        compatibility: {replay_reasoning: true}
         default_model: deepseek-flash
         models:
           - model: deepseek-flash
@@ -153,6 +154,7 @@
         request_timeout_seconds: 60
         headers:
           x-opencode-session: "$${session_id}"
+        compatibility: {replay_reasoning: true}
         default_model: deepseek-v4.1-flash
         models:
           - model: deepseek-v4.1-flash
