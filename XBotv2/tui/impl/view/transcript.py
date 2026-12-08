@@ -156,15 +156,15 @@ class TranscriptScroll(VerticalScroll):
         arrangement = super().arrange(size, optimal)
         if optimal:
             return arrangement
-        target = self.scroll_y
+        bottom = max(0, arrangement.total_region.bottom - size.height)
         anchor = self._reader_anchor
+        target = bottom if anchor is None and self.following_tail else self.scroll_y
         if anchor is not None:
             placement = next((item for item in arrangement.placements if item.widget is anchor), None)
             if placement is None:
                 self.clear_reader_anchor()
             else:
                 target = placement.region.y - self._reader_anchor_y
-        bottom = max(0, arrangement.total_region.bottom - size.height)
         y = min(bottom, max(0, target))
         if y != self.scroll_y:
             # Page changes and rewrapping can shrink the scroll range before
