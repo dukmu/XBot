@@ -98,6 +98,12 @@ async def build_compaction_plan(
             messages[:split], summary_max_chars, compiler=compiler, prefix=request_prefix,
             max_input_tokens=input_budget, omit_results=True, cuts=cuts,
         )
+    if len(candidate) == prefix_size + 1:
+        # The local budget can size the preferred batch. The provider decides
+        # whether the smallest complete turn fits with the unchanged prefix.
+        candidate = summary_request(
+            messages[:min(cuts)], summary_max_chars, compiler=compiler, prefix=request_prefix,
+        )
     split = len(candidate) - 1 - prefix_size
     if split == 0:
         raise RuntimeError("The summary model cannot fit a complete history segment in its context window")

@@ -581,6 +581,7 @@ async def test_compaction_restates_unfinished_tasks_once(
                  "args": {"action": "update", "id": "1", "status": "completed"}},
             ]},
             {"content": "Planned."},
+            {"content": "Ready to continue."},
             {"content": "The task list was preserved."},
             {"tool_calls": [
                 {"id": "complete-b", "name": "todo",
@@ -610,6 +611,7 @@ async def test_compaction_restates_unfinished_tasks_once(
         application.on(RUNTIME_EVENT, lambda event: runtime_events.append(event.event))
         application.on(Events.INPUT_ACCEPTED, observe_input)
         await _run_turn(engine_of(application), "Plan the work")
+        await _run_turn(engine_of(application), "Keep this recent turn")
         compacted = await application.serial(
             EXECUTE_COMMAND.name,
             ExecuteCommand(command="compact", kind="server", raw_args=""),
@@ -626,7 +628,8 @@ async def test_compaction_restates_unfinished_tasks_once(
             EXECUTE_COMMAND.name,
             ExecuteCommand(command="compact", kind="server", raw_args=""),
         )
-        assert completed.status == "ok"
+        assert completed.status == "ok", completed.message
+        assert sum(isinstance(event, CompactionCompleted) for event in runtime_events) == 2
         assert len(todo_inputs) == 1
         requests = llm.request_history
     finally:

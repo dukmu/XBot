@@ -3524,9 +3524,9 @@ async def test_http_compact_command_commits_history_and_streams_typed_events(
             assert any(event.kind == "assistant_completed" for event in turn_events)
 
         result = await client.run_command(session_id, thread_id, raw="/compact")
-        assert result.data.status == "ok"
+        assert result.data.status == "ok", result.data.message
         assert result.data.effects == ("history", "thread")
-        assert "Conversation history compacted" in result.data.message
+        assert result.data.message.startswith("Replaced 2 messages")
 
         streamed = []
         async with asyncio.timeout(5):
@@ -3983,12 +3983,15 @@ async def test_goal_identity_survives_compaction_and_explicit_resume(
                 r'goal_id="([a-f0-9]+)", revision=(\d+)', text
             )
             revision = int(identity.group(2)) if identity is not None else 0
-            if not request.tools:
+            if any(
+                isinstance(part, TextPart) and part.text.startswith("<summary_request>")
+                for part in request.messages[-1].parts
+            ):
                 response = {
                     "content": "Durable API goal context.",
                     "usage_metadata": {"input_tokens": 2, "output_tokens": 1},
                 }
-            elif identity is not None and (
+            elif identity is not None and any(tool.name == "goal" for tool in request.tools) and (
                 (revision == 1 and self.goal_updates == 0)
                 or (revision >= 2 and self.goal_updates == 1)
             ):
@@ -4047,7 +4050,7 @@ async def test_goal_identity_survives_compaction_and_explicit_resume(
             json={"raw": "/compact"},
         )
         assert compacted.status_code == 200
-        assert compacted.json()["data"]["status"] == "ok"
+        assert compacted.json()["data"]["status"] == "ok", compacted.json()["data"]["message"]
         after_compact = await goal_service.snapshot()
         assert after_compact.state.goal_id == paused.state.goal_id
         assert after_compact.state.revision == paused.state.revision
@@ -4055,6 +4058,7 @@ async def test_goal_identity_survives_compaction_and_explicit_resume(
         usage_before_resume = (
             runtime.require(USAGE).snapshot().total_counters
         )
+        calls_before_resume = len(llm.request_history)
 
         await skills_client.post(
             "/sessions/goal-compact/threads/t/commands",
@@ -4075,7 +4079,8 @@ async def test_goal_identity_survives_compaction_and_explicit_resume(
         usage_after_resume = runtime.require(USAGE).snapshot().total_counters
         resumed_input = usage_after_resume.input - usage_before_resume.input
         resumed_output = usage_after_resume.output - usage_before_resume.output
-        assert (resumed_input, resumed_output) == (6, 3)
+        assert len(llm.request_history) - calls_before_resume == 2
+        assert (resumed_input, resumed_output) == (4, 2)
         assert complete.state.stats.input_tokens == (
             paused_stats.input_tokens + resumed_input
         )

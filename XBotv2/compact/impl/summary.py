@@ -76,7 +76,7 @@ def summary_request(
         return [*system, *(compiler.compile_history(message) for message in messages), end]
 
     used = estimate_request_tokens((*system, end), tools)
-    if used > max_input_tokens:
+    if used > max_input_tokens and cuts is None:
         raise RuntimeError("Compaction instructions exceed the summary model's input budget")
     boundaries = tool_pairing_boundaries(messages)
     request: list[ProviderMessage] = list(system)

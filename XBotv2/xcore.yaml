@@ -90,6 +90,7 @@
         api_key_env: MINIMAX_API_TOKEN
         request_timeout_seconds: 60
         headers: {}
+        compatibility: {replay_reasoning: false}
         default_model: MiniMax-M3
         models:
           - model: MiniMax-M3
@@ -176,6 +177,7 @@
         api_key_env: OPENAI_API_KEY
         request_timeout_seconds: 60
         headers: {}
+        compatibility: {replay_reasoning: false}
         default_model: gpt-6.2-sol
         models:
           - model: gpt-6.2-sol
@@ -251,6 +253,7 @@
         api_key_env: ANTHROPIC_API_KEY
         request_timeout_seconds: 60
         headers: {}
+        compatibility: {replay_reasoning: false}
         default_model: claude-sonnet-5-5
         models:
           - model: claude-sonnet-5-5
@@ -271,6 +274,7 @@
         api_key_env: null
         request_timeout_seconds: 60
         headers: {}
+        compatibility: {replay_reasoning: false}
         default_model: qwen/qwen3-1.7b
         models:
           - model: qwen/qwen3-1.7b
@@ -292,6 +296,7 @@
         api_key_env: null
         request_timeout_seconds: 60
         headers: {}
+        compatibility: {replay_reasoning: false}
         default_model: mock
         models:
           - model: mock
