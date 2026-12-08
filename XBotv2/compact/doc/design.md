@@ -45,7 +45,26 @@ and the same bounded body reader as other archived transcript blocks.
 
 The plugin observes context-build, model-request-ready, model-request-error, model-response-observed and turn-end events. It emits before/after compact hooks and started/completed/failed runtime events. The `compact` Agent tool schedules compaction at the next context build; the human `/compact` command runs it immediately while idle. Neither path synthesizes a tool call. A provider-classified context overflow can trigger a bounded retry.
 
-The bundled `xcore.yaml` enables automatic compaction at `trigger_ratio: 0.8` and keeps four recent turns. With `output_reservation: null`, the active request's maximum output is reserved. The trigger is the smaller of 80% of the context window and the context window minus that reservation. For OpenCode Go's default preset, the trigger is 384,000 estimated input tokens. `summary_max_chars: 8000` is the summarizer's length target. Values are resolved when the plugin is applied.
+The bundled `xcore.yaml` sets `trigger_ratio: 0.8` and keeps four recent
+turns. Before each request, the trigger checks the last input count confirmed
+by the active provider. With `output_reservation: null`, the trigger is 80%
+of the configured window. Stating a reservation can lower that threshold.
+For OpenCode Go's default preset the trigger is 384,000 measured input tokens.
+The summary request uses its own model's context and output budget.
+
+Automatic compaction tries a selected history prefix once. A different prefix
+or a manual request can start another attempt. A confirmed context overflow
+before the model starts emitting output can trigger one compaction and retry,
+including when threshold compaction is off. The model adapters preserve the
+overflow classification for HTTP errors and streaming failures. A request byte
+limit or a response output-token limit has its own semantics.
+
+If the summary request itself exceeds the model window, retry with large tool
+result bodies omitted, starting with the newest results in the selected history.
+The first retry omits the newest half of eligible results. The second can omit
+the rest. Each retry retains the system prefix, tool schemas, call/result IDs,
+and the final summary instruction. The original transcript and artifacts remain
+available in the archive. A summary that still cannot fit leaves history intact.
 
 `model_route: null` uses the active conversation route. A
 `model_route: {provider: opencode-go, model: deepseek-v4.1-flash}` selects a fixed
@@ -68,9 +87,9 @@ For example, `/compact` starts manual compaction while idle, and the following p
 
 Paste this overlay into the applicable [configuration file](../../loader/doc/design.md#configuration-files).
 
-`automatic` controls automatic compaction. `trigger_ratio` applies to the
-context budget after reserving output. A null `output_reservation` uses the
-selected model's output budget. `keep_recent_turns` keeps that suffix and
+`automatic` controls threshold compaction. `trigger_ratio` applies to
+the model's context window. Set `output_reservation` to also cap the input
+threshold at the window minus that reservation. `keep_recent_turns` keeps that suffix and
 `summary_max_chars` bounds the resulting summary. A null `model_route`
 uses the active thread's model. Set `model_route` to a configured
 `{provider, model}` pair to pin the compaction request.

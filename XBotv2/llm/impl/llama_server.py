@@ -76,6 +76,8 @@ async def _discover(config: ProviderConfig) -> ProviderConfig:
 
 
 class LlamaServerMessages(AnthropicProvider):
+    _OVERFLOW_TYPES = AnthropicProvider._OVERFLOW_TYPES | {"exceed_context_size_error"}
+
     def _generation_options(self, settings: GenerationSettings) -> dict[str, JsonValue]:
         reasoning = settings.mode.kind == "reasoning"
         options: dict[str, JsonValue] = {

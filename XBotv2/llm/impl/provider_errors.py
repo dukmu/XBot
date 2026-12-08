@@ -113,7 +113,7 @@ def provider_context_overflow(
         matched = message or f"HTTP {status_code}"
     elif (
         message_prefixes
-        and status_code == 400
+        and (status_code == 400 or (status_code in {None, 200} and error_type == "invalid_request_error"))
         and message.startswith(message_prefixes)
     ):
         matched = message

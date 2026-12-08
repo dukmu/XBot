@@ -138,10 +138,8 @@ class AnthropicProvider(BaseProvider):
         self._extra_headers = dict(extra_headers) if extra_headers else None
         self.client = AsyncAnthropic(**kwargs)
 
-    # Anthropic reports an oversized prompt as a 400 invalid_request_error
-    # whose message names the limit, and as a 413 request_too_large body.
-    _OVERFLOW_TYPES = frozenset({"request_too_large"})
-    _OVERFLOW_STATUSES = frozenset({413})
+    # A token limit is reported in the validation message. HTTP 413 concerns bytes.
+    _OVERFLOW_TYPES: frozenset[str] = frozenset()
     _OVERFLOW_MESSAGE_PREFIXES = (
         "prompt is too long",
         "input tokens exceed",
@@ -159,7 +157,6 @@ class AnthropicProvider(BaseProvider):
         overflow = provider_context_overflow(
             error,
             types=self._OVERFLOW_TYPES,
-            statuses=self._OVERFLOW_STATUSES,
             message_prefixes=self._OVERFLOW_MESSAGE_PREFIXES,
         )
         return overflow if overflow is not None else normalize_sdk_provider_error(error)

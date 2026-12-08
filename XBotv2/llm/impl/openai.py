@@ -92,7 +92,10 @@ class OpenAICompatibleProvider(BaseProvider):
     # Documented OpenAI-compatible overflow discriminators.  llama.cpp reports
     # the oversized-context case as a 400 with this type instead of a code.
     _OVERFLOW_TYPES = frozenset({"exceed_context_size_error"})
-    _OVERFLOW_CODES = frozenset({"context_length_exceeded", "prompt_too_long"})
+    _OVERFLOW_CODES = frozenset({
+        "context_length_exceeded", "context_window_exceeded", "max_context_length_exceeded",
+        "prompt_too_long", "input_too_long",
+    })
 
     async def close(self) -> None:
         await self.client.close()

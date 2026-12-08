@@ -16,7 +16,7 @@ class CompactConfig(BaseModel):
     automatic: bool = Field(default=True, description="Compact automatically as the model context fills.")
     model_route: ModelRoute | None = Field(default=None, description="Null follows the active conversation route.")
     output_reservation: int | None = Field(
-        default=None, ge=0, description="Tokens reserved for output. Unset uses the model's output budget.",
+        default=None, ge=0, description="Optional output headroom for the automatic trigger. Null uses the configured trigger ratio.",
     )
     trigger_ratio: float = Field(
         default=0.8, gt=0.0, le=1.0, description="Fraction of the context window that triggers compaction. 0.8 means 80%.",

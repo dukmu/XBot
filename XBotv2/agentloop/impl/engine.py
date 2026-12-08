@@ -566,6 +566,7 @@ class Engine:
                     estimated_input_tokens=estimated_input_tokens,
                 ))
             yield ModelStepStarted(context=self.latest_context)
+            output_started = False
             try:
                 completed = None
                 async with aclosing(self._stream_model_response(model_request, response_id)) as stream:
@@ -573,6 +574,7 @@ class Engine:
                         if isinstance(model_event, _ModelResponseEvent):
                             completed = model_event
                         else:
+                            output_started = True
                             yield model_event
                 if completed is None:
                     raise RuntimeError("LLM stream completed without a response")
@@ -595,7 +597,7 @@ class Engine:
                 failure_revision = self.state.history.surface_revision
                 recovery = await self._events.serial(
                     Events.MODEL_REQUEST_ERROR,
-                    OnModelFailure(model_request, exc, estimated_input_tokens)
+                    OnModelFailure(model_request, exc, estimated_input_tokens, output_started)
                 )
                 if isinstance(recovery, RetryRequest):
                     retry_request = (

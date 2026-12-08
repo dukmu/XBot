@@ -1,7 +1,7 @@
 import json
 
 import httpx
-from anthropic import AsyncAnthropic
+from anthropic import AsyncAnthropic, BadRequestError
 
 from XBotv2.core.api.parts import TextPart
 from XBotv2.core.api.provider import (
@@ -17,6 +17,18 @@ from XBotv2.llm.api.contracts import LlmConfig, ProviderConfig
 from XBotv2.llm.impl import llama_server
 from XBotv2.llm.impl.plugin import ProviderDirectories
 
+
+def test_native_context_limit_error_triggers_overflow_recovery():
+    request = httpx.Request("POST", "http://local/v1/messages")
+    body = {"type": "error", "error": {
+        "type": "exceed_context_size_error",
+        "message": "request (128001 tokens) exceeds the available context size (128000 tokens)",
+    }}
+    adapter = object.__new__(llama_server.LlamaServerMessages)
+    error = BadRequestError(
+        body["error"]["message"], response=httpx.Response(400, request=request), body=body,
+    )
+    assert adapter.normalize_provider_error(error).category == "context_overflow"
 
 async def test_native_discovery_and_messages_tool_round_trip(monkeypatch):
     paths = []

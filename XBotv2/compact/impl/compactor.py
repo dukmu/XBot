@@ -25,6 +25,7 @@ from XBotv2.core.api.domain import (
 )
 from XBotv2.core.api.parts import TextPart
 from XBotv2.core.api.provider import ModelRequest
+from XBotv2.core.api.providers import ProviderFailure
 from XBotv2.core.api.runtime_logging import DEFAULT_RUNTIME_LOG
 from XBotv2.core.api.tools import ToolCall
 from XBotv2.llm.api.contracts import ModelPort, ProviderUse
@@ -45,6 +46,7 @@ from XBotv2.compact.impl.summary import (
     compacted_message,
     normalize_summary,
     summary_request,
+    unload_tool_outputs,
 )
 from XBotv2.llm.api.invoke import invoke_llm
 
@@ -59,6 +61,7 @@ async def build_compaction_plan(
     *,
     compiler: ContextCompiler,
     request_prefix: ModelRequest | None,
+    prefix_end: int | None,
     compaction_id: str,
     model: ModelPort | ProviderUse,
     selection: ResolvedModelSelection,
@@ -85,17 +88,24 @@ async def build_compaction_plan(
         raise ValueError("Compaction source identities must match the input history")
     # An overflow recovery must keep only the newest turn; that also relaxes the
     # "must shrink" guards below, so the reason alone drives both decisions.
-    split = compact_prefix_end(
+    split = prefix_end if prefix_end is not None else compact_prefix_end(
         messages,
         1 if reason == "context-overflow" else keep_recent_turns,
     )
     if split == 0:
         return None
+    prefix_size = len(request_prefix.messages) if request_prefix is not None else 0
+    input_budget = selection.context_window - selection.generation.max_output_tokens
     candidate = summary_request(
         messages[:split], summary_max_chars, compiler=compiler, prefix=request_prefix,
-        max_input_tokens=selection.context_window - selection.generation.max_output_tokens,
+        max_input_tokens=input_budget,
     )
-    split = len(candidate) - 1 - (len(request_prefix.messages) if request_prefix is not None else 0)
+    if len(candidate) == prefix_size + 1:
+        candidate = summary_request(
+            messages[:split], summary_max_chars, compiler=compiler, prefix=request_prefix,
+            max_input_tokens=input_budget, omit_results=True,
+        )
+    split = len(candidate) - 1 - prefix_size
     if split == 0:
         raise RuntimeError("The summary model cannot fit a complete history segment in its context window")
 
@@ -145,7 +155,20 @@ async def build_compaction_plan(
         tools=request_prefix.tools if request_prefix is not None else (),
         selection=selection,
     )
-    response = await invoke_llm(model, model_request)
+    for attempt in range(3):
+        try:
+            response = await invoke_llm(model, model_request)
+            break
+        except ProviderFailure as error:
+            if error.error.category != "context_overflow" or attempt == 2:
+                raise
+            model_request, omitted = unload_tool_outputs(
+                model_request, prefix_size, all_results=attempt == 1,
+            )
+            if not omitted:
+                raise
+            log.info("compaction.retry_without_tool_output", compaction_id=compaction_id,
+                     attempt=attempt + 1, omitted_tool_results=omitted)
     await record_usage(
         RequestObservation(
             selection=selection,

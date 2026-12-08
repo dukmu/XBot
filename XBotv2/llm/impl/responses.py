@@ -13,6 +13,7 @@ from XBotv2.core.api.domain import (
     LengthLimitedStop,
     MeasurementUnavailable,
     ProviderExtensions,
+    ProviderError,
     TokenCounters,
     ToolCallsRequestedStop,
     UsageDelta,
@@ -28,6 +29,7 @@ from XBotv2.core.api.provider import (
 )
 from XBotv2.core.api.stream import (
     ModelCompleted,
+    ModelFailed,
     ModelResponse,
     ModelStreamEvent,
     ReasoningDelta,
@@ -169,11 +171,14 @@ class OpenAIResponsesProvider(OpenAICompatibleProvider):
                         terminal = event.response
                     case "response.failed":
                         error = event.response.error
-                        raise ValueError(
-                            f"Responses API failed: {error.message if error else 'unknown error'}"
+                        yield self._stream_failure(
+                            error.code if error else None,
+                            error.message if error else "Responses generation failed",
                         )
+                        return
                     case "error":
-                        raise ValueError(f"Responses API error: {event.message}")
+                        yield self._stream_failure(event.code, event.message)
+                        return
         except APITimeoutError as error:
             cause = error.__cause__
             if isinstance(cause, (TransportError, OpenAITransportError)):
@@ -184,6 +189,14 @@ class OpenAIResponsesProvider(OpenAICompatibleProvider):
         if terminal is None:
             raise OpenAITransportError("Responses stream ended before the terminal event")
         yield ModelCompleted(response=_response(terminal))
+
+    def _stream_failure(self, code: str | None, message: str) -> ModelFailed:
+        return ModelFailed(error=ProviderError(
+            code=code or "provider_error",
+            message=message,
+            retryable=False,
+            category="context_overflow" if code in self._OVERFLOW_CODES else "provider",
+        ))
 
 
 def _response(response) -> ModelResponse:

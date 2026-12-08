@@ -13,6 +13,7 @@ from XBotv2.compact.api.contracts import CompactConfig
 from XBotv2.compact.impl.service import CompactService
 from XBotv2.compact.impl.tools import build_compact_tool
 from XBotv2.session.api.events import COLLECT_STATUS_SLOTS
+from XBotv2.session.api.contracts import HISTORY_CHANGED
 from XBotv2.loader.api.facets import facet
 
 
@@ -38,6 +39,7 @@ def mount_thread(ctx: Context, config: CompactConfig) -> None:
     ctx.on(Events.MODEL_REQUEST_READY, service._on_model_request_ready)
     ctx.on(Events.MODEL_REQUEST_ERROR, service._on_model_request_error)
     ctx.on(Events.MODEL_RESPONSE_OBSERVED, service._on_after_model_response)
+    ctx.on(HISTORY_CHANGED, service._on_history_changed)
     ctx.on(Events.TURN_END, service._on_turn_end)
     ctx.on(COLLECT_STATUS_SLOTS, service.contribute_status)
     ctx.require(TOOLS).register(build_compact_tool(service))

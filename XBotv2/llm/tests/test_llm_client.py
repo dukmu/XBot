@@ -213,6 +213,52 @@ async def test_openai_stream_completes_with_a_typed_terminal_event():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("event_type", ["response.failed", "error"])
+@pytest.mark.parametrize("code,category", [
+    ("context_length_exceeded", "context_overflow"),
+    ("server_error", "provider"),
+])
+async def test_responses_stream_preserves_failure_code(event_type, code, category):
+    import json
+    import httpx
+    from openai import AsyncOpenAI
+    from XBotv2.llm.impl.responses import OpenAIResponsesProvider
+
+    error = {"code": code, "message": "Generation failed"}
+    event = {"type": event_type, "sequence_number": 0}
+    if event_type == "response.failed":
+        event["response"] = {"status": "failed", "error": error}
+    else:
+        event.update(error)
+    provider = OpenAIResponsesProvider(api_key="test", base_url="https://api.example/v1")
+    await provider.client.close()
+    provider.client = AsyncOpenAI(
+        api_key="test", base_url="https://api.example/v1",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(
+            200, headers={"Content-Type": "text/event-stream"},
+            text=f"data: {json.dumps(event)}\n\n",
+        ))),
+    )
+    request = ModelRequest(
+        messages=(ProviderUser(parts=(TextPart(text="test"),)),),
+        tools=(),
+        selection=ResolvedModelSelection(
+            route=ModelRoute(provider="test", model="test-model"),
+            generation=GenerationSettings(mode=StandardGenerationMode(), max_output_tokens=128),
+            context_window=4096,
+        ),
+    )
+    try:
+        events = [item async for item in provider.astream(request)]
+    finally:
+        await provider.close()
+    assert len(events) == 1
+    assert isinstance(events[0], ModelFailed)
+    assert events[0].error.code == code
+    assert events[0].error.category == category
+
+
+@pytest.mark.asyncio
 async def test_responses_sse_round_trip_with_image_tool_and_reasoning(tmp_path):
     import json
     import httpx

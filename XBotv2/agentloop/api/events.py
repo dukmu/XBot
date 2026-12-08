@@ -228,6 +228,7 @@ class OnModelFailure:
     request: ModelRequest
     error: BaseException
     estimated_input_tokens: int
+    output_started: bool = False
 
 
 @dataclass(frozen=True, slots=True)

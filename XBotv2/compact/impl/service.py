@@ -20,6 +20,8 @@ from XBotv2.core.api.provider import ModelRequest, ProviderSystem
 from XBotv2.core.api.runtime_logging import DEFAULT_RUNTIME_LOG
 from XBotv2.core.api.domain import (
     ResolvedModelSelection,
+    ModelRoute,
+    ProviderMeasured,
     RequestObservation,
     TransactionAborted,
     TransactionEnded,
@@ -48,6 +50,7 @@ from XBotv2.llm.api.invoke import auxiliary_model
 from XBotv2.session.api.contracts import HISTORY_CHANGED, HistoryChanged
 from XBotv2.session.api.events import StatusSlots
 from XBotv2.compact.impl.compactor import build_compaction_plan
+from XBotv2.compact.impl.history import compact_prefix_end
 from XBotv2.compact.api.contracts import CompactConfig, CompactionPlan
 from XBotv2.compact.api.protocol import (
     COMPACTION_STATUS_SLOT,
@@ -103,6 +106,8 @@ class CompactService:
         self._last_reason = ""
         self._last_compaction: CompactionMetrics | None = None
         self._request_prefix: ModelRequest | None = None
+        self._last_observation: RequestObservation | None = None
+        self._automatic_prefix: tuple[ModelRoute, str, str, int] | None = None
 
     async def _dispose(self) -> None:
         self._manual_requested = False
@@ -110,6 +115,8 @@ class CompactService:
         self._last_reason = ""
         self._last_compaction = None
         self._request_prefix = None
+        self._last_observation = None
+        self._automatic_prefix = None
         self._overflow_retries = 0
         self._overflow_owner = None
 
@@ -173,45 +180,56 @@ class CompactService:
             replace(request, history=tuple(self.state.messages))
         )
 
-    async def _on_model_request_ready(self, event: ModelRequestReady):
+    async def _on_model_request_ready(self, event: ModelRequestReady) -> None:
         request = event.request
         previous = self._request_prefix
         self._request_prefix = request.model_copy(update={
             "messages": tuple(message for message in request.messages if isinstance(message, ProviderSystem)),
         })
         if not self._automatic:
-            return None
+            return
         selection = request.selection
-        context_tokens = event.estimated_input_tokens
-        output_reservation = (
-            self._output_reservation
-            if self._output_reservation is not None
-            else max(0, int(selection.generation.max_output_tokens))
-        )
+        observation = self._last_observation
+        if (
+            observation is None
+            or observation.selection.route != selection.route
+            or not isinstance(observation.observed_context, ProviderMeasured)
+        ):
+            return
+        context_tokens = observation.observed_context.tokens
+        output_reservation = self._output_reservation or 0
         context_limit = context_token_limit(
             selection.context_window,
             trigger_ratio=self._trigger_ratio,
             output_reservation=output_reservation,
         )
         if context_tokens < context_limit:
-            return None
+            return
+        history = self.state.messages
+        split = compact_prefix_end(history, self._keep_recent_turns)
+        if not split:
+            return
+        prefix = (selection.route, history[0].id, history[split - 1].id, split)
+        if prefix == self._automatic_prefix:
+            return
+        self._automatic_prefix = prefix
         if previous is not None and previous.selection.route != selection.route:
             previous = None
         await self._compact(
-            list(self.state.messages),
+            list(history),
             reason="automatic",
             selection=selection,
             context_tokens_before=context_tokens,
-            estimate_source="estimated_request",
-            request_estimate=context_tokens,
+            estimate_source="provider_measured",
+            request_estimate=event.estimated_input_tokens,
             context_limit=context_limit,
             max_context_tokens=selection.context_window,
             output_reservation=output_reservation,
             request_prefix=previous,
+            prefix_end=split,
         )
         # The engine observes the changed history revision after observers and
         # rebuilds this candidate request from the compacted surface.
-        return None
 
     async def _on_model_request_error(self, event: OnModelFailure):
         """Recover one provider-confirmed context overflow from durable history."""
@@ -221,7 +239,7 @@ class CompactService:
             self._overflow_owner = owner
             self._overflow_retries = 0
         if (
-            not self._automatic
+            event.output_started
             or not isinstance(event.error, ProviderFailure)
             or event.error.error.category != "context_overflow"
             or self._overflow_retries >= 1
@@ -258,8 +276,17 @@ class CompactService:
             return RetryRequest(request)
         return None
 
-    async def _on_after_model_response(self, _ctx: ModelResponseObserved) -> None:
+    async def _on_after_model_response(self, event: ModelResponseObserved) -> None:
         self._overflow_retries = 0
+        observation = event.exchange.observation
+        measured = observation.observed_context
+        self._last_observation = (
+            observation if isinstance(measured, ProviderMeasured) and measured.tokens > 0 else None
+        )
+
+    def _on_history_changed(self, _event: HistoryChanged) -> None:
+        self._last_observation = None
+        self._automatic_prefix = None
 
     async def _on_turn_end(self, _ctx: TurnEnded) -> None:
         # A completed turn is the idle boundary for overflow recovery budget.
@@ -362,6 +389,7 @@ class CompactService:
         output_reservation: int | None = None,
         raise_on_error: bool = False,
         request_prefix: ModelRequest | None = None,
+        prefix_end: int | None = None,
     ) -> CompactionPlan | None:
         if self._compacting:
             raise RuntimeError("Compaction is already in progress.")
@@ -408,6 +436,7 @@ class CompactService:
                     artifacts=self._artifacts,
                     compiler=self._compiler,
                     request_prefix=request_prefix,
+                    prefix_end=prefix_end,
                     record_trajectory=lambda event: self.state.history.record(event, durable=True),
                 )
             if proposal is not None:
