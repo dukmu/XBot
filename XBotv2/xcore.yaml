@@ -410,6 +410,10 @@
 - id: skills
   optional: true
   name: skills
+  config:
+    global_dirs:
+      - ~/.agents/skills
+      - $${data_dir}/.agents/skills
 
 - id: mcp_plugin
   optional: true

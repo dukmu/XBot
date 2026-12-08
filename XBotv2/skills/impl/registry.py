@@ -1,7 +1,4 @@
-"""Agent Skills registry — discovery, parsing, and caching of SKILL.md files.
-
-Compatible with the agentskills.io standard, used by Claude Code and OpenCode.
-"""
+"""Discover Agent Skills metadata and load the Markdown on demand."""
 
 from __future__ import annotations
 
@@ -12,153 +9,158 @@ from pathlib import Path
 import yaml
 from pydantic import JsonValue
 
-from .permission_scope import validate_tool_patterns
+_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+_TOOL = re.compile(r"[a-zA-Z0-9_*?.-]+(?:\([^()\r\n]+\))?")
+_DISCOVERY_PATHS = (".claude/skills", ".agents/skills", ".opencode/skills")
 
-_FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n", re.DOTALL)
-_NAME_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
-_DISCOVERY_PATHS = [
-    ".claude/skills",
-    ".agents/skills",
-    ".opencode/skills",
-]
-@dataclass
+
+@dataclass(frozen=True)
 class Skill:
     name: str
     description: str
     path: Path
-    content: str
-    frontmatter: dict[str, JsonValue] = field(default_factory=dict)
-    allowed_tools: list[str] = field(default_factory=list)
-    disallowed_tools: list[str] = field(default_factory=list)
+    scope: str
+    content: str = ""
+    allowed_tools: tuple[str, ...] = ()
+    license: str | None = None
+    compatibility: str | None = None
+    metadata: dict[str, str] = field(default_factory=dict)
     disable_model_invocation: bool = False
     user_invocable: bool = True
-    scope: str = "project"
+
+    def to_model(self) -> dict[str, JsonValue]:
+        return {
+            "name": self.name,
+            "description": self.description,
+            "path": str(self.path),
+            "content": self.content,
+            "allowed_tools": list(self.allowed_tools),
+            "license": self.license,
+            "compatibility": self.compatibility,
+            "metadata": self.metadata,
+        }
 
 
 class SkillRegistry:
     def __init__(self) -> None:
         self._skills: dict[str, Skill] = {}
 
-    def discover(
-        self,
-        workspace: Path,
-        *,
-        global_dirs: list[Path] | tuple[Path, ...] = (),
-    ) -> None:
+    def discover(self, workspace: Path, *, global_dirs=()) -> None:
         self._skills.clear()
-        self._scan_project(workspace)
-        self._scan_global(global_dirs)
-
-    def list_skills(self) -> list[Skill]:
-        return sorted(self._skills.values(), key=lambda s: s.name)
-
-    def load_skill(self, name: str) -> Skill | None:
-        return self._skills.get(name)
-
-    def _scan_project(self, workspace: Path) -> None:
-        current = workspace.resolve()
-        git_root = self._find_git_root(current)
-        while current != current.parent:
-            for discovery_path in _DISCOVERY_PATHS:
-                skills_dir = current / discovery_path
-                self._scan_dir(skills_dir, "project")
-            if current == git_root or current == Path("/"):
+        current = workspace = workspace.resolve()
+        git_root = next(
+            (path for path in (current, *current.parents) if (path / ".git").exists()),
+            current,
+        )
+        while True:
+            for relative in _DISCOVERY_PATHS:
+                self._scan_dir(current / relative, "project")
+            if current == git_root:
                 break
             current = current.parent
-
-    def _scan_global(self, directories: list[Path] | tuple[Path, ...]) -> None:
-        seen: set[Path] = set()
-        for skills_dir in directories:
-            skills_dir = Path(skills_dir)
-            if skills_dir in seen:
+        seen = set()
+        for directory in global_dirs:
+            try:
+                path = (workspace / Path(directory).expanduser()).resolve()
+                if path not in seen:
+                    seen.add(path)
+                    self._scan_dir(path, "global")
+            except (OSError, RuntimeError):
                 continue
-            seen.add(skills_dir)
-            self._scan_dir(skills_dir, "global")
 
-    def _scan_dir(self, skills_dir: Path, scope: str) -> None:
-        if not skills_dir.is_dir():
+    def list_skills(self) -> list[Skill]:
+        return sorted(self._skills.values(), key=lambda skill: skill.name)
+
+    def find(self, name: str) -> Skill | None:
+        return self._skills.get(name)
+
+    def load_skill(self, name: str) -> Skill | None:
+        skill = self.find(name)
+        return _read(skill.path, skill.scope, body=True) if skill is not None else None
+
+    def _scan_dir(self, directory: Path, scope: str) -> None:
+        try:
+            paths = list(directory.iterdir())
+        except OSError:
             return
-        for skill_dir in sorted(skills_dir.iterdir()):
-            if not skill_dir.is_dir():
-                continue
-            skill_file = skill_dir / "SKILL.md"
-            if not skill_file.is_file():
-                continue
-            skill = self._parse(skill_file, scope)
-            if skill and skill.name not in self._skills:
-                self._skills[skill.name] = skill
+        for path in paths:
+            if path.name not in self._skills and path.is_dir():
+                if skill := _read(path / "SKILL.md", scope):
+                    self._skills[skill.name] = skill
 
-    def _parse(self, path: Path, scope: str) -> Skill | None:
-        try:
-            text = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            return None
 
-        m = _FRONTMATTER_RE.match(text)
-        if not m:
-            return None
+def _read(path: Path, scope: str, *, body: bool = False) -> Skill | None:
+    try:
+        with path.open(encoding="utf-8") as file:
+            if file.readline().rstrip("\n") != "---":
+                return None
+            frontmatter = []
+            for line in file:
+                if line.rstrip("\n") == "---":
+                    break
+                frontmatter.append(line)
+            else:
+                return None
+            fm = yaml.safe_load("".join(frontmatter))
+            if not isinstance(fm, dict):
+                return None
+            name = fm.get("name")
+            description = fm.get("description")
+            license_name = fm.get("license")
+            compatibility = fm.get("compatibility")
+            metadata = fm.get("metadata", {})
+            disable_model = fm.get("disable-model-invocation", False)
+            user_invocable = fm.get("user-invocable", True)
+            if not isinstance(name, str) or len(name) > 64 or not _NAME.fullmatch(name):
+                return None
+            if name != path.parent.name or not _bounded_text(description, 1024):
+                return None
+            if "license" in fm and not isinstance(license_name, str):
+                return None
+            if "compatibility" in fm and not _bounded_text(compatibility, 500):
+                return None
+            if not isinstance(metadata, dict) or not all(
+                isinstance(key, str) and isinstance(value, str) for key, value in metadata.items()
+            ):
+                return None
+            if not isinstance(disable_model, bool) or not isinstance(user_invocable, bool):
+                return None
+            return Skill(
+                name=name,
+                description=description.strip(),
+                path=path,
+                scope=scope,
+                content=file.read() if body else "",
+                allowed_tools=_tool_names(fm.get("allowed-tools", [])),
+                license=license_name,
+                compatibility=compatibility,
+                metadata=metadata,
+                disable_model_invocation=disable_model,
+                user_invocable=user_invocable,
+            )
+    except (OSError, UnicodeError, yaml.YAMLError, ValueError):
+        return None
 
-        try:
-            fm = yaml.safe_load(m.group(1)) or {}
-        except yaml.YAMLError:
-            return None
 
-        if not isinstance(fm, dict):
-            return None
+def _bounded_text(value: object, limit: int) -> bool:
+    return isinstance(value, str) and 1 <= len(value.strip()) <= limit
 
-        name = str(fm.get("name") or "").strip()
-        if not name or not _NAME_RE.match(name):
-            return None
-        if name != path.parent.name:
-            return None
 
-        description = str(fm.get("description") or "").strip()[:1536]
-        if not description:
-            return None
-
-        content = text[m.end():].strip()
-
-        allowed = fm.get("allowed-tools") or fm.get("allowed_tools") or []
-        if isinstance(allowed, str):
-            allowed = [t.strip() for t in allowed.split(",") if t.strip()]
-        disallowed = fm.get("xbotv2-disallowed-tools") or []
-        if isinstance(disallowed, str):
-            disallowed = [t.strip() for t in disallowed.split(",") if t.strip()]
-        if not isinstance(allowed, list) or not isinstance(disallowed, list):
-            return None
-        try:
-            validate_tool_patterns(allowed)
-            validate_tool_patterns(disallowed)
-        except ValueError:
-            return None
-        disable_model_invocation = fm.get(
-            "disable-model-invocation",
-            fm.get("disable_model_invocation", False),
-        )
-        if not isinstance(disable_model_invocation, bool):
-            return None
-        user_invocable = fm.get("user-invocable", True)
-        if not isinstance(user_invocable, bool):
-            return None
-
-        return Skill(
-            name=name,
-            description=description,
-            path=path,
-            content=content,
-            frontmatter=fm,
-            allowed_tools=list(allowed),
-            disallowed_tools=list(disallowed),
-            disable_model_invocation=disable_model_invocation,
-            user_invocable=user_invocable,
-            scope=scope,
-        )
-
-    @staticmethod
-    def _find_git_root(path: Path) -> Path:
-        current = path
-        while current != current.parent:
-            if (current / ".git").is_dir():
-                return current
-            current = current.parent
-        return path
+def _tool_names(value: object) -> tuple[str, ...]:
+    if isinstance(value, list) and all(
+        isinstance(item, str) and _TOOL.fullmatch(item.strip()) for item in value
+    ):
+        return tuple(item.strip() for item in value)
+    if isinstance(value, str):
+        names = []
+        while value := value.lstrip(" \t\r\n,"):
+            match = _TOOL.match(value)
+            if not match:
+                break
+            names.append(match[0])
+            value = value[match.end():]
+            if value and value[0] not in " \t\r\n,":
+                break
+        else:
+            return tuple(names)
+    raise ValueError("Invalid skill tool list")

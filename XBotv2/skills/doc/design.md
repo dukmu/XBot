@@ -1,134 +1,67 @@
-# `skills`
+# Agent Skills
 
-## Plugin contract
+## Discovery and configuration
 
-### Loading and configuration
-
-Tree `skills` has an optional child-compatible thread facet. Discovery loads workspace, bundled, data-root and home skill files at thread initialization. The bundled handbook is read in place, with its references relative to the installed package. Commands and Sandbox attach as scoped integrations.
-
-### Public surfaces and ownership
-
-Each model-invocable skill is a registered no-argument Tool. User-invocable skills register prompt commands. The bundled handbook is exposed as `/xbot-plugin-development` with Skills enabled.
-
-### Events and failure behavior
-
-Listens to `THREAD_INITIALIZED`, `ON_TURN_INPUT`, `BEFORE_MODEL_REQUEST` and `TURN_END`. Prompt expansion returns a typed input replacement. Turn end and unload clear active skill scope.
-
-### Model context and cache
-
-Discovery registers short metadata. Loading a skill contributes its instructions via the Tool result or expanded input. Active skill rules can narrow the request's Tool schemas until turn end, which can affect cache reuse.
-
-### State and lifecycle
-
-Discovered definitions, registrations and active permission narrowing are thread runtime state. Accepted expansions are conversation records. Open the referenced file for additional detail on demand.
-
-### Verification
-
-Use `skills/tests/test_skills.py` for discovery, both invocation paths, scoping and cleanup. Include a wheel check for bundled references and sample assets.
-
-Discovers `SKILL.md` files for the active Agent thread, registers one no-argument
-Tool per model-invocable skill, registers prompt commands for user-invocable
-skills, and applies each activated skill's per-turn Tool scope.
-
-- **Import/profile:** `XBotv2.skills.impl.plugin`, Agent profile.
-- **Source:** `skills/impl/plugin.py`, `registry.py`, `skill_tool.py`, and `permission_scope.py`.
-- **Injects** `tools`, `variables` and `runtime_paths`. Commands adds slash
-  catalog entries when mounted. Sandbox enables shell placeholders when available.
-- **Lifecycle** discovers skills at `session/init` and clears active
-  permissions and runtime registrations on turn end or plugin disposal.
-- **Prompt input:** a user message beginning with a discovered `/<skill-name>`
-  is expanded only when that skill is user-invocable.
-
-The plugin ignores its configuration input; discovery runs on application
-initialization. Registry contents and active scope are runtime state, not
-persisted conversation state. For example, `/<skill-name> review this`
-activates a user-invocable skill and supplies its arguments.
-
-## Discovery and frontmatter
-
-The registry searches upward from the workspace through the workspace's
-`.claude/skills`, `.agents/skills`, and `.opencode/skills` directories, stopping
-at the Git root. When no `.git` directory is found while walking up, the scan
-stops at the workspace itself — `_find_git_root` returns the original `path` it
-was given, **not** the filesystem root. It then scans global directories supplied
-by the plugin, starting with the bundled directory followed by
-`<data-dir>/.agents/skills` and `~/.agents/skills`. Each skill must be a
-directory containing `SKILL.md`. The frontmatter `name` must match the directory
-name and the lowercase hyphenated name pattern; `description` is required and
-truncated to 1,536 characters. Earlier discovered duplicate names take
-precedence.
-
-Recognized frontmatter includes:
+The optional skills plugin runs in the current thread, including subagent
+threads. It gets the workspace from the thread. The shipped config is shared
+with XBot C++.
 
 ```yaml
-name: skill-name
-description: "Short purpose"
-allowed-tools: read, search
-xbotv2-disallowed-tools: shell
-disable-model-invocation: false
-user-invocable: true
+global_dirs:
+  - ~/.agents/skills
+  - \$${data_dir}/.agents/skills
 ```
 
-`allowed-tools` and `xbotv2-disallowed-tools` accept a comma-separated string
-or a list of strings. `*` and `?` are wildcard characters. A parenthesized
-pattern such as `shell(git *)` matches the Tool name plus its `command`
-argument. An allow list restricts the turn to matching Tools; a deny pattern
-denies matching Tools. These skill scopes are an additional guard and do not
-grant permission or widen the sandbox.
+`global_dirs` is an ordered list of additional skill roots. Use an absolute
+path, a home-relative path, or a path relative to the current workspace. An
+empty list disables these external roots. Workspace skills take precedence.
+Within a workspace, discovery scans `.claude/skills`, `.agents/skills`, and
+`.opencode/skills`, from the current directory to the nearest Git root, then
+the configured global roots. The installed XBot plugin handbook has the
+lowest priority. A skill is stored as a directory with a matching `SKILL.md`.
 
-## Activation entry points
+Discovery reads YAML frontmatter. Loading reopens the selected file to read
+its current Markdown. The following definition goes in `review/SKILL.md`.
 
-- A model-invocable skill registers a Tool named after the skill under namespace
-  `skills:<scope>`. The Tool accepts no model arguments, loads its `SKILL.md`
-  instructions, activates the skill scope, and returns the instructions as
-  ordinary Tool output.
-- A user-invocable skill registers a `kind="prompt"` command named after the
-  skill with usage `/<name> [instructions]`. When a matching human input is
-  accepted, the plugin loads the skill and replaces that input with a typed
-  `skill_invocation` prompt container containing the instructions and user
-  arguments.
-- `disable-model-invocation: true` omits the model-facing Tool. A skill that is
-  not user-invocable rejects direct user slash invocation. Frontmatter controls
-  these entry points; no separate skill catalog is injected into conversation
-  history.
+```markdown
+---
+name: review
+description: Review changes for behavioral regressions before a release.
+license: Apache-2.0
+compatibility: Requires Git in PATH
+metadata:
+  version: "1.0"
+allowed-tools: Read Bash(git status:*)
+---
 
-Arguments substitute `$ARGUMENTS` and `$0` with the complete argument string;
-`$1`, `$2`, and later numbered placeholders use whitespace-split arguments.
-Markdown variables are expanded from the active thread's `RuntimeVariables`.
-Shell placeholders of the form `` !`command` `` run only when the sandbox is
-present and enabled; otherwise the placeholder resolves to an explanatory
-unavailable message. This is preprocessing of the skill content, not a separate
-Tool execution path.
-
-## Tool scope lifetime
-
-When a skill is activated, its allowed/disallowed patterns are added to the
-current turn's `SkillPermissionScope`. The common Tool guard returns a denial for
-matching disallowed Tools or for Tools outside an active allow list. Scopes clear
-at `turn/end`, so they do not become persistent permission grants.
-
-Skill invocation Tools remain callable while skill scopes are active; the guard recognizes the `skills:` namespace.
-
-## Extension constraints
-
-- Register through the standard tool and command services; the plugin tracks and
-  unregisters runtime registrations.
-- Skills metadata descriptions are budgeted when preparing the model request;
-  this trims tool descriptions, it does not inject the full skill catalog.
-- Skill scope is not a substitute for the permissions plugin or sandbox.
-- Do not claim the command catalog marks skill entries specially; prompt
-  commands are ordinary `kind="prompt"` entries.
-
-## Complete configuration example
-
-Paste this overlay into the applicable [configuration file](../../loader/doc/design.md#configuration-files).
-
-Skills are loaded from skill directories and configured in each
-`SKILL.md` frontmatter. This plugin exposes no YAML config keys. See the
-discovery order and a complete skill declaration in this document.
-
-```yaml
-plugins:
-- id: skills
-  disabled: false
+Review $ARGUMENTS. Read [the release checklist](references/release.md) when
+checking a release.
 ```
+
+The frontmatter validates the name, description, and optional standard fields.
+List-valued and comma-separated tool declarations are also accepted.
+`disable-model-invocation: true` hides a skill from the model tool and blocks
+loading it through that tool. `user-invocable: false` disables direct slash
+invocation. These two fields are supported invocation extensions.
+
+## Invocation and permissions
+
+The `skill` tool lists names and descriptions with no arguments.
+`skill(name="review")` returns the Markdown, source file, and metadata.
+The user can send `/review this change` to supply arguments. The plugin
+expands `$ARGUMENTS` and numbered placeholders and puts the instructions in the
+user message. Supporting files are resolved relative to the skill directory.
+The model reads them or runs scripts through the ordinary tools.
+
+`allowed-tools` describes the tools the author expects to use. Only the
+permissions plugin's rules authorize calls. The same rules apply to tools used
+after loading a skill and to tools used directly. Skill content enters context
+once per explicit invocation as a user message or tool result. Its later
+retention follows the normal context and compaction rules.
+
+## Integration
+
+The plugin listens to `THREAD_INITIALIZED` for discovery and `ON_TURN_INPUT`
+for prompt expansion. It registers the same tool schema throughout the thread.
+The commands plugin publishes human-facing prompt entries. Skill activation
+does not change the tool schema, the system prefix, or the permission policy.
