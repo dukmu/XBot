@@ -222,9 +222,9 @@ Paste this overlay into the applicable [configuration file](../../loader/doc/des
 `history_retention` control fetched and retained history. `expanded_block_lines`
 includes the heading. `fullscreen` selects the fullscreen terminal renderer.
 `status_line` is an ordered list of fields and can be edited with `/statusline`.
-`workspace`, `session_id`, `thread_id` and `agent` are attach defaults, normally
-supplied by the launcher. `startup_notice` and `model_warning` are launcher
-notices. Leave them empty in a normal configuration.
+`session_id` and `thread_id` select the default attach target. The launcher
+supplies the initial workspace and Agent from the command line. Startup
+warnings appear in the terminal as they occur.
 
 ```yaml
 plugins:
@@ -240,10 +240,6 @@ plugins:
     - model-with-reasoning
     - workspace
     - context-remaining
-    workspace: null
     session_id: ''
     thread_id: main
-    agent: null
-    startup_notice: ''
-    model_warning: ''
 ```

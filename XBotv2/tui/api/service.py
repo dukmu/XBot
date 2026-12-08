@@ -4,8 +4,10 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
-from XBotv2.agentloop.api.models import MediaInput
+
 from xcore.api.services import ServiceKey
+
+from XBotv2.agentloop.api.models import MediaInput
 
 
 class TerminalClient(Protocol):
@@ -17,6 +19,15 @@ class TerminalClient(Protocol):
 
 
 TERMINAL_CLIENT = ServiceKey[TerminalClient]("terminal_client")
+
+
+@dataclass(frozen=True, slots=True)
+class TerminalLaunch:
+    workspace: str | None = None
+    agent: str | None = None
+
+
+TERMINAL_LAUNCH = ServiceKey[TerminalLaunch]("terminal_launch")
 
 
 @dataclass(frozen=True, slots=True)

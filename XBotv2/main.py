@@ -319,7 +319,7 @@ async def _run_tui(args) -> None:
 
     from XBotv2.core.api.paths import RuntimePaths
     from XBotv2.loader.api.tree import OverlayYamlError
-    from XBotv2.tui.api.service import LocalSessionNavigation
+    from XBotv2.tui.api.service import LocalSessionNavigation, TerminalLaunch
 
     logging.getLogger("xbotv2").info(
         "starting tui mode data_dir=%s workspace=%s provider=%s server=%s log_file=%s log_level=%s",
@@ -356,6 +356,10 @@ async def _run_tui(args) -> None:
                     paths=paths,
                     overrides=_terminal_overlay(args),
                     local_navigation=navigation,
+                    launch=TerminalLaunch(
+                        workspace=str(_workspace_root(args)) if args.workspace is not None else None,
+                        agent=args.agent,
+                    ),
                     client_url=server_url,
                     client_uds_path=uds_path,
                 )
@@ -385,10 +389,8 @@ def _terminal_overlay(args):
     from XBotv2.loader.api.contracts import PluginOverlay
 
     tui_config = {"thread_id": args.thread}
-    if args.workspace is not None:
-        tui_config["workspace"] = str(_workspace_root(args))
     for key, value in (
-        ("session_id", args.session), ("agent", args.agent),
+        ("session_id", args.session),
         ("history_window", args.history_window),
         ("history_retention", args.history_retention),
         ("fullscreen", args.fullscreen),
@@ -815,16 +817,21 @@ async def _run_acp(args):
 
 
 async def run_terminal(
-    *, paths, overrides, local_navigation=None,
+    *, paths, overrides, local_navigation=None, launch=None,
     client_url="http://127.0.0.1:4096", client_uds_path=None,
 ):
     from XBotv2.runtime import open_runtime
-    from XBotv2.tui.api.service import LOCAL_SESSION_NAVIGATION, TERMINAL_CLIENT
+    from XBotv2.tui.api.service import LOCAL_SESSION_NAVIGATION, TERMINAL_CLIENT, TERMINAL_LAUNCH
 
+    services = {}
+    if local_navigation is not None:
+        services[LOCAL_SESSION_NAVIGATION] = local_navigation
+    if launch is not None:
+        services[TERMINAL_LAUNCH] = launch
     ctx = await open_runtime(
         paths=paths, profile="client", overrides=overrides,
         client_url=client_url, client_uds_path=client_uds_path,
-        services={LOCAL_SESSION_NAVIGATION: local_navigation} if local_navigation is not None else None,
+        services=services,
     )
     try:
         await ctx.require(TERMINAL_CLIENT).run()

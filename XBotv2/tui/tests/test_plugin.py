@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import threading
+
 import XBotv2.client as client_module
-from XBotv2.runtime import open_runtime
-from XBotv2.loader.api.contracts import PluginOverlay
 from XBotv2.core.api.paths import RuntimePaths
-from XBotv2.tui.api.service import TERMINAL_CLIENT
+from XBotv2.runtime import open_runtime
+from XBotv2.tui.api.service import TERMINAL_CLIENT, TERMINAL_LAUNCH, TerminalLaunch
 from XBotv2.tui.impl.app import TuiApp
 from XBotv2.tui.impl.terminal import TextualTerminalClient
 
@@ -49,9 +49,7 @@ async def test_client_profile_provides_one_api_client_and_textual_terminal(
     context = await open_runtime(
         paths=paths, profile="client", client_url="http://127.0.0.1:4196",
         client_uds_path=str(tmp_path / "client.sock"),
-        overrides=PluginOverlay.parse([
-            {"id": "textual-tui", "config": {"workspace": str(tmp_path)}},
-        ]),
+        services={TERMINAL_LAUNCH: TerminalLaunch(workspace=str(tmp_path), agent="Explorer")},
     )
     try:
         api = context.require("client_api")
@@ -76,6 +74,8 @@ async def test_client_profile_provides_one_api_client_and_textual_terminal(
         assert api.uds_path == str(tmp_path / "client.sock")
         assert terminal.app.transport_config.history_window == 17
         assert terminal.app.transport_config.session_id == "configured-session"
+        assert terminal.app.transport_config.workspace_root == str(tmp_path)
+        assert terminal.app.transport_config.agent == "Explorer"
         assert not context.has("client_launch")
         assert not api.closed
         await terminal.run()

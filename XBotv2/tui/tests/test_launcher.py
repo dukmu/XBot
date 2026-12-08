@@ -84,10 +84,8 @@ def commands_port():
 
 def launch(**overrides) -> TextualTuiConfig:
     return TextualTuiConfig(
-        workspace="/workspace",
         session_id="resume-me",
         thread_id="main",
-        agent="Reviewer",
         **overrides,
     )
 
@@ -130,6 +128,7 @@ async def test_adapter_builds_app_from_launch_and_plugin_config(fake_app) -> Non
         backend=backend,
         commands=commands_port(),
         config=launch(render_interval=0.25, transcript_limit=80),
+        launch=terminal_module.TerminalLaunch(workspace="/workspace", agent="Reviewer"),
     )
 
     await adapter.run()

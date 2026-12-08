@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+
 from textual._xterm_parser import XTermParser
 from textual.app import App, ComposeResult
 from textual.widgets import Static
@@ -17,8 +18,8 @@ from XBotv2.config.api.resources import (
     ConfigurationResource,
 )
 from XBotv2.loader.api.tree import OverlayYamlError
+from XBotv2.tui.api.service import LocalSessionNavigation, TerminalLaunch
 from XBotv2.tui.impl.app import TuiApp
-from XBotv2.tui.api.service import LocalSessionNavigation
 from XBotv2.tui.impl.config import TextualTuiConfig
 from XBotv2.tui.impl.preferences import read_status_line
 from XBotv2.tui.impl.transport import (
@@ -35,28 +36,28 @@ class TextualTerminalClient:
         backend: SessionBackend,
         commands: CommandsPort,
         config: TextualTuiConfig,
+        launch: TerminalLaunch | None = None,
         local_navigation: LocalSessionNavigation | None = None,
         status_line_path: Path | None = None,
     ) -> None:
         session_id = config.session_id
+        launch = launch or TerminalLaunch()
         self.app = TuiApp(
             backend=backend,
             commands=commands,
             config=TransportConfig(
                 session_id=session_id or "",
                 thread_id=config.thread_id,
-                agent=config.agent,
+                agent=launch.agent,
                 history_window=config.history_window,
                 history_retention=config.history_retention,
-                workspace_root=config.workspace,
+                workspace_root=launch.workspace,
                 mode=(
                     "resume" if session_id and not (local_navigation and local_navigation.open_unactivated)
                     else "new"
                 ),
             ),
-            workspace=config.workspace or "",
-            startup_notice=config.startup_notice,
-            model_warning=config.model_warning,
+            workspace=launch.workspace or "",
             status_line=read_status_line(status_line_path, config.status_line) if status_line_path else config.status_line,
             status_line_path=status_line_path,
             transcript_limit=config.transcript_limit,

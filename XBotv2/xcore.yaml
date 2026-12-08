@@ -69,13 +69,8 @@
     history_retention: 2000
     fullscreen: true
     status_line: [model-with-reasoning, workspace, context-remaining]
-    # The launcher supplies the active workspace, thread and startup notices.
-    workspace: null
     session_id: ""
     thread_id: main
-    agent: null
-    startup_notice: ""
-    model_warning: ""
 
 - id: llm
   name: llm

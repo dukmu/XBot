@@ -49,7 +49,7 @@ class TextualTuiConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     render_interval: float = Field(
-        default=DEFAULT_RENDER_INTERVAL, gt=0,
+        default=DEFAULT_RENDER_INTERVAL, gt=0, allow_inf_nan=False,
         description="Minimum seconds between consecutive streamed text updates.",
     )
     transcript_limit: int = Field(default=100, gt=0)
@@ -58,15 +58,11 @@ class TextualTuiConfig(BaseModel):
         ge=1,
         description="Maximum rows in an expanded transcript block, including its heading.",
     )
-    workspace: str | None = None
     session_id: str = ""
     thread_id: str = "main"
-    agent: str | None = None
     history_window: int = Field(default=DEFAULT_HISTORY_WINDOW, ge=1, le=500)
     history_retention: int = Field(default=DEFAULT_HISTORY_RETENTION, gt=0)
     fullscreen: bool = True
-    startup_notice: str = ""
-    model_warning: str = ""
     status_line: tuple[StatusLineItem, ...] = DEFAULT_STATUS_LINE
 
 
