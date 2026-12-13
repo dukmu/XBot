@@ -1,5 +1,7 @@
 # XBot Python 产品与架构重构方案
 
+> 历史资料。本文保留当时的方案、测量或审查结论。当前行为见[使用手册](XBotv2/docs/README.md)，待办与验收范围见[路线图](TODO.md)。
+
 审计基线为 Python `b96d3321` 与本地 C++ `8d261d78`。两个 Agent Runtime 各自拥有插件组合、生命周期和执行路径。共同的 HTTP 合同、持久化格式和可移植配置是两端的设计目标。当前实施和验收范围为 Python。 [C++ 配套报告](../xbot_cpp/PRODUCT_RUNTIME_REFACTOR.md)
 
 日常使用、运行时边界和插件开发的当前说明见[内置手册](XBotv2/.agents/skills/xbot-plugin-development/SKILL.md)。本文保留历史架构决策和验收记录。指向 `../.cache/` 的产物保存在原验收工作区，本地证据以产品的存储和日志为准。
