@@ -15,6 +15,8 @@ and API references, and plugin development examples.
 - [HTTP API](http-api.md) — endpoint and wire contract reference.
 - [Clients and runtime behavior](clients.md) — Textual TUI, command discovery,
   streaming, interactions, read-only thread views, and status/usage.
+- [Compatibility and platforms](compatibility.md) covers versioning and support.
+- [Releases and upgrades](releases.md) covers packaging, migrations and recovery.
 - [Development](development.md) — repository workflow and verification.
 - [`project/`](project/) — engineering behavior, backlog, and recorded findings.
 

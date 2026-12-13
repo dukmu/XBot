@@ -56,12 +56,28 @@ Third-party plugins own their migrations.
 
 ## Prepare the distribution
 
-Run the Python suite and the Web unit and browser tests locally. Build the Web
-assets into `XBotv2/web_dist`, then run `uv build --no-sources` at the repository
-root. Install the wheel in a separate environment and verify its version and
-bundled assets. Use `scripts.accept_runtime` to exercise the installed command
-and `scripts.verify_upgrade` to upgrade a Git workspace and data directory
-created with the previous runtime.
+Run the Python, XCore, stress, Web unit and browser suites locally.
+Use the repository's locked npm dependencies in `XBotv2/web/node_modules`.
+The builder exports the committed sources, rebuilds the client, normalizes
+the source archive, builds the wheel from that archive and prints SHA-256
+hashes. It ignores uncommitted edits. Each output directory must be empty.
+For a repeatability check, use the same Python, uv, Node, npm and platform.
+
+```bash
+.venv/bin/python -m scripts.build_release ../.cache/release-a
+.venv/bin/python -m scripts.build_release ../.cache/release-b
+cmp ../.cache/release-{a,b}/*.whl
+cmp ../.cache/release-{a,b}/*.tar.gz
+```
+
+Install the wheel into a separate virtual environment. Run
+`scripts.accept_runtime` and `scripts.accept_scope_shutdown` with its
+`--xbot` path. Invoke `python -m scripts.verify_upgrade <empty-directory>`
+with that environment's Python from the source checkout. The candidate CLI
+is the sibling of that interpreter. Use `--previous-executable` for an
+existing verified installation of the preceding release. Run the
+[independent plugin example](../.agents/skills/xbot-plugin-development/references/first-plugin.md)
+from the installed package. Keep the raw reports outside Git.
 
 Merge the verified candidate into `main` and tag that commit with the version,
 for example `v0.0.2`. Create a GitHub release draft manually and attach the

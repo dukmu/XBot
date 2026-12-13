@@ -7,7 +7,7 @@ and manages each thread's turns. Capabilities attach through the XCore
 plugin tree, typed events, and injected services.
 
 ![Python](https://img.shields.io/badge/python-3.11%2B-blue)
-![Protocol](https://img.shields.io/badge/protocol-v3-1f6feb)
+![Protocol](https://img.shields.io/badge/protocol-v3%20%2B%20v4-1f6feb)
 ![Plugin runtime](https://img.shields.io/badge/plugins-XCore-7C3AED)
 
 ## Highlights
@@ -114,8 +114,7 @@ page. In Textual, `/recover` recalls text from a turn interrupted by service exi
 `/jobs history` shows background jobs saved in that thread and can read captured
 shell output after a restart.
 
-The storage design and implementation status are recorded in
-[PRODUCT_RUNTIME_REFACTOR.md](PRODUCT_RUNTIME_REFACTOR.md).
+Read the [storage guide](XBotv2/docs/persistence.md), [compatibility policy](XBotv2/docs/compatibility.md) and [upgrade instructions](XBotv2/docs/releases.md) before changing versions.
 
 ## Configuration
 
