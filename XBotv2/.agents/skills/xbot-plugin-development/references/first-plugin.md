@@ -73,7 +73,7 @@ environment. These commands start in a directory containing the copied
 ```bash
 uv build --wheel ./release-note --out-dir ./wheels
 uv venv ./.venv
-uv pip install --python ./.venv/bin/python ./xbotv2-0.2.0-py3-none-any.whl ./wheels/xbot_release_note_example-0.1.0-py3-none-any.whl
+uv pip install --python ./.venv/bin/python ./xbotv2-*.whl ./wheels/xbot_release_note_example-*.whl
 env -u PYTHONPATH ./.venv/bin/python ./release-note/verify.py
 ```
 
