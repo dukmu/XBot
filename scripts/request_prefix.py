@@ -44,7 +44,7 @@ def diagnose(events: Iterable[RolloutEvent]) -> Iterator[dict]:
         elif isinstance(event, SystemPromptChanged):
             changes.add("system")
         elif isinstance(event, HistoryEdited):
-            changes.add("compaction" if event.operation == "compact" else "history_edit")
+            changes.add("compaction" if event.operation.partition(":")[0] == "compact" else "history_edit")
         elif isinstance(event, RequestStarted):
             if pending:
                 yield pending

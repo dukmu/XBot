@@ -91,7 +91,7 @@ async def test_request_rollout_records_changes_and_replays_actual_requests(tmp_p
         remove()
         await scope.require(LOOP_STATE).history.replace_range(
             0, 4, [CompactionSummaryMessage(id="summary", summary="Four entries summarized")],
-            operation="compact", preserve_transcript=True,
+            operation="compact:example", preserve_transcript=True,
         )
         await send(scope, "After compaction")
     finally:

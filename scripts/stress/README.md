@@ -130,9 +130,12 @@ stress matrix passes.
 history size, captures the authoritative API event stream, and drives the same
 trajectory through browser/PTY probes. `llama_cpp` is separate from the local
 MockLLM: it skips with an explicit reason unless `--llama-cpp-url` (or
-`XBOT_LLAMA_CPP_URL`) is configured. A remote direct completion validates
-context transport only; it does not claim to exercise XBot compaction without
-an actual remote-provider integration.
+`XBOT_LLAMA_CPP_URL`) is configured. Supply the server root without `/v1`. For authentication,
+set `XBOT_LLAMA_CPP_API_KEY` only when the configured server is trusted.
+The probe starts XBot on a temporary workspace, uses model discovery and
+Messages, and requests one read of a generated catalog. After six turns it
+runs `/compact`, removes the catalog, restarts XBot and checks the original
+random marker in the reply. Allow enough time per turn with `--timeout 120`.
 
 Reports contain latency distributions, event counters, correctness
 invariants, and failures. A scenario is not considered successful when a
