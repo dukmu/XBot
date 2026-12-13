@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
-import fcntl
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -14,7 +13,7 @@ from threading import Condition, Lock, local
 from typing import Literal
 
 from XBotv2.core.api.errors import OperationError
-from XBotv2.core.api.file_io import publish_new_file
+from XBotv2.core.api.file_io import acquire_file_lock, publish_new_file
 from XBotv2.persistence.api.contracts import (
     BackupInfo,
     Global,
@@ -224,14 +223,12 @@ class Store:
         identity, _ = scope_key(session)
         with self._admit(write=True):
             directory = self._root / "locks" / "sessions"
-            directory.mkdir(parents=True, exist_ok=True)
             filename = sha256(identity.encode("utf-8")).hexdigest() + ".lock"
-            descriptor = os.open(directory / filename, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
             try:
-                try:
-                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError as error:
-                    raise OperationError("busy", "The session already has a writer.", retryable=True) from error
+                descriptor = acquire_file_lock(directory / filename, blocking=False)
+            except BlockingIOError as error:
+                raise OperationError("busy", "The session already has a writer.", retryable=True) from error
+            try:
                 with self._transaction() as connection:
                     scope_id(connection, session)
                 lease = WriteLease(self, session, descriptor)

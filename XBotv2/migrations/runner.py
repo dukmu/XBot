@@ -1,6 +1,6 @@
 """Run pending release scripts before any runtime plugin starts."""
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 import logging
 import os
 from pathlib import Path
@@ -44,7 +44,7 @@ class _Backups:
             reader.backup(snapshot, pages=128)
             snapshot.execute("PRAGMA journal_mode = DELETE")
         os.chmod(target, 0o600)
-        with target.open("rb") as stream:
+        with target.open("r+b") as stream:
             os.fsync(stream.fileno())
         os.replace(target, target.with_name("state.sqlite3"))
         sync_directory(target.parent)
@@ -80,22 +80,14 @@ class _Backups:
         with lock_text_document(path):
             if path.is_symlink() or not path.is_file():
                 raise OperationError("migration_file", f"Expected a regular file at {path}")
-            with NamedTemporaryFile(dir=path.parent, prefix=".migration-", delete=False) as stream:
-                staged = Path(stream.name)
-                try:
-                    changed = build(staged)
-                    if changed:
-                        if path not in self._rewritten:
-                            backup = self.directory / "files" / path.relative_to(path.anchor)
-                            _copy_file(path, backup)
-                            self._rewritten[path] = backup
-                        os.chmod(staged, S_IMODE(path.stat().st_mode))
-                        with staged.open("rb") as target:
-                            os.fsync(target.fileno())
-                        os.replace(staged, path)
-                        sync_directory(path.parent)
-                finally:
-                    staged.unlink(missing_ok=True)
+            with _staged_file(path) as staged:
+                if not build(staged):
+                    return
+                if path not in self._rewritten:
+                    backup = self.directory / "files" / path.relative_to(path.anchor)
+                    _copy_file(path, backup)
+                    self._rewritten[path] = backup
+                _publish(staged, path, path)
 
     def restore(self) -> None:
         for path, backup in reversed(self._rewritten.items()):
@@ -121,20 +113,31 @@ class _Backups:
             )
 
 
+@contextmanager
+def _staged_file(destination: Path):
+    # Close the creation handle before reopening or replacing on Windows.
+    with NamedTemporaryFile(dir=destination.parent, prefix=".migration-", delete=False) as stream:
+        staged = Path(stream.name)
+    try:
+        yield staged
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def _publish(staged: Path, source: Path, destination: Path) -> None:
+    with staged.open("r+b") as stream:
+        os.chmod(staged, S_IMODE(source.stat().st_mode))
+        os.fsync(stream.fileno())
+    os.replace(staged, destination)
+    sync_directory(destination.parent)
+
+
 def _copy_file(source: Path, destination: Path) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
-    with NamedTemporaryFile(dir=destination.parent, prefix=".migration-", delete=False) as target:
-        staged = Path(target.name)
-        try:
-            with source.open("rb") as original:
-                copyfileobj(original, target, 256 * 1024)
-            os.fchmod(target.fileno(), S_IMODE(source.stat().st_mode))
-            target.flush()
-            os.fsync(target.fileno())
-            os.replace(staged, destination)
-            sync_directory(destination.parent)
-        finally:
-            staged.unlink(missing_ok=True)
+    with _staged_file(destination) as staged:
+        with source.open("rb") as original, staged.open("wb") as target:
+            copyfileobj(original, target, 256 * 1024)
+        _publish(staged, source, destination)
 
 
 def migrate_startup(paths, version: str, workspace: str | None = None) -> None:
@@ -158,7 +161,7 @@ def migrate_startup(paths, version: str, workspace: str | None = None) -> None:
         by_source = {release.STORAGE_FROM: release for release in _RELEASES}
         plan = []
         while source != target:
-            release = by_source.get(source)
+            release = by_source.pop(source, None)
             if release is None:
                 raise OperationError("unsupported_format", f"No XBot release migration from storage version {source}.")
             plan.append(release)

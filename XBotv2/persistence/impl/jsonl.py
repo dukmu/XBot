@@ -8,7 +8,7 @@ from pathlib import Path
 from stat import S_ISREG
 
 from XBotv2.core.api.errors import OperationError
-from XBotv2.core.api.file_io import sync_directory
+from XBotv2.core.api.file_io import open_data_file, sync_directory
 from XBotv2.persistence.api.log import MAX_BATCH_BYTES, LogBatch, LogPage
 
 
@@ -23,7 +23,7 @@ class Jsonl:
             return 0
 
     def _open(self, flags: int):
-        descriptor = os.open(self.path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        descriptor = open_data_file(self.path, flags)
         if not S_ISREG(os.fstat(descriptor).st_mode):
             os.close(descriptor)
             raise OperationError("rollout_invalid", "Expected a regular log file.")

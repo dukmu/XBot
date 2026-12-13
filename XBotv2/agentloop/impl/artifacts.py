@@ -15,7 +15,7 @@ import os
 
 from XBotv2.core.api.artifacts import ArtifactKind, ArtifactPayload, ArtifactRef
 from XBotv2.core.api.paths import ThreadPaths
-from XBotv2.core.api.file_io import copy_file_contents, publish_new_file, run_file_io, sync_directory, try_hardlink
+from XBotv2.core.api.file_io import copy_file_contents, open_data_file, publish_new_file, run_file_io, sync_directory, try_hardlink
 from peewee import CompositeKey, IntegerField, TextField
 
 from XBotv2.persistence.api.contracts import PageRequest
@@ -63,7 +63,7 @@ def _available(path: Path) -> bool:
 
 
 def _open_regular(path: Path):
-    return os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb")
+    return os.fdopen(open_data_file(path, os.O_RDONLY), "rb")
 
 
 async def _file_chunks(path: Path, *, offset=0, limit=None, chunk_size=CHUNK_BYTES):
