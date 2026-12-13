@@ -1,14 +1,11 @@
 /* Message chrome adapted from DeepSeek Harness MessageItem/IconActions (MIT). */
-import { memo, useCallback, useMemo, useState } from "react";
+import { lazy, memo, Suspense, useCallback, useMemo, useState } from "react";
 import { TriangleAlert } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
-import rehypeKatex from "rehype-katex";
 import { remarkDshGrammar } from "../markdown/remarkDshGrammar";
 import { MarkdownImage } from "../markdown/MarkdownImage";
-// KaTeX's own stylesheet, exactly as the ported renderer loads it.
-import "katex/dist/katex.min.css";
 import type { TimelineEntry } from "../state/runtime";
 import { ImageLightbox } from "./ImageLightbox";
 import { MessageIconActions } from "./MessageIconActions";
@@ -22,7 +19,10 @@ type MessageEntry = Extract<TimelineEntry, { kind: "message" }>;
 // extensions (CJK-friendly strong emphasis, backslash math delimiters) load
 // before `remarkMath` registers dollar math, as in the ported parser.
 const REMARK_PLUGINS = [remarkGfm, remarkDshGrammar, remarkMath];
-const REHYPE_PLUGINS = [rehypeKatex];
+// A failed optional chunk should leave the source readable offline.
+const MathMarkdown = lazy(() => import("../markdown/MathMarkdown").catch(() => ({
+  default: ReactMarkdown,
+})));
 // Markdown images follow the ported media policy instead of the stock element.
 const MARKDOWN_COMPONENTS = { img: MarkdownImage };
 
@@ -67,20 +67,18 @@ export const MessageItem = memo(function MessageItem({
   const footer = turnFooter(entry);
   // Parsing markdown is the most expensive work in one message; re-parse only
   // when the text actually changes, not on every parent render.
-  const markdown = useMemo(
-    () => (entry.streaming || !entry.content
-      ? null
-      : (
-        <ReactMarkdown
-          remarkPlugins={REMARK_PLUGINS}
-          rehypePlugins={REHYPE_PLUGINS}
-          components={MARKDOWN_COMPONENTS}
-        >
-          {entry.content}
-        </ReactMarkdown>
-      )),
-    [entry.content, entry.streaming],
-  );
+  const markdown = useMemo(() => {
+    if (entry.streaming || !entry.content) return null;
+    const options = { remarkPlugins: REMARK_PLUGINS, components: MARKDOWN_COMPONENTS };
+    const basic = <ReactMarkdown {...options}>{entry.content}</ReactMarkdown>;
+    // Include TeX delimiters and fenced math. The parser decides which match.
+    if (!/\$|\\[[(]|(?:```|~~~)\s*math/.test(entry.content)) return basic;
+    return (
+      <Suspense fallback={basic}>
+        <MathMarkdown {...options}>{entry.content}</MathMarkdown>
+      </Suspense>
+    );
+  }, [entry.content, entry.streaming]);
   return (
     <article
       className={`${styles.message} ${user ? styles.user : styles.assistant} message-block ${entry.role}`}
