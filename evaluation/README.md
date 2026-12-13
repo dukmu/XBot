@@ -309,6 +309,19 @@ run="$cache/candidate-$case_id"
 .venv/bin/python evaluation/swe_sample.py "$cache" "$run" "$case_id" --grade "$GRADE_PYTHON"
 ```
 
+To compare a configured provider, use a fresh run directory and append
+`--provider NAME --plugins ~/.xbot/config/plugins.yaml` to the solve command.
+Only that LLM route is copied. Supply credentials via the API key field or
+its environment variable. Routes with custom headers are rejected to avoid
+writing tokens into the task directory. Export reads the actual provider
+and model from the run's recorded request.
+
+Before contacting the model, the runner opens a temporary XBot session with
+the same shell and filesystem policy. From `/tmp`, it checks that Python
+imports the checkout, the installed package source is hidden, network access
+is disabled and a sentinel environment variable cannot cross into the shell.
+Treat a failed check as an environment error. Keep the task directory private.
+
 Omit `--shell-python` for edit-only runs. Shell runs have a single local
 Git snapshot, a private temporary directory, no network and a cleared
 command environment. They see the grading environment read-only with the

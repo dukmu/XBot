@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import os
 import re
@@ -13,6 +14,8 @@ import sys
 import tarfile
 import tempfile
 from pathlib import Path
+
+import yaml
 
 CASES = {"11148": "pytest-dev__pytest", "11143": "pytest-dev__pytest", "24066": "sympy__sympy"}
 VERSION = "version = '7.4.0'\nversion_tuple = (7, 4, 0)\n"
@@ -49,13 +52,82 @@ def shell_environment(target: Path, python: Path) -> dict[str, str]:
     return dict(os.environ, PATH=f"{target}:{os.environ['PATH']}", SHELL=str(shell))
 
 
-def solve(cache: Path, case: str, target: Path, row: dict, python: Path | None) -> None:
+async def check_shell(
+    target: Path, python: Path, case: str, env: dict[str, str], config: list[dict]
+) -> None:
+    """Verify the same XBot sandbox before spending a model request."""
+    from unittest.mock import patch
+
+    from XBotv2.core.api.paths import RuntimePaths
+    from XBotv2.runtime import open_runtime
+    from XBotv2.sandbox.api.models import SANDBOX
+    from XBotv2.session.api.contracts import SESSIONS, OpenSession
+
+    repo = target / "repo"
+    module = "sympy" if case == "24066" else "_pytest"
+    source = repo if case == "24066" else repo / "src"
+    probe = f"""
+import os, pathlib, pytest, {module}
+root = pathlib.Path({str(source)!r})
+assert pathlib.Path({module}.__file__).resolve().is_relative_to(root)
+assert 'XBOT_EVAL_SENTINEL' not in os.environ
+assert not any(pathlib.Path({str(python.parent.parent)!r}).glob("lib/python*/site-packages/{module}/*.py"))
+print("isolated")
+"""
+    with (
+        tempfile.TemporaryDirectory(dir=target) as tmp,
+        patch.dict(os.environ, PATH=env["PATH"], XBOT_EVAL_SENTINEL="private"),
+    ):
+        data = Path(tmp) / "data"
+        (data / "config").mkdir(parents=True)
+        (data / "config/plugins.yaml").write_text(json.dumps(config))
+        shell = data / "shell"
+        shutil.copy2(env["SHELL"], shell)
+        root = await open_runtime(paths=RuntimePaths.from_data_dir(data))
+        try:
+            thread = await root.require(SESSIONS).open(
+                OpenSession("probe", "main", str(repo), "mock", "new", False, interactive=False)
+            )
+            sandbox = thread.require(SANDBOX)
+            if not sandbox.enabled or sandbox.network:
+                raise RuntimeError("The evaluation shell must be isolated and offline")
+            cmd = "cd /tmp && " + shlex.join([str(python), "-B", "-c", probe])
+            result = await sandbox.run_shell(cmd, shell=str(shell))
+            if result.strip() != "isolated":
+                raise RuntimeError(f"Task import check failed: {result[:500]}")
+        finally:
+            await root.close()
+
+
+def provider_overlay(path: Path, provider: str, env: dict[str, str]) -> dict:
+    plugins = yaml.safe_load(path.read_text())
+    if isinstance(plugins, dict):
+        plugins = plugins["plugins"]
+    entry = next(plugin for plugin in plugins if plugin["id"] == "llm")
+    route = entry["config"]["providers"][provider]
+    if route.get("headers"):
+        raise ValueError("Use a dedicated evaluation provider without custom headers")
+    if secret := route.pop("api_key", None):
+        env["XBOT_EVAL_KEY"] = secret
+        route["api_key_env"] = "XBOT_EVAL_KEY"
+    return {"id": "llm", "config": {"providers": {provider: route}}}
+
+
+def solve(
+    cache: Path,
+    case: str,
+    target: Path,
+    row: dict,
+    python: Path | None,
+    provider: str,
+    plugins: Path | None,
+) -> None:
     extract(cache, case, target, row)
     data = target / "data"
     (data / "config").mkdir(parents=True)
     tools = ["read", "search", "edit", "discover_tools", "todo"]
     instructions = "Tests will be run separately."
-    env = None
+    env = os.environ.copy()
     resources = []
     if python:
         python = python.absolute()
@@ -118,6 +190,10 @@ def solve(cache: Path, case: str, target: Path, row: dict, python: Path | None) 
             },
         },
     ]
+    if python:
+        asyncio.run(check_shell(target, python, case, env, config))
+    if plugins:
+        config.append(provider_overlay(plugins, provider, env))
     (data / "config/plugins.yaml").write_text(json.dumps(config))
     (data / ".agents").mkdir()
     (data / ".agents/Repair.md").write_text(f"""---
@@ -146,7 +222,7 @@ tool_policy:
                 "--workspace",
                 str(target / "repo"),
                 "--provider",
-                "opencode-go",
+                provider,
                 "--agent",
                 "Repair",
                 prompt,
@@ -191,9 +267,19 @@ def export_prediction(cache: Path, case: str, target: Path, row: dict) -> None:
         patch = subprocess.check_output(
             ["git", "diff", "--binary", "--", source], cwd=repo, text=True
         )
+    (rollout,) = (target / "data/sessions").glob("*/threads/main/rollout.jsonl")
+    with rollout.open() as records:
+        route = next(
+            e["selection"]["route"]
+            for line in records
+            for e in json.loads(line)["events"]
+            if e["kind"] == "request_header_changed"
+        )
     prediction = {
         "instance_id": row["instance_id"],
-        "model_name_or_path": "xbot-opencode-go-deepseek-v4.1-flash",
+        "model_name_or_path": re.sub(
+            r"[^a-zA-Z0-9._-]", "-", f"xbot-{route['provider']}-{route['model']}"
+        ),
         "model_patch": patch,
     }
     (target / "prediction.jsonl").write_text(json.dumps(prediction) + "\n")
@@ -299,6 +385,8 @@ def main() -> None:
     mode.add_argument("--export", action="store_true")
     mode.add_argument("--grade", type=Path)
     mode.add_argument("--shell-python", type=Path)
+    parser.add_argument("--provider", default="opencode-go")
+    parser.add_argument("--plugins", type=Path)
     parser.add_argument("--before", action="store_true")
     args = parser.parse_args()
     instance = f"{CASES[args.case]}-{args.case}"
@@ -312,7 +400,15 @@ def main() -> None:
     if args.grade:
         sys.exit(grade(args.cache, args.case, args.run.resolve(), row, args.grade, args.before))
     try:
-        solve(args.cache, args.case, args.run.resolve(), row, args.shell_python)
+        solve(
+            args.cache,
+            args.case,
+            args.run.resolve(),
+            row,
+            args.shell_python,
+            args.provider,
+            args.plugins,
+        )
     except subprocess.TimeoutExpired:
         sys.exit(f"Time limit reached for {instance}. Inspect {args.run}/cli.log")
 
