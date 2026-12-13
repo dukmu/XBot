@@ -36,8 +36,11 @@ async def test_harness_streams_production_provider_http_contract(mock_tools):
             client, "wire-contract", opened.key.thread_id, "exercise the provider socket",
             after=opened.event_cursor, timeout=5, request_id="wire-turn",
         )
-        assert events[-1].kind == "turn_ended"
-        assert events[-1].payload["outcome"]["kind"] == "finished"
+        assert events[-1].kind == "execution_ended"
+        assert events[-1].payload["execution"]["status"] == "completed"
+        ended, = (event for event in events if event.kind == "turn_ended")
+        assert ended.payload["outcome"]["kind"] == "finished"
+        assert ended.scope.turn_id == events[-1].scope.turn_id
         assert not [event for event in events if event.kind == "error"]
         text = [event.payload["text"] for event in events if event.kind == "assistant_text_delta"]
         reasoning = [event.payload["text"] for event in events if event.kind == "assistant_reasoning_delta"]

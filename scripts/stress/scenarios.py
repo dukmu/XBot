@@ -63,7 +63,7 @@ async def _collect_events(
     ) as stream:
         async for event in stream:
             events.append(event)
-            if event.kind == "turn_ended":
+            if event.kind == "execution_ended":
                 terminal_events += 1
                 if terminal_events >= terminal_count:
                     return events
@@ -551,7 +551,7 @@ async def run_multi_server(clients: list[XBotClient], config: StressConfig) -> S
         try:
             await clients[1].open_session(session_id=session_id, thread_id="main", mode="resume")
         except XBotClientError as error:
-            conflict = error.status_code == 409 and error.code == "session_in_use"
+            conflict = error.status_code == 409 and error.code == "busy"
             if not conflict:
                 raise
         report.invariants["second_owner_rejected"] = conflict
@@ -944,6 +944,14 @@ async def run_llama_cpp(client: XBotClient, config: StressConfig) -> ScenarioRep
     return report
 
 
+SERVER_SCENARIOS = (
+    "lifecycle", "streaming", "replay", "persistence",
+    "payload", "delivery", "same_session", "multi_server", "errors",
+    "tools",
+    "stream_failure", "incomplete", "long_history", "llama_cpp",
+)
+
+
 async def run_server_scenarios(
     client: XBotClient,
     config: StressConfig,
@@ -974,7 +982,7 @@ async def run_server_scenarios(
         "llama_cpp": run_llama_cpp,
     }
     if "all" in requested:
-        requested = set(runners) | {"multi_server"}
+        requested = set(SERVER_SCENARIOS)
     reports: list[ScenarioReport] = []
     event_stream_scenarios = {
         "streaming",
@@ -989,12 +997,7 @@ async def run_server_scenarios(
         "incomplete",
         "long_history",
     }
-    for name in (
-        "lifecycle", "streaming", "replay", "persistence",
-        "payload", "delivery", "same_session", "multi_server", "errors",
-        "tools",
-        "stream_failure", "incomplete", "long_history", "llama_cpp",
-    ):
+    for name in SERVER_SCENARIOS:
         if name in requested:
             if not live_sse and name in event_stream_scenarios:
                 report_name = (

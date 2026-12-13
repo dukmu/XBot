@@ -99,7 +99,7 @@ def source_state() -> dict:
 
 
 def sample(label: str, data_dir: Path | None) -> dict:
-    current, peak = tracemalloc.get_traced_memory()
+    current, peak = tracemalloc.get_traced_memory() if tracemalloc.is_tracing() else (None, None)
     objects = gc.get_objects()
     types = Counter(
         type(obj).__name__ for obj in objects
@@ -215,6 +215,7 @@ async def _run(args):
         "parameters": {"turns": turns, "tool_calls_per_turn": 7,
                        "compactions": compactions, "child_lifecycles": children,
                        "concurrency": n, "slow_sse": args.slow_sse,
+                       "tracemalloc": args.tracemalloc,
                        "max_disk_mib": args.max_disk_mib,
                        "max_write_mib": args.max_write_mib,
                        "context_window_tokens": 32768,
@@ -238,7 +239,8 @@ async def _run(args):
         ],
         "samples": [], "counters": {}, "errors": [],
     }
-    tracemalloc.start()
+    if args.tracemalloc:
+        tracemalloc.start()
     events = Counter()
     latencies = deque(maxlen=2048)
     tool_latencies = deque(maxlen=2048)
@@ -358,12 +360,16 @@ async def _run(args):
                 await client.send_message(
                     sessions[i], "main", prompt, request_id=f"turn-{i}-{number}",
                 )
-                cursors[i] = await asyncio.wait_for(
-                    consume_until(
-                        client, sessions[i], cursors[i], "execution_ended", events,
-                        tool_latencies, input_id=f"turn-{i}-{number}",
-                    ), 60,
-                )
+                try:
+                    async with asyncio.timeout(60):
+                        cursors[i] = await consume_until(
+                            client, sessions[i], cursors[i], "execution_ended", events,
+                            tool_latencies, input_id=f"turn-{i}-{number}",
+                        )
+                except TimeoutError as exc:
+                    for task in asyncio.all_tasks():
+                        task.print_stack(limit=4)
+                    raise TimeoutError(f"{sessions[i]} turn {number}, after event {cursors[i]}") from exc
                 latencies.append((time.perf_counter() - started) * 1000)
                 completed_turns += 1
                 if number == 1:
@@ -431,7 +437,7 @@ async def _run(args):
                         "process_io": process_io(), "process": snapshot(),
                         "process_details": process_details(),
                         "event_replay": replay.stats,
-                        "tracemalloc_current_bytes": tracemalloc.get_traced_memory()[0],
+                        "tracemalloc_current_bytes": tracemalloc.get_traced_memory()[0] if args.tracemalloc else None,
                     }), flush=True)
                     last_progress = time.monotonic()
             if args.slow_sse:
@@ -522,13 +528,16 @@ async def _run(args):
                 "provider_requests_with_runtime_notice": harness.provider.product_notice_requests,
             })
     finally:
-        tracemalloc.stop()
+        if args.tracemalloc:
+            tracemalloc.stop()
     return report
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--short", action="store_true")
+    parser.add_argument("--tracemalloc", action=argparse.BooleanOptionalAction, default=True,
+                        help="Track Python allocations. Disable to measure wall time and process RSS.")
     parser.add_argument("--concurrency", type=int, choices=(1, 4, 16), default=1)
     parser.add_argument("--slow-sse", action="store_true")
     parser.add_argument("--max-disk-mib", type=int, default=256)
