@@ -1,10 +1,12 @@
-"""Run a bounded, edit-only SWE-bench Lite sample against the installed CLI."""
+"""Run a bounded SWE-bench Lite sample against the installed CLI."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -12,49 +14,127 @@ import tarfile
 import tempfile
 from pathlib import Path
 
-CASES = ("11148", "11143")
+CASES = {"11148": "pytest-dev__pytest", "11143": "pytest-dev__pytest", "24066": "sympy__sympy"}
+VERSION = "version = '7.4.0'\nversion_tuple = (7, 4, 0)\n"
 
 
 def extract(cache: Path, case: str, target: Path, row: dict) -> None:
     target.mkdir()
     with tarfile.open(cache / f"{case}.tar.gz") as archive:
-        prefix = f"pytest-{row['base_commit']}"
+        prefix = f"{row['repo'].split('/')[-1]}-{row['base_commit']}"
         if {member.name.split("/")[0] for member in archive} != {prefix}:
             raise ValueError(f"Expected {prefix}")
         archive.extractall(target, filter="data")
     (target / prefix).rename(target / "repo")
 
 
-def solve(cache: Path, case: str, target: Path, row: dict) -> None:
+def shell_environment(target: Path, python: Path) -> dict[str, str]:
+    """Start each bwrap process with a clean environment before mounting task files."""
+    bwrap = shutil.which("bwrap")
+    if not bwrap:
+        raise RuntimeError("Isolated task execution requires bwrap")
+    launcher = target / "bwrap"
+    launcher.write_text(
+        "#!/bin/sh\nexec /usr/bin/env -i HOME=/tmp "
+        f"PATH={shlex.quote(str(python.parent))}:/usr/bin:/bin "
+        f'PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 {shlex.quote(bwrap)} "$@"\n'
+    )
+    launcher.chmod(0o700)
+    # Only the task shell should import the checkout. The file worker must not.
+    repo = target / "repo"
+    shell = target / "data" / "shell"
+    sources = shlex.quote(os.pathsep.join(map(str, (repo / "src", repo))))
+    shell.write_text(f'#!/bin/sh\nexport PYTHONPATH={sources}\nexec /bin/sh "$@"\n')
+    shell.chmod(0o700)
+    return dict(os.environ, PATH=f"{target}:{os.environ['PATH']}", SHELL=str(shell))
+
+
+def solve(cache: Path, case: str, target: Path, row: dict, python: Path | None) -> None:
     extract(cache, case, target, row)
     data = target / "data"
     (data / "config").mkdir(parents=True)
-    (data / "config/plugins.yaml").write_text("""- id: caption
-  config:
-    auto: false
-- id: permissions
-  config:
-    default_decision: deny
-    paths:
-      external_read: deny
-      external_write: deny
-    rules:
-      - {tool_pattern: '(?:read|search|edit|discover_tools|todo)', decision: allow}
-""")
+    tools = ["read", "search", "edit", "discover_tools", "todo"]
+    instructions = "Tests will be run separately."
+    env = None
+    resources = []
+    if python:
+        python = python.absolute()
+        env = shell_environment(target, python)
+        repo = target / "repo"
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        subprocess.run(["git", "add", "."], cwd=repo, check=True)
+        subprocess.run(
+            [
+                "git",
+                "-c",
+                "user.name=SWE",
+                "-c",
+                "user.email=sample@localhost",
+                "commit",
+                "-qm",
+                f"Snapshot of {row['base_commit']}",
+            ],
+            cwd=repo,
+            check=True,
+        )
+        tools.append("shell")
+        prefix = python.parent.parent
+        resources.append({"path": str(prefix), "access": "readonly"})
+        # Do not expose solutions from a newer copy of the project under test.
+        for name in ("sympy",) if case == "24066" else ("pytest", "_pytest"):
+            for package in sorted(
+                {p.resolve() for p in prefix.glob(f"lib/python*/site-packages/{name}")}
+            ):
+                resources.append({"path": str(package), "access": "deny"})
+        if case != "24066":
+            (target / "repo/src/_pytest/_version.py").write_text(VERSION)
+        instructions = (
+            "The repository is a single snapshot without upstream history. Work independently "
+            "using only this checkout. Do not look for answers in other versions or caches. "
+            "Use the offline shell to reproduce and verify the fix. Run "
+            f"{shlex.quote(str(python))} -m pytest "
+            "with focused tests. The independent grader uses a clean checkout."
+        )
+    config = [
+        {"id": "caption", "config": {"auto": False}},
+        {"id": "sandbox", "config": {"enabled": True, "network": False}},
+        {
+            "id": "permissions",
+            "config": {
+                "default_decision": "deny",
+                "paths": {
+                    "external_read": "deny",
+                    "external_write": "deny",
+                    "resources": resources,
+                },
+                "rules": [
+                    {
+                        "tool_pattern": "shell",
+                        "param_patterns": {"sandbox_permissions": "require_escalated"},
+                        "decision": "deny",
+                    },
+                    {"tool_pattern": "(?:" + "|".join(tools) + ")", "decision": "allow"},
+                ],
+            },
+        },
+    ]
+    (data / "config/plugins.yaml").write_text(json.dumps(config))
     (data / ".agents").mkdir()
-    (data / ".agents/Repair.md").write_text("""---
+    (data / ".agents/Repair.md").write_text(f"""---
 description: Local repository repair
 mode: primary
 limits:
   max_turns: 18
   max_tool_calls: 28
 tool_policy:
-  enabled: [read, search, edit, discover_tools, todo]
+  enabled: {json.dumps(tools)}
 ---
 """)
     prompt = (
         "Fix this issue in the checked-out repository. Change production code only. "
-        "Tests will be run separately.\n\n" + row["problem_statement"]
+        + instructions
+        + "\n\n"
+        + row["problem_statement"]
     )
     with (target / "cli.log").open("w") as log:
         subprocess.run(
@@ -72,11 +152,52 @@ tool_policy:
                 prompt,
             ],
             cwd=target / "repo",
+            env=env,
             timeout=300,
             check=True,
             stdout=log,
             stderr=subprocess.STDOUT,
         )
+
+
+def submit_sources(target: Path, repo: Path, source: str) -> None:
+    """Copy production changes, including deletions, without trusting candidate Git state."""
+    submitted = target / "repo" / source
+    if submitted.is_symlink() or any(entry.is_symlink() for entry in submitted.rglob("*")):
+        raise ValueError("Refusing symlinks in submitted sources")
+    for path in (repo / source).rglob("*.py"):
+        relative = path.relative_to(repo / source)
+        if "tests" not in relative.parts and not (submitted / relative).exists():
+            path.unlink()
+    shutil.copytree(
+        submitted,
+        repo / source,
+        dirs_exist_ok=True,
+        ignore=shutil.ignore_patterns("tests", "__pycache__", "_version.py", ".pytest_cache"),
+    )
+
+
+def export_prediction(cache: Path, case: str, target: Path, row: dict) -> None:
+    """Produce single-row inputs for the upstream Docker harness."""
+    source = "sympy" if case == "24066" else "src"
+    with tempfile.TemporaryDirectory(dir=target) as directory:
+        stage = Path(directory) / "stage"
+        extract(cache, case, stage, row)
+        repo = stage / "repo"
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        subprocess.run(["git", "add", "--", source], cwd=repo, check=True)
+        submit_sources(target, repo, source)
+        subprocess.run(["git", "add", "-N", "--ignore-removal", "--", source], cwd=repo, check=True)
+        patch = subprocess.check_output(
+            ["git", "diff", "--binary", "--", source], cwd=repo, text=True
+        )
+    prediction = {
+        "instance_id": row["instance_id"],
+        "model_name_or_path": "xbot-opencode-go-deepseek-v4.1-flash",
+        "model_patch": patch,
+    }
+    (target / "prediction.jsonl").write_text(json.dumps(prediction) + "\n")
+    (target / "instance.json").write_text(json.dumps([row]) + "\n")
 
 
 def grade(cache: Path, case: str, target: Path, row: dict, python: Path, baseline: bool) -> int:
@@ -86,18 +207,23 @@ def grade(cache: Path, case: str, target: Path, row: dict, python: Path, baselin
         stage = Path(directory) / "stage"
         extract(cache, case, stage, row)
         repo = stage / "repo"
+        source = "sympy" if case == "24066" else "src"
         if not baseline:
-            shutil.rmtree(repo / "src")
-            shutil.copytree(target / "repo/src", repo / "src", symlinks=True)
-        if any(entry.is_symlink() for entry in (repo / "src").rglob("*")):
-            raise ValueError("Refusing symlinks in submitted sources")
-        # GitHub archives omit the version module normally generated by setuptools-scm.
-        (repo / "src/_pytest/_version.py").write_text(
-            "version = '7.4.0'\nversion_tuple = (7, 4, 0)\n"
-        )
+            submit_sources(target, repo, source)
+        if source == "src":
+            (repo / "src/_pytest/_version.py").write_text(VERSION)
         command = [
-            "bwrap", "--die-with-parent", "--unshare-all", "--new-session",
-            "--clearenv", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+            "bwrap",
+            "--die-with-parent",
+            "--unshare-all",
+            "--new-session",
+            "--clearenv",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--tmpfs",
+            "/tmp",
         ]
         for path in ("/usr", "/lib", "/lib64", "/bin", str(env)):
             if Path(path).exists():
@@ -105,7 +231,7 @@ def grade(cache: Path, case: str, target: Path, row: dict, python: Path, baselin
         command.extend(["--bind", str(repo), "/repo", "--chdir", "/repo"])
         for key, value in {
             "PATH": f"{python.parent}:/usr/bin:/bin",
-            "PYTHONPATH": "/repo/src",
+            "PYTHONPATH": "/repo/src" if source == "src" else "/repo",
             "HOME": "/tmp",
             "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
         }.items():
@@ -116,30 +242,45 @@ def grade(cache: Path, case: str, target: Path, row: dict, python: Path, baselin
             check=True,
             timeout=10,
         )
-        tests = json.loads(row["FAIL_TO_PASS"])
+        required = json.loads(row["FAIL_TO_PASS"])
+        tests = required + json.loads(row["PASS_TO_PASS"])
         if case == "11143":
             # Some parameter IDs in PASS_TO_PASS end at the first space.
             tests = ["testing/test_assertrewrite.py"]
-        else:
-            tests += json.loads(row["PASS_TO_PASS"])
+        elif case == "24066":
+            prefix = "sympy/physics/units/tests/test_quantities.py::"
+            required = [prefix + name for name in required]
+            tests = [prefix + name for name in tests]
         label = "before" if baseline else "after"
         log_path = target / f"{label}.log"
         # Newer pluggy emits a warning for the old hookwrapper API under test.
-        invoke = [str(python), "-m", "pytest", "-q", "--tb=short",
-                  "-W", "ignore::pluggy.PluggyTeardownRaisedWarning"]
+        invoke = [
+            str(python),
+            "-m",
+            "pytest",
+            "-q",
+            "--tb=short",
+            "-W",
+            "ignore::pluggy.PluggyTeardownRaisedWarning",
+        ]
         with log_path.open("w") as log:
             result = subprocess.run(
-                command + invoke + tests, check=False, stdout=log, stderr=subprocess.STDOUT,
+                command + invoke + tests,
+                check=False,
+                stdout=log,
+                stderr=subprocess.STDOUT,
                 timeout=100,
             )
         output = log_path.read_text()
-        print(f"{case} {label}: {output.strip().splitlines()[-1] if output.strip() else 'no output'}")
+        print(
+            f"{case} {label}: {output.strip().splitlines()[-1] if output.strip() else 'no output'}"
+        )
         expected = 116 if case == "11143" else len(tests)
         if baseline:
             # Nested pytest runs also print FAILED lines in captured output.
             summary = output.rsplit("short test summary info", 1)[-1]
             failed = set(re.findall(r"^FAILED (\S+)", summary, re.MULTILINE))
-            if result.returncode != 1 or failed != set(json.loads(row["FAIL_TO_PASS"])):
+            if result.returncode != 1 or failed != set(required):
                 raise RuntimeError(f"Unexpected baseline, inspect {log_path}")
             expected -= len(failed)
         elif result.returncode:
@@ -154,17 +295,26 @@ def main() -> None:
     parser.add_argument("cache", type=Path)
     parser.add_argument("run", type=Path)
     parser.add_argument("case", choices=CASES)
-    parser.add_argument("--grade", type=Path)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--export", action="store_true")
+    mode.add_argument("--grade", type=Path)
+    mode.add_argument("--shell-python", type=Path)
     parser.add_argument("--before", action="store_true")
     args = parser.parse_args()
-    row = json.loads((args.cache / f"pytest-dev__pytest-{args.case}.json").read_bytes())
-    if row["instance_id"] != f"pytest-dev__pytest-{args.case}":
+    instance = f"{CASES[args.case]}-{args.case}"
+    row = json.loads((args.cache / f"{instance}.json").read_bytes())
+    if row["instance_id"] != instance:
         parser.error("Dataset record has the wrong instance ID")
     if args.before and not args.grade:
         parser.error("--before requires --grade")
+    if args.export:
+        return export_prediction(args.cache, args.case, args.run.resolve(), row)
     if args.grade:
         sys.exit(grade(args.cache, args.case, args.run.resolve(), row, args.grade, args.before))
-    solve(args.cache, args.case, args.run.resolve(), row)
+    try:
+        solve(args.cache, args.case, args.run.resolve(), row, args.shell_python)
+    except subprocess.TimeoutExpired:
+        sys.exit(f"Time limit reached for {instance}. Inspect {args.run}/cli.log")
 
 
 if __name__ == "__main__":
