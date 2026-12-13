@@ -36,7 +36,7 @@ _PARENT_ACKNOWLEDGEMENT = "The parent received the review."
 
 
 class _UpgradeModel(NetworkMockLLM):
-    async def stream(self, payload, request_id, fault):
+    async def stream(self, payload, request_id, fault, summary):
         last = payload["messages"][-1]
         if last["role"] == "user" and _CHILD_COMPLETED in str(last.get("content", "")):
             yield self.encode(payload, request_id, [{
@@ -46,7 +46,7 @@ class _UpgradeModel(NetworkMockLLM):
             }])
             yield b"data: [DONE]\n\n"
             return
-        async for chunk in super().stream(payload, request_id, fault):
+        async for chunk in super().stream(payload, request_id, fault, summary):
             yield chunk
 
 
