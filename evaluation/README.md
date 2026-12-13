@@ -252,3 +252,60 @@ also includes paired deltas, retries, time, provider usage, and standard ACP Too
 terminal states. A completed Tool call is not proof that the task was completed
 correctly. LLM process grading can be applied offline to both result sets later,
 but is not mixed into the primary score.
+
+## Bounded SWE-bench Lite repair sample
+
+For a short Linux CLI check, use the two pytest issues in
+[SWE-bench Lite](https://www.swebench.com/lite.html). This local protocol
+measures editing with a fixed budget. It cannot be compared with the official
+container leaderboard. It does not require Docker or Inspect. Use a Python
+3.13 environment containing the candidate `xbot` executable. The grading
+interpreter is a separate Python 3.11 installation containing pluggy 1.5,
+iniconfig and packaging. The host needs bwrap and Git.
+
+Fetch the [test split](https://huggingface.co/datasets/princeton-nlp/SWE-bench_Lite)
+and the pinned pytest archives once. Run these commands from the repository
+root. Keep the cache outside the task repository.
+
+```bash
+cache=../.cache/xbot-swe
+mkdir -p "$cache"
+curl -fsSL 'https://datasets-server.huggingface.co/rows?dataset=princeton-nlp%2FSWE-bench_Lite&config=default&split=test&offset=100&length=100' -o "$cache/rows100.json"
+.venv/bin/python - "$cache" <<'PY'
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+records = {item["row"]["instance_id"]: item["row"]
+           for item in json.loads((root / "rows100.json").read_bytes())["rows"]}
+for case in ("11143", "11148"):
+    row = records[f"pytest-dev__pytest-{case}"]
+    (root / f"{row['instance_id']}.json").write_text(json.dumps(row))
+    print(case, row["base_commit"])
+PY
+curl -fsSL https://codeload.github.com/pytest-dev/pytest/tar.gz/6995257cf470d2143ad1683824962de4071c0eb7 -o "$cache/11143.tar.gz"
+curl -fsSL https://codeload.github.com/pytest-dev/pytest/tar.gz/2f7415cfbc4b6ca62f9013f1abd27136f46b9653 -o "$cache/11148.tar.gz"
+```
+
+Set `OPENCODEGO_API_KEY` in the calling environment and `GRADE_PYTHON` to the
+absolute path to the grading interpreter. Use a fresh run directory per
+attempt. Only the first command in the loop calls the provider.
+
+```bash
+for case in 11143 11148; do
+  run="$cache/candidate-$case"
+  .venv/bin/python evaluation/swe_sample.py "$cache" "$run" "$case" || exit 1
+  .venv/bin/python evaluation/swe_sample.py "$cache" "$run" "$case" --grade "$GRADE_PYTHON" --before || exit 1
+  .venv/bin/python evaluation/swe_sample.py "$cache" "$run" "$case" --grade "$GRADE_PYTHON" || echo "Review $run/after.log"
+done
+```
+
+The agent sees the original issue and base checkout, with read, search, edit,
+discovery and todo enabled. The limits are 18 model steps, 28 tool calls and
+300 seconds per issue. The grader applies the upstream test patch in a fresh
+checkout and only imports the candidate's `src` tree. It clears the environment
+and disables network access inside bwrap. It supplies the missing pytest
+version module and filters the newer pluggy hookwrapper warning. The grader
+runs all 116 tests in the assertion rewrite file because the dataset truncates
+some parameter names. For the import issue it runs the two new checks and 129
+existing checks. A passing baseline check confirms exactly the expected
+failures. The repaired tree must pass all selected tests. Keep `before.log`,
+`after.log`, `cli.log` and the private session directory locally.
