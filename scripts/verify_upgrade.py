@@ -6,6 +6,7 @@ from contextlib import aclosing, closing
 from importlib import import_module
 from pathlib import Path
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -197,6 +198,33 @@ async def verify(root: Path, previous_executable: Path | None = None) -> None:
         }
         with closing(sqlite3.connect(data / "storage" / "state.sqlite3")) as connection:
             marker = connection.execute("PRAGMA user_version").fetchone()
+        # Recover an independent copy before admitting any post-upgrade
+        # turns. Immutable objects remain in the stopped installation.
+        async with _server(root, candidate, "migrate"):
+            pass
+        [backup] = (data / "migration-backups").iterdir()
+        recovered = root / "recovery"
+        shutil.copytree(data, recovered / "data", ignore=shutil.ignore_patterns(
+            "migration-backups", "state.sqlite3*", "locks",
+        ))
+        shutil.copytree(workspace, recovered / "workspace")
+        shutil.copy2(backup / "state.sqlite3", recovered / "data/storage/state.sqlite3")
+        for path, expected in originals.items():
+            saved = backup / "files" / path.relative_to(path.anchor)
+            destination = recovered / path.relative_to(root)
+            if saved.exists():
+                shutil.copy2(saved, destination)
+            assert destination.read_bytes() == expected
+        before_restore = provider.request_count
+        async with _server(recovered, previous, "restored") as (client, _):
+            restored = await client.open_session(session_id=SESSION_ID, thread_id=THREAD_ID, mode="resume")
+            assert restored.data.history.items == history
+            assert await client.read_artifact(SESSION_ID, THREAD_ID, attachment) == ATTACHMENT
+            assert (await client.list_messages(SESSION_ID, _CHILD)).items == child_history
+            await client.open_thread(SESSION_ID, thread_id=_CHILD, parent_thread_id=THREAD_ID, mode="resume")
+            assert (await client.list_pending_inputs(SESSION_ID, _CHILD)).items == queue.items
+        assert provider.request_count == before_restore
+
         provider.shell_command = "cat source.txt >> generated.txt && cat generated.txt"
         async with _server(root, candidate, "upgrade") as (client, _):
             opened = (await client.open_session(
@@ -211,13 +239,9 @@ async def verify(root: Path, previous_executable: Path | None = None) -> None:
             assert (child.provider, child.model) == ("default", "stress-model")
             assert (await client.list_messages(SESSION_ID, _CHILD)).items == child_history
             assert (await _operation(client, "teams.manage", **team_request)) == team
-            [backup] = (data / "migration-backups").iterdir()
             with closing(sqlite3.connect(backup / "state.sqlite3")) as snapshot:
                 assert snapshot.execute("PRAGMA user_version").fetchone() == marker
                 assert snapshot.execute("PRAGMA integrity_check").fetchone() == ("ok",)
-            for path, original in originals.items():
-                if path.read_bytes() != original:
-                    assert (backup / "files" / path.relative_to(path.anchor)).read_bytes() == original
             with rollout.open("rb") as stream, Store.open(data, "read_only") as store:
                 repository = bind_agentloop(store).at(ThreadScope(SESSION_ID, THREAD_ID))
                 thread_store = ThreadRepository(SessionRepository(store), SESSION_ID, THREAD_ID)
@@ -274,7 +298,7 @@ async def verify(root: Path, previous_executable: Path | None = None) -> None:
             assert await client.read_artifact(SESSION_ID, THREAD_ID, attachment) == ATTACHMENT
             assert (await client.list_messages(SESSION_ID, _CHILD)).items == child_final
         assert provider.request_count == requests_before_reopen
-    print("Upgrade preserved the workspace, history, attachment, child permissions and queue, team, and backups.")
+    print("Upgrade preserved the workspace, history, attachment, child permissions and queue, team, and verified restoration with the previous executable.")
 
 
 if __name__ == "__main__":
