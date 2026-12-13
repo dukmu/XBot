@@ -1,6 +1,8 @@
 import asyncio
 from uuid import uuid4
 
+from scripts.request_prefix import diagnose, read_events
+
 from XBotv2.agentloop.api.contracts import AGENT_LOOP
 from XBotv2.agentloop.api.events import Events, ReplaceRequest
 from XBotv2.agentloop.api.rollout import (
@@ -119,3 +121,15 @@ async def test_request_rollout_records_changes_and_replays_actual_requests(tmp_p
     assert any(isinstance(component, LiteralSpan) for component in repeated.context)
     assert literals == [ProviderUser(parts=(TextPart(text="One request note"),))]
     assert sum(isinstance(component, HistorySpan) for component in changed.context) == 2
+
+    reports = list(diagnose(read_events(log)))
+    assert len(reports) == len(model.request_history)
+    assert all(row["status"] == "completed" for row in reports)
+    assert reports[0]["changes"] == ["initial"]
+    assert all(not row["changes"] for row in reports[1:5])
+    assert "tool_schemas" in reports[5]["changes"]
+    assert {"model_route", "system", "body_reordered_or_replaced"} <= set(reports[6]["changes"])
+    assert not reports[7]["changes"]
+    assert "compaction" in reports[8]["changes"]
+    assert not reports[-1]["changes"]
+    assert "One request note" not in str(reports)

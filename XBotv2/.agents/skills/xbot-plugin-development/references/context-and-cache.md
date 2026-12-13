@@ -106,3 +106,19 @@ is positive. `prompt_cache_write` is a separate provider-reported metric
 and is not added again. A local estimate, mock, model with no usage fields,
 or one cold request cannot measure provider cache behavior. Report cold and
 warm samples separately, and compare token use as well as the ratio.
+
+## Diagnose a recorded thread
+
+From a source checkout, run `python -m scripts.request_prefix path/to/rollout.jsonl`.
+Each line identifies one turn and model step. The first request is the baseline.
+Later rows flag route, settings, tool schema and system changes, history edits,
+compaction and changes to the ordering of existing message references. An empty
+list means the recorded references were preserved and possibly extended.
+A tool discovery can legitimately change the schema list. Check unexpected
+system changes for a plugin rebuilding its instructions with changing data.
+
+The reader processes one batch at a time, never dereferences attachments and
+prints only counters and fixed labels. Completed requests report normalized
+usage. Failed or interrupted requests can lack usage. Changes describe the
+logical request before provider serialization. The provider's cache counters
+are the evidence for actual reuse.
