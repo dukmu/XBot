@@ -81,7 +81,7 @@ and that the sole GET `/events` stream retains the complete lifecycle, cursor
 order, and terminal event.
 `--servers 2` starts independent process roots against one data directory.
 `multi_server` verifies that a second writer receives the explicit
-`409 session_in_use` conflict while the first owner keeps its conversation,
+`409 busy` conflict while the first owner keeps its conversation,
 and that the second server can complete work in a different session. A refused
 second writer is the expected successful invariant. Threads in one session
 share their owner's lock; the lock is released after all owned work drains.
@@ -130,9 +130,12 @@ stress matrix passes.
 history size, captures the authoritative API event stream, and drives the same
 trajectory through browser/PTY probes. `llama_cpp` is separate from the local
 MockLLM: it skips with an explicit reason unless `--llama-cpp-url` (or
-`XBOT_LLAMA_CPP_URL`) is configured. A remote direct completion validates
-context transport only; it does not claim to exercise XBot compaction without
-an actual remote-provider integration.
+`XBOT_LLAMA_CPP_URL`) is configured. Supply the server root without `/v1`. For authentication,
+set `XBOT_LLAMA_CPP_API_KEY` only when the configured server is trusted.
+The probe starts XBot on a temporary workspace, uses model discovery and
+Messages, and requests one read of a generated catalog. After six turns it
+runs `/compact`, removes the catalog, restarts XBot and checks the original
+random marker in the reply. Allow enough time per turn with `--timeout 120`.
 
 Reports contain latency distributions, event counters, correctness
 invariants, and failures. A scenario is not considered successful when a
@@ -153,8 +156,7 @@ model requests), at least 20 committed `/compact` operations, and 64 child threa
 open/close lifecycles in batches of four. The mock issues ordinary shell, todo,
 and team tool calls through the production registry: each session creates five
 tasks, keeps one pending and completes four gradually, and publishes a board
-message each turn. Every eighth turn also requests a bounded record-range
-artifact. The runner waits for the matching input's `execution_ended` event
+message each turn. Each of the four staged task completions also reads the latest three board messages. The runner waits for the matching input's `execution_ended` event
 before issuing a manual compact command. Provider requests carrying a tool
 result count requests, including any retries; successful tool completions are
 counted separately from the public event stream. The harness enables the optional team plugin and declares explicit
@@ -170,6 +172,10 @@ PYTHONPATH=XBotv2 .venv/bin/python -m scripts.stress.product \
 PYTHONPATH=XBotv2 .venv/bin/python -m scripts.stress.product \
   --concurrency 4 --slow-sse --output /tmp/xbot-product-4.json
 ```
+
+Use `--no-tracemalloc` to measure elapsed time and process RSS without Python
+allocation tracing. Allocation counters are then null. With `--data-dir`, keep
+the test root for diagnosis. Use a fresh directory for each run.
 
 Short mode uses eight user turns, two compactions and four child lifecycles;
 it supports concurrency 1. `--slow-sse` keeps a real socket open after

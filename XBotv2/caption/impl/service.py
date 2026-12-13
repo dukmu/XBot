@@ -21,13 +21,16 @@ from XBotv2.core.api.provider import (
     ProviderUser,
 )
 from XBotv2.core.api.metadata import Metadata
-from XBotv2.core.api.domain import AuxiliaryRequest, RequestObservation
+from XBotv2.core.api.domain import AuxiliaryRequest, ReasoningGenerationMode, RequestObservation
 from XBotv2.core.api.tokens import estimate_request_tokens
-from XBotv2.llm.api.invoke import invoke_llm
-from XBotv2.llm.api.contracts import ModelPort
-from XBotv2.usage.api.service import UsagePort
+from XBotv2.llm.api.invoke import auxiliary_model, invoke_llm
+from XBotv2.llm.api.contracts import (
+    AUXILIARY_USAGE_OBSERVED, AuxiliaryUsageObserved, LlmServicePort, ModelPort,
+)
 
 logger = logging.getLogger("xbotv2.caption")
+
+_EFFORT_ORDER = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 
 _SYSTEM = (
     "You derive one short, human-readable title for a chat session. "
@@ -59,24 +62,13 @@ def caption_request(
     )
 
 
-def _fallback_title(request: CaptionRequest, max_chars: int) -> str:
-    """A deterministic caption when the auxiliary model returns no text.
-
-    Thinking models routinely spend a small output budget on reasoning and
-    emit no content, which would leave sessions untitled. The first human
-    message is the best signal the session already holds.
-    """
-    latest = " ".join(
-        "".join(part.text for part in message.parts if isinstance(part, TextPart))
-        for message in request.messages
-        if isinstance(message, HumanInputMessage)
-    ).strip()
-    if not latest:
-        return ""
-    title = " ".join(latest.split())
-    if len(title) > max_chars:
-        title = title[: max_chars - 1].rstrip() + "…"
-    return title
+def _local_title(request: CaptionRequest, max_chars: int) -> str:
+    for message in request.messages:
+        if isinstance(message, HumanInputMessage):
+            text = "".join(part.text for part in message.parts if isinstance(part, TextPart))
+            if text.strip():
+                return _clean_title(text, max_chars)
+    return ""
 
 
 def _clean_title(raw: str, max_chars: int) -> str:
@@ -95,22 +87,19 @@ class CaptionService:
         *,
         events: Context,
         model: ModelPort,
+        providers: LlmServicePort,
         state: Metadata,
         sessions,
-        usage: UsagePort,
         session_id: str,
         config: CaptionConfig,
-        is_subagent: bool = False,
     ) -> None:
         self._events = events
         self.model = model
+        self._providers = providers
         self.state = state
         self._sessions = sessions
-        self._usage = usage
         self._session_id = session_id
         self.config = config
-        # Subagent threads are named by their parent session, never here.
-        self._is_subagent = is_subagent
         self._captioned = False
         self._last_attempted_turn: int | None = None
 
@@ -119,7 +108,7 @@ class CaptionService:
         return self.state.value.title
 
     def _needs_caption(self, event: BeforeContextBuild) -> bool:
-        if self._captioned or self._is_subagent:
+        if self._captioned:
             return False
         if self._last_attempted_turn == event.request.turn:
             return False
@@ -132,7 +121,7 @@ class CaptionService:
         )
 
     async def _on_before_context(self, event: BeforeContextBuild) -> None:
-        """Try one independent caption request per turn until one succeeds."""
+        """Name a new conversation before its first normal model request."""
         if not self.config.auto or not self._needs_caption(event):
             return
         self._last_attempted_turn = event.request.turn
@@ -140,51 +129,61 @@ class CaptionService:
             messages=tuple(event.request.history),
             current_title=self.title,
         )
+        if not self.config.model_caption:
+            title = _local_title(caption, self.config.max_chars)
+            if title:
+                await self._apply_title(CaptionResult(title=title))
+            return
         request = caption_request(
             caption,
             self.config.max_chars,
         )
-        selection = self.state.value.runtime_selection.model
-        selection = selection.model_copy(
-            update={
-                "generation": selection.generation.model_copy(
-                    update={
-                        "max_output_tokens": self.config.output_tokens,
-                    }
-                ),
-            }
-        )
-        model_request = ModelRequest(
-            messages=request,
-            tools=(),
-            selection=selection,
-        )
         try:
-            response = await invoke_llm(self.model, model_request)
+            async with auxiliary_model(
+                self._providers, self.model, self.state.value.runtime_selection.model,
+                self.config.model_route,
+            ) as (client, selection):
+                generation = selection.generation
+                mode = generation.mode
+                if isinstance(mode, ReasoningGenerationMode):
+                    route = selection.route
+                    model = self._providers.provider_config(route.provider).resolve(route.model)
+                    effort = next(
+                        (tier for tier in _EFFORT_ORDER if model.supports_effort(tier)),
+                        mode.effort,
+                    )
+                    mode = ReasoningGenerationMode(effort=effort)
+                selection = selection.model_copy(update={
+                    "generation": generation.model_copy(update={
+                        "mode": mode,
+                        "max_output_tokens": min(self.config.output_tokens, generation.max_output_tokens),
+                    }),
+                })
+                model_request = ModelRequest(messages=request, tools=(), selection=selection)
+                response = await invoke_llm(client, model_request)
         except Exception:  # noqa: BLE001 — a caption must never break the turn
             logger.exception("caption.request.failed")
             return
-        await self._usage.record(
-            RequestObservation(
-                selection=selection,
-                purpose=AuxiliaryRequest(
-                    owner="caption",
-                    operation_id=uuid4().hex,
+        await self._events.emit(
+            AUXILIARY_USAGE_OBSERVED,
+            AuxiliaryUsageObserved(
+                observation=RequestObservation(
+                    selection=selection,
+                    purpose=AuxiliaryRequest(owner="caption", operation_id=uuid4().hex),
+                    estimated_input_tokens=estimate_request_tokens(
+                        model_request.messages, model_request.tools,
+                    ),
+                    observed_context=response.observed_context,
                 ),
-                estimated_input_tokens=estimate_request_tokens(
-                    model_request.messages,
-                    model_request.tools,
-                ),
-                observed_context=response.observed_context,
+                usage=response.usage,
             ),
-            response.usage,
         )
         text = "".join(
             part.text for part in response.parts if isinstance(part, TextPart)
         )
         title = _clean_title(text, self.config.max_chars)
         if not title:
-            title = _fallback_title(
+            title = _local_title(
                 caption,
                 self.config.max_chars,
             )

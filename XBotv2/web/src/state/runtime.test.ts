@@ -360,15 +360,21 @@ describe("runtimeReducer", () => {
     });
   });
 
-  it("keeps a settled job in the background list", () => {
-    // The ported list shows settled rows beside live ones, so the snapshot must
-    // not be the path that silently drops them.
+  it("keeps only active jobs after a snapshot or a completion event", () => {
     const settled = {
       id: "job-1", kind: "shell", label: "sleep 45", state: "cancelled_running" as const,
       elapsed_ms: 45_000, summary: null,
     };
-    const state = runtimeReducer(initialRuntimeState, { type: "jobs", jobs: [settled] });
-    expect(state.jobs["job-1"]?.state).toBe("cancelled_running");
+    const active = { ...settled, id: "job-2", state: "running" as const };
+    const state = runtimeReducer(initialRuntimeState, { type: "jobs", jobs: [settled, active] });
+    expect(Object.keys(state.jobs)).toEqual(["job-2"]);
+    const completed = runtimeReducer(state, {
+      type: "event", event: event("job_updated", { ...active, state: "succeeded" }),
+    });
+    expect(completed.jobs).toEqual({});
+    const completion = { type: "event", event: event("job_completed", { ...active, state: "succeeded" }) } as const;
+    const noticed = runtimeReducer(runtimeReducer(completed, completion), completion);
+    expect(noticed.entries.filter((entry) => entry.id === "job:completed:job-2")).toHaveLength(1);
   });
 
   it("shows a slash-invoked skill as an injected context row, live and replayed", () => {

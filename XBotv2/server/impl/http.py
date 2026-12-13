@@ -23,7 +23,7 @@ from XBotv2.core.api.runtime_logging import (
     push_log_context,
     reset_log_context,
 )
-from XBotv2.protocol.api.http_util import HttpServerError, error_payload, _SSE_RESPONSE
+from XBotv2.protocol.api.http_util import HttpServerError, error_payload
 from XBotv2.protocol.api.models import ErrorResponse
 from XBotv2.protocol.api.version import PROTOCOL_VERSION
 
@@ -80,7 +80,7 @@ class _LoggedHttpExchange:
 
     async def run(self) -> None:
         context_token = push_log_context(http_request_id=self._request_id)
-        self._log.info(
+        self._log.debug(
             "api.request",
             method=self._method,
             path=self._path,
@@ -90,7 +90,7 @@ class _LoggedHttpExchange:
             try:
                 await self._app(self._scope, self._receive, self.send)
             except asyncio.CancelledError:
-                self._finish("cancelled", level=logging.WARNING)
+                self._finish("cancelled", level=logging.DEBUG)
                 raise
             except Exception as exc:
                 self._fail(exc)
@@ -121,12 +121,14 @@ class _LoggedHttpExchange:
         self,
         status: int | str,
         *,
-        level: int = logging.INFO,
+        level: int | None = None,
         incomplete: bool = False,
     ) -> None:
         if self._completed:
             return
         self._completed = True
+        if level is None:
+            level = logging.ERROR if isinstance(status, int) and status >= 500 else logging.DEBUG
         self._log.log(
             level,
             "api.response",
@@ -205,13 +207,18 @@ def create_app(
         if exc.code.endswith("_not_found"):
             status = 404
         elif exc.code in {
+            "busy",
             "event_stream_connected",
             "parent_thread_not_active",
             "session_in_use",
+            "session_busy",
             "task_not_background",
             "thread_busy",
+            "workspace_conflict",
         }:
             status = 409
+        elif exc.code == "configuration_refresh_failed":
+            status = 503
         elif exc.code == "session_locking_unavailable":
             status = 500
         else:
@@ -221,6 +228,7 @@ def create_app(
             content=error_payload(
                 exc.code,
                 exc.message,
+                details=exc.details,
                 retryable=exc.retryable,
             ),
         )

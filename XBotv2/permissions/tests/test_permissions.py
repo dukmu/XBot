@@ -48,6 +48,27 @@ def test_parent_and_child_policies_form_a_restrictive_intersection():
     assert child.check("shell") == "allow"
 
 
+def test_child_approval_can_satisfy_inherited_ask_without_sharing_grants():
+    parent = PermissionSystem(_policy(default="ask"))
+    child = PermissionSystem(_policy(default="allow"), parent=parent)
+    sibling = PermissionSystem(_policy(default="allow"), parent=parent)
+    grandchild = PermissionSystem(_policy(default="allow"), parent=child)
+    assert child.check("read") == "ask"
+    child.grant_once("read", {})
+    assert child.check("read") == "allow"
+    assert parent.check("read") == "ask"
+    assert sibling.check("read") == grandchild.check("read") == "ask"
+
+    parent.grant_once("read", {})
+    child.consume_once("read", {})
+    assert parent.check("read") == "allow"
+    assert child.check("read") == "ask"
+
+    child.grant_once("read", {})
+    parent.replace_policies((_policy(_rule("read", "deny")),))
+    assert child.check("read") == "deny"
+
+
 def test_parameter_rules_require_every_declared_parameter():
     permissions = PermissionSystem(_policy(
         _rule("edit", "allow", path=r"notes\.md", mode="write"),
@@ -107,52 +128,15 @@ def test_rule_for_undeclared_tool_constrains_all_scalar_arguments():
     assert rule.param_patterns == {"new_argument": "b", "target": "a"}
 
 
-def test_workspace_path_scope_checks_all_paths_and_resolves_symlinks(tmp_path):
-    workspace = tmp_path / "workspace"
-    outside = tmp_path / "outside"
-    workspace.mkdir()
-    outside.mkdir()
-    (workspace / "link").symlink_to(outside, target_is_directory=True)
-    permissions = PermissionSystem(
-        _policy(PermissionRule(
-            tool_pattern="(?:read|edit|path|search)",
-            path_scope=re.escape(str(workspace)) + r"/.*",
-            decision="allow",
-        )),
-        variables=RuntimeVariables({"workspace": workspace}),
-    )
-
-    assert permissions.check("edit", {"path": "notes.md", "mode": "write"}) == "allow"
-    assert permissions.check("edit", {"path": "../outside/x", "mode": "write"}) == "ask"
-    assert permissions.check("edit", {"path": "link/x", "mode": "write"}) == "ask"
-
-
 def test_invalid_patterns_are_rejected_when_policy_is_installed():
     with pytest.raises(ValueError, match="Invalid permission regular expression"):
         PermissionSystem(_policy(_rule("[", "allow")))
     with pytest.raises(ValueError, match="Invalid permission regular expression"):
         PermissionSystem(_policy(PermissionRule(
             tool_pattern="edit",
-            path_scope="[",
+            param_patterns={"mode": "["},
             decision="allow",
         )))
-
-
-def test_path_scope_is_a_full_match_regex_over_resolved_paths(tmp_path):
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    permissions = PermissionSystem(_policy(PermissionRule(
-        tool_pattern="edit",
-        path_scope=re.escape(str(workspace)) + r"/notes-.*\.md",
-        decision="allow",
-    )), variables=RuntimeVariables({"workspace": workspace}))
-
-    assert permissions.check("edit", {
-        "path": str(workspace / "notes-one.md"), "mode": "write",
-    }) == "allow"
-    assert permissions.check("edit", {
-        "path": str(workspace / "notes-one.txt"), "mode": "write",
-    }) == "ask"
 
 
 def test_single_dollar_braces_survive_config_expansion_for_regex_matching(tmp_path):
@@ -164,7 +148,7 @@ def test_single_dollar_braces_survive_config_expansion_for_regex_matching(tmp_pa
 
     permissions = PermissionSystem(_policy(PermissionRule(
         tool_pattern="edit",
-        path_scope=expanded,
+        param_patterns={"path": expanded},
         decision="allow",
     )), variables=RuntimeVariables({"workspace": tmp_path}))
     assert permissions.check("edit", {

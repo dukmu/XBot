@@ -18,6 +18,7 @@
   name: config
   profiles: [agent, server]
   config:
+    instructions: ""
     user:
       user_id: default-user
       user_name: User
@@ -34,157 +35,334 @@
 - id: agents
   name: agents
   profiles: [agent, server]
+  config:
+    workspace_instructions: true
 
 - id: session
   name: session
   profiles: [agent, server, acp]
+  config:
+    workspace_root: .
+    provider_name: null
+    no_plugins: false
+    replay_process_bytes: 33554432  # 32 MiB across active event streams
 
 - id: jobs
   name: jobs
   profiles: [agent, server]
+  config:
+    completed_limit: 100
+    completed_bytes: 8388608  # 8 MiB
 
 - id: commands
   name: commands
   profiles: [agent, server, client]
 
-- id: client-transport
-  name: client_transport
-  profiles: [client]
-
 - id: textual-tui
   name: tui
   profiles: [client]
+  config:
+    render_interval: 0.25
+    transcript_limit: 100
+    expanded_block_lines: 12
+    history_window: 50
+    history_retention: 2000
+    fullscreen: true
+    status_line: [model-with-reasoning, workspace, context-remaining]
+    session_id: ""
+    thread_id: main
 
 - id: llm
   name: llm
   profiles: [agent, server]
   config:
-    default_provider: minimax
+    default_provider: opencode-go
     providers:
       minimax:
         protocol: anthropic
         base_url: https://api.minimax.cn/anthropic
-        api_key: $${env:MINIMAX_API_TOKEN}
+        api_key: null
+        api_key_env: MINIMAX_API_TOKEN
+        request_timeout_seconds: 60
+        headers: {}
+        compatibility: {replay_reasoning: false}
         default_model: MiniMax-M3
         models:
           - model: MiniMax-M3
-            max_context_tokens: 1000000
+            temperature: null
+            max_context_tokens: 480000
             max_output_tokens: 32768
+            output_token_parameter: max_tokens
+            reasoning_effort: null
+            effort: null
             thinking: adaptive
             input_modalities: [text, image]
+            extra_body: {}
+            mock_responses: []
           - model: MiniMax-M3.1-Flash
-            max_context_tokens: 1000000
+            temperature: null
+            max_context_tokens: 480000
             max_output_tokens: 32768
+            output_token_parameter: max_tokens
             thinking: adaptive
+            reasoning_effort: high
+            effort: [low, medium, high, xhigh, max]
             input_modalities: [text, image]
+            extra_body: {}
+            mock_responses: []
       deepseek:
         protocol: openai
         base_url: https://api.deepseek.com
-        api_key: $${env:DEEPSEEK_API_KEY}
+        api_key: null
+        api_key_env: DEEPSEEK_API_KEY
+        request_timeout_seconds: 60
+        headers: {}
+        compatibility: {replay_reasoning: true}
         default_model: deepseek-flash
         models:
           - model: deepseek-flash
-            max_context_tokens: 1048576
+            temperature: null
+            max_context_tokens: 480000
             max_output_tokens: 393216
+            output_token_parameter: max_tokens
             reasoning_effort: high
             effort: [none, low, high, max]
+            thinking: null
             input_modalities: [text, image]
+            extra_body: {}
+            mock_responses: []
           - model: deepseek-v4-pro
-            max_context_tokens: 1048576
+            temperature: null
+            max_context_tokens: 480000
             max_output_tokens: 393216
+            output_token_parameter: max_tokens
             reasoning_effort: high
             effort: [none, low, high, max]
-      openai:
+            thinking: null
+            input_modalities: [text]
+            extra_body: {}
+            mock_responses: []
+      opencode-go:
         protocol: openai
-        base_url: https://api.openai.com/v1
-        api_key: ""
-        default_model: gpt-5.6-luna
+        base_url: https://opencode.ai/inference/go/openai/v1
+        api_key: null
+        api_key_env: OPENCODEGO_API_KEY
+        request_timeout_seconds: 60
+        headers:
+          x-opencode-session: "$${session_id}"
+        compatibility: {replay_reasoning: true}
+        default_model: deepseek-v4.1-flash
         models:
+          - model: deepseek-v4.1-flash
+            temperature: null
+            max_context_tokens: 480000
+            # XBot's per-request output budget, including reasoning tokens.
+            max_output_tokens: 32768
+            output_token_parameter: max_tokens
+            reasoning_effort: high
+            effort: [none, low, high, max]
+            thinking: null
+            input_modalities: [text, image]
+            extra_body: {}
+            mock_responses: []
+      openai:
+        protocol: openai-responses
+        base_url: https://api.openai.com/v1
+        api_key: null
+        api_key_env: OPENAI_API_KEY
+        request_timeout_seconds: 60
+        headers: {}
+        compatibility: {replay_reasoning: false}
+        default_model: gpt-6.2-sol
+        models:
+          - model: gpt-6.2-sol
+            temperature: null
+            max_context_tokens: 480000
+            max_output_tokens: 128000
+            output_token_parameter: max_completion_tokens
+            reasoning_effort: medium
+            effort: [low, medium, high, xhigh, max]
+            thinking: null
+            input_modalities: [text, image]
+            extra_body: {}
+            mock_responses: []
+          - model: gpt-6.2-astra
+            temperature: null
+            max_context_tokens: 480000
+            max_output_tokens: 128000
+            output_token_parameter: max_completion_tokens
+            reasoning_effort: medium
+            effort: [low, medium, high, xhigh, max]
+            thinking: null
+            input_modalities: [text, image]
+            extra_body: {}
+            mock_responses: []
+          - model: gpt-6.1-terra
+            temperature: null
+            max_context_tokens: 480000
+            max_output_tokens: 128000
+            output_token_parameter: max_completion_tokens
+            reasoning_effort: medium
+            effort: [none, low, medium, high, xhigh, max]
+            thinking: null
+            input_modalities: [text, image]
+            extra_body: {}
+            mock_responses: []
           - model: gpt-5.6-luna
-            max_context_tokens: 1050000
+            temperature: null
+            max_context_tokens: 480000
             max_output_tokens: 128000
             output_token_parameter: max_completion_tokens
             reasoning_effort: high
             effort: [none, low, medium, high, xhigh, max]
+            thinking: null
             input_modalities: [text, image]
+            extra_body: {}
+            mock_responses: []
           - model: gpt-5.6-sol
-            max_context_tokens: 1050000
+            temperature: null
+            max_context_tokens: 480000
             max_output_tokens: 128000
             output_token_parameter: max_completion_tokens
             reasoning_effort: high
             effort: [none, low, medium, high, xhigh, max]
+            thinking: null
             input_modalities: [text, image]
+            extra_body: {}
+            mock_responses: []
           - model: gpt-5.6-terra
-            max_context_tokens: 1050000
+            temperature: null
+            max_context_tokens: 480000
             max_output_tokens: 128000
             output_token_parameter: max_completion_tokens
             reasoning_effort: high
             effort: [none, low, medium, high, xhigh, max]
+            thinking: null
             input_modalities: [text, image]
+            extra_body: {}
+            mock_responses: []
       anthropic:
         protocol: anthropic
         base_url: https://api.anthropic.com
-        api_key: ""
+        api_key: null
+        api_key_env: ANTHROPIC_API_KEY
+        request_timeout_seconds: 60
+        headers: {}
+        compatibility: {replay_reasoning: false}
         default_model: claude-sonnet-5-5
         models:
           - model: claude-sonnet-5-5
-            max_context_tokens: 1000000
+            temperature: null
+            max_context_tokens: 480000
             max_output_tokens: 128000
+            output_token_parameter: max_tokens
+            reasoning_effort: high
+            effort: [low, medium, high, xhigh, max]
+            thinking: null  # Use the model's adaptive thinking default.
             input_modalities: [text, image]
+            extra_body: {}
+            mock_responses: []
       lmstudio:
         protocol: openai
         base_url: http://localhost:1234/v1
         api_key: lm-studio
+        api_key_env: null
+        request_timeout_seconds: 60
+        headers: {}
+        compatibility: {replay_reasoning: false}
         default_model: qwen/qwen3-1.7b
         models:
           - model: qwen/qwen3-1.7b
             # Set limits and capabilities to match the locally loaded model.
+            temperature: null
             max_context_tokens: 32768
+            max_output_tokens: 4096
+            output_token_parameter: max_tokens
+            reasoning_effort: null
+            effort: null
+            thinking: null
+            input_modalities: [text]
+            extra_body: {}
+            mock_responses: []
+      mock:
+        protocol: mock
+        base_url: null
+        api_key: null
+        api_key_env: null
+        request_timeout_seconds: 60
+        headers: {}
+        compatibility: {replay_reasoning: false}
+        default_model: mock
+        models:
+          - model: mock
+            temperature: null
+            max_context_tokens: 32000
+            max_output_tokens: 4096
+            output_token_parameter: max_tokens
+            reasoning_effort: null
+            effort: null
+            thinking: null
+            input_modalities: [text]
+            extra_body: {}
+            mock_responses: []
 
 - id: agentloop
   name: agentloop
   profiles: [agent, server]
-
-- id: context_builder
-  name: context_builder
-
-- id: prompts
-  name: prompts
+  config:
+    default_delivery: steer
 
 - id: sandbox
   name: sandbox
   config:
     enabled: true
     network: true
-    external_read: readonly
-    external_write: deny
-    workspace_read: allow
-    workspace_write: allow
-    resources: []
 
 - id: permissions
   name: permissions
   config:
     default_decision: ask
+    paths:
+      external_read: readonly
+      external_write: deny
+      workspace_read: allow
+      workspace_write: allow
+      resources: []
+    review:
+      mode: human
+      model_route:
+        provider: opencode-go
+        model: deepseek-v4.1-flash
+      timeout_seconds: 30
+    agent_policies:
+      Explorer:
+        default_decision: allow
+        rules:
+          - {tool_pattern: '(?:edit|path|shell|start_shell|.*subagent.*)', decision: deny}
     rules:
-      - {tool_pattern: '(?:create_goal|get_goal|update_goal)', decision: allow}
+      - {tool_pattern: caption, decision: allow}
+      - {tool_pattern: skill, decision: allow}
+      - {tool_pattern: goal, decision: allow}
       - {tool_pattern: compact, decision: allow}
-      - {tool_pattern: '(?:list_shells|wait_shell|read_shell|cancel_shell)', decision: allow}
-      - {tool_pattern: '(?:spawn_subagent|list_subagents|wait_subagent|read_subagent|cancel_subagent|close_subagent)', decision: allow}
-      - {tool_pattern: '(?:notify_user|send_message|followup_task|ask_user|request_permission)', decision: allow}
-      - {tool_pattern: search, decision: allow}
+      - {tool_pattern: 'job', decision: allow}
+      - {tool_pattern: '(?:subagent|interact)', decision: allow}
+      - {tool_pattern: '(?:notify_user|ask_user|request_access)', decision: allow}
+      - {tool_pattern: '(?:search|discover_tools|list_models)', decision: allow}
       - {tool_pattern: '(?:web_search|web_fetch|browser_open|browser_snapshot|browser_screenshot|browser_close)', decision: allow}
-      - {tool_pattern: '(?:task_create|task_get|task_update|task_list)', decision: allow}
+      - tool_pattern: todo
+        param_patterns: {action: '(?:add|get|update|list|depends|stats)'}
+        decision: allow
       - {tool_pattern: read, decision: allow}
-      - tool_pattern: edit
-        path_scope: '$${workspace}/.*'
+      - {tool_pattern: recover_tools, decision: allow}
+      - {tool_pattern: edit, decision: allow}
+      - tool_pattern: path
+        param_patterns: {operation: mkdir}
         decision: allow
       - tool_pattern: path
-        path_scope: '$${workspace}/.*'
+        param_patterns: {operation: copy, overwrite: '(?:false|False)'}
         decision: allow
-      - {tool_pattern: shell, decision: allow}
+      - {tool_pattern: '(?:shell|start_shell)', decision: allow}
       - {tool_pattern: '(?:browser_click|browser_fill|browser_press|browser_select)', decision: allow}
-      - {tool_pattern: edit, decision: ask}
       - {tool_pattern: path, decision: ask}
       - tool_pattern: .*
         param_patterns:
@@ -205,17 +383,19 @@
 - id: subagents
   optional: true
   name: subagents
+  config:
+    timeout_seconds: 0
+    max_live_threads: null
+    allowed_model_routes: []
 
 - id: goal
   optional: true
   name: goal
 
-- id: team
+- id: teams
   optional: true
   name: team
   profiles: [agent, server]
-  config:
-    enabled: false
 
 - id: todolist
   optional: true
@@ -233,10 +413,16 @@
 - id: skills
   optional: true
   name: skills
+  config:
+    global_dirs:
+      - ~/.agents/skills
+      - $${data_dir}/.agents/skills
 
 - id: mcp_plugin
   optional: true
   name: mcp_plugin
+  config:
+    servers: {}
 
 - id: content_cache
   name: content_cache
@@ -248,18 +434,30 @@
 - id: compact
   optional: true
   name: compact
+  config:
+    automatic: true
+    model_route: null
+    # The trigger leaves room for this reservation, using the model budget when null.
+    output_reservation: null
+    trigger_ratio: 0.8
+    keep_recent_turns: 4
+    summary_max_chars: 12000
 
 - id: browser
   optional: true
   name: browser
-
-- id: token_manager
-  optional: true
-  name: token_manager
-
-- id: workspace_instructions
-  optional: true
-  name: workspace_instructions
+  config:
+    search:
+      backend: bing,brave,duckduckgo,yandex
+      region: wt-wt
+      safesearch: moderate
+    network:
+      timeout: 20
+      max_bytes: 5000000
+      private_access: false
+    session:
+      headless: true
+      timeout: 30
 
 - id: interactions
   name: interactions
@@ -272,6 +470,10 @@
 - id: acp
   name: acp_plugin
   profiles: [acp]
+  config:
+    provider_name: null
+    no_plugins: false
+    selected_agent: null
 
 - id: server
   name: server
@@ -280,3 +482,12 @@
 - id: caption
   optional: true
   name: caption
+  config:
+    auto: true
+    model_caption: false
+    model_route:
+      provider: opencode-go
+      model: deepseek-v4.1-flash
+    allow_access: true
+    max_chars: 60
+    output_tokens: 4096

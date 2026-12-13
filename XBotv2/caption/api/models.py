@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pydantic import BaseModel, ConfigDict, Field
+from XBotv2.core.api.domain import ModelRoute
 from XBotv2.core.api.messages import ConversationMessage
 
 
@@ -11,11 +12,11 @@ class CaptionConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    # Whether the first user message triggers an independent LLM caption
-    # request (the request itself is never stored as conversation). On by
-    # default so every session gets a readable title; an explicit model
-    # override (a temporary binding) never triggers it.
+    # Automatically name a new conversation from the first user message.
     auto: bool = True
+    # Opt in to an auxiliary model request instead of using a local preview.
+    model_caption: bool = False
+    model_route: ModelRoute | None = Field(default=None, description="Null follows the active thread model.")
     # Whether the main agent is granted the caption tool. Exposed means
     # writable; when disabled the title is human-facing only.
     allow_access: bool = True
@@ -23,7 +24,7 @@ class CaptionConfig(BaseModel):
     # An output budget a thinking model can spare for one short title after
     # its reasoning; caption service still derives a deterministic title
     # from the first user message when the model emits no content.
-    output_tokens: int = Field(default=96, ge=8, le=256)
+    output_tokens: int = Field(default=4096, ge=8)
 
 
 class CaptionRequest(BaseModel):

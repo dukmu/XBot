@@ -4,7 +4,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from pathlib import Path
-from XBotv2.main import open_runtime
+from XBotv2.runtime import open_runtime
 from XBotv2.core.api.paths import RuntimePaths
 from XBotv2.agentloop.api.storage import ARCHIVE
 

@@ -1,7 +1,9 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
+import { XBotApiError } from "../api/client";
 import type { PluginConfigCatalog } from "../api/types";
-import { PluginConfigPanel, type PluginConfigPanelProps } from "./PluginConfigPanel";
+import { PluginConfigPanel, type PluginConfigEdits, type PluginConfigPanelProps } from "./PluginConfigPanel";
 
 const catalog: PluginConfigCatalog = {
   scope: "global",
@@ -63,9 +65,12 @@ function renderPanel(props: Partial<PluginConfigPanelProps> = {}) {
         )),
       }),
   );
-  render(
-    <PluginConfigPanel sessionId="s1" threadId="t1" scope="global" load={load} update={update} {...props} />,
-  );
+  function Panel() {
+    const [edits, setEdits] = useState<PluginConfigEdits>({});
+    return <PluginConfigPanel sessionId="s1" threadId="t1" scope="global" load={load} update={update}
+      edits={edits} setEdits={setEdits} {...props} />;
+  }
+  render(<Panel />);
   return { load, update };
 }
 
@@ -82,6 +87,20 @@ describe("PluginConfigPanel", () => {
     fireEvent.click(screen.getByRole("button", { name: "skills" }));
     expect(screen.getByText("This plugin does not declare a Pydantic Config model.")).toBeVisible();
     expect(screen.queryByRole("button", { name: "Save plugin configuration" })).toBeNull();
+  });
+
+  it("keeps each plugin's draft when editing and discarding another plugin", async () => {
+    renderPanel();
+    await screen.findByRole("button", { name: "compact" });
+    fireEvent.click(screen.getByLabelText("Automatic"));
+    fireEvent.click(screen.getByRole("button", { name: "sandbox" }));
+    fireEvent.change(screen.getByLabelText("Path"), { target: { value: "/tmp/draft" } });
+
+    fireEvent.click(screen.getByRole("button", { name: "compact" }));
+    expect(screen.getByLabelText("Automatic")).not.toBeChecked();
+    fireEvent.click(screen.getByRole("button", { name: "Discard" }));
+    fireEvent.click(screen.getByRole("button", { name: "sandbox" }));
+    expect(screen.getByLabelText("Path")).toHaveValue("/tmp/draft");
   });
 
   it("saves only a changed layer and can discard the change", async () => {
@@ -119,6 +138,45 @@ describe("PluginConfigPanel", () => {
     expect(screen.getByText("Path is required.")).toBeVisible();
     expect(screen.getByText("1 field needs attention")).toBeVisible();
     expect(screen.getByRole("button", { name: "Save plugin configuration" })).toBeDisabled();
+  });
+
+  it("shows a save failure and keeps the draft available to retry", async () => {
+    const { update } = renderPanel();
+    update.mockRejectedValueOnce(new Error("Configuration update unavailable"));
+    await screen.findByRole("button", { name: "compact" });
+
+    const automatic = screen.getByLabelText("Automatic");
+    const save = screen.getByRole("button", { name: "Save plugin configuration" });
+    fireEvent.click(automatic);
+    fireEvent.click(save);
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("Configuration update unavailable");
+    expect(automatic).not.toBeChecked();
+    expect(save).toBeEnabled();
+
+    fireEvent.click(save);
+    expect(await screen.findByText("Saved")).toBeVisible();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("retries applying a configuration already written using its saved revision", async () => {
+    const { update } = renderPanel({ scope: "session" });
+    update.mockRejectedValueOnce(new XBotApiError(
+      503, "configuration_refresh_failed",
+      "Configuration was saved. Retry to refresh active threads.", true,
+      { revision: "written-revision" },
+    ));
+    await screen.findByRole("button", { name: "compact" });
+    fireEvent.click(screen.getByLabelText("Automatic"));
+    fireEvent.click(screen.getByRole("button", { name: "Save plugin configuration" }));
+
+    expect(await screen.findByText("Saved to disk")).toBeVisible();
+    expect(screen.getByRole("alert")).toHaveTextContent("Retry to refresh active threads");
+    fireEvent.click(screen.getByRole("button", { name: "Retry refresh" }));
+    expect(await screen.findByText("Saved")).toBeVisible();
+    expect(update).toHaveBeenLastCalledWith(
+      "s1", "t1", "compact", "session", "written-revision", { automatic: false },
+    );
   });
 
   it("keeps the form usable when the advanced JSON is invalid", async () => {

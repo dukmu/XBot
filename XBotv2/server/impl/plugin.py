@@ -18,8 +18,15 @@ from fastapi import APIRouter, FastAPI
 from starlette.routing import BaseRoute
 from xcore.api.context import Context
 from xcore.api.events import Disposer
-from XBotv2.server.api.contracts import REGISTER_ROUTE, RouteContribution, ServerInfo
+from XBotv2.server.api.contracts import (
+    REGISTER_OPERATIONS,
+    REGISTER_ROUTE,
+    RouteContribution,
+    ServerInfo,
+)
+from XBotv2.server.impl.operations import OperationRegistry
 from XBotv2.server.impl.protocol import build_core_router
+from XBotv2.loader.api.facets import facet
 
 
 async def mount_core_http(ctx: Context) -> None:
@@ -135,34 +142,21 @@ def _discard_routes(app: FastAPI, routes: list[BaseRoute]) -> bool:
     return True
 
 
-class ServerComponent:
-    """Build the HTTP/SSE FastAPI app and register it as ``ctx.server``."""
+@facet(inject=('runtime_log',), provide=('server', 'server_info', HTTP_LISTENER))
+def mount_process(ctx: Context, config: dict[str, JsonValue] | None = None) -> None:
+    from XBotv2.server.impl.http import create_app
 
-    name = "xbot.server"
-    inject = ["runtime_log"]
+    info = ServerInfo(name="xbotv2", started_at=time.monotonic())
+    app = create_app(server_name=info.name, runtime_log=ctx.runtime_log)
+    carrier = WebServer(app)
+    operations = OperationRegistry()
 
-    def apply(
-        self, ctx: Context, config: dict[str, JsonValue] | None = None
-    ) -> None:
-        from XBotv2.server.impl.http import create_app
-
-        info = ServerInfo(name="xbotv2", started_at=time.monotonic())
-        app = create_app(server_name=info.name, runtime_log=ctx.runtime_log)
-        carrier = WebServer(app)
-
-        ctx.on(REGISTER_ROUTE, carrier.register_contribution)
-        ctx.set("server_info", info)
-        ctx.set("server", app)
-        listener = HttpListener(ctx, app)
-        ctx.provide(HTTP_LISTENER, listener)
-        ctx.pre_stop(listener.stop)
-        ctx.inject(["server", "server_info"], mount_core_http)
-
-
-def mount_process(ctx, config):
-    ServerComponent().apply(ctx, config)
-
-
-mount_process.inject = ("runtime_log",)
-mount_process.provide = ("server", "server_info", HTTP_LISTENER)
-mount_process.Config = getattr(ServerComponent, "Config", None)
+    ctx.on(REGISTER_ROUTE, carrier.register_contribution)
+    ctx.on(REGISTER_OPERATIONS, operations.register)
+    ctx.dispose(carrier.register(operations.router()))
+    ctx.set("server_info", info)
+    ctx.set("server", app)
+    listener = HttpListener(ctx, app)
+    ctx.provide(HTTP_LISTENER, listener)
+    ctx.pre_stop(listener.stop)
+    ctx.inject(["server", "server_info"], mount_core_http)

@@ -2,6 +2,7 @@
 
 import asyncio
 import sys
+from contextlib import aclosing
 from dataclasses import dataclass
 
 import pytest
@@ -10,6 +11,40 @@ from XBotv2.jobs.api.contracts import JOB_COMPLETED, JOB_UPDATED, JobExecutionEr
 from XBotv2.jobs.impl.registry import JobRegistry
 from XBotv2.agentloop.api.contracts import HumanInput, InboxItem, RuntimeInput
 from XBotv2.core.api.domain import InboxTarget
+
+
+async def test_cancel_hook_failure_still_settles_a_queued_job():
+    class FailingCancel:
+        async def run(self, job):
+            pytest.fail("The queued job must not start")
+
+        async def cancel(self, job):
+            raise RuntimeError("cancel hook failed")
+
+    registry = JobRegistry()
+    job = await registry.create(spec=_Spec(), owner="test")
+    registry.start(job.id, FailingCancel())
+    with pytest.raises(RuntimeError, match="cancel hook failed"):
+        await registry.cancel(job.id)
+    waited = await registry.wait([job.id], timeout=0)
+    assert [(view.id, view.state) for view in waited.ready] == [(job.id, "cancelled_before_start")]
+    assert not waited.pending
+    assert not await registry.shutdown()
+
+
+async def test_recursive_listing_only_visits_the_requested_branch():
+    registry = JobRegistry()
+    first = await registry.create(spec=_Spec(), owner="test")
+    second = await registry.create(spec=_Spec(), owner="test")
+    child = await registry.create(spec=_Spec(kind="child"), owner="test", parent_job_id=first.id)
+    grandchild = await registry.create(spec=_Spec(), owner="test", parent_job_id=child.id)
+    await registry.create(spec=_Spec(), owner="test", parent_job_id=second.id)
+    try:
+        assert [view.id for view in registry.list(parent_job_id=first.id)] == [child.id]
+        filtered = registry.list(parent_job_id=first.id, recursive=True, kind="probe")
+        assert [view.id for view in filtered] == [grandchild.id]
+    finally:
+        await registry.shutdown()
 
 
 @dataclass(frozen=True)
@@ -42,6 +77,44 @@ class _Runner:
 
     async def cancel(self, _job):
         return None
+
+
+async def test_job_completion_event_survives_an_unavailable_agent_inbox():
+    from xcore.api.context import Context
+
+    from XBotv2.agentloop.api.events import RUNTIME_EVENT
+    from XBotv2.core.api.errors import OperationError
+    from XBotv2.jobs.impl.plugin import JobHandlers
+
+    class UnavailableAgent:
+        async def submit_input(self, item, *, wake):
+            assert item.input.event == "job/completed" and wake
+            raise OperationError("busy", "The inbox is temporarily unavailable.")
+
+    context = Context()
+    await context.start()
+    registry = JobRegistry()
+    jobs = registry.bind("thread", context)
+    handlers = JobHandlers(jobs, UnavailableAgent(), context)
+    client_events = []
+    completed = asyncio.Event()
+    context.on(RUNTIME_EVENT, lambda frame: client_events.append(frame.event))
+    context.on(JOB_COMPLETED, handlers.publish_completion)
+    context.on(JOB_COMPLETED, lambda _view: completed.set())
+    try:
+        job = await jobs.create(spec=_Spec(), owner="test")
+        runner = _Runner()
+        jobs.start(job.id, runner)
+        runner.release.set()
+        await asyncio.wait_for(completed.wait(), timeout=3)
+        event, = client_events
+        assert event.kind == "job_completed"
+        assert event.view.id == job.id and event.view.state == "succeeded"
+    finally:
+        await registry.shutdown()
+        await context.close()
+
+
 async def test_job_transitions_from_queued_to_running_to_succeeded():
     registry = JobRegistry()
     job = await registry.create(spec=_Spec(), owner="test")
@@ -221,10 +294,13 @@ async def test_completed_jobs_are_bounded_and_running_wait_keeps_its_result():
 @pytest.mark.asyncio
 async def test_wait_observes_unclaimed_steer_but_ignores_own_completion():
     class Inbox:
-        pending = []
-
         def __init__(self):
+            self.pending = []
             self.observers = set()
+
+        @property
+        def has_steer(self):
+            return any(item.target is InboxTarget.STEER for item in self.pending)
 
         def subscribe(self):
             event = asyncio.Event()
@@ -250,7 +326,7 @@ async def test_wait_observes_unclaimed_steer_but_ignores_own_completion():
     waiter = asyncio.create_task(registry.wait([job.id], inbox=inbox))
     await asyncio.sleep(0)
     assert not waiter.done()
-    inbox.send(InboxItem(target=InboxTarget.NEXT_STEP, input=HumanInput(content="stop")))
+    inbox.send(InboxItem(target=InboxTarget.STEER, input=HumanInput(content="stop")))
     assert (await waiter).reason == "steered"
     assert not inbox.observers
     await registry.shutdown()
@@ -305,6 +381,20 @@ async def test_completed_byte_budget_uses_lru_and_accounts_for_result_sizes():
     await registry.shutdown()
     assert registry.all() == []
     assert registry._completed_size == 0
+
+
+@pytest.mark.parametrize("limits", [{"completed_limit": 0}, {"completed_bytes": 0}])
+async def test_zero_completed_budget_releases_results_after_wait(limits):
+    registry = JobRegistry(**limits)
+    job = await registry.create(spec=_Spec(), owner="test")
+    runner = _Runner(_Result("finished"))
+    registry.start(job.id, runner)
+    waiter = asyncio.create_task(registry.wait([job.id], timeout=1))
+    await asyncio.sleep(0)
+    runner.release.set()
+    assert (await waiter).results == ((job.id, runner.result),)
+    assert registry.get_or_none(job.id) is None
+    await registry.shutdown()
 
 
 async def test_byte_budget_pins_existing_waiters_and_keeps_active_jobs():
@@ -362,7 +452,7 @@ async def test_process_budget_configuration_and_rejected_thread_override(tmp_pat
     from XBotv2.core.api.paths import RuntimePaths
     from XBotv2.llm.impl.mock import MockLLM
     from XBotv2.loader.api.contracts import LoadError
-    from XBotv2.main import open_runtime
+    from XBotv2.runtime import open_runtime
     from XBotv2.session.api.contracts import OpenSession, SESSIONS
 
     monkeypatch.setenv("MINIMAX_API_TOKEN", "test")
@@ -409,3 +499,121 @@ async def test_failed_result_estimator_error_still_completes():
     assert job.error.message == "cannot measure result"
     assert job.result is None
     await registry.shutdown()
+
+
+async def test_shell_job_details_survive_runtime_restart(tmp_path):
+    from XBotv2.agentloop.api.contracts import TOOLS
+    from XBotv2.commands.api.contracts import COMMANDS
+    from XBotv2.agentloop.impl.tools import invoke_tool_function
+    from XBotv2.core.api.paths import RuntimePaths
+    from XBotv2.jobs.api.contracts import JOBS
+    from XBotv2.jobs.impl.shell import start_shell
+    from XBotv2.runtime import open_runtime
+    from XBotv2.session.api.contracts import SESSIONS, OpenSession
+
+    paths = RuntimePaths.from_data_dir(tmp_path / "data")
+    root = await open_runtime(paths=paths)
+    try:
+        scope = await root.require(SESSIONS).open(OpenSession(
+            "job-history", "main", str(tmp_path), "mock", "new", True,
+            interactive=False,
+        ))
+        jobs = scope.require(JOBS)
+        await start_shell(
+            "printf saved-output", default_cwd=str(tmp_path),
+            artifacts=scope.artifacts, job_registry=jobs,
+        )
+        job = jobs.all()[0]
+        await jobs.wait([job.id], timeout=5)
+        assert job.status == "succeeded"
+    finally:
+        await root.close()
+
+    reopened = await open_runtime(paths=paths)
+    try:
+        scope = await reopened.require(SESSIONS).open(OpenSession(
+            "job-history", "main", None, None, "resume", True,
+            interactive=False,
+        ))
+        assert not scope.require(JOBS).all()
+        jobs_command = scope.require(COMMANDS).get("jobs")
+        listing = await jobs_command.handler("history")
+        assert f"{job.id}  succeeded" in listing.message
+        output = await jobs_command.handler(f"history {job.id} 6")
+        assert output.status == "ok"
+        assert output.message.endswith("output")
+        tool = scope.require(TOOLS).resolve("job")
+        saved = await invoke_tool_function(tool, {
+            "action": "history", "id": job.id, "cursor": 6,
+        })
+        assert saved.kind == "succeeded"
+        assert saved.output.parts[0].text == output.message
+    finally:
+        await reopened.close()
+
+
+async def test_job_completion_wakes_idle_child_once_and_persists_the_notice(tmp_path):
+    from XBotv2.agentloop.api.contracts import AGENT_LOOP
+    from XBotv2.core.api.paths import RuntimePaths
+    from XBotv2.jobs.api.contracts import JOBS
+    from XBotv2.llm.impl.mock import MockLLM
+    from XBotv2.runtime import open_runtime
+    from XBotv2.session.api.contracts import (
+        SESSIONS,
+        THREAD_EVENTS,
+        OpenSession,
+        OpenThread,
+        ThreadNotActive,
+    )
+    from XBotv2.tests.runtime import engine_of
+
+    paths = RuntimePaths.from_data_dir(tmp_path / "data")
+    root = await open_runtime(paths=paths)
+    try:
+        sessions = root.require(SESSIONS)
+        await sessions.open(OpenSession(
+            "idle-child", "main", str(tmp_path), "mock", "new", True, interactive=False,
+        ))
+        model = MockLLM([{"content": "Ready."}])
+        child = await sessions.open_thread(OpenThread(
+            session_id="idle-child", thread_id="child", parent_thread_id="main",
+            mode="new", workspace_root=None, provider_name="mock", no_plugins=True,
+            model_override=model,
+        ))
+        jobs = child.require(JOBS)
+        job = await jobs.create(spec=_Spec(), owner="test")
+        runner = _Runner()
+        jobs.start(job.id, runner)
+        await asyncio.wait_for(runner.started.wait(), timeout=5)
+        sessions.idle_timeout = 0.001
+        await asyncio.sleep(0.01)
+        await sessions._reap_idle()
+        assert await sessions.locate("idle-child", "child") is child
+        await sessions.locate("idle-child", "main")
+
+        async with asyncio.timeout(5), aclosing(child.require(THREAD_EVENTS).subscribe()) as events:
+            runner.release.set()
+            await jobs.wait([job.id], timeout=5)
+            async for frame in events:
+                if frame.event.kind == "turn_ended":
+                    break
+        assert model.call_count == 1
+        await asyncio.sleep(0.01)
+        await sessions._reap_idle()
+        with pytest.raises(ThreadNotActive):
+            await sessions.locate("idle-child", "child")
+
+        reopened = await sessions.open_thread(OpenThread(
+            session_id="idle-child", thread_id="child", parent_thread_id="main",
+            mode="resume", workspace_root=None, provider_name=None,
+            no_plugins=True, model_override=model,
+        ))
+        loop = reopened.require(AGENT_LOOP)
+        assert not loop.pending_input_count
+        assert not await loop.resume_pending_inputs()
+        notices = [message for message in engine_of(reopened).messages
+                   if message.kind == "runtime_notice" and message.event == "job/completed"]
+        assert [message.id for message in notices] == [f"job-completed-{job.id}"]
+        assert model.call_count == 1
+    finally:
+        await root.close()

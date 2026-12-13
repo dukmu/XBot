@@ -188,10 +188,10 @@ export function SessionSidebar(props: SessionSidebarProps) {
               )}
             </section>
           ))}
-          <div className="catalog-pager" aria-label="Workspace pages">
+          {(props.workspacePage.canPrevious || props.workspacePage.canNext) && <div className="catalog-pager" aria-label="Workspace pages">
             <button className="text-button" type="button" disabled={!props.workspacePage.canPrevious || props.workspacePage.state === "loading"} onClick={props.onPreviousWorkspaces}>Previous workspaces</button>
             <button className="text-button" type="button" disabled={!props.workspacePage.canNext || props.workspacePage.state === "loading"} onClick={props.onNextWorkspaces}>Next workspaces</button>
-          </div>
+          </div>}
           <div className="sidebar-section-label">
             <span>{selectedWorkspace?.title || (scope.kind === "archived" ? "Archived sessions" : scope.kind === "workspace" ? "Workspace sessions" : "All sessions")}</span>
           </div>
@@ -220,10 +220,10 @@ export function SessionSidebar(props: SessionSidebarProps) {
           {!rows.length && props.catalog.state === "idle" && (
             <div className="sidebar-empty">{needle ? "No matches on this page" : "No sessions on this page"}</div>
           )}
-          <div className="catalog-pager" aria-label="Session pages">
+          {(props.catalog.canPrevious || props.catalog.canNext) && <div className="catalog-pager" aria-label="Session pages">
             <button className="text-button" type="button" disabled={!props.catalog.canPrevious || props.catalog.state === "loading"} onClick={props.onPreviousSessions}>Previous sessions</button>
             <button className="text-button" type="button" disabled={!props.catalog.canNext || props.catalog.state === "loading"} onClick={props.onNextSessions}>Next sessions</button>
-          </div>
+          </div>}
         </nav>
       </div>
     </aside>

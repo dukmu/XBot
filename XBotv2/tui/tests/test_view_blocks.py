@@ -51,7 +51,7 @@ def test_long_content_collapses_to_a_summary_and_a_preview() -> None:
     assert plan.lines == 40
     assert "tool output" in plan.head
     assert "40 lines" in plan.head
-    assert "ctrl+o" in plan.head
+    assert plan.head.startswith("▸ ")
     assert plan.body == "\n".join(
         f"line {index}" for index in range(BLOCK_PREVIEW_LINES)
     ), "a collapsed body is exactly the preview; the head carries the count"
@@ -62,7 +62,7 @@ def test_expanding_shows_the_whole_content() -> None:
     plan = plan_block(text, label="tool output", expanded=True)
     assert plan.collapsible is True
     assert plan.body == text
-    assert "ctrl+o" in plan.head
+    assert plan.head.startswith("▾ ")
 
 
 def test_the_cut_off_is_exactly_the_maximum() -> None:
@@ -85,7 +85,7 @@ def test_a_reader_can_fold_a_streaming_body() -> None:
         f"line {index}" for index in range(BLOCK_PREVIEW_LINES)
     )
     assert "streaming" in plan.head
-    assert "ctrl+o expands" in plan.head
+    assert plan.head.startswith("▸ ")
 
 
 def test_line_counting_ignores_a_trailing_newline() -> None:
@@ -216,7 +216,7 @@ async def test_think_block_collapses_when_streaming_finishes() -> None:
         assert block.region.height <= BLOCK_PREVIEW_LINES + 1
         assert "line 0" in block_text(block)
         assert "line 40" not in block_text(block)
-        assert "ctrl+o expands" in block.head_text
+        assert block.head_text.startswith("▸ ")
 
 
 async def test_a_regular_answer_remains_open_after_streaming() -> None:
@@ -287,6 +287,31 @@ async def test_manual_think_expansion_survives_stream_completion() -> None:
         assert block.region.height > BLOCK_MAX_LINES
         assert "line 41" in block_text(block)
 
+async def test_lazy_body_keeps_preview_visible_until_the_first_page_arrives():
+    import asyncio
+    from XBotv2.session.api.records import DisplayBodyPage
+    from XBotv2.tui.impl.view.blocks import LazyBodyBlock
+
+    release = asyncio.Event()
+
+    async def read(offset):
+        await release.wait()
+        return DisplayBodyPage(content="saved thinking", offset=offset, total=14, next_offset=None)
+
+    class AppWithLazyBlock(App):
+        def compose(self):
+            yield LazyBodyBlock("saved", length=14, reader=read, label="Think")
+
+    async with AppWithLazyBlock().run_test() as pilot:
+        block = pilot.app.query_one(LazyBodyBlock)
+        await pilot.click(block.head_widget)
+        assert block.expanded
+        assert block.shown_text == "saved"
+        release.set()
+        await pilot.pause()
+        assert block.shown_text == "saved thinking"
+
+
 async def test_lazy_body_pages_collapse_and_discard_late_response():
     import asyncio
     from XBotv2.session.api.records import DisplayBodyPage
@@ -311,6 +336,9 @@ async def test_lazy_body_pages_collapse_and_discard_late_response():
     async with app.run_test() as pilot:
         block = app.query_one("#lazy", LazyBodyBlock)
         block.toggle()
+        await pilot.pause()
+        assert block.shown_text == "A" * 4096
+        assert block.action_next_body_page()
         await asyncio.wait_for(requested.wait(), 5)
         block.toggle()
         release.set()
@@ -320,5 +348,11 @@ async def test_lazy_body_pages_collapse_and_discard_late_response():
         assert "B" * 100 not in block.shown_text
         block.toggle()
         await pilot.pause()
+        assert block.shown_text == "A" * 4096
+        assert block.action_next_body_page()
+        await pilot.pause()
         assert calls == [0, 4096, 0, 4096]
-        assert block.shown_text == "A" * 4096 + "B" * 4096
+        assert block.shown_text == "B" * 4096
+        assert block.action_previous_body_page()
+        await pilot.pause()
+        assert block.shown_text == "A" * 4096

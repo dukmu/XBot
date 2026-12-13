@@ -16,10 +16,11 @@ change?" guessing.
 from __future__ import annotations
 
 import asyncio
+from difflib import unified_diff
 import json
 import re
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Mapping
+from functools import partial
 from typing import Any
 
 import yaml
@@ -29,16 +30,25 @@ from rich.console import Console, ConsoleOptions, RenderResult
 from rich.markdown import Markdown
 from rich.segment import Segment
 from rich.text import Text
-from textual.containers import Vertical
+from textual.app import ComposeResult
+from textual.containers import Horizontal, Vertical
 from textual.css.query import NoMatches
 from textual.geometry import Size
 from textual.selection import Selection
 from textual.strip import Strip
 from textual.widget import Widget
-from textual.widgets import Static
+from textual.widgets import Button, Static
 
-from XBotv2.tui.impl.view.blocks import BLOCK_PREVIEW_LINES, ClampedBlock, LazyBodyBlock
+from XBotv2.session.api.records import DisplayBody, DisplayBodyPage
+from XBotv2.tui.impl.view.blocks import (
+    BLOCK_MAX_LINES,
+    BLOCK_PREVIEW_LINES,
+    ClampedBlock,
+    LazyBodyBlock,
+)
+from XBotv2.tui.impl.view.display import clip_cells, terminal_body, terminal_label
 from XBotv2.tui.impl.timeline import (
+    OPEN_TOOL_STATUSES,
     AssistantEntry,
     Delivery,
     Entry,
@@ -54,8 +64,11 @@ EntryWidget {
     width: 1fr;
     margin-bottom: 0;
 }
-EntryWidget.user, EntryWidget.assistant {
+EntryWidget.user, EntryWidget.assistant-reply {
     margin-bottom: 1;
+}
+EntryWidget.notice, EntryWidget.error {
+    margin: 1 0;
 }
 EntryWidget > .meta {
     height: auto;
@@ -65,29 +78,29 @@ EntryWidget > .attachments {
     height: auto;
     color: $text-muted;
 }
+EntryWidget > .turn-footer { height: auto; }
 EntryWidget > .body, EntryWidget > .reasoning {
     height: auto;
     width: 1fr;
 }
+EntryWidget.error > .body, EntryWidget.notice > .body {
+    padding-left: 2;
+}
+EntryWidget > .attachments { padding-left: 2; }
 EntryWidget ClampedBlock:focus {
     border-left: none;
     text-style: bold;
 }
-EntryWidget > .reasoning, EntryWidget > .tool-result { color: $text-muted; }
+EntryWidget > .reasoning {
+    color: ansi_default;
+}
+EntryWidget > .reasoning.collapsed > .block-body {
+    max-height: 2;
+}
+EntryWidget > .tool-call > .block-head { color: ansi_default; }
+EntryWidget > .tool-call > .block-body { text-style: dim; }
+EntryWidget > .tool-call.expanded > .block-body { text-style: none; }
 """
-
-
-@dataclass(frozen=True)
-class BlockVisibility:
-    """Which optional blocks the reader asked to see.
-
-    A rendering preference, not session state: it belongs to the person at the
-    terminal, not to the conversation, so nothing about it travels to the server
-    or reaches the reducer.
-    """
-
-    reasoning: bool = True
-    details: bool = True
 
 
 def block_choice(argument: str, *, current: bool) -> bool | None:
@@ -124,13 +137,25 @@ class TranscriptBody(Static):
         super().__init__(*args, **kwargs)
         self._preparing: tuple[_TranscriptMarkdown, int] | None = None
 
+    def update(self, content="", *, layout: bool = True) -> None:
+        previous = self.content
+        if layout and isinstance(previous, _TranscriptMarkdown) and isinstance(content, _TranscriptMarkdown):
+            width = self.content_size.width
+            if previous.has_width(width) and content.has_width(width):
+                layout = len(previous.lines_at(width)) != len(content.lines_at(width))
+        super().update(content, layout=layout)
+
     def _markdown_lines(self, width: int) -> tuple[Strip, ...]:
         content = self.content
         assert isinstance(content, _TranscriptMarkdown)
         lines = content.lines_at(width)
         if not content.has_width(width) and self._preparing != (content, width):
             self._preparing = (content, width)
-            self.run_worker(self._prepare_width(content, width), group="markdown-width", exclusive=True)
+            self.run_worker(
+                partial(self._prepare_width, content, width),
+                group="markdown-width",
+                exclusive=True,
+            )
         return lines
 
     async def _prepare_width(self, content: _TranscriptMarkdown, width: int) -> None:
@@ -184,16 +209,116 @@ class TranscriptBody(Static):
         return "\n".join(lines), "\n"
 
 
+class ArchivedMessageBody(Vertical):
+    """Render a bounded page of archived chat using the normal transcript body."""
+
+    PAGE_SIZE = 8192
+    DEFAULT_CSS = """
+    ArchivedMessageBody { height: auto; }
+    ArchivedMessageBody > TranscriptBody { height: auto; }
+    ArchivedMessageBody > Horizontal { height: 1; padding-left: 2; }
+    ArchivedMessageBody Button {
+        height: 1;
+        min-width: 0;
+        margin-right: 2;
+        padding: 0;
+        border: none;
+        background: ansi_default;
+        color: ansi_cyan;
+    }
+    ArchivedMessageBody Button:focus { text-style: underline; }
+    ArchivedMessageBody .archive-error { height: auto; padding-left: 2; color: ansi_yellow; }
+    """
+
+    def __init__(
+        self,
+        entry: AssistantEntry | UserEntry,
+        renderable: Text | Markdown,
+        read: Callable[[int, int], Awaitable[DisplayBodyPage]],
+        before_layout: Callable[[], None] | None,
+    ) -> None:
+        super().__init__(classes="body")
+        self._entry = entry
+        self._read = read
+        self._before_layout = before_layout
+        self._text = TranscriptBody(renderable)
+        self._error = Static("", classes="archive-error", markup=False)
+        self._previous = Button("← Previous", classes="archive-previous", compact=True)
+        self._next = Button("Continue →", classes="archive-continue", compact=True)
+        self._actions = Horizontal(self._previous, self._next)
+        self._error.display = self._actions.display = False
+        self._offset = 0
+        self._next_offset: int | None = None
+        self._retry_offset: int | None = None
+        self._started = False
+
+    def compose(self) -> ComposeResult:
+        yield self._text
+        yield self._error
+        yield self._actions
+
+    def load_preview(self) -> None:
+        if not self._started:
+            self._started = True
+            self._load(0, initial=True)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        offset = (
+            max(0, self._offset - self.PAGE_SIZE)
+            if event.button is self._previous
+            else self._retry_offset if self._retry_offset is not None else self._next_offset
+        )
+        if offset is not None:
+            self._load(offset)
+
+    def _load(self, offset: int, *, initial: bool = False) -> None:
+        self._previous.disabled = self._next.disabled = True
+        self.run_worker(self._load_page(offset, initial=initial), exclusive=True)
+
+    async def _load_page(self, offset: int, *, initial: bool) -> None:
+        try:
+            page = await self._read(offset, self.PAGE_SIZE)
+            end = offset + len(page.content)
+            if (
+                page.offset != offset
+                or not 0 < len(page.content) <= self.PAGE_SIZE
+                or end > page.total
+                or page.next_offset != (end if end < page.total else None)
+            ):
+                raise ValueError("Invalid message page")
+            renderable = await prepare_entry_body(self._entry, self, body=page.content)
+        except Exception as exc:  # noqa: BLE001 — keep the preview readable and offer retry
+            if initial and self._before_layout is not None:
+                self._before_layout()
+            self._error.update(f"Could not load message · {terminal_label(str(exc))}")
+            self._retry_offset = offset
+        else:
+            if initial and self._before_layout is not None:
+                self._before_layout()
+            self._text.update(renderable)
+            self._offset = offset
+            self._next_offset = page.next_offset
+            self._retry_offset = None
+            if not initial:
+                self.call_after_refresh(self._text.scroll_visible, animate=False, top=True)
+        self._error.display = self._retry_offset is not None
+        self._previous.display = self._offset > 0
+        self._next.display = self._retry_offset is not None or self._next_offset is not None
+        self._next.label = "Retry" if self._error.display else "Continue →"
+        self._actions.display = self._previous.display or self._next.display
+        self._previous.disabled = self._next.disabled = False
+
+
 _DELIVERY_NOTES: dict[Delivery, str] = {
     Delivery.PENDING: "sending…",
     Delivery.ACCEPTED: "",
     Delivery.FAILED: "not delivered",
 }
 
-_UNFINISHED_TOOL_STATUSES = frozenset({"pending", "running"})
 
 #: Notices the user explicitly asked for: reference output, not chatter.
-_REQUESTED_REPORTS = frozenset({"help", "status", "jobs"})
+_REQUESTED_REPORTS = frozenset({"help", "status", "jobs", "client", "provider"})
 _NOTICE_HEADERS = {
     "interaction:permission": "? Permission required",
     "interaction:user_input": "? Question",
@@ -215,22 +340,33 @@ def entry_header(entry: Entry, *, assistant_label: str = "Assistant") -> str:
     if isinstance(entry, ToolEntry):
         return _tool_call_label(entry)
     if isinstance(entry, NoticeEntry):
+        if entry.body_field == "summary":
+            return entry.text
+        if entry.notice_kind == "status" and not _inline_notice(entry):
+            return "/status"
         if entry.notice_kind in _NOTICE_HEADERS:
             return _interaction_summary(entry)
+        if entry.notice_kind in {"completion_notice", "turn_summary", "permission_review"}:
+            return entry.text
+        if entry.level in {"warning", "error", "debug"}:
+            return f"{entry.level}({entry.source or entry.notice_kind})"
+        if entry.notice_kind == "client_message":
+            return entry.source or "Notice"
         return _NOTICE_HEADERS.get(entry.notice_kind, entry.notice_kind)
     if isinstance(entry, ErrorEntry):
-        return "error"
+        return f"error({entry.source})"
     raise TypeError(f"Unsupported entry: {entry!r}")
 
 
-def entry_body(entry: Entry, *, visibility: BlockVisibility | None = None) -> str:
+def entry_body(entry: Entry) -> str:
     """The entry's body text, with structured payloads rendered readably."""
-    if isinstance(entry, (UserEntry, AssistantEntry)):
+    if isinstance(entry, AssistantEntry):
+        if entry.body_ref and entry.body_ref.length > len(entry.content):
+            return entry.content
+        return entry.content if entry.content.strip() else ""
+    if isinstance(entry, UserEntry):
         return entry.content
     if isinstance(entry, ToolEntry):
-        if visibility is not None and not visibility.details:
-            # The call itself stays visible in the header; only the payload goes.
-            return ""
         parts: list[str] = []
         if entry.args:
             parts.append(f"args: {format_payload(entry.args)}")
@@ -238,14 +374,18 @@ def entry_body(entry: Entry, *, visibility: BlockVisibility | None = None) -> st
             parts.append(f"result: {format_payload(entry.result)}")
         return "\n".join(parts)
     if isinstance(entry, NoticeEntry):
-        if entry.notice_kind in _NOTICE_HEADERS:
-            return ""
-        if entry.notice_kind == "context":
+        if entry.notice_kind in {"context", "permission_review"} or entry.body_field == "summary":
             return entry.detail
+        if entry.notice_kind in _NOTICE_HEADERS or _inline_notice(entry):
+            return ""
         return f"{entry.text}\n{entry.detail}".strip() if entry.detail else entry.text
     if isinstance(entry, ErrorEntry):
         return entry.message
     raise TypeError(f"Unsupported entry: {entry!r}")
+
+
+def _inline_notice(entry: NoticeEntry) -> bool:
+    return entry.body_ref is None and not entry.detail and "\n" not in entry.text
 
 
 def _interaction_summary(entry: NoticeEntry) -> str:
@@ -272,12 +412,8 @@ def block_label(entry: Entry) -> str:
     """What the summary row of this entry's block calls the content."""
     if isinstance(entry, ToolEntry):
         return "Output"
-    if isinstance(entry, AssistantEntry):
-        return "reply"
-    if isinstance(entry, UserEntry):
-        return "message"
     if isinstance(entry, NoticeEntry):
-        return entry.notice_kind
+        return entry.text if entry.notice_kind == "context" else entry.notice_kind
     return "output"
 
 
@@ -291,7 +427,7 @@ def clamped(entry: Entry) -> bool:
     """
     if isinstance(entry, (AssistantEntry, UserEntry, ErrorEntry)):
         return False
-    if isinstance(entry, NoticeEntry) and entry.notice_kind in _REQUESTED_REPORTS:
+    if isinstance(entry, NoticeEntry) and (entry.notice_kind in _REQUESTED_REPORTS or entry.notice_kind == "permission_review"):
         return False
     return True
 
@@ -300,37 +436,51 @@ def entry_classes(entry: Entry) -> str:
     return f"entry {entry.kind.value}"
 
 
-def entry_reasoning(
-    entry: Entry, *, visibility: BlockVisibility | None = None
-) -> Text | None:
-    """Model reasoning, rendered distinctly from the answer."""
-    if visibility is not None and not visibility.reasoning:
-        return None
-    if isinstance(entry, AssistantEntry) and entry.reasoning:
-        return Text(entry.reasoning, style="dim italic")
-    return None
-
-
 class _TranscriptMarkdown(Markdown):
     """Reuse Rich's output when Textual measures and paints the same document."""
 
-    def __init__(self, markup: str) -> None:
-        super().__init__(markup, code_theme="ansi_dark")
+    def __init__(self, markup: str, previous: _TranscriptMarkdown | None = None) -> None:
+        # Reference definitions can change the meaning of earlier blocks. Let
+        # the full parser handle documents that can contain them.
+        prefix = []
+        offset = 0
+        if previous is not None and markup.startswith(previous.markup) and "[" not in markup:
+            offset, count = previous._stable_prefix
+            prefix = previous.parsed[:count]
+        tail = markup[offset:]
+        super().__init__(tail, code_theme="ansi_dark")
+        self._stable_prefix = offset, len(prefix)
+        # Leave the final top-level block mutable. At a blank-line boundary the
+        # previous blocks can be carried into the next parse without reparsing.
+        for index in range(len(self.parsed) - 1, -1, -1):
+            token = self.parsed[index]
+            if token.level == 0 and token.nesting >= 0 and token.map is not None:
+                line = token.map[0]
+                if line:
+                    lines = tail.splitlines(keepends=True)
+                    if not lines[line - 1].strip():
+                        self._stable_prefix = offset + sum(map(len, lines[:line])), len(prefix) + index
+                break
+        self.parsed[:0] = prefix
+        self.markup = markup
         self._render_cache: list[tuple[Console, ConsoleOptions, tuple[Segment, ...]]] = []
         self._line_cache: tuple[tuple[int, tuple[Strip, ...]], ...] = ()
 
-    def prepare_lines(self, console: Console, options: ConsoleOptions) -> None:
+    def prepare_lines(
+        self, console: Console, options: ConsoleOptions, previous: _TranscriptMarkdown | None = None,
+    ) -> None:
         width = max(1, options.max_width - 2)
-        lines = tuple(
-            Strip.join((Strip([Segment("● " if index == 0 else "  ")]), Strip(line)))
-            for index, line in enumerate(Segment.split_and_crop_lines(
+        prior = previous.lines_at(options.max_width) if previous and previous.has_width(options.max_width) else ()
+        rows = []
+        for index, line in enumerate(Segment.split_and_crop_lines(
                 console.render(self, options.update_width(width)), width, pad=False, include_new_lines=False,
-            ))
-        )
+        )):
+            row = Strip([Segment("● " if index == 0 else "  "), *line])
+            rows.append(prior[index] if index < len(prior) and row == prior[index] else row)
         # Publish complete immutable rows; the UI never reads a partially built
         # result. Two widths cover the scrollbar transition without keeping an
         # unbounded collection of resize results.
-        self._line_cache = (*self._line_cache[-1:], (options.max_width, lines))
+        self._line_cache = (*self._line_cache[-1:], (options.max_width, tuple(rows)))
 
     def has_width(self, width: int) -> bool:
         return any(cached_width == width for cached_width, _ in self._line_cache)
@@ -356,14 +506,7 @@ class _TranscriptMarkdown(Markdown):
         yield from segments
 
 
-def entry_body_renderable(entry: Entry, *, body: str | None = None) -> Text | Markdown:
-    """The body, parsed as Markdown only when there is Markdown in it."""
-    body = entry_body(entry) if body is None else body
-    markdown = isinstance(entry, AssistantEntry) and looks_like_markdown(body)
-    if markdown:
-        # Parse the original source. Prefixing a heading with the speaker marker
-        # changes its Markdown semantics; add the marker to rendered rows instead.
-        return _TranscriptMarkdown(body)
+def _plain_entry_body(entry: Entry, body: str) -> Text:
     if isinstance(entry, UserEntry):
         note = _DELIVERY_NOTES[entry.delivery]
         body = _marked_text("❯", body, note=note)
@@ -383,8 +526,10 @@ def _marked_text(marker: str, body: str, *, note: str = "") -> str:
 
 class _PayloadDumper(yaml.SafeDumper):
     def represent_data(self, data: object) -> yaml.Node:
-        if isinstance(data, str) and "\n" in data:
-            return self.represent_scalar("tag:yaml.org,2002:str", data, style="|")
+        if isinstance(data, str):
+            data = terminal_body(data)
+            if "\n" in data:
+                return self.represent_scalar("tag:yaml.org,2002:str", data, style="|")
         return super().represent_data(data)
 
 
@@ -393,7 +538,7 @@ def format_payload(value: JsonValue) -> str:
     if value is None:
         return ""
     if isinstance(value, str):
-        return value
+        return terminal_body(value)
     if isinstance(value, (dict, list)):
         # Presentation only: literal blocks expose multiline values without
         # confusing real newlines with a user's literal backslash-n.
@@ -401,26 +546,46 @@ def format_payload(value: JsonValue) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2)
 
 
-def _attachment_text(entry: Entry) -> str:
-    labels = [f"[image: {name}]" for name in getattr(entry, "media_labels", ())]
+def _attachment_text(entry: Entry) -> tuple[str, str]:
+    if not isinstance(entry, (UserEntry, NoticeEntry, ToolEntry)):
+        return "", ""
+    labels = [f"[image: {terminal_label(name)}]" for name in entry.media_labels] if isinstance(entry, UserEntry) else []
+    identities = []
     seen = set()
-    for ref in (*getattr(entry, "media", ()), *getattr(entry, "artifacts", ())):
+    for ref in (*entry.media, *entry.artifacts):
         if ref.id in seen:
             continue
         seen.add(ref.id)
         if isinstance(entry, ToolEntry) and ref in entry.artifacts and ref.media_type.lower().startswith("text/"):
             continue
-        labels.append(f"[{ref.name or ref.id} · {ref.media_type} · {ref.id}]")
-    return "\n".join(labels)
+        name = terminal_label(ref.name or ref.id)
+        labels.append(f"[{name} · {terminal_label(ref.media_type)}]")
+        identities.append(f"{name}  {terminal_label(ref.id)}" if ref.name else name)
+    return "\n".join(labels), "\n".join(identities)
+
+
+def _attachments(entry: Entry) -> Static | None:
+    label, identities = _attachment_text(entry)
+    if not label:
+        return None
+    return _attachment_widget(label, identities)
+
+
+def _attachment_widget(label: str, identities: str) -> Static:
+    widget = Static(Text(label), classes="attachments")
+    widget.tooltip = Text(identities) if identities else None
+    return widget
 
 
 def entry_widget(
     entry: Entry,
     *,
     body_renderable: Text | Markdown | None,
+    expanded_block_lines: int = BLOCK_MAX_LINES,
     assistant_label: str = "Assistant",
-    visibility: BlockVisibility | None = None,
+    live_reasoning: bool = True,
     body_reader=None,
+    before_body_layout: Callable[[], None] | None = None,
 ) -> EntryWidget:
     """Build the widget for one entry.
 
@@ -430,86 +595,90 @@ def entry_widget(
     """
     children: list[Widget] = []
     if isinstance(entry, ToolEntry):
-        children.extend(_tool_blocks(entry, visibility=visibility, body_reader=body_reader))
-        if body_reader and (visibility is None or visibility.details):
-            for artifact in entry.artifacts:
-                if artifact.media_type.lower().startswith("text/"):
-                    children.append(LazyBodyBlock("", length=artifact.size, reader=lambda offset, identity=artifact.id: body_reader(entry.id, f"artifact:{identity}", offset), label=artifact.name or artifact.id, classes="tool-artifact", always_show_label=True, preview_lines=0, inline_label=True, unit="bytes"))
-        if attachment_text := _attachment_text(entry):
-            children.append(Static(Text(attachment_text), classes="attachments"))
-        return EntryWidget(*children, name=entry.id, classes=entry_classes(entry))
-    if isinstance(entry, NoticeEntry) and entry.notice_kind == "context":
-        if entry.body_ref and entry.body_ref.length > len(entry.body_ref.preview) and body_reader:
-            children.append(LazyBodyBlock(entry.body_ref.preview, length=entry.body_ref.length, reader=lambda offset: body_reader(entry.id, entry.body_field, offset), label=entry.text, classes="body"))
-        else:
-            children.append(_body_block(entry, entry.detail, renderable=body_renderable))
-        if attachment_text := _attachment_text(entry):
-            children.append(Static(Text(attachment_text), classes="attachments"))
-        return EntryWidget(*children, name=entry.id, classes=entry_classes(entry))
-    if not isinstance(entry, (UserEntry, AssistantEntry)):
-        children.append(Static(_header(entry, assistant_label), classes="meta"))
-    reasoning = entry_reasoning(entry, visibility=visibility)
-    if reasoning is not None:
-        reasoning_ref = entry.reasoning_ref if isinstance(entry, AssistantEntry) else None
-        if reasoning_ref and reasoning_ref.length > len(reasoning_ref.preview) and body_reader:
-            children.append(LazyBodyBlock(reasoning_ref.preview, length=reasoning_ref.length, reader=lambda offset: body_reader(entry.id, "reasoning", offset), label="Think", classes="reasoning", always_show_label=True))
-        else:
-            children.append(ClampedBlock(
-            str(reasoning.plain),
-            label="Think",
-            classes="reasoning",
-            always_show_label=True,
-            always_collapsible=True,
-            collapse_after_streaming=True,
-            streaming=isinstance(entry, AssistantEntry) and entry.streaming,
+        children.append(_tool_block(
+            entry, body_reader=body_reader, expanded_block_lines=expanded_block_lines,
         ))
-    body = entry_body(entry, visibility=visibility)
-    if body:
-        body_ref = getattr(entry, "body_ref", None)
-        if body_ref and body_ref.length > len(body_ref.preview) and body_reader:
-            children.append(LazyBodyBlock(body_ref.preview, length=body_ref.length, reader=lambda offset: body_reader(entry.id, getattr(entry, "body_field", "content"), offset), label=block_label(entry), classes="body"))
-        else:
-            children.append(_body_block(entry, body, renderable=body_renderable))
-    if attachment_text := _attachment_text(entry):
-        children.append(Static(Text(attachment_text), classes="attachments"))
-    return EntryWidget(*children, name=entry.id, classes=entry_classes(entry))
+        children.extend(_tool_artifact_blocks(entry, expanded_block_lines, body_reader))
+    elif isinstance(entry, NoticeEntry) and entry.notice_kind == "context":
+        children.append(_body_block(
+            entry, entry.detail, renderable=body_renderable,
+            max_lines=expanded_block_lines, body_reader=body_reader,
+        ))
+    else:
+        if not isinstance(entry, (UserEntry, AssistantEntry)):
+            children.append(Static(_header(entry, assistant_label), classes="meta"))
+        if isinstance(entry, AssistantEntry) and _has_reasoning(entry, body_reader):
+            children.append(_reasoning_block(entry, live_reasoning, expanded_block_lines, body_reader))
+        if body := entry_body(entry):
+            children.append(_body_block(
+                entry, body, renderable=body_renderable, max_lines=expanded_block_lines,
+                body_reader=body_reader, before_body_layout=before_body_layout,
+            ))
+    if attachments := _attachments(entry):
+        children.append(attachments)
+    if entry.turn_footer:
+        children.append(Static(_turn_summary(entry.turn_footer), classes="turn-footer"))
+    widget = EntryWidget(*children, name=entry.id, classes=entry_classes(entry))
+    if isinstance(entry, AssistantEntry):
+        widget.set_class(bool(entry_body(entry) or entry.turn_footer), "assistant-reply")
+        widget.display = bool(children)
+    return widget
 
 
 async def prepare_entry_body(
     entry: Entry, viewport: Widget,
-    *, visibility: BlockVisibility | None = None,
+    *, body: str | None = None, mounted: EntryWidget | None = None,
 ) -> Text | Markdown | None:
     if isinstance(entry, ToolEntry):
         return None
-    body = entry_body(entry, visibility=visibility)
+    if body is None:
+        body = entry_body(entry)
     if not body:
         return None
+    body = terminal_body(body)
+    if isinstance(entry, (UserEntry, AssistantEntry)):
+        body = body.rstrip()
     if not isinstance(entry, AssistantEntry) or not looks_like_markdown(body):
-        return entry_body_renderable(entry, body=body)
+        return _plain_entry_body(entry, body)
     console = viewport.app.console
     options = viewport.app.console_options.update(
-        width=max(1, viewport.content_size.width), highlight=False,
+        width=max(1, viewport.scrollable_content_region.width), highlight=False,
     )
-    scrollbar_width = viewport.styles.scrollbar_size_vertical
+    widget = _child(mounted, ".body") if mounted is not None and entry.streaming else None
+    previous = widget.content if isinstance(widget, TranscriptBody) else None
 
-    def prepare() -> Text | Markdown:
-        renderable = entry_body_renderable(entry, body=body)
-        # A growing answer may make the viewport's scrollbar appear during
-        # layout. Prepare both widths so that transition also stays off the UI
-        # thread. Only Rich objects are touched here; widgets stay on the UI loop.
-        for width in (options.max_width, max(1, options.max_width - scrollbar_width)):
-            assert isinstance(renderable, _TranscriptMarkdown)
-            renderable.prepare_lines(console, options.update_width(width))
+    def prepare() -> Markdown:
+        prior = previous if isinstance(previous, _TranscriptMarkdown) else None
+        renderable = _TranscriptMarkdown(body, prior)
+        renderable.prepare_lines(console, options, prior)
         return renderable
 
     return await asyncio.to_thread(prepare)
 
 
-def _body_block(entry: Entry, body: str, *, renderable: Text | Markdown | None) -> Widget:
+def _body_block(
+    entry: Entry, body: str, *, renderable: Text | Markdown | None, max_lines: int,
+    body_reader=None, before_body_layout: Callable[[], None] | None = None,
+) -> Widget:
+    body_ref = entry.body_ref if isinstance(entry, (UserEntry, AssistantEntry, NoticeEntry)) else None
+    if body_reader is not None and body_ref and body_ref.length > len(body):
+        if isinstance(entry, (UserEntry, AssistantEntry)):
+            assert renderable is not None
+            return ArchivedMessageBody(
+                entry, renderable,
+                lambda offset, limit: body_reader(entry.id, "content", offset, limit=limit),
+                before_body_layout,
+            )
+        assert isinstance(entry, NoticeEntry)
+        return LazyBodyBlock(
+            body_ref.preview, length=body_ref.length,
+            reader=lambda offset: body_reader(entry.id, entry.body_field, offset),
+            label=block_label(entry), classes="body", max_lines=max_lines, limit_expanded=True,
+        )
     if isinstance(entry, NoticeEntry) and entry.notice_kind == "context":
         return ClampedBlock(
-            body, label=entry.text, classes="body",
-            always_collapsible=True, preview_lines=0,
+            body, label=block_label(entry), classes="body",
+            always_collapsible=True, preview_lines=0, max_lines=max_lines, limit_expanded=True,
         )
     if not clamped(entry):
         assert renderable is not None
@@ -523,6 +692,7 @@ def _body_block(entry: Entry, body: str, *, renderable: Text | Markdown | None) 
         always_collapsible=isinstance(entry, ToolEntry),
         streaming=isinstance(entry, AssistantEntry) and entry.streaming,
         preview_lines=preview_lines,
+        max_lines=max_lines, limit_expanded=True,
     )
 
 
@@ -531,9 +701,12 @@ async def update_entry_widget(
     entry: Entry,
     *,
     body_renderable: Text | Markdown | None,
+    expanded_block_lines: int = BLOCK_MAX_LINES,
     assistant_label: str = "Assistant",
-    visibility: BlockVisibility | None = None,
+    live_reasoning: bool = True,
     previous: Entry | None = None,
+    body_reader=None,
+    before_body_layout: Callable[[], None] | None = None,
 ) -> bool:
     """Refresh a widget in place from its own entry.
 
@@ -544,88 +717,142 @@ async def update_entry_widget(
     """
     if not widget.is_mounted:
         return False
-    attachment_text = _attachment_text(entry)
+    footer = _child(widget, ".turn-footer") if entry.turn_footer or (previous and previous.turn_footer) else None
+    attachment_text, artifact_ids = _attachment_text(entry)
     attachments = _child(widget, ".attachments")
     if attachment_text and attachments is None:
-        await widget.mount(Static(Text(attachment_text), classes="attachments"))
+        await widget.mount(_attachment_widget(attachment_text, artifact_ids), before=footer)
     elif attachment_text and attachments is not None:
         attachments.update(Text(attachment_text))
+        attachments.tooltip = Text(artifact_ids) if artifact_ids else None
     elif attachments is not None:
         await attachments.remove()
+    if previous is None or entry.turn_footer != previous.turn_footer:
+        if entry.turn_footer:
+            summary = _turn_summary(entry.turn_footer)
+            if footer is None:
+                footer = Static(summary, classes="turn-footer")
+                await widget.mount(footer)
+            else:
+                footer.update(summary)
+        elif footer is not None:
+            await footer.remove()
+    if isinstance(entry, ToolEntry):
+        await _sync_tool_block(widget, entry, expanded_block_lines=expanded_block_lines, body_reader=body_reader)
+        if not isinstance(previous, ToolEntry) or previous.artifacts != entry.artifacts:
+            artifacts = widget.query(".tool-artifact")
+            await artifacts.remove()
+            blocks = _tool_artifact_blocks(entry, expanded_block_lines, body_reader)
+            if blocks:
+                await widget.mount(*blocks, before=_child(widget, ".attachments") or _child(widget, ".turn-footer"))
+        return True
     meta = _child(widget, ".meta")
-    if meta is not None and (
-        previous is None
-        or entry_header(previous, assistant_label=assistant_label)
-        != entry_header(entry, assistant_label=assistant_label)
+    if meta is not None:
+        header = _header(entry, assistant_label)
+        if meta.content != header:
+            meta.update(header)
+    if isinstance(entry, AssistantEntry) and (
+        not isinstance(previous, AssistantEntry)
+        or entry.streaming != previous.streaming
+        or entry.reasoning != previous.reasoning
+        or entry.reasoning_ref != previous.reasoning_ref
     ):
-        meta.update(_header(entry, assistant_label))
-    streaming = isinstance(entry, AssistantEntry) and entry.streaming
-    previous_streaming = isinstance(previous, AssistantEntry) and previous.streaming
-    if (
-        previous is None
-        or streaming != previous_streaming
-        or entry_reasoning(previous, visibility=visibility)
-        != entry_reasoning(entry, visibility=visibility)
-    ):
-        await _sync_reasoning(widget, entry, visibility=visibility, streaming=streaming)
-    if entry_body_changed(entry, previous, visibility=visibility):
+        await _sync_reasoning(widget, entry, live_reasoning, expanded_block_lines, body_reader)
+    if entry_body_changed(entry, previous):
         await _sync_body(
-            widget, entry, visibility=visibility, streaming=streaming,
-            renderable=body_renderable,
+            widget, entry,
+            renderable=body_renderable, max_lines=expanded_block_lines,
+            body_reader=body_reader, before_body_layout=before_body_layout,
         )
+    if isinstance(entry, AssistantEntry):
+        reply = bool(entry_body(entry) or entry.turn_footer)
+        widget.set_class(reply, "assistant-reply")
+        widget.display = reply or _has_reasoning(entry, body_reader)
     return True
 
 
-def entry_body_changed(
-    entry: Entry, previous: Entry | None, *, visibility: BlockVisibility | None = None,
-) -> bool:
+def entry_body_changed(entry: Entry, previous: Entry | None) -> bool:
     return (
         not isinstance(entry, AssistantEntry)
         or not isinstance(previous, AssistantEntry)
-        or entry.streaming != previous.streaming
-        or entry_body(previous, visibility=visibility) != entry_body(entry, visibility=visibility)
+        or entry.body_ref != previous.body_ref
+        or entry_body(previous) != entry_body(entry)
     )
 
 
-async def _sync_reasoning(
-    widget: EntryWidget,
-    entry: Entry,
-    *,
-    visibility: BlockVisibility | None,
-    streaming: bool,
-) -> None:
-    existing = _child(widget, ".reasoning")
-    reasoning = entry_reasoning(entry, visibility=visibility)
-    if reasoning is None:
-        if existing is not None:
-            await existing.remove()
-        return
-    if isinstance(existing, ClampedBlock):
-        existing.show(str(reasoning.plain), streaming=streaming)
-        return
-    before = widget.children[0] if widget.children else None
-    block = ClampedBlock(
-        str(reasoning.plain),
+def _reasoning_source(entry: AssistantEntry, body_reader) -> DisplayBody | None:
+    ref = entry.reasoning_ref
+    return ref if body_reader is not None and ref and ref.length > len(entry.reasoning) else None
+
+
+def _has_reasoning(entry: AssistantEntry, body_reader) -> bool:
+    return bool(entry.reasoning.strip()) or _reasoning_source(entry, body_reader) is not None
+
+
+def _reasoning_block(
+    entry: AssistantEntry, live_reasoning: bool, max_lines: int, body_reader, *, expanded: bool = False,
+) -> ClampedBlock:
+    if ref := _reasoning_source(entry, body_reader):
+        return LazyBodyBlock(
+            entry.reasoning.strip(), length=ref.length,
+            reader=lambda offset: body_reader(entry.id, "reasoning", offset),
+            label="Think", classes="reasoning", always_show_label=True,
+            max_lines=max_lines, limit_expanded=True, expanded=expanded,
+        )
+    return ClampedBlock(
+        entry.reasoning.strip(),
         label="Think",
         classes="reasoning",
         always_show_label=True,
         always_collapsible=True,
         collapse_after_streaming=True,
-        streaming=streaming,
+        expanded=expanded,
+        streaming=entry.streaming,
+        auto_expand_streaming=live_reasoning,
+        preview_lines=0 if entry.streaming and not live_reasoning else BLOCK_PREVIEW_LINES,
+        max_lines=max_lines, limit_expanded=True,
     )
-    if before is not None:
-        await widget.mount(block, before=before)
-    else:
-        await widget.mount(block)
+
+
+async def _sync_reasoning(
+    widget: EntryWidget, entry: AssistantEntry, live_reasoning: bool, max_lines: int, body_reader,
+) -> None:
+    existing = _child(widget, ".reasoning")
+    if not _has_reasoning(entry, body_reader):
+        if existing is not None:
+            await existing.remove()
+        return
+    ref = _reasoning_source(entry, body_reader)
+    if isinstance(existing, LazyBodyBlock) and ref is not None:
+        existing.update_source(
+            entry.reasoning.strip(), length=ref.length,
+            reader=lambda offset: body_reader(entry.id, "reasoning", offset),
+            unit=existing.unit, marker_style=existing.marker_style,
+        )
+        return
+    if isinstance(existing, ClampedBlock) and not isinstance(existing, LazyBodyBlock) and ref is None:
+        existing.auto_expand_streaming = live_reasoning
+        existing.preview_lines = 0 if entry.streaming and not live_reasoning else BLOCK_PREVIEW_LINES
+        existing.show(entry.reasoning.strip(), streaming=entry.streaming)
+        return
+    expanded = False
+    if isinstance(existing, ClampedBlock):
+        existing.show(entry.reasoning.strip(), streaming=entry.streaming)
+        expanded = existing.expanded
+        await existing.remove()
+    await widget.mount(
+        _reasoning_block(entry, live_reasoning, max_lines, body_reader, expanded=expanded), before=0,
+    )
 
 
 async def _sync_body(
     widget: EntryWidget,
     entry: Entry,
     *,
-    visibility: BlockVisibility | None,
-    streaming: bool,
     renderable: Text | Markdown | None,
+    max_lines: int,
+    body_reader=None,
+    before_body_layout: Callable[[], None] | None = None,
 ) -> None:
     """Bring the body in line with the entry, updating the block in place.
 
@@ -633,28 +860,33 @@ async def _sync_body(
     the reader would lose their place in it (and the scroll position inside a
     clamped block) on every delta.
     """
-    if isinstance(entry, ToolEntry):
-        await _sync_tool_blocks(widget, entry, visibility=visibility)
-        return
     existing = _child(widget, ".body")
-    body = entry_body(entry, visibility=visibility)
+    body = entry_body(entry)
     if not body:
         if existing is not None:
             await existing.remove()
         return
     wants_clamped = clamped(entry)
     if isinstance(existing, ClampedBlock) and wants_clamped:
-        existing.show(
-            body, renderable=renderable, streaming=streaming
-        )
+        existing.show(body, renderable=renderable)
         return
-    if isinstance(existing, Static) and not wants_clamped:
+    body_ref = entry.body_ref if isinstance(entry, (UserEntry, AssistantEntry, NoticeEntry)) else None
+    if isinstance(existing, Static) and not wants_clamped and (
+        body_reader is None or not body_ref or body_ref.length <= len(body)
+    ):
         assert renderable is not None
         existing.update(renderable)
         return
     if existing is not None:
         await existing.remove()
-    await widget.mount(_body_block(entry, body, renderable=renderable))
+    attachments = _child(widget, ".attachments")
+    await widget.mount(
+        _body_block(
+            entry, body, renderable=renderable, max_lines=max_lines,
+            body_reader=body_reader, before_body_layout=before_body_layout,
+        ),
+        before=attachments or _child(widget, ".turn-footer"),
+    )
 
 
 def looks_like_markdown(text: str) -> bool:
@@ -672,28 +904,91 @@ def looks_like_markdown(text: str) -> bool:
     return False
 
 
+def _turn_summary(text: str) -> Text:
+    return Text(f"─ {terminal_label(text)}", style="dim not bold")
+
+
 def _header(entry: Entry, assistant_label: str) -> Text:
-    return Text(entry_header(entry, assistant_label=assistant_label))
+    label = entry_header(entry, assistant_label=assistant_label)
+    if isinstance(entry, NoticeEntry) and entry.notice_kind == "turn_summary":
+        return _turn_summary(entry.text)
+    if isinstance(entry, NoticeEntry) and entry.notice_kind == "completion_notice":
+        return Text(f"• {terminal_label(entry.text)}", style="dim not bold")
+    if isinstance(entry, ErrorEntry):
+        return Text(f"× {terminal_label(label)}", style="red")
+    if isinstance(entry, NoticeEntry):
+        if entry.notice_kind in _NOTICE_HEADERS:
+            return Text(terminal_label(label))
+        markers = {"warning": ("!", "yellow"), "error": ("×", "red"), "debug": ("·", "dim")}
+        marker, style = markers.get(entry.level, ("•", "dim not bold"))
+        if _inline_notice(entry) and entry.text and label != entry.text:
+            label = f"{label} · {entry.text}" if entry.level in markers or entry.source else entry.text
+        return Text(f"{marker} {terminal_label(label)}", style=style)
+    return Text(terminal_label(label))
 
 
 def _tool_call_label(entry: ToolEntry) -> str:
-    call = entry.name
+    command = entry.args.get("command") or _archived_command(entry)
+    if entry.name in {"shell", "start_shell"} and isinstance(command, str) and command.strip():
+        if entry.status in OPEN_TOOL_STATUSES:
+            verb = "Running" if entry.status == "running" else "Preparing"
+        else:
+            verb = "Started" if entry.name == "start_shell" and entry.status == "success" else "Ran"
+        first, separator, _ = command.lstrip().partition("\n")
+        preview = terminal_label(first).strip() + (" …" if separator else "")
+        return f"● {verb} {clip_cells(preview, 48)}"
+    call = terminal_label(entry.name)
     arguments = _tool_arguments(entry.args)
     if arguments:
         call = f"{call}({arguments})"
     elif entry.args_ref is not None and entry.args_ref.length > 2:
         call = f"{call}(…)"
-    elif entry.status in _UNFINISHED_TOOL_STATUSES:
+    elif entry.status in OPEN_TOOL_STATUSES:
         call = f"{call}(*)"
     return f"● {call}"
 
 
-def _tool_outcome_label(entry: ToolEntry) -> str:
-    if entry.status in _UNFINISHED_TOOL_STATUSES:
-        return f"  ⎿ {entry.status.title()}…"
-    elapsed = max(0.0, entry.finished_at - entry.started_at)
-    outcome = "Done" if entry.status == "success" else entry.status.title()
-    return f"  ⎿ {outcome} · {elapsed:.1f}s"
+def _archived_command(entry: ToolEntry) -> str:
+    if ref := entry.text_args.get("command"):
+        return ref.preview
+    if entry.name not in {"shell", "start_shell"} or entry.args_ref is None:
+        return ""
+    preview = entry.args_ref.preview
+    matched = re.search(r'"command"\s*:\s*"((?:[^"\\]|\\.)*)', preview)
+    if matched is None:
+        return ""
+    try:
+        return json.loads(f'"{matched[1]}"')
+    except ValueError:
+        return matched[1]
+
+
+def _tool_outcome_label(entry: ToolEntry, result: str) -> str:
+    if entry.status in OPEN_TOOL_STATUSES:
+        return ""
+    if entry.name == "edit" and entry.status == "success":
+        try:
+            edit = json.loads(result)
+        except ValueError:
+            edit = None
+        if isinstance(edit, dict):
+            if edit.get("changed") is False:
+                return "  ⎿ No changes"
+            if count := edit.get("replacements"):
+                return f"  ⎿ {count} {'replacement' if count == 1 else 'replacements'}"
+        return "  ⎿ Done"
+    preview = clip_cells(terminal_label(result.lstrip().partition("\n")[0]), 36)
+    if entry.status == "success":
+        summary = preview or "Done"
+    else:
+        summary = f"{entry.status.title()} · {preview}" if preview else entry.status.title()
+    return f"  ⎿ {summary}"
+
+
+def _tool_marker_style(entry: ToolEntry) -> str:
+    if entry.status in OPEN_TOOL_STATUSES:
+        return "magenta"
+    return "bold green" if entry.status == "success" else "bold red"
 
 
 def _tool_arguments(args: Mapping[str, Any]) -> str:
@@ -702,55 +997,214 @@ def _tool_arguments(args: Mapping[str, Any]) -> str:
         return ""
     summary = ", ".join(f"{key}: {format_payload(value)}" for key, value in args.items())
     summary = " ".join(summary.split())
-    return summary if len(summary) <= 34 else f"{summary[:31]}…"
+    return clip_cells(terminal_label(summary), 34)
 
 
-def _tool_blocks(
-    entry: ToolEntry, *, visibility: BlockVisibility | None, body_reader=None
-) -> tuple[ClampedBlock, ClampedBlock]:
-    details = visibility is None or visibility.details
-    args = format_payload(entry.args) if details and entry.args else ""
-    result = format_payload(entry.result) if details and entry.result not in ("", None) else ""
-    def block(ref, text, field, label, classes):
-        if details and ref and ref.length > len(ref.preview) and body_reader and entry.status not in _UNFINISHED_TOOL_STATUSES:
-            return LazyBodyBlock(ref.preview, length=ref.length, reader=lambda offset: body_reader(entry.id, field, offset), label=label, classes=classes, always_show_label=True, preview_lines=0, inline_label=True)
-        return ClampedBlock(text, label=label, classes=classes, always_show_label=True, always_collapsible=bool(text), preview_lines=0, inline_label=True)
+_BODY_PAGE_SIZE = 4096
 
-    return (
-        block(entry.args_ref, entry.args_ref.preview if entry.args_ref else args, "args", _tool_call_label(entry), "tool-call"),
-        block(entry.result_ref, result, "result", _tool_outcome_label(entry), "tool-result"),
+
+def _tool_input(entry: ToolEntry) -> tuple[str, str] | None:
+    args = entry.args
+    ref = entry.args_ref
+    if not args and ref is not None and ref.length == len(ref.preview):
+        try:
+            decoded = json.loads(ref.preview)
+        except ValueError:
+            return None
+        if isinstance(decoded, dict):
+            args = decoded
+    command = args.get("command")
+    if entry.name in {"shell", "start_shell"} and isinstance(command, str):
+        metadata = [f"{key}: {format_payload(value)}" for key, value in args.items() if key != "command" and value is not None]
+        return "Command", command + ("\n\n" + "\n".join(metadata) if metadata else "")
+    if entry.name == "edit" and isinstance(args.get("path"), str):
+        path = args["path"]
+        if args.get("mode") == "patch" and isinstance(args.get("patch"), str):
+            return "Patch", args["patch"]
+        if args.get("mode") == "replace" and all(isinstance(args.get(key), str) for key in ("old_text", "new_text")):
+            diff = list(unified_diff(
+                args["old_text"].splitlines(keepends=True),
+                args["new_text"].splitlines(keepends=True),
+                lineterm="",
+            ))
+            return f"Changes · {path}", "\n".join(line.removesuffix("\n") for line in diff[2:] if not line.startswith("@@ "))
+        if isinstance(args.get("content"), str):
+            return f"Contents · {path}", args["content"]
+    return None
+
+
+def _tool_renderable(text: str, *, diff: bool) -> Text:
+    rendered = Text()
+    for index, line in enumerate(terminal_body(text).split("\n")):
+        if index:
+            rendered.append("\n")
+        if line in {"Command", "Patch"} or line.startswith(("Changes · ", "Contents · ")):
+            style = "bold"
+        elif line.startswith(("@@", "--- ", "+++ ")) and diff:
+            style = "dim"
+        elif line.startswith(("+", "-")) and diff:
+            style = "green" if line.startswith("+") else "red"
+        else:
+            style = ""
+        rendered.append(line, style=style)
+    return rendered
+
+
+def _shell_output_artifact(entry: ToolEntry):
+    if entry.name == "shell" and len(entry.artifacts) == 1:
+        artifact = entry.artifacts[0]
+        if artifact.media_type.lower().startswith("text/"):
+            return artifact
+    return None
+
+
+def _tool_artifact_blocks(entry: ToolEntry, max_lines: int, body_reader) -> list[LazyBodyBlock]:
+    if body_reader is None:
+        return []
+    shell_output = _shell_output_artifact(entry)
+    return [
+        LazyBodyBlock(
+            "", length=artifact.size,
+            reader=lambda offset, identity=artifact.id: body_reader(entry.id, f"artifact:{identity}", offset),
+            label=artifact.name or artifact.id, classes="tool-artifact", always_show_label=True,
+            preview_lines=0, inline_label=True, unit="bytes", max_lines=max_lines, limit_expanded=True,
+        )
+        for artifact in entry.artifacts
+        if artifact != shell_output and artifact.media_type.lower().startswith("text/")
+    ]
+
+
+def _tool_block(
+    entry: ToolEntry,
+    *,
+    expanded_block_lines: int,
+    body_reader=None,
+    existing: Widget | None = None,
+) -> ClampedBlock:
+    args = (
+        entry.live_args
+        if entry.live_args is not None
+        else entry.args_ref.preview
+        if entry.args_ref
+        else format_payload(entry.args)
+        if entry.args
+        else ""
     )
+    result = (
+        entry.result_ref.preview
+        if entry.result_ref
+        else format_payload(entry.result)
+        if entry.result not in ("", None)
+        else ""
+    )
+    shell = entry.name == "shell"
+    artifact = _shell_output_artifact(entry) if body_reader else None
+    sections = []
+    presentation = _tool_input(entry)
+    if presentation is not None:
+        label, value = presentation
+        heading = f"{label}\n"
+        sections.extend(((heading, None, len(heading)), (value, None, len(value))))
+    elif entry.text_args:
+        key, ref = next(iter(entry.text_args.items()))
+        heading = f"{key.title()}\n"
+        value = entry.live_args if entry.live_args is not None else ref.preview
+        sections.extend(((heading, None, len(heading)), (value, f"argument:{key}", ref.length)))
+    elif args:
+        sections.append(("IN\n", None, 3))
+        sections.append((args, "args", entry.args_ref.length if entry.args_ref else len(args)))
+    if result or artifact:
+        label = ("\n\n" if sections else "") + ("STDOUT / STDERR\n" if shell else "OUTPUT\n")
+        sections.append((label, None, len(label)))
+        if artifact is not None:
+            sections.append(("", f"artifact:{artifact.id}", artifact.size))
+        else:
+            sections.append((result, "result", entry.result_ref.length if entry.result_ref else len(result)))
+
+    options = dict(
+        label=_tool_call_label(entry),
+        classes="tool-call",
+        always_show_label=True,
+        collapsed_preview=_tool_outcome_label(entry, result),
+        preview_lines=0,
+        inline_label=True,
+        max_lines=expanded_block_lines,
+        limit_expanded=True,
+        marker_style=_tool_marker_style(entry),
+    )
+    total = sum(length for _, _, length in sections)
+    if not body_reader or (entry.live_args is None and total <= _BODY_PAGE_SIZE and all(
+        length == len(value) for value, _, length in sections
+    )):
+        text = "".join(value for value, _, _ in sections)
+        renderable = None if presentation is None else _tool_renderable(
+            text, diff=presentation[0] == "Patch" or presentation[0].startswith("Changes · "),
+        )
+        if type(existing) is ClampedBlock:
+            existing.label = options["label"]
+            existing.always_collapsible = bool(text)
+            existing.collapsed_preview = options["collapsed_preview"]
+            existing.show(text, renderable=renderable, marker_style=options["marker_style"])
+            return existing
+        return ClampedBlock(text, renderable=renderable, always_collapsible=bool(text), **options)
+
+    async def read(offset: int) -> DisplayBodyPage:
+        end = min(offset + _BODY_PAGE_SIZE, total)
+        position = 0
+        pieces = []
+        for value, field, length in sections:
+            start = max(offset - position, 0)
+            stop = min(length, end - position)
+            position += length
+            if start >= stop:
+                continue
+            if stop <= len(value):
+                pieces.append(value[start:stop])
+            else:
+                page = await body_reader(entry.id, field, start, limit=stop - start)
+                if page.offset != start or (page.next_offset or page.total) != stop:
+                    raise ValueError("Tool body range is no longer available")
+                pieces.append(page.content)
+        return DisplayBodyPage(
+            content="".join(pieces),
+            offset=offset,
+            total=total,
+            next_offset=end if end < total else None,
+        )
+
+    preview = "".join(value[:512] for value, _, _ in sections)
+    unit = "" if artifact else "chars"
+    if isinstance(existing, LazyBodyBlock):
+        existing.label = options["label"]
+        existing.collapsed_preview = options["collapsed_preview"]
+        existing.update_source(preview, length=total, reader=read, unit=unit, marker_style=options["marker_style"])
+        return existing
+    return LazyBodyBlock(preview, length=total, reader=read, unit=unit, **options)
 
 
-async def _sync_tool_blocks(
+async def _sync_tool_block(
     widget: EntryWidget,
     entry: ToolEntry,
     *,
-    visibility: BlockVisibility | None,
+    expanded_block_lines: int,
+    body_reader=None,
 ) -> None:
-    details = visibility is None or visibility.details
-    texts = (
-        entry.args_ref.preview if details and entry.args_ref else format_payload(entry.args) if details and entry.args else "",
-        format_payload(entry.result)
-        if details and entry.result not in ("", None)
-        else "",
+    existing = _child(widget, ".tool-call")
+    updated = _tool_block(
+        entry,
+        expanded_block_lines=expanded_block_lines,
+        body_reader=body_reader,
+        existing=existing,
     )
-    for index, (selector, label, text) in enumerate(
-        zip(
-            (".tool-call", ".tool-result"),
-            (_tool_call_label(entry), _tool_outcome_label(entry)),
-            texts,
-        )
-    ):
-        existing = _child(widget, selector)
-        if isinstance(existing, ClampedBlock):
-            existing.label = label
-            existing.always_collapsible = bool(text)
-            existing.show(text)
-        else:  # pragma: no cover - the classes are owned by this module
-            if existing is not None:
-                await existing.remove()
-            await widget.mount(_tool_blocks(entry, visibility=visibility)[index])
+    if existing is updated:
+        return
+    if existing is None:
+        await widget.mount(updated, before=0)
+    else:
+        await widget.mount(updated, before=existing)
+        if isinstance(existing, ClampedBlock) and existing.expanded:
+            updated.toggle()
+        await existing.remove()
 
 
 def _child(widget: EntryWidget, selector: str) -> Widget | None:
@@ -770,10 +1224,8 @@ __all__ = [
     "EntryWidget",
     "entry_body",
     "entry_body_changed",
-    "entry_body_renderable",
     "entry_classes",
     "entry_header",
-    "entry_reasoning",
     "entry_widget",
     "format_payload",
     "looks_like_markdown",

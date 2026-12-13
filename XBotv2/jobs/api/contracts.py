@@ -4,23 +4,26 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
-from typing import Literal, Protocol
+from typing import Literal, Protocol, runtime_checkable
 from XBotv2.core.api.operations import EmptyRequest, Operation
-from pydantic import BaseModel, ConfigDict, Field
+from XBotv2.core.api.artifacts import ArtifactRef
+from pydantic import BaseModel, ConfigDict, Field, JsonValue
 from xcore.api.services import ServiceKey
 from xcore.api.events import EventKey
 
 
 class JobsConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    completed_limit: int = Field(default=100, ge=1)
-    completed_bytes: int = Field(default=8 * 1024 * 1024, ge=1)
+    completed_limit: int = Field(default=100, ge=0)
+    completed_bytes: int = Field(default=8 * 1024 * 1024, ge=0)
+
 
 JobId = str
 JobStateName = Literal[
     "queued", "running", "succeeded", "failed_before_start", "failed_running",
     "cancelled_before_start", "cancelled_running",
 ]
+ACTIVE_JOB_STATES: frozenset[JobStateName] = frozenset({"queued", "running"})
 WaitMode = Literal["any", "all"]
 MAX_SUMMARY_CHARS = 256
 
@@ -34,6 +37,17 @@ class JobResult(Protocol):
     def retained_bytes(self) -> int:
         """Estimate all memory retained by this result, including its references."""
         ...
+
+
+@dataclass(frozen=True, slots=True)
+class JobToolResult:
+    fields: dict[str, JsonValue]
+    artifacts: tuple[ArtifactRef, ...] = ()
+
+
+@runtime_checkable
+class ToolReadableJobResult(JobResult, Protocol):
+    def tool_result(self) -> JobToolResult: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -193,6 +207,8 @@ class CancelResult:
 
 
 class JobNotFound(KeyError): pass
+
+
 class JobRegistryClosed(RuntimeError): pass
 
 
@@ -245,18 +261,12 @@ JOB_UPDATED = EventKey[JobView]("job/updated")
 JOB_COMPLETED = EventKey[JobView]("job/completed")
 
 
-def parse_job_status(value: str | None) -> JobStateName | None:
-    if value is None: return None
-    allowed = {"queued", "running", "succeeded", "failed_before_start", "failed_running", "cancelled_before_start", "cancelled_running"}
-    return value if value in allowed else None  # type: ignore[return-value]
-
-
 __all__ = [
     "JOBS", "CancelResult", "CancelledBeforeStart", "CancelledRunning", "FailedBeforeStart", "FailedRunning",
     "Job", "JobCatalog", "JobError", "JobExecutionError", "JobId", "JobIdentity", "JobNotFound",
     "JobRegistryClosed", "JobResult", "JobRunner",
-    "JobSpec", "JobState", "JobStateName", "JobView", "JobsCommandPort", "JobsPort",
+    "JobSpec", "JobState", "JobStateName", "JobToolResult", "JobView", "JobsCommandPort", "JobsPort",
     "JOB_COMPLETED", "JOB_UPDATED", "LIST_JOBS", "MAX_SUMMARY_CHARS", "OutputPage", "Queued",
     "Running", "STOP_ALL_JOBS", "STOP_JOB", "StopJob", "StoppedJobs", "Succeeded",
-    "WaitMode", "WaitResult", "parse_job_status",
+    "ToolReadableJobResult", "WaitMode", "WaitResult",
 ]

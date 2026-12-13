@@ -16,15 +16,14 @@ import pytest
 from rich.console import Console
 from rich.markdown import Markdown
 from rich.text import Text
-from textual.app import App, ComposeResult
+from textual.app import App
 from textual.css.query import NoMatches
 from textual.geometry import Offset
 from textual.selection import SELECT_ALL, Selection
 from textual.widgets import Static
 import yaml
 
-from XBotv2.goal.api.events import GoalChanged
-from XBotv2.goal.api.models import ActiveGoal, GoalSnapshot, GoalStats
+from XBotv2.interactions.api.models import ClientNotice
 from XBotv2.tui.impl.state import SessionState, reduce
 from XBotv2.tui.impl.timeline import (
     AssistantEntry,
@@ -34,15 +33,14 @@ from XBotv2.tui.impl.timeline import (
     ToolEntry,
     UserEntry,
 )
+from XBotv2.tui.impl.view.blocks import ClampedBlock
 from XBotv2.tui.impl.view.entries import (
-    BlockVisibility,
+    _TranscriptMarkdown,
     EntryWidget,
     block_choice,
     entry_body,
-    entry_body_renderable,
     entry_classes,
     entry_header,
-    entry_reasoning,
     entry_widget,
     format_payload,
     looks_like_markdown,
@@ -110,7 +108,7 @@ def test_a_finished_tool_shows_how_long_it_took() -> None:
 @pytest.mark.parametrize(
     ("name", "args", "visible"),
     [
-        ("shell", {"command": "git status"}, "shell(command: git status)"),
+        ("shell", {"command": "git status"}, "Ran git status"),
         ("edit", {"path": "/repo/app.py"}, "edit(path: /repo/app.py)"),
         ("web_search", {"query": "Textual widgets"}, "web_search(query: Textual widgets)"),
         ("read", {"path": "/repo/README.md"}, "read(path: /repo/README.md)"),
@@ -130,7 +128,7 @@ def test_notice_and_error_headers() -> None:
     assert entry_header(NoticeEntry(
         id="q1", notice_kind="interaction:user_input", text="question"
     )) == "? Question"
-    assert entry_header(ErrorEntry(id="e1", message="boom")) == "error"
+    assert entry_header(ErrorEntry(id="e1", message="boom")) == "error(runtime)"
 
 
 def test_an_unknown_entry_is_rejected_loudly() -> None:
@@ -160,12 +158,6 @@ def test_a_notice_body_includes_its_detail() -> None:
 def test_classes_describe_the_entry_kind() -> None:
     assert entry_classes(user()) == "entry user"
     assert entry_classes(tool()) == "entry tool"
-
-
-def test_reasoning_is_only_rendered_for_an_assistant_entry() -> None:
-    assert entry_reasoning(assistant(reasoning="why")) is not None
-    assert entry_reasoning(user()) is None
-    assert entry_reasoning(assistant()) is None
 
 
 # --- payload formatting ---------------------------------------------------
@@ -198,6 +190,14 @@ def test_unicode_payloads_are_not_escaped() -> None:
     assert "中文" in format_payload({"note": "中文"})
 
 
+async def test_terminal_output_preserves_literals_and_removes_embedded_styling() -> None:
+    source = "\x1b[31m中文\x1b[0m\r\n[red] `code` " + r"\n" + "\x07"
+    assert format_payload(source) == "中文\n[red] `code` " + r"\n\x07"
+    async with App().run_test() as pilot:
+        body = await prepare_entry_body(user(content=source), pilot.app.screen)
+    assert body.plain == "❯ 中文\n  [red] `code` " + r"\n\x07"
+
+
 # --- markdown heuristic ---------------------------------------------------
 
 
@@ -213,9 +213,11 @@ def test_plain_prose_is_not_treated_as_markdown() -> None:
     assert not looks_like_markdown("just a sentence about things")
 
 
-def test_an_assistant_body_is_parsed_only_when_it_has_markup() -> None:
-    assert isinstance(entry_body_renderable(assistant("## hi")), Markdown)
-    assert isinstance(entry_body_renderable(assistant("plain words")), Text)
+async def test_an_assistant_body_is_parsed_only_when_it_has_markup() -> None:
+    async with App().run_test() as pilot:
+        screen = pilot.app.screen
+        assert isinstance(await prepare_entry_body(assistant("## hi"), screen), Markdown)
+        assert isinstance(await prepare_entry_body(assistant("plain words"), screen), Text)
 
 
 def test_markdown_measurement_and_paint_reuse_identical_rich_output(monkeypatch):
@@ -225,7 +227,7 @@ def test_markdown_measurement_and_paint_reuse_identical_rich_output(monkeypatch)
         "> quote with [link](https://example.com)\n\n"
         "```python\nprint('你好')\n```\n\n| A | B |\n|---|---|\n| x | y |"
     )
-    cached = entry_body_renderable(assistant(markup))
+    cached = _TranscriptMarkdown(markup)
     reference = Markdown(cached.markup, code_theme=cached.code_theme)
     options = console.options.update(width=80, highlight=False)
     painting = options.update(height=12)
@@ -247,9 +249,34 @@ def test_markdown_measurement_and_paint_reuse_identical_rich_output(monkeypatch)
     assert list(console.render(cached, resized)) == list(console.render(reference, resized))
 
 
-def test_a_user_body_is_never_parsed_as_markdown() -> None:
-    """What the human typed is shown as typed, not reflowed."""
-    assert isinstance(entry_body_renderable(user(content="## not a heading")), Text)
+def test_markdown_append_reuses_blocks_and_agrees_with_full_render():
+    console = Console(width=80, force_terminal=True)
+    markup = "## Heading\n\nFirst **paragraph**.\n\n- One\n- Two"
+    earlier = _TranscriptMarkdown(markup)
+    options = console.options.update_width(60)
+    earlier.prepare_lines(console, options)
+    for suffix in ("\n- Three\n\n", "```python\nprint('你好')\n```\n\n", "A | B\n---|---\nx | y"):
+        markup += suffix
+        updated = _TranscriptMarkdown(markup, earlier)
+        updated.prepare_lines(console, options, earlier)
+        assert updated.parsed[0] is earlier.parsed[0]
+        assert updated.lines_at(60)[0] is earlier.lines_at(60)[0]
+        reference = Markdown(markup, code_theme=updated.code_theme)
+        for width in (32, 60):
+            selected = options.update_width(width)
+            assert list(console.render(updated, selected)) == list(console.render(reference, selected))
+        earlier = updated
+
+    markup += "\n\nSee [details].\n\n[details]: https://example.com"
+    updated = _TranscriptMarkdown(markup, earlier)
+    assert updated.parsed[0] is not earlier.parsed[0]
+    assert list(console.render(updated, options)) == list(console.render(Markdown(markup, code_theme=updated.code_theme), options))
+
+
+async def test_a_user_body_is_never_parsed_as_markdown() -> None:
+    async with App().run_test() as pilot:
+        body = await prepare_entry_body(user(content="## not a heading"), pilot.app.screen)
+    assert isinstance(body, Text)
 
 
 # --- an update that cannot be applied must be visible --------------------
@@ -311,30 +338,6 @@ async def test_conversation_entries_use_inline_claude_style_markers(
 # --- what the reader asked to see -----------------------------------------
 
 
-def test_both_blocks_are_shown_by_default() -> None:
-    visibility = BlockVisibility()
-    assert visibility.reasoning is True
-    assert visibility.details is True
-
-
-def test_hidden_reasoning_is_not_rendered() -> None:
-    entry = assistant(reasoning="I thought about it")
-    assert entry_reasoning(entry) is not None
-    assert entry_reasoning(entry, visibility=BlockVisibility(reasoning=False)) is None
-
-
-def test_hidden_tool_details_leave_the_header() -> None:
-    entry = tool(args={"cmd": "ls"}, result="ok")
-    assert "cmd" in entry_body(entry)
-    assert entry_body(entry, visibility=BlockVisibility(details=False)) == ""
-    assert "bash" in entry_header(entry), "the call itself is still visible"
-
-
-def test_hiding_details_does_not_hide_an_answer() -> None:
-    hidden = BlockVisibility(details=False)
-    assert entry_body(assistant("the answer"), visibility=hidden) == "the answer"
-
-
 def test_block_choice_reads_on_off_toggle() -> None:
     assert block_choice("on", current=False) is True
     assert block_choice("OFF", current=True) is False
@@ -355,13 +358,15 @@ def test_block_choice_refuses_anything_else() -> None:
 class EntryHarness(App[None]):
     """One entry widget, mounted, so its children exist."""
 
-    def __init__(self, entry) -> None:
+    def __init__(self, entry, **options) -> None:
         super().__init__()
         self._entry = entry
+        self._entry_options = options
 
     async def on_mount(self) -> None:
         await self.mount(entry_widget(
             self._entry, body_renderable=await prepare_entry_body(self._entry, self.screen),
+            **self._entry_options,
         ))
 
 
@@ -403,7 +408,7 @@ async def test_tool_multiline_arguments_wrap_and_remain_scrollable(width: int) -
     app = EntryHarness(tool(args={"command": command}, result={"output": "one\ntwo"}))
     async with app.run_test(size=(width, 24)) as pilot:
         await pilot.pause()
-        call, result = blocks_of(app.query_one(EntryWidget))
+        (call,) = blocks_of(app.query_one(EntryWidget))
         call.toggle()
         await pilot.pause()
         assert "echo first\n" in call.shown_text
@@ -416,9 +421,8 @@ async def test_tool_multiline_arguments_wrap_and_remain_scrollable(width: int) -
         call.scroll_end(animate=False)
         await pilot.pause()
         assert "FINAL" in html.unescape(re.sub("<[^>]+>", "", app.export_screenshot()))
-        result.toggle()
-        await pilot.pause()
-        assert "one\n" in result.shown_text and "two" in result.shown_text
+        assert "OUTPUT" in call.shown_text
+        assert "one\n" in call.shown_text and "two" in call.shown_text
 
 
 def blocks_of(entry_widget) -> list:
@@ -427,31 +431,41 @@ def blocks_of(entry_widget) -> list:
     return [child for child in entry_widget.children if isinstance(child, ClampedBlock)]
 
 
-async def test_a_long_tool_result_is_hidden_until_expanded_inside_a_block() -> None:
-    from XBotv2.tui.impl.view.blocks import BLOCK_MAX_LINES
-    from XBotv2.tui.impl.view.entries import entry_widget
+async def test_edit_disclosure_shows_colored_changes_without_json_escapes() -> None:
+    app = EntryHarness(tool(
+        name="edit", args={"path": "file.py", "mode": "replace", "old_text": "old()\n", "new_text": "new()\n"},
+        result='{"changed":true}',
+    ))
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.pause()
+        (block,) = blocks_of(app.query_one(EntryWidget))
+        block.toggle()
+        await pilot.pause()
+        assert "Changes · file.py\n-old()\n+new()" in block.shown_text
+        assert block.body_widget is not None
+        assert {str(span.style) for span in block.body_widget.content.spans} >= {"red", "green"}
 
+
+@pytest.mark.parametrize("height", [6, 12])
+async def test_a_long_tool_result_is_hidden_until_expanded_inside_a_block(height: int) -> None:
     huge = "\n".join(f"output {index}" for index in range(500))
-    app = EntryHarness(tool(result=huge))
+    app = EntryHarness(tool(result=huge), expanded_block_lines=height)
     async with app.run_test(size=(80, 24)) as pilot:
         await pilot.pause()
         blocks = blocks_of(app.query_one(EntryWidget))
-        assert len(blocks) == 2, "arguments and result expand independently"
-        call_block, block = blocks
-        assert call_block.label.startswith("● bash")
-        assert block.label.startswith("  ⎿ Done")
+        (block,) = blocks
+        assert block.label.startswith("● bash")
         assert block.collapsible is True
-        assert block.region.height <= BLOCK_MAX_LINES, "500 lines must not reach the screen"
-        assert block.shown_text == "", "collapsed tool details do not leak partial payload"
+        assert block.region.height <= height, "the preview must stay inside the height cap"
+        assert block.shown_text == "  ⎿ output 0"
         block.toggle()
         await pilot.pause()
-        assert block.region.height == BLOCK_MAX_LINES
+        assert block.region.height == height
         assert "output 499" in block.shown_text
 
 
 async def test_an_answer_is_never_a_folded_diagnostic_block() -> None:
     """The final response is transcript content, however long it is."""
-    from XBotv2.tui.impl.view.entries import entry_widget
 
     long = EntryHarness(
         assistant(content="\n".join(f"para {i}" for i in range(80)))
@@ -464,7 +478,6 @@ async def test_an_answer_is_never_a_folded_diagnostic_block() -> None:
 
 
 async def test_reasoning_is_its_own_clamped_block() -> None:
-    from XBotv2.tui.impl.view.entries import entry_widget
 
     app = EntryHarness(
         assistant(reasoning="\n".join(f"thought {i}" for i in range(60)))
@@ -474,6 +487,36 @@ async def test_reasoning_is_its_own_clamped_block() -> None:
         blocks = [b for b in blocks_of(app.query_one(EntryWidget)) if b.label == "Think"]
         assert len(blocks) == 1, "reasoning is its own block, beside the body"
         assert "60 lines" in str(blocks[0].head_widget.content.plain)
+
+
+async def test_tool_only_assistant_does_not_take_a_blank_row() -> None:
+    app = EntryHarness(assistant(content="", reasoning=" \n\n"))
+    async with app.run_test(size=(36, 18)):
+        entry = app.query_one(EntryWidget)
+        assert not entry.display
+        assert entry.region.height == 0
+
+
+async def test_trailing_blank_lines_do_not_extend_a_transcript_reply() -> None:
+    raw = "First update\n\nSecond update\n \n\n\n\n\n"
+    entry = assistant(content=raw)
+    async with EntryHarness(entry).run_test(size=(88, 45)) as pilot:
+        body = pilot.app.query_one(".body", Static)
+        assert body.region.height == 3
+        assert str(body.content).splitlines() == ["● First update", "  ", "  Second update"]
+        assert entry.content == raw
+
+
+async def test_long_thinking_preview_uses_two_terminal_rows() -> None:
+    app = EntryHarness(assistant(content="", reasoning="\n\n" + "检查结果 " * 80))
+    async with app.run_test(size=(36, 18)) as pilot:
+        block = app.query_one(".reasoning", ClampedBlock)
+        assert block.body_widget.region.height == 2
+        await pilot.click(block.head_widget)
+        await pilot.pause()
+        assert block.expanded
+        assert block.body_widget.region.height > 2
+        assert block.shown_text.startswith("检查结果")
 
 
 async def test_context_injection_is_one_collapsed_row_with_exact_inspectable_content() -> None:
@@ -494,26 +537,13 @@ async def test_context_injection_is_one_collapsed_row_with_exact_inspectable_con
         assert block.shown_text == content
 
 
-async def test_goal_event_renders_status_execution_and_usage_at_80x24(
+async def test_plugin_notice_renders_at_80x24(
     tmp_path: Path,
 ) -> None:
     state = SessionState()
-    reduce(state, GoalChanged(snapshot=GoalSnapshot(
-        state=ActiveGoal(
-            goal_id="goal-1",
-            revision=2,
-            objective="Ship the release",
-            started_at=1.0,
-            stats=GoalStats(
-                rounds_started=3,
-                tool_calls=7,
-                input_tokens=120,
-                output_tokens=30,
-            ),
-        ),
-        activation="disarmed",
-    )))
-    notice = state.timeline.get("goal:active")
+    reduce(state, ClientNotice(source="goal", message="Goal paused · Ship the release"))
+    notices = [entry for entry in state.timeline if isinstance(entry, NoticeEntry)]
+    [notice] = notices
     assert isinstance(notice, NoticeEntry)
     app = EntryHarness(notice)
     async with app.run_test(size=(80, 24)) as pilot:
@@ -536,28 +566,24 @@ async def test_short_reasoning_remains_a_collapsible_think_block() -> None:
         ]
         assert block.collapsible is True
         assert "Think" in block.head_text
-        assert "ctrl+o expands" in block.head_text
+        assert "▸ Think" in block.head_text
 
 
 async def test_short_tool_output_remains_collapsible() -> None:
     app = EntryHarness(tool(args={"cmd": "pwd"}, result="/repo"))
     async with app.run_test(size=(80, 24)) as pilot:
         await pilot.pause()
-        call_block, result_block = blocks_of(app.query_one(EntryWidget))
-        assert call_block.collapsible is True
-        assert result_block.collapsible is True
-        assert call_block.shown_text == ""
-        assert result_block.shown_text == ""
-        call_block.toggle()
-        result_block.toggle()
+        (block,) = blocks_of(app.query_one(EntryWidget))
+        assert block.collapsible
+        assert block.shown_text == "  ⎿ /repo"
+        block.toggle()
         await pilot.pause()
-        assert 'cmd: pwd' in call_block.shown_text
-        assert "/repo" in result_block.shown_text
+        assert "IN\ncmd: pwd" in block.shown_text
+        assert "OUTPUT\n/repo" in block.shown_text
 
 
 async def test_an_error_is_never_folded_away() -> None:
     """I4: the reason a turn failed has to be readable, however long it is."""
-    from XBotv2.tui.impl.view.entries import entry_widget
 
     message = "\n".join(f"failure line {index}" for index in range(80))
     app = EntryHarness(ErrorEntry(id="e1", message=message))
@@ -576,7 +602,6 @@ async def test_help_is_never_folded() -> None:
     Everything else may fold; a help listing that says "… 12 more lines" is a
     command that does not work.
     """
-    from XBotv2.tui.impl.view.entries import entry_widget
 
     listing = "\n".join(f"/command-{index}  does something" for index in range(15))
     app = EntryHarness(NoticeEntry(id="n1", notice_kind="help", text=listing))

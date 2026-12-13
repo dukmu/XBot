@@ -1,4 +1,6 @@
-> Historical closure report: this describes the earlier JSON-based implementation and its then-current evidence. For current storage behavior, see [Persistence and storage](persistence.md) and the [persistence owner design](../persistence/doc/design.md).
+> Historical closure report. For current storage behavior, see [Persistence and storage](persistence.md).
+
+This is the historical JSONL storage closure record. For the current Python implementation, see [Persistence](persistence.md).
 
 # Storage and plugin closure evidence
 

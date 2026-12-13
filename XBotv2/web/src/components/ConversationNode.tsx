@@ -42,7 +42,7 @@ export function ConversationNode({
       <ToolCall
         tool={entry}
         selected={selectedToolId === entry.toolCallId}
-        onSelect={(tool) => onSelectTool?.(tool)}
+        onSelect={onSelectTool}
         skill={skillTools?.includes(entry.name) ?? false}
       />
     );

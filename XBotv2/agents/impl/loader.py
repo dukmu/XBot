@@ -11,7 +11,6 @@ from pydantic import JsonValue, TypeAdapter
 from XBotv2.agents.api.contracts import AgentDefinition, AgentModelPolicy, AgentToolPolicy
 from XBotv2.core.api.domain import AgentExecutionLimits
 from XBotv2.core.api.variables import RuntimeVariables
-from XBotv2.permissions.api.models import PermissionPolicy
 
 _FRONTMATTER = "---"
 _FIELDS = {
@@ -19,7 +18,7 @@ _FIELDS = {
     "mode",
     "model_policy",
     "limits",
-    "permission_policy",
+    "plugin_config",
     "tool_policy",
     "hidden",
 }
@@ -43,8 +42,17 @@ def load_definition(
     *,
     sources: AgentSources | None = None,
 ) -> AgentDefinition:
-    variables = variables or RuntimeVariables()
     raw_metadata, prompt_text = sources.parse(path) if sources else _parse_source(path)
+    return _build_definition(path, variables, raw_metadata, prompt_text)
+
+
+def parse_definition(path: Path, text: str, variables: RuntimeVariables) -> AgentDefinition:
+    metadata, prompt = _parse_frontmatter(path, text.replace("\r\n", "\n"))
+    return _build_definition(path, variables, metadata, prompt)
+
+
+def _build_definition(path, variables, raw_metadata, prompt_text) -> AgentDefinition:
+    variables = variables or RuntimeVariables()
     expanded_metadata = variables.expand_config(
         raw_metadata,
         source=f"Agent frontmatter in {path}",
@@ -73,9 +81,7 @@ def load_definition(
             metadata.get("model_policy") or {}
         ),
         limits=AgentExecutionLimits.model_validate(metadata.get("limits") or {}),
-        permission_policy=PermissionPolicy.model_validate(
-            metadata.get("permission_policy") or {"default_decision": "allow"}
-        ),
+        plugin_config=metadata.get("plugin_config", {}),
         tool_policy=AgentToolPolicy.model_validate(
             metadata.get("tool_policy") or {}
         ),
@@ -139,7 +145,10 @@ class AgentSources:
 
 
 def _parse_source(path: Path):
-    text = path.read_text(encoding="utf-8")
+    return _parse_frontmatter(path, path.read_text(encoding="utf-8"))
+
+
+def _parse_frontmatter(path: Path, text: str):
     if not text.startswith(f"{_FRONTMATTER}\n"):
         raise ValueError(f"Agent definition requires YAML frontmatter: {path}")
     marker = text.find(f"\n{_FRONTMATTER}\n", len(_FRONTMATTER) + 1)

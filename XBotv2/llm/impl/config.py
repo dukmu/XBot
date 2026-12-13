@@ -16,42 +16,37 @@ being silently sent to a vendor.
 
 from __future__ import annotations
 
-from pydantic import JsonValue
+from functools import cached_property
 
-def merge_request_extras(
-    derived: dict[str, JsonValue],
-    configured: dict[str, JsonValue],
-) -> dict[str, JsonValue]:
-    """Deep-merge adapter-derived request extras under configured values.
+from pydantic import Field, SkipValidation, ValidationError
 
-    Vendor-specific ``extra_body`` standards are declared in the model
-    catalog; configured values win over the adapter defaults so a vendor can
-    restate or extend fields (e.g. Anthropic ``thinking`` needs
-    ``budget_tokens`` on some endpoints).
-    """
-    merged = dict(derived)
-    for key, value in configured.items():
-        current = merged.get(key)
-        merged[key] = (
-            merge_request_extras(current, value)
-            if isinstance(current, dict) and isinstance(value, dict)
-            else value
-        )
-    return merged
+from XBotv2.llm.api import contracts
 
 
-def parse_provider_config(
-    raw: dict[str, JsonValue],
-) -> ProviderConfig:
-    """Validate one provider entry after configuration expansion."""
-    # Environment references were expanded at the config-load boundary
-    # (``expand_env_refs`` over the plugin tree); this parser validates only.
-    from XBotv2.llm.api.contracts import ProviderConfig
+class MountLlmConfig(contracts.LlmConfig):
+    """Keep each declaration available to the owner even if a provider is invalid."""
 
-    return ProviderConfig.model_validate(raw)
+    providers: SkipValidation[dict[str, contracts.ProviderConfig]] = Field(
+        default_factory=dict, description="Provider overrides by name. Use /settings to edit provider configuration.",
+    )
+
+    @cached_property
+    def validated_catalog(self) -> tuple[contracts.LlmConfig, dict[str, str], str]:
+        invalid: dict[str, str] = {}
+        catalog = contracts.LlmConfig(default_provider=self.default_provider)
+        if not isinstance(self.providers, dict):
+            return catalog, invalid, "llm.providers must be a mapping."
+        if not all(isinstance(name, str) and name for name in self.providers):
+            return catalog, invalid, "llm.providers must use nonempty names."
+        for name, raw in self.providers.items():
+            try:
+                catalog.providers[name] = contracts.ProviderConfig.model_validate(raw)
+            except ValidationError as exc:
+                error = exc.errors(include_input=False, include_context=False, include_url=False)[0]
+                path = ".".join(str(part) for part in error["loc"])
+                invalid[name] = f"{path}: {error['msg']}" if path else error["msg"]
+        return catalog, invalid, ""
 
 
 __all__ = [
-    "merge_request_extras",
-    "parse_provider_config",
 ]

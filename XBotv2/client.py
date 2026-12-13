@@ -3,33 +3,45 @@
 from __future__ import annotations
 
 from collections.abc import AsyncGenerator, Mapping
+import os
+from pathlib import Path
+from tempfile import mkstemp
 from typing import Any, AsyncIterator, Literal, TypeVar
 from urllib.parse import quote
 import httpx
 from pydantic import JsonValue, TypeAdapter
 from XBotv2.agents.api.protocol import AgentListResponse, AgentSelectionRequest, AgentSelectionResponse
-from XBotv2.agentloop.api.protocol import ToolListResponse
-from XBotv2.config.api.protocol import PermissionDecision, SandboxKey, SandboxValue, SessionPolicyPatch, SessionPolicyResponse
+from XBotv2.agentloop.api.protocol import (
+    ImportedConversation,
+    ReadRecoveryDraft,
+    RecoveryDraft,
+    RecoveryDraftList,
+    ToolListResponse,
+)
+from XBotv2.config.api.protocol import DocumentChange, DocumentKey, DocumentReply, PluginConfigPatchRequest
 from XBotv2.config.api.contracts import PatchPluginConfig, PluginConfigCatalog, PluginConfigScope
 from XBotv2.config.api.resources import ConfigurationCatalog, ConfigurationDocument
-from XBotv2.interactions.api.protocol import InteractionResponse, UserInputResponseRequest
+from XBotv2.interactions.api.protocol import (
+    InteractionResponse, PendingSessionInteractions, UserInputResponseRequest,
+)
 from XBotv2.jobs.api.protocol import JobListResponse, JobStopResponse
 from XBotv2.llm.api.protocol import EffortSelectionRequest, EffortSelectionResponse, ProviderSelectionRequest, ProviderSelectionResponse
 from XBotv2.llm.api.contracts import ProviderCatalog
-from XBotv2.permissions.api.models import PermissionPolicy
-from XBotv2.sandbox.api.models import SandboxConfig
-from XBotv2.permissions.api.protocol import PermissionResponseRequest
+from XBotv2.permissions.api.protocol import PermissionResponseRequest, PermissionReviewTakeoverRequest
 from XBotv2.protocol.api.models import ErrorResponse, HealthResponse, HelloRequest, HelloResponse, ServerEvent, WireModel
+from XBotv2.protocol.api.models import OperationRequest, OperationThreadScope
 from XBotv2.agentloop.api.models import AttachmentInput, HistoryMutation, MediaInput
 from XBotv2.session.api.contracts import SessionMode, SessionSummary, ThreadSummary
+from XBotv2.session.api.protocol import ScopeFound, ScopeInfo, SessionWorkspaceRequest
 from XBotv2.session.api.protocol import CloseResponse, DeleteSessionResponse, ForkResponse, InterruptResponse, MessageRequest, OpenSessionRequest, OpenSessionResponse, OpenThreadRequest, PendingInputListResponse, PendingInputUpdateRequest, RegenerateRequest, SessionListResponse, ThreadListResponse, UndoRequest
 from XBotv2.commands.api.protocol import CommandListResponse, CommandRequest, CommandResponse
-from XBotv2.workspaces.api.protocol import WorkspaceListResponse, WorkspaceSessionPageResponse
-from XBotv2.protocol.api.sse import SseDecoder, decode_server_event
+from XBotv2.workspaces.api.protocol import ArchivedSessionsResponse, WorkspaceListResponse, WorkspaceSessionPageResponse
+from XBotv2.protocol.api.sse import SSE_KEEPALIVE_SECONDS, SseDecoder, decode_server_event
 from XBotv2.protocol.api.version import PROTOCOL_VERSION
-from XBotv2.core.api.domain import Cursor
+from XBotv2.core.api.domain import Cursor, InputDelivery
 from XBotv2.core.api.history import HistoryPage, TrajectoryRead
-from XBotv2.session.api.records import ConversationRecord, DisplayRecord, DisplayBodyPage
+from XBotv2.core.api.file_io import publish_new_file, run_file_io
+from XBotv2.session.api.records import ConversationRecord, DisplayBodyPage, DisplayHistoryPage
 
 ResponseModel = TypeVar("ResponseModel")
 
@@ -110,6 +122,44 @@ class XBotClient:
     async def health(self) -> HealthResponse:
         return await self._request("GET", "/health", HealthResponse)
 
+    async def export_conversation(
+        self, session_id: str, thread_id: str, destination: Path,
+    ) -> None:
+        descriptor, name = mkstemp(dir=destination.parent, prefix=f".{destination.name}.")
+        spool = Path(name)
+        try:
+            with os.fdopen(descriptor, "wb") as output:
+                async with self._http.stream(
+                    "GET", f"{thread_path(session_id, thread_id)}/archive",
+                    timeout=httpx.Timeout(self._timeout, read=None),
+                ) as response:
+                    await _raise_for_status(response)
+                    async for chunk in response.aiter_bytes(128 * 1024):
+                        await run_file_io(output.write, chunk)
+                await run_file_io(output.flush)
+                await run_file_io(os.fsync, output.fileno())
+            await run_file_io(publish_new_file, spool, destination)
+        finally:
+            await run_file_io(spool.unlink, True)
+
+    async def import_conversation(
+        self, source: Path, *, workspace_root: str | None,
+    ) -> ImportedConversation:
+        async def chunks():
+            with source.open("rb") as stream:
+                while chunk := await run_file_io(stream.read, 128 * 1024):
+                    yield chunk
+
+        response = await self._http.post(
+            "/sessions/import",
+            content=chunks(),
+            params={"workspace_root": workspace_root} if workspace_root else None,
+            headers={"Content-Type": "application/zip"},
+            timeout=httpx.Timeout(self._timeout, read=None),
+        )
+        await _raise_for_status(response)
+        return ImportedConversation.model_validate(response.json())
+
     async def hello(
         self,
         *,
@@ -141,6 +191,14 @@ class XBotClient:
             params={"limit": limit, "cursor": cursor, "workspace_root": workspace_root},
         )
 
+    async def change_workspace(
+        self, session_id: str, directory: str, *, expected_workspace: str,
+    ) -> SessionSummary:
+        return await self._request(
+            "PATCH", f"/sessions/{_segment(session_id)}/workspace", SessionSummary,
+            SessionWorkspaceRequest(directory=directory, expected_workspace=expected_workspace),
+        )
+
     async def list_workspaces(
         self, *, limit: int = 100, cursor: str | None = None,
     ) -> WorkspaceListResponse:
@@ -163,6 +221,14 @@ class XBotClient:
         return await self._request(
             "GET", "/workspaces/archived-sessions", WorkspaceSessionPageResponse,
             params={"limit": limit, "cursor": cursor},
+        )
+
+    async def set_session_archived(
+        self, session_id: str, archived: bool,
+    ) -> ArchivedSessionsResponse:
+        return await self._request(
+            "PUT" if archived else "DELETE", f"/sessions/{_segment(session_id)}/archive",
+            ArchivedSessionsResponse,
         )
 
     async def open_session(
@@ -196,58 +262,124 @@ class XBotClient:
             "GET", f"/sessions/{_segment(session_id)}", SessionSummary
         )
 
-    async def list_configuration(self, session_id: str, thread_id: str) -> ConfigurationCatalog:
+    async def inspect_scope(self, session_id: str, thread_id: str) -> ScopeInfo:
+        scope = OperationThreadScope(session_id=session_id, thread_id=thread_id)
+        result = await self._request(
+            "POST", "/operations", ScopeFound,
+            OperationRequest(operation="session.scope.inspect", request=scope.model_dump()),
+        )
+        return result.scope
+
+    async def list_configuration(
+        self,
+        session_id: str,
+        thread_id: str,
+        *,
+        overlay_only: bool = False,
+    ) -> ConfigurationCatalog:
+        if overlay_only or not session_id:
+            thread = _overlay_thread(session_id, thread_id)
+            return await self._request(
+                "POST",
+                "/operations",
+                ConfigurationCatalog,
+                OperationRequest(operation="configuration.list", request=thread.model_dump()),
+            )
         return await self._request(
             "GET", f"{thread_path(session_id, thread_id)}/configuration", ConfigurationCatalog,
         )
 
+    async def list_recovery_drafts(self, session_id: str, thread_id: str) -> RecoveryDraftList:
+        scope = OperationThreadScope(session_id=session_id, thread_id=thread_id)
+        return await self._request(
+            "POST",
+            "/operations",
+            RecoveryDraftList,
+            OperationRequest(operation="agent.input.recovery.list", request=scope.model_dump()),
+        )
+
+    async def read_recovery_draft(
+        self, session_id: str, thread_id: str, message_id: str
+    ) -> RecoveryDraft:
+        scope = OperationThreadScope(session_id=session_id, thread_id=thread_id)
+        request = ReadRecoveryDraft(scope=scope, message_id=message_id)
+        return await self._request(
+            "POST",
+            "/operations",
+            RecoveryDraft,
+            OperationRequest(operation="agent.input.recovery.read", request=request.model_dump()),
+        )
+
     async def get_configuration(
-        self, session_id: str, thread_id: str, resource_id: str, *, scope: PluginConfigScope,
+        self,
+        session_id: str,
+        thread_id: str,
+        resource_id: str,
+        *,
+        scope: PluginConfigScope,
+        overlay_only: bool = False,
     ) -> ConfigurationDocument:
+        if overlay_only or not session_id:
+            thread = _overlay_thread(session_id, thread_id)
+            return await self._configuration_operation(
+                "configuration.read",
+                DocumentKey(id=resource_id, scope=scope, thread=thread),
+            )
         return await self._request(
             "GET", f"{thread_path(session_id, thread_id)}/configuration/{_segment(resource_id)}",
             ConfigurationDocument, params={"scope": scope},
         )
 
     async def save_configuration(
-        self, session_id: str, thread_id: str, document: ConfigurationDocument,
+        self,
+        session_id: str,
+        thread_id: str,
+        document: ConfigurationDocument,
+        *,
+        overlay_only: bool = False,
     ) -> ConfigurationDocument:
+        if overlay_only or not session_id:
+            if not isinstance(document.content, str):
+                raise ValueError("This configuration resource expects text")
+            thread = _overlay_thread(session_id, thread_id)
+            return await self._configuration_operation(
+                "configuration.apply",
+                DocumentChange(
+                    key=DocumentKey(id=document.id, scope=document.scope, thread=thread),
+                    revision=document.revision,
+                    content=document.content,
+                ),
+            )
         return await self._request(
             "PUT", f"{thread_path(session_id, thread_id)}/configuration/{_segment(document.id)}",
             ConfigurationDocument, document, params={"scope": document.scope},
         )
 
-    async def get_session_policy(self, session_id: str) -> SessionPolicyResponse:
-        return await self._request(
-            "GET",
-            f"/sessions/{_segment(session_id)}/policy",
-            SessionPolicyResponse,
-        )
-
-    async def update_session_policy(
+    async def _configuration_operation(
         self,
-        session_id: str,
-        *,
-        permissions: dict[str, PermissionDecision] | None = None,
-        remove_permissions: list[str] | None = None,
-        sandbox: dict[SandboxKey, SandboxValue] | None = None,
-        remove_sandbox: list[SandboxKey] | None = None,
-        replace_permissions: PermissionPolicy | None = None,
-        replace_sandbox: SandboxConfig | None = None,
-    ) -> SessionPolicyResponse:
-        return await self._request(
-            "PATCH",
-            f"/sessions/{_segment(session_id)}/policy",
-            SessionPolicyResponse,
-            SessionPolicyPatch(
-                replace_permissions=replace_permissions,
-                replace_sandbox=replace_sandbox,
-                permissions=permissions or {},
-                remove_permissions=remove_permissions or [],
-                sandbox=sandbox or {},
-                remove_sandbox=remove_sandbox or [],
-            ),
+        name: str,
+        request: DocumentKey | DocumentChange,
+    ) -> ConfigurationDocument:
+        result = await self._request(
+            "POST",
+            "/operations",
+            DocumentReply,
+            OperationRequest(operation=name, request=request.model_dump(mode="json")),
         )
+        if result.document is not None:
+            document = result.document
+            return ConfigurationDocument(
+                id=document.id,
+                scope=document.scope,
+                revision=document.revision,
+                content=document.content,
+                source=document.source,
+            )
+        if result.error is not None:
+            error = result.error
+            status = 409 if error.code in {"revision_conflict", "document_busy"} else 400
+            raise XBotClientError(status, ErrorResponse(code=error.code, message=error.message))
+        raise ValueError("Configuration operation returned no document")
 
     async def list_plugin_config(
         self,
@@ -274,7 +406,7 @@ class XBotClient:
             "PATCH",
             f"{thread_path(session_id, thread_id)}/plugin-config/{_segment(plugin_id)}",
             PluginConfigCatalog,
-            patch,
+            PluginConfigPatchRequest(revision=patch.revision, config=patch.config),
             params={"scope": patch.scope},
         )
 
@@ -339,6 +471,11 @@ class XBotClient:
             "GET", thread_path(session_id, thread_id), ThreadSummary
         )
 
+    async def list_pending_interactions(self, session_id: str) -> PendingSessionInteractions:
+        return await self._request(
+            "GET", f"/sessions/{_segment(session_id)}/interactions/pending", PendingSessionInteractions
+        )
+
     async def close_thread(
         self, session_id: str, thread_id: str
     ) -> CloseResponse:
@@ -369,6 +506,7 @@ class XBotClient:
             f"{thread_path(session_id, thread_id)}/commands",
             CommandResponse,
             CommandRequest(raw=raw),
+            timeout=httpx.Timeout(self._timeout, read=None),
         )
 
     async def list_agents(
@@ -436,9 +574,9 @@ class XBotClient:
             params={"cursor": cursor, "limit": limit, "before_id": before_id, "after_id": after_id},
         )
 
-    async def list_display_messages(self, session_id: str, thread_id: str, *, cursor: Cursor | None = None, limit: int = 50, before_id: str | None = None, after_id: str | None = None) -> HistoryPage[DisplayRecord]:
+    async def list_display_messages(self, session_id: str, thread_id: str, *, cursor: Cursor | None = None, limit: int = 50, before_id: str | None = None, after_id: str | None = None) -> DisplayHistoryPage:
         return await self._request(
-            "GET", f"{thread_path(session_id, thread_id)}/display-messages", HistoryPage[DisplayRecord],
+            "GET", f"{thread_path(session_id, thread_id)}/display-messages", DisplayHistoryPage,
             params={"cursor": cursor, "limit": limit, "before_id": before_id, "after_id": after_id},
         )
 
@@ -545,19 +683,30 @@ class XBotClient:
             ),
         )
 
+    async def take_over_permission_review(
+        self, session_id: str, thread_id: str, *, request_id: str | None = None,
+    ) -> bool:
+        return await self._request(
+            "POST",
+            f"{thread_path(session_id, thread_id)}/interactions/permission-review/takeover",
+            bool,
+            PermissionReviewTakeoverRequest(request_id=request_id),
+        )
+
     async def respond_user_input(
         self,
         session_id: str,
         thread_id: str,
         *,
         request_id: str,
-        answer: JsonValue,
+        answer: JsonValue = None,
+        skip: bool = False,
     ) -> InteractionResponse:
         return await self._request(
             "POST",
             f"{thread_path(session_id, thread_id)}/interactions/user-input",
             InteractionResponse,
-            UserInputResponseRequest(request_id=request_id, answer=answer),
+            UserInputResponseRequest(request_id=request_id, answer=answer, skip=skip),
         )
 
     async def list_pending_inputs(
@@ -577,7 +726,7 @@ class XBotClient:
         thread_id: str,
         message_id: str,
         *,
-        action: Literal["edit", "remove", "steer"],
+        action: Literal["edit", "remove", "steer", "next-step"],
         content: str = "",
     ) -> PendingInputListResponse:
         return await self._request(
@@ -594,13 +743,14 @@ class XBotClient:
         content: str,
         *,
         request_id: str = "",
-        delivery: Literal["queue", "steer"] = "steer",
+        delivery: InputDelivery | None = None,
         media: list[MediaInput] | None = None,
         attachments: list[AttachmentInput] | None = None,
     ) -> None:
-        await self._request_no_content(
+        await self._request(
             "POST",
             f"{thread_path(session_id, thread_id)}/messages",
+            None,
             MessageRequest(
                 content=content,
                 request_id=request_id,
@@ -617,9 +767,10 @@ class XBotClient:
         *,
         request_id: str = "",
     ) -> None:
-        await self._request_no_content(
+        await self._request(
             "POST",
             f"{thread_path(session_id, thread_id)}/history/regenerate",
+            None,
             RegenerateRequest(request_id=request_id),
         )
 
@@ -630,9 +781,12 @@ class XBotClient:
         *,
         after: int | None = None,
     ) -> AsyncGenerator[ServerEvent, None]:
+        params: dict[str, JsonValue] = {"turn_usage": True}
+        if after is not None:
+            params["after"] = after
         return self._stream(
             f"{thread_path(session_id, thread_id)}/events",
-            params={"after": after} if after is not None else None,
+            params=params,
         )
 
     def stream_workspace_events(
@@ -654,30 +808,21 @@ class XBotClient:
         payload: WireModel | None = None,
         *,
         params: Mapping[str, JsonValue] | None = None,
+        timeout: httpx.Timeout | None = None,
     ) -> ResponseModel:
         if params is not None:
             params = {key: value for key, value in params.items() if value is not None}
         response = await self._http.request(
             method,
             path,
-            json=payload.model_dump() if payload is not None else None,
+            json=payload.model_dump(mode="json") if payload is not None else None,
             params=params,
+            timeout=timeout if timeout is not None else httpx.USE_CLIENT_DEFAULT,
         )
         await _raise_for_status(response)
-        return TypeAdapter(response_model).validate_python(response.json())
-
-    async def _request_no_content(
-        self,
-        method: str,
-        path: str,
-        payload: WireModel | None = None,
-    ) -> None:
-        response = await self._http.request(
-            method,
-            path,
-            json=payload.model_dump() if payload is not None else None,
-        )
-        await _raise_for_status(response)
+        if response_model is not None:
+            return TypeAdapter(response_model).validate_python(response.json())
+        return None
 
     async def _stream(
         self,
@@ -690,7 +835,7 @@ class XBotClient:
             path,
             params=params,
             headers={"Accept": "text/event-stream"},
-            timeout=httpx.Timeout(self._timeout, read=None),
+            timeout=httpx.Timeout(self._timeout, read=2 * SSE_KEEPALIVE_SECONDS),
         ) as response:
             await _raise_for_status(response)
             decoder = SseDecoder()
@@ -709,6 +854,12 @@ class XBotClient:
 
 def thread_path(session_id: str, thread_id: str) -> str:
     return f"/sessions/{_segment(session_id)}/threads/{_segment(thread_id)}"
+
+
+def _overlay_thread(session_id: str, thread_id: str) -> OperationThreadScope:
+    if not session_id:
+        return OperationThreadScope()
+    return OperationThreadScope(session_id=session_id, thread_id=thread_id)
 
 
 def _segment(value: str) -> str:

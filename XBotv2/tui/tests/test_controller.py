@@ -8,12 +8,14 @@ receive are built here rather than re-derived by each view.
 
 from __future__ import annotations
 
+import asyncio
 import pytest
 
+from XBotv2.agentloop.api.outputs import AssistantReasoningDelta, AssistantTextDelta
 from XBotv2.jobs.api.contracts import JobView
 from XBotv2.tui.impl.controller import TuiController
 from XBotv2.tui.impl.events import ConnectionChanged, LocalNotice
-from XBotv2.tui.impl.status import Connection, ServerTurn, Status, derive
+from XBotv2.tui.impl.status import Connection, Status, derive
 from XBotv2.tui.impl.transport import TransportConfig
 from XBotv2.tui.tests.factories import (
     SESSION,
@@ -81,7 +83,6 @@ def controller(
         "session_id": SESSION,
         "thread_id": THREAD,
         "reconnect_delays": (0.0,),
-        "cursor_recoveries": 0,
         "baseline_rebuilds": 0,
         **overrides,
     }
@@ -126,11 +127,11 @@ async def test_thinking_activity_requires_running_turn_before_output(
     control.dispatch(human_record("u1", "hello"))
     control.dispatch(_turn(1))
     await control.flush()
-    assert "Thinking" in view.thinking_activity[-1]
+    assert view.thinking_activity[-1] is True
 
     control.dispatch(AssistantTextDelta(text="partial"))
     await control.flush()
-    assert "Thinking" in view.thinking_activity[-1]
+    assert view.thinking_activity[-1] is False
 
 
 async def test_thinking_activity_tracks_active_tool_then_returns_after_result(
@@ -148,19 +149,19 @@ async def test_thinking_activity_tracks_active_tool_then_returns_after_result(
     control.dispatch(human_record("u1", "hello"))
     control.dispatch(_turn(1))
     await control.flush()
-    assert "Thinking" in view.thinking_activity[-1]
+    assert view.thinking_activity[-1] is True
 
     call = ToolCall(id="c1", name="lookup", args={})
     control.dispatch(LoopToolCallsStarted(calls=(StartedToolCall(call=call, category="execute"),)))
     await control.flush()
-    assert "Tool" in view.thinking_activity[-1]
+    assert view.thinking_activity[-1] is False
 
     control.dispatch(ToolRecord.model_validate(tool_record("c1", "lookup", "found it")))
     await control.flush()
-    assert "Thinking" in view.thinking_activity[-1]
+    assert view.thinking_activity[-1] is True
 
 
-async def test_activity_clock_advances_without_new_events(backend: ScriptedBackend) -> None:
+async def test_open_turn_does_not_redraw_without_new_events(backend: ScriptedBackend) -> None:
     clock = FakeClock()
     sleep = FakeSleep()
     control, view = controller(backend, clock=clock, sleep=sleep)
@@ -169,15 +170,12 @@ async def test_activity_clock_advances_without_new_events(backend: ScriptedBacke
     await control.flush()
     counts = tuple(map(len, (view.transcripts, view.statuses, view.job_lists, view.queues, view.composers)))
 
-    def tick() -> None:
-        clock.advance(1)
-        if sleep.ticks == 3:
-            control.stop()
-
-    sleep.on_tick = tick
-    await control.flush_loop()
-    assert "1.0s" in view.thinking_activity[-2]
-    assert "2.0s" in view.thinking_activity[-1]
+    render = asyncio.create_task(control.flush_loop())
+    await asyncio.sleep(0)
+    control.stop()
+    await render
+    assert sleep.ticks == 0
+    assert view.thinking_activity == [True]
     assert tuple(map(len, (view.transcripts, view.statuses, view.job_lists, view.queues, view.composers))) == counts
 
 
@@ -225,7 +223,7 @@ async def test_connecting_reads_the_thread_so_a_running_turn_is_visible(
     control, view = controller(backend)
     await control.connect()
     assert derive(control.state.facts) is Status.RUNNING
-    assert "Thinking" in view.thinking_activity[-1]
+    assert view.thinking_activity[-1] is True
 
 
 async def test_idle_watchdog_does_not_issue_periodic_http_reads(
@@ -269,6 +267,25 @@ async def test_connecting_hydrates_active_jobs_from_the_public_snapshot(
     assert list(control.state.jobs) == ["subagent-1"]
     assert control.state.facts.jobs_running == 1
     assert view.job_lists[-1] == backend.jobs
+
+
+async def test_rebuilding_a_baseline_removes_jobs_finished_while_disconnected(
+    backend: ScriptedBackend,
+) -> None:
+    backend.jobs = (job("background-job"),)
+    backend.session = snapshot(event_cursor=7)
+    control, view = controller(backend, baseline_rebuilds=1, reconnect_delays=())
+    await control.connect()
+    assert control.state.facts.jobs_running == 1
+
+    backend.jobs = ()
+    backend.session = snapshot(event_cursor=9)
+    backend.streams = [stream(frame("turn_started", {"turn": 2}, sequence=9)), stream()]
+    await control.run()
+
+    assert backend.streams[1].after == 9
+    assert control.state.facts.jobs_running == 0
+    assert view.job_lists[-1] == ()
 
 
 async def test_switching_threads_replaces_instead_of_leaking_previous_jobs(
@@ -340,20 +357,6 @@ async def test_the_status_model_reflects_a_running_turn(backend: ScriptedBackend
     control.dispatch(_turn(3))
     model = control.status_model()
     assert derive(model.facts) is Status.RUNNING
-
-
-def test_the_activity_text_reports_the_turn_duration(backend: ScriptedBackend) -> None:
-    """Progress lives in the status line, from the turn's recorded start time."""
-    clock = FakeClock(100.0)
-    control, _view = controller(backend, clock=clock)
-    control.dispatch(_turn(2))
-    clock.advance(4.25)
-    assert control.activity() == "turn:2 4.2s"
-
-
-def test_there_is_no_activity_before_a_turn(backend: ScriptedBackend) -> None:
-    control, _view = controller(backend)
-    assert control.activity() == ""
 
 
 def test_running_delivery_help_is_not_duplicated_inside_the_composer(backend: ScriptedBackend) -> None:
@@ -431,14 +434,59 @@ async def test_paging_delegates_to_the_view(backend: ScriptedBackend) -> None:
 # --- the render loop ------------------------------------------------------
 
 
-async def test_the_render_loop_renders_while_events_arrive(backend: ScriptedBackend) -> None:
-    sleeper = FakeSleep()
-    control, view = controller(backend, sleep=sleeper)
-    control.dispatch(ConnectionChanged(Connection.CONNECTED))
-    sleeper.on_tick = lambda: control.stop() if sleeper.ticks >= 3 else None
-    await control.flush_loop(interval=0.05)
-    assert sleeper.ticks == 3
-    assert view.renders == 1, "one render for the whole loop"
+async def test_first_fragments_and_notices_preempt_stream_coalescing(backend: ScriptedBackend) -> None:
+    control, view = controller(backend)
+    await control.flush()
+    render = asyncio.create_task(control.flush_loop(interval=60))
+    try:
+        control.dispatch(AssistantReasoningDelta(text="First thought"))
+        await asyncio.sleep(0)
+        assert view.renders == 2
+
+        control.dispatch(AssistantReasoningDelta(text=" and more"))
+        await asyncio.sleep(0)
+        assert view.renders == 2
+
+        control.dispatch(AssistantTextDelta(text="First answer"))
+        await asyncio.sleep(0)
+        assert view.renders == 3
+
+        control.dispatch(AssistantTextDelta(text=" and more"))
+        await asyncio.sleep(0)
+        assert view.renders == 3
+
+        control.dispatch(LocalNotice(notice_kind="runtime", text="Notice"))
+        await asyncio.sleep(0)
+        assert view.renders == 4
+    finally:
+        control.stop()
+        await render
+
+
+async def test_continued_text_flushes_without_updating_unrelated_views(backend: ScriptedBackend) -> None:
+    painted = asyncio.Event()
+
+    class View(RecordingView):
+        async def render_transcript(self, state, *, thinking):
+            result = await super().render_transcript(state, thinking=thinking)
+            painted.set()
+            return result
+
+    control, view = controller(backend, view=View())
+    control.dispatch(AssistantTextDelta(text="Start"))
+    render = asyncio.create_task(control.flush_loop(interval=0.01))
+    try:
+        await asyncio.wait_for(painted.wait(), 1)
+        painted.clear()
+        control.dispatch(AssistantTextDelta(text=" more"))
+        control.dispatch(AssistantTextDelta(text=" text"))
+        await asyncio.wait_for(painted.wait(), 1)
+        assert view.renders == 2
+        assert len(view.statuses) == len(view.composers) == len(view.interactions) == 1
+        assert control.state.timeline.get(control.state.stream_entry_id).content == "Start more text"
+    finally:
+        control.stop()
+        await render
 
 
 async def test_the_render_loop_stops_without_rendering_when_nothing_changed(
@@ -447,8 +495,11 @@ async def test_the_render_loop_stops_without_rendering_when_nothing_changed(
     sleeper = FakeSleep()
     control, view = controller(backend, sleep=sleeper)
     await control.flush()
-    sleeper.on_tick = lambda: control.stop() if sleeper.ticks >= 3 else None
-    await control.flush_loop(interval=0.05)
+    render = asyncio.create_task(control.flush_loop(interval=0.05))
+    await asyncio.sleep(0)
+    control.stop()
+    await render
+    assert sleeper.ticks == 0
     assert view.renders == 1, "only the explicit flush rendered"
 
 
@@ -597,7 +648,7 @@ async def test_switching_back_to_main_reuses_the_server_listing(
 async def test_the_thread_list_comes_from_the_server(backend: ScriptedBackend) -> None:
     backend.threads = (thread(), thread(thread_id="child", kind="subagent"))
     control, _view = controller(backend)
-    threads = await control.threads()
+    threads = await control.transport.list_threads()
     assert [item.thread_id for item in threads.threads] == [THREAD, "child"]
 
 
@@ -634,23 +685,23 @@ async def test_an_empty_queue_is_rendered_as_empty(backend: ScriptedBackend) -> 
 # --- the server command catalogue -----------------------------------------
 
 
-async def test_the_controller_reads_the_catalogue(backend: ScriptedBackend) -> None:
+async def test_the_transport_reads_the_command_catalogue(backend: ScriptedBackend) -> None:
     from XBotv2.tui.tests.factories import command
 
     backend.commands = (command("status"), command("model"))
     control, _view = controller(backend)
     await control.connect()
-    assert [item.name for item in await control.commands()] == ["status", "model"]
+    assert [item.name for item in await control.transport.list_commands()] == ["status", "model"]
 
 
-async def test_the_controller_runs_a_server_command(backend: ScriptedBackend) -> None:
+async def test_the_transport_runs_a_server_command(backend: ScriptedBackend) -> None:
     from XBotv2.tui.tests.factories import command, execution
 
     backend.commands = (command("status"),)
     backend.command_result = execution(message="fine")
     control, _view = controller(backend)
     await control.connect()
-    result = await control.run_command("/status")
+    result = await control.transport.run_command("/status")
     assert result.message == "fine"
     assert backend.command_calls[-1]["raw"] == "/status"
 
@@ -712,8 +763,8 @@ async def test_merged_archive_respects_text_budget_and_retains_boundary(backend:
     entries = list(control._history_state.timeline)
     assert entries[-1].id == "live"
     assert any(entry.id.startswith("old-") for entry in entries)
-    assert sum(controller_module._entry_bytes(entry) for entry in entries) <= 4000
-    assert control._history_before_id == entries[0].id
+    assert sum(controller_module.estimate_text_bytes(vars(entry)) for entry in entries) <= 4000
+    assert control._history_state.before_id == entries[0].id
 
 
 async def test_retention_keeps_in_flight_entries(backend: ScriptedBackend) -> None:

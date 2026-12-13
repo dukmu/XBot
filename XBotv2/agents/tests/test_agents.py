@@ -1,13 +1,89 @@
 """Agent definition and registry contract tests."""
 
+import os
+
 import pytest
 from XBotv2.agents.impl.builtins import BUILTIN_AGENT_DEFINITIONS
-from XBotv2.agents.api.contracts import AgentDefinition
+from XBotv2.agents.api.contracts import AGENT_CATALOG, AGENT_RUNTIME, AgentDefinition
+from XBotv2.agents.api.protocol import WORKSPACE_AGENT_RESOURCE, WORKSPACE_AGENT_TEMPLATE
 from XBotv2.agentloop.api.contracts import AllTools
 from XBotv2.core.api.variables import RuntimeVariables
 from XBotv2.agents.impl.catalog import AgentCatalog
-from XBotv2.permissions.impl.system import PermissionSystem
 from XBotv2.agents.impl.loader import load_definition
+from XBotv2.config.api.resources import CONFIG_RESOURCES
+from XBotv2.core.api.paths import RuntimePaths
+from XBotv2.llm.impl.mock import MockLLM
+from XBotv2.core.api.file_io import lock_text_document
+from XBotv2.tests.runtime import thread_scope
+
+
+@pytest.mark.asyncio
+async def test_agent_editor_uses_shared_settings_and_rejects_same_stat_edit(tmp_path):
+    settings = tmp_path / "shared"
+    source = settings / ".agents" / "reviewer.md"
+    source.parent.mkdir(parents=True)
+    original = "---\r\ndescription: First reviewer\r\n---\r\nReview the work.\r\n"
+    source.write_bytes(original.encode())
+    paths = RuntimePaths(tmp_path / "projection", settings_root=settings)
+    scope = await thread_scope(paths=paths, llm_override=MockLLM(), selected_agent="reviewer")
+    try:
+        resources = scope.root.require(CONFIG_RESOURCES)
+        draft = await resources.read(scope, "agent:reviewer", "global")
+        assert draft.content == original
+        replacement = draft.model_copy(update={"content": original.replace("First", "Third")})
+        with lock_text_document(source), pytest.raises(FileExistsError, match="in use"):
+            await resources.save(scope, replacement)
+
+        stat = source.stat()
+        external_edit = original.replace("First", "Other")
+        source.write_bytes(external_edit.encode())
+        os.utime(source, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        with pytest.raises(FileExistsError, match="changed on disk"):
+            await resources.save(scope, replacement)
+        assert source.read_bytes() == external_edit.encode()
+
+        current = await resources.read(scope, "agent:reviewer", "global")
+        saved = await resources.save(scope, replacement.model_copy(update={"revision": current.revision}))
+        assert source.read_bytes() == replacement.content.encode()
+        assert saved.content == replacement.content
+        assert scope.require(AGENT_CATALOG).get("reviewer").description == "Third reviewer"
+    finally:
+        await scope.root.close()
+
+
+@pytest.mark.asyncio
+async def test_workspace_agent_draft_validates_and_never_overwrites_a_new_file(tmp_path):
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    scope = await thread_scope(paths=RuntimePaths(tmp_path / "data"), workspace_root=workspace,
+                               llm_override=MockLLM())
+    try:
+        resources = scope.root.require(CONFIG_RESOURCES)
+        key = WORKSPACE_AGENT_RESOURCE + "release-review"
+        file = workspace / ".agents/release-review.md"
+        original = await resources.read(scope, key, "workspace")
+        assert original.revision == "missing" and original.source == str(file)
+        assert not file.parent.exists()
+        draft = original.model_copy(update={"content": WORKSPACE_AGENT_TEMPLATE})
+        assert await resources.validate(scope, draft) == original
+        invalid = draft.model_copy(update={"content": WORKSPACE_AGENT_TEMPLATE.replace("mode: all", "mode: wrong")})
+        with pytest.raises(ValueError):
+            await resources.save(scope, invalid)
+        assert not file.exists()
+        file.parent.mkdir(exist_ok=True)
+        competing = WORKSPACE_AGENT_TEMPLATE.replace("Review workspace material", "Another editor")
+        file.write_text(competing)
+        with pytest.raises(FileExistsError, match="changed on disk"):
+            await resources.save(scope, draft)
+        assert file.read_text() == competing
+        second = await resources.read(scope, WORKSPACE_AGENT_RESOURCE + "handoff", "workspace")
+        saved = await resources.save(scope, second.model_copy(update={"content": WORKSPACE_AGENT_TEMPLATE}))
+        assert saved.revision != "missing"
+        assert scope.require(AGENT_CATALOG).get("handoff").tool_policy.enabled == ("read",)
+        selected = await scope.require(AGENT_RUNTIME).select("handoff")
+        assert selected.active == "handoff"
+    finally:
+        await scope.root.close()
 
 
 def test_agent_definition_requires_stable_name_and_description():
@@ -81,14 +157,7 @@ def test_builtin_explorer_definition_is_read_only():
     )
 
     assert definition.mode == "all"
-    assert definition.tool_policy.enabled == ("read", "search", "ask_user")
-    permissions = PermissionSystem(definition.permission_policy)
-    assert permissions.check("edit") == "deny"
-    assert permissions.check("path") == "deny"
-    assert permissions.check("shell") == "deny"
-    assert permissions.check("spawn_subagent") == "deny"
-    assert permissions.check("wait_subagent") == "deny"
-    assert permissions.check("read") == "allow"
+    assert definition.tool_policy.enabled == ("read", "search")
 
 
 def test_builtin_default_definition_is_primary_capable():
@@ -101,16 +170,17 @@ def test_builtin_default_definition_is_primary_capable():
     assert isinstance(definition.tool_policy.enabled, AllTools)
 
 
-def test_agent_frontmatter_expands_permission_config_before_typed_loading(tmp_path):
+def test_agent_frontmatter_expands_plugin_config_before_owner_validation(tmp_path):
     path = tmp_path / "reviewer.md"
     path.write_text(
         "---\n"
         "description: Reviewer\n"
-        "permission_policy:\n"
-        "  rules:\n"
-        "    - tool_pattern: filesystem_read\n"
-        "      path_scope: '$${workspace}/.*\\.md'\n"
-        "      decision: allow\n"
+        "plugin_config:\n"
+        "  permissions:\n"
+        "    paths:\n"
+        "      resources:\n"
+        "        - path: '$${workspace}/review'\n"
+        "          access: readonly\n"
         "---\n"
         "```var\n"
         "${tool_results}\n"
@@ -125,7 +195,8 @@ def test_agent_frontmatter_expands_permission_config_before_typed_loading(tmp_pa
     definition = load_definition(path, variables)
 
     assert definition.prompt == str(tmp_path / "state/artifacts/tool_results")
-    assert definition.permission_policy.rules[0].path_scope == f"{tmp_path}/workspace/.*\\.md"
+    resources = definition.plugin_config["permissions"]["paths"]["resources"]
+    assert resources[0]["path"] == f"{tmp_path}/workspace/review"
 
 
 def test_sources_share_unexpanded_data_and_invalidate(tmp_path, monkeypatch):
@@ -195,7 +266,8 @@ async def test_process_close_releases_source_cache(tmp_path):
     from XBotv2.agents.impl.plugin import _AGENT_SOURCES, mount_process
 
     root = Context()
-    mount_process(root, None)
+    root.plugin(mount_process.definition)
+    await root.start()
     sources = root.require(_AGENT_SOURCES)
     path = tmp_path / "worker.md"
     path.write_text('---\ndescription: Worker\n---\nPrompt', encoding="utf-8")

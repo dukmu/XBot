@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Protocol
 from XBotv2.core.api.tools import Tool, ToolOutcome, succeeded_text
 
@@ -24,7 +25,9 @@ def build_compact_tool(owner: _CompactToolOwner) -> Tool:
             "Conversation compaction requested."
         )
 
-    return Tool.from_function(request_compaction, name="compact")
+    return replace(
+        Tool.from_function(request_compaction, name="compact"), disclosure_group="session"
+    )
 
 
 __all__ = ["build_compact_tool"]

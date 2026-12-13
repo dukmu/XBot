@@ -6,15 +6,12 @@ from XBotv2.tests.runtime import engine_of
 from XBotv2.loader.api.contracts import LoadError
 from XBotv2.session.api.contracts import SESSIONS, OpenThread
 from XBotv2.llm.api.contracts import LLM
-from XBotv2.core.api.errors import OperationError
 """Tests for application startup and instance construction."""
 
 import asyncio
 import base64
 import json
 import sys
-from dataclasses import replace
-from functools import partial
 from pathlib import Path
 
 import pytest
@@ -77,9 +74,8 @@ def _write_runtime_config(data_dir, config):
 
 from XBotv2.core.api.paths import RuntimePaths
 import yaml
-from xcore.api.errors import ServiceNotFoundError
 from XBotv2.tests.runtime import thread_scope
-from XBotv2.main import open_runtime
+from XBotv2.runtime import open_runtime
 from XBotv2.loader.api.contracts import PluginOverlay
 from XBotv2.llm.impl.mock import MockLLM
 from XBotv2.agentloop.api.contracts import InboxItem, HumanInput
@@ -183,14 +179,12 @@ async def test_persistence_mount_identity_does_not_control_history(tmp_path, cap
         events = await _run_turn(engine_of(application), "remember this")
         assert not any(event.kind == "error" for event in events)
         assert await application.root.require(ARCHIVE).turn_count("custom-mount", "main") == 1
-        await application.state.namespace("extension").set("value", "durable")
     finally:
         await application.root.close()
     resumed = await start(mode="resume")
     try:
         assert engine_of(resumed).messages[0].parts[0].text == "remember this"
         assert engine_of(resumed).turn_count == 1
-        assert await resumed.state.namespace("extension").get("value") == "durable"
         assert "ServiceConflictError" not in caplog.text
     finally:
         await resumed.root.close()
@@ -241,7 +235,25 @@ async def test_direct_restore_from_another_directory_uses_saved_workspace(tmp_pa
 
 @pytest.mark.asyncio
 async def test_runtime_state_is_shared_restorable_and_thread_local(tmp_path):
+    from peewee import CompositeKey, IntegerField, TextField
+
+    from XBotv2.persistence.api.contracts import ThreadScope
+    from XBotv2.persistence.api.orm import Record
+    from XBotv2.session.api.storage import SESSION_LEASE
+
     paths = RuntimePaths.from_data_dir(tmp_path / "data")
+    class Entry(Record):
+        key = TextField()
+        value = IntegerField()
+
+        class Meta:
+            table_name = "data:startup_test_extension:entries"
+            primary_key = CompositeKey("scope", "key")
+
+    def state(scope):
+        info = scope.require(THREAD_INFO)
+        store = scope.require(PERSISTENCE).bind("startup_test_extension", Entry)
+        return store.at(ThreadScope(info.session_id, info.thread_id), scope.require(SESSION_LEASE))
 
     async def start(thread_id, mode="new"):
         return await thread_scope(mode=mode,
@@ -253,31 +265,29 @@ async def test_runtime_state_is_shared_restorable_and_thread_local(tmp_path):
     first = await start("first")
     try:
         assert not paths.session("state-owner").thread("first").root.exists()
-        plugin_state = first.state.namespace("extension")
-        persisted_view = first.root.require(PERSISTENCE).state("state-owner", "first").namespace("extension")
+        plugin_state = state(first)
+        persisted_view = state(first)
         await first.require(THREAD_REPOSITORY).ensure()
         # Load both views before writing: separate caches would lose a key.
-        assert await plugin_state.keys() == []
-        assert await persisted_view.keys() == []
-        await plugin_state.set("first", 1)
-        await persisted_view.set("second", 2)
-        assert {key: await plugin_state.get(key) for key in await plugin_state.keys()} == {"first": 1, "second": 2}
+        assert plugin_state.read(lambda tx: tx.get(Entry, ("first",))) is None
+        assert persisted_view.read(lambda tx: tx.get(Entry, ("second",))) is None
+        plugin_state.write(lambda tx: tx.insert(Entry, {"key": "first", "value": 1}))
+        persisted_view.write(lambda tx: tx.insert(Entry, {"key": "second", "value": 2}))
+        assert plugin_state.read(lambda tx: tx.get(Entry, ("second",)))["value"] == 2
     finally:
         await first.root.close()
-    assert paths.session("state-owner").database_file.exists()
 
     restored = await start("first", mode="resume")
     try:
-        state = restored.state.namespace("extension")
-        assert {key: await state.get(key) for key in await state.keys()} == {
-            "first": 1, "second": 2,
-        }
+        saved = state(restored)
+        assert saved.read(lambda tx: tx.get(Entry, ("first",)))["value"] == 1
+        assert saved.read(lambda tx: tx.get(Entry, ("second",)))["value"] == 2
         sibling = await restored.root.require(SESSIONS).open_thread(OpenThread(
             "state-owner", "second", "first", str(tmp_path), None, "new", True,
             model_override=MockLLM(),
         ))
         try:
-            assert await sibling.state.namespace("extension").keys() == []
+            assert state(sibling).read(lambda tx: tx.get(Entry, ("first",))) is None
             assert not paths.session("state-owner").thread("second").root.exists()
         finally:
             await restored.root.require(SESSIONS).close_thread("state-owner", "second")
@@ -288,39 +298,52 @@ async def test_runtime_state_is_shared_restorable_and_thread_local(tmp_path):
 
 @pytest.mark.asyncio
 async def test_interaction_routing_belongs_to_the_plugin_lifecycle(tmp_path):
-    from XBotv2.interactions.api.models import Answered
+    from XBotv2.agentloop.api.contracts import AGENT_LOOP
+    from XBotv2.interactions.api.contracts import CLIENT_EVENTS
+    from XBotv2.interactions.api.models import Answered, UserInputRecorded, UserInputRequest
+    from XBotv2.session.api.contracts import THREAD_EVENTS
 
     paths = RuntimePaths.from_data_dir(tmp_path / "data")
     parent = await thread_scope(
         paths=paths, session_id="routing", thread_id="parent",
-        workspace_root=tmp_path, llm_override=MockLLM(responses=[]),
+        workspace_root=tmp_path,
+        llm_override=MockLLM([
+            {"tool_calls": [{"id": "ask-after-close", "name": "ask_user", "args": {
+                "question": "Continue?",
+                "options": [
+                    {"label": "yes", "description": "Continue the task"},
+                    {"label": "no", "description": "Pause the task"},
+                ],
+            }}]},
+            {"content": "Continuing"},
+        ]),
     )
-    received = []
-
-    async def answer(request):
-        received.append(request.question)
-        return Answered(answer="continue")
-
-    dispose_sink = parent.client_events.install(answer)
-    child = None
+    events = parent.require(THREAD_EVENTS).subscribe()
     try:
         child = await parent.root.require(SESSIONS).open_thread(OpenThread(
             "routing", "child", "parent", str(tmp_path), None, "new", True,
             model_override=MockLLM(),
         ))
-        response = await child.interactions.request_user_input("child question")
-        assert response == Answered(answer="continue")
-        assert received == ["child question"]
+        assert child.require(CLIENT_EVENTS) is not parent.require(CLIENT_EVENTS)
         await parent.root.require(SESSIONS).close_thread("routing", "child")
         assert not child.has("client_events")
-        # Unloading the child must not remove the parent's routing capability.
-        response = await parent.interactions.request_user_input("parent question")
-        assert response == Answered(answer="continue")
-        assert received == ["child question", "parent question"]
+        await parent.require(AGENT_LOOP).send_message("Ask me", "continue-after-child")
+        receipt = None
+        async with asyncio.timeout(5):
+            async for frame in events:
+                event = frame.event
+                if isinstance(event, UserInputRequest):
+                    assert event.question == "Continue?"
+                    parent.require(CLIENT_EVENTS).resolve(event.interaction_id, Answered(answer="yes"))
+                if isinstance(event, UserInputRecorded):
+                    receipt = event
+                    break
+                if event.kind == "turn_ended":
+                    break
+        assert receipt is not None
+        assert receipt.resolution == Answered(answer="yes")
     finally:
-        if child is not None:
-            await parent.root.require(SESSIONS).close_thread("routing", "child")
-        dispose_sink()
+        await events.aclose()
         await parent.root.close()
 
 
@@ -390,17 +413,13 @@ mount_thread.Config = getattr(Plugin, "Config", None)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("policy_entry", [
-    {"id": "permissions", "disabled": True},
-    {"id": "permissions", "config": {"default_decision": "not-a-decision"}},
-])
-async def test_agent_cannot_activate_without_its_permission_guard(tmp_path, policy_entry):
+async def test_enabled_permissions_with_invalid_policy_fail_to_mount(tmp_path):
     llm = MockLLM(responses=[{"content": "must not run"}])
     with pytest.raises(LoadError, match="permissions"):
         await thread_scope(
             paths=RuntimePaths.from_data_dir(tmp_path / "data"),
             workspace_root=tmp_path, llm_override=llm,
-            extra_plugins=[policy_entry],
+            extra_plugins=[{"id": "permissions", "config": {"default_decision": "not-a-decision"}}],
         )
     assert not llm.request_history
 
@@ -605,7 +624,7 @@ class TestApplicationStartupBasics:
         names = set(engine_of(application).tools.names())
         assert "notify_user" in names
         assert "ask_user" not in names
-        assert "request_permission" not in names
+        assert "request_access" not in names
 
     @pytest.mark.asyncio
     async def test_application_startup_rejects_unknown_provider(self, temp_data_dir):
@@ -926,9 +945,8 @@ mount_thread.Config = getattr(NormalClosePlugin, "Config", None)""",
             "path",
             "search",
             "ask_user",
-            "request_permission",
-            "list_shells",
-            "wait_shell",
+            "request_access",
+            "job",
         } <= tool_names
         assert "ask" not in tool_names
 
@@ -949,6 +967,12 @@ mount_thread.Config = getattr(NormalClosePlugin, "Config", None)""",
                 assert application.permissions.check(
                     "edit", {"path": "ordinary.txt", "mode": mode}
                 ) == "allow"
+            assert application.permissions.check("path", {"path": "stage"}) == "allow"
+            copy = {"operation": "copy", "source": "a.txt", "destination": "b.txt"}
+            assert application.permissions.check("path", copy) == "allow"
+            assert application.permissions.check("path", {**copy, "overwrite": True}) == "ask"
+            assert application.permissions.check("path", {**copy, "operation": "move"}) == "ask"
+            assert application.permissions.check("path", {"operation": "delete", "path": "a.txt"}) == "ask"
 
             shell = engine_of(application).tools.resolve("shell")
             assert shell is not None and shell.sandbox_escape is not None
@@ -961,10 +985,12 @@ mount_thread.Config = getattr(NormalClosePlugin, "Config", None)""",
             assert escape.argument == "sandbox_permissions"
             assert "inspect the host" in escape.reason
 
+            from XBotv2.permissions.api.models import PermissionConfig
+            policy = PermissionConfig.model_validate(application.settings.plugin_config("permissions").effective)
             assert all(
                 "sandbox_permissions" not in rule.param_patterns
-                for policy in application.settings.permission_policies()
-                for rule in policy.rules
+                for effective in (policy, *policy.agent_policies.values())
+                for rule in effective.rules
             ), "the default permission policy must not restate tool arguments"
         finally:
             await application.root.close()
@@ -988,9 +1014,8 @@ mount_thread.Config = getattr(NormalClosePlugin, "Config", None)""",
         assert {
             "ask_user",
             "path",
-            "list_shells",
-            "request_permission",
-            "wait_shell",
+            "job",
+            "request_access",
         } <= set(engine_of(application).tools.names())
         assert (
             engine_of(application).tools.names()
@@ -1179,9 +1204,7 @@ mount_thread.Config = getattr(ConfiguredPlugin, "Config", None)
             session_id="test-session",
             thread_id="test-thread",
             plugin_dirs=[],
-            llm_override=MockLLM(responses=[
-            {"content": "session title"},  # caption auto-titles the first message
-{"content": "Hello from application_startup!"}]),
+            llm_override=MockLLM(responses=[{"content": "Hello from application_startup!"}]),
         )
         # Override workspace for the sandbox
         application.sandbox.workspace_root = temp_workspace
@@ -1207,7 +1230,7 @@ mount_thread.Config = getattr(ConfiguredPlugin, "Config", None)
 ]),
         )
         assert application.require(THREAD_INFO).session_id == "test-session"
-        assert not RuntimePaths.from_data_dir(temp_data_dir).session("test-session").database_file.exists()
+        assert not await application.require(THREAD_REPOSITORY).persisted()
 
     @pytest.mark.asyncio
     async def test_application_startup_includes_workspace_agents_md(self, temp_data_dir, temp_workspace):
@@ -1270,8 +1293,6 @@ mount_thread.Config = getattr(ConfiguredPlugin, "Config", None)
         instructions = temp_workspace / "AGENTS.md"
         instructions.write_text("Workspace rule version one.", encoding="utf-8")
         llm = MockLLM(responses=[
-            {"content": "session title"},  # caption auto-titles the first message
-
             {"content": "first"},
             {"content": "second"},
             {"content": "third"},
@@ -1289,10 +1310,9 @@ mount_thread.Config = getattr(ConfiguredPlugin, "Config", None)
         instructions.unlink()
         _ = await _run_turn(engine_of(application), "third turn")
 
-        # Call 0 belongs to the automatic caption; the three turns are 1..3.
-        first_system = _system_prompt(llm, 1)
-        second_system = _system_prompt(llm, 2)
-        third_system = _system_prompt(llm, 3)
+        first_system = _system_prompt(llm, 0)
+        second_system = _system_prompt(llm, 1)
+        third_system = _system_prompt(llm, 2)
         assert "Workspace rule version one." in first_system
         assert "Workspace rule version two." not in first_system
         assert "Workspace rule version two." in second_system
@@ -1368,16 +1388,15 @@ mount_thread.Config = getattr(ConfiguredPlugin, "Config", None)
         assert "Agent workflow." in prompt
 
     @pytest.mark.asyncio
-    async def test_workspace_can_disable_agents_md_plugin(
+    async def test_workspace_can_disable_agents_md(
         self, temp_data_dir, temp_workspace
     ):
         (temp_workspace / "AGENTS.md").write_text("must not appear", encoding="utf-8")
         (temp_workspace / ".xbot").mkdir()
         (temp_workspace / ".xbot" / "plugins.yaml").write_text(
             yaml.safe_dump([{
-                "id": "workspace_instructions",
-                "name": "workspace_instructions",
-                "disabled": True,
+                "id": "agents",
+                "config": {"workspace_instructions": False},
             }], sort_keys=False),
             encoding="utf-8",
         )
@@ -1410,9 +1429,8 @@ mount_thread.Config = getattr(ConfiguredPlugin, "Config", None)
         (temp_workspace / ".xbot").mkdir()
         (temp_workspace / ".xbot" / "plugins.yaml").write_text(
             yaml.safe_dump([{
-                "id": "workspace_instructions",
-                "name": "workspace_instructions",
-                "disabled": True,
+                "id": "agents",
+                "config": {"workspace_instructions": False},
             }], sort_keys=False),
             encoding="utf-8",
         )
@@ -1470,6 +1488,7 @@ mount_thread.Config = getattr(ConfiguredPlugin, "Config", None)
             "---\ndescription: Reviewer\nmode: subagent\n---\nReview.", encoding="utf-8"
         )
         _write_plugins(temp_data_dir, {
+            "llm": {"config": {"default_provider": "mock"}},
             "subagents": {"config": {"max_live_threads": 1}},
             "permissions": {"config": {"rules": [
                 {"tool_pattern": "read", "decision": "deny"},
@@ -1484,8 +1503,20 @@ mount_thread.Config = getattr(ConfiguredPlugin, "Config", None)
                     {"content": "first child reply"}, {"content": "second child reply"},
                 ])
                 self.requests = []
+                self.parent = MockLLM(responses=[
+                    {"content": "Received the first result."},
+                    {"content": "Received the second result."},
+                ])
 
             async def _astream_once(self, request):
+                last = request.messages[-1]
+                if isinstance(last, ProviderUser) and any(
+                    isinstance(part, TextPart) and part.text.startswith("Subagent ")
+                    for part in last.parts
+                ):
+                    async for event in self.parent._astream_once(request):
+                        yield event
+                    return
                 self.requests.append(request)
                 async for event in super()._astream_once(request):
                     yield event
@@ -1506,26 +1537,26 @@ mount_thread.Config = getattr(ConfiguredPlugin, "Config", None)
             return "".join(part.text for part in outcome.output.parts if isinstance(part, TextPart))
 
         try:
-            result = content(await call("spawn_subagent", agent="reviewer", prompt="first"))
-            child = result.split()[2].rstrip(":")
-            assert result.endswith("accepted") or result.endswith("started")
-            assert "ready" in content(await call("wait_subagent", ids=[child], timeout_ms=10000))
-            assert "first child reply" in content(await call("read_subagent", id=child))
+            result = json.loads(content(await call("subagent", action="spawn", agent="reviewer", prompt="first")))
+            child = result["thread_id"]
+            assert result["state"] in {"running", "idle"}
+            assert "ready" in content(await call("interact", action="wait", thread_ids=[child], timeout_seconds=10))
+            assert "first child reply" in content(await call("interact", action="read", thread_id=child))
             tool_results = [
                 part.text for request in llm.requests for message in request.messages
                 if isinstance(message, ProviderTool) for part in message.parts if isinstance(part, TextPart)
             ]
             assert any("Permission denied" in text for text in tool_results)
             assert all("parent-only content" not in text for text in tool_results)
-            assert isinstance(await call("spawn_subagent", agent="reviewer", prompt="too many"), ToolFailed)
-            content(await call("followup_task", target=child, message="continue"))
-            assert "ready" in content(await call("wait_subagent", ids=[child], timeout_ms=10000))
-            assert "second child reply" in content(await call("read_subagent", id=child))
-            content(await call("close_subagent", id=child))
-            assert "second child reply" in content(await call("read_subagent", id=child))
-            content(await call("send_message", target=child, message="remember this"))
-            assert isinstance(await call("spawn_subagent", agent="reviewer", prompt="still full"), ToolFailed)
-            content(await call("close_subagent", id=child))
+            assert isinstance(await call("subagent", action="spawn", agent="reviewer", prompt="too many"), ToolFailed)
+            content(await call("interact", action="send", thread_id=child, message="continue"))
+            assert "ready" in content(await call("interact", action="wait", thread_ids=[child], timeout_seconds=10))
+            assert "second child reply" in content(await call("interact", action="read", thread_id=child))
+            content(await call("interact", action="close", thread_id=child))
+            assert "second child reply" in content(await call("interact", action="read", thread_id=child))
+            content(await call("interact", action="send", thread_id=child, message="remember this", wake=False, reopen=True))
+            assert isinstance(await call("subagent", action="spawn", agent="reviewer", prompt="still full"), ToolFailed)
+            content(await call("interact", action="close", thread_id=child))
         finally:
             await host.close()
 
@@ -1535,7 +1566,7 @@ mount_thread.Config = getattr(ConfiguredPlugin, "Config", None)
                 session_id="continuous-child", thread_id="main", mode="resume",
                 provider_name="default", workspace_root=str(temp_workspace), no_plugins=False,
             )
-            assert "second child reply" in content(await call("read_subagent", id=child))
+            assert "second child reply" in content(await call("interact", action="read", thread_id=child))
         finally:
             await host.close()
 
@@ -1576,25 +1607,26 @@ mount_thread.Config = getattr(ConfiguredPlugin, "Config", None)
             return "".join(part.text for part in outcome.output.parts if isinstance(part, TextPart))
 
         try:
-            child = text(await call("spawn_subagent", agent="reviewer", prompt="start")).split()[2].rstrip(":")
+            result = json.loads(text(await call("subagent", action="spawn", agent="reviewer", prompt="start")))
+            child = result["thread_id"]
             await asyncio.wait_for(started.wait(), 10)
-            text(await call("cancel_subagent", id=child))
-            assert "cancelled" in text(await call("wait_subagent", ids=[child], timeout_ms=10000))
-            assert isinstance(await call("read_subagent", id=child), ToolFailed)
-            text(await call("followup_task", target=child, message="continue"))
-            assert "ready" in text(await call("wait_subagent", ids=[child], timeout_ms=10000))
-            assert "reply after cancellation" in text(await call("read_subagent", id=child))
+            text(await call("interact", action="interrupt", thread_id=child))
+            assert "cancelled" in text(await call("interact", action="wait", thread_ids=[child], timeout_seconds=10))
+            assert isinstance(await call("interact", action="read", thread_id=child), ToolFailed)
+            text(await call("interact", action="send", thread_id=child, message="continue"))
+            assert "ready" in text(await call("interact", action="wait", thread_ids=[child], timeout_seconds=10))
+            assert "reply after cancellation" in text(await call("interact", action="read", thread_id=child))
         finally:
             await host.close()
 
     @pytest.mark.asyncio
-    async def test_goal_provider_error_disarms_without_retrying_forever(
+    async def test_goal_provider_error_blocks_without_retrying_forever(
         self, temp_data_dir, temp_workspace
     ):
         from XBotv2.commands.api.contracts import EXECUTE_COMMAND, ExecuteCommand
         from XBotv2.core.api.domain import ProviderError
         from XBotv2.core.api.stream import ModelFailed
-        from XBotv2.goal.api.models import ActiveGoal
+        from XBotv2.goal.api.models import BlockedGoal
 
         class FailingGoalLLM(MockLLM):
             async def _astream_once(self, request):
@@ -1623,18 +1655,17 @@ mount_thread.Config = getattr(ConfiguredPlugin, "Config", None)
                 ),
             )
             assert result.status == "ok"
-            async def wait_until_disarmed():
+            async def wait_until_blocked():
                 while True:
                     snapshot = await application.require("goal").snapshot()
-                    if snapshot.activation == "disarmed":
+                    if isinstance(snapshot.state, BlockedGoal):
                         return snapshot
                     await asyncio.sleep(0.01)
 
-            snapshot = await asyncio.wait_for(wait_until_disarmed(), timeout=5)
-            assert isinstance(snapshot.state, ActiveGoal)
-            assert snapshot.activation == "disarmed"
+            snapshot = await asyncio.wait_for(wait_until_blocked(), timeout=5)
+            assert snapshot.activation == "none"
             assert len(llm.request_history) == 1
-            assert engine_of(application).pending_input_count == 0
+            assert len(engine_of(application).inbox) == 0
         finally:
             await application.root.close()
 
@@ -1646,8 +1677,6 @@ mount_thread.Config = getattr(ConfiguredPlugin, "Config", None)
             "default_decision": "ask",
         }}})
         llm = MockLLM(responses=[
-            {"content": "session title"},  # caption auto-titles the first message
-
             {
                 "content": "checking cwd",
                 "tool_calls": [
@@ -1851,7 +1880,6 @@ class TestApplicationStartupNoPlugins:
         paths.config_dir.joinpath("plugins.yaml").write_text(
             yaml.safe_dump([
                 {"id": "goal", "disabled": False},
-                {"id": "workspace_instructions", "disabled": False},
                 {"id": "external", "config": {"enabled": True}},
             ]),
             encoding="utf-8",
@@ -1866,7 +1894,6 @@ class TestApplicationStartupNoPlugins:
         )
         no_plugins_ids = {entry.id for entry in no_plugins_tree.entries}
         assert "goal" not in no_plugins_ids
-        assert "workspace_instructions" not in no_plugins_ids
         assert "external" not in no_plugins_ids
 
         subagent_tree = load_plugin_tree(
@@ -1929,9 +1956,8 @@ async def test_metadata_initialization_is_durable_and_resume_is_read_only(tmp_pa
     monkeypatch.setattr(manager_module, "load_plugin_tree", load_tree)
     paths = RuntimePaths.from_data_dir(tmp_path / "data")
     first = await thread_scope(paths=paths, session_id="metadata-once", workspace_root=tmp_path, no_plugins=True, llm_override=MockLLM([{"content": "saved"}]))
-    database_file = paths.session("metadata-once").database_file
     try:
-        assert not database_file.exists()
+        assert not await first.require(THREAD_REPOSITORY).persisted()
         await _run_turn(engine_of(first), "persist selection")
         expected = first.loop_state.metadata.value
         facts = await first.require(THREAD_REPOSITORY).load()

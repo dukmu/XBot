@@ -8,102 +8,128 @@ to the content_cache plugin.
 
 from __future__ import annotations
 
-from XBotv2.jobs.api.contracts import JOBS
-from XBotv2.permissions.api.models import PERMISSIONS
-from XBotv2.sandbox.api.models import SANDBOX
-
 from XBotv2.agentloop.api.contracts import TOOLS
+from XBotv2.agentloop.api.context_events import (
+    BUILD_CONTEXT,
+    CONTEXT_BUILD_INPUTS_READY,
+    CONTEXT_COMPONENTS_BUILT,
+)
+from XBotv2.agentloop.api.events import Events, RUNTIME_EVENT, THREAD_INITIALIZED
 from dataclasses import dataclass
 from collections.abc import Callable
 from pathlib import Path
 from xcore.api.context import Context
-from XBotv2.agentloop.api.events import Events
+from xcore.api.events import EventKey
 from XBotv2.core.api.tools import Tool
 from XBotv2.coretools.api.models import CoreToolsConfig, HookConfig, WorkspaceToolConfig
+from XBotv2.coretools.api.execution import (
+    CHECK_NETWORK_ACCESS,
+    SELECT_FILESYSTEM_EXECUTOR,
+    SELECT_SHELL_EXECUTOR,
+    SelectFilesystemExecutor,
+    SelectShellExecutor,
+    check_network_access,
+)
+from XBotv2.coretools.impl.shell import shell_tool
+from XBotv2.loader.api.facets import facet
 
-class CoreToolsComponent:
-    inject = {
-        "required": [TOOLS, "thread_info", "artifacts", SANDBOX, JOBS, "workspace_root"],
-        # The approval layer is optional: without it, escalating shell calls
-        # fail closed at call time instead of running unsandboxed.
-        "optional": [PERMISSIONS],
-    }
-    """Register base tools and core event listeners (mounted after tools)."""
+_HOOK_EVENTS = {
+    event.name: event
+    for event in (
+        *vars(Events).values(),
+        THREAD_INITIALIZED,
+        RUNTIME_EVENT,
+        BUILD_CONTEXT,
+        CONTEXT_BUILD_INPUTS_READY,
+        CONTEXT_COMPONENTS_BUILT,
+        SELECT_FILESYSTEM_EXECUTOR,
+        SELECT_SHELL_EXECUTOR,
+        CHECK_NETWORK_ACCESS,
+    )
+    if isinstance(event, EventKey)
+}
 
-    name = "xbot.coretools"
 
-    Config = CoreToolsConfig
+@facet(
+    inject=(TOOLS, 'artifacts', 'workspace_root'),
+    config=CoreToolsConfig,
+    supports_subagents=True,
+)
+def mount_thread(ctx: Context, config: CoreToolsConfig) -> None:
+    artifacts = ctx.artifacts
+    workspace_xbot = Path(ctx.workspace_root) / ".xbot"
+    hooks = [
+        _declaration(
+            item,
+            base_dir=workspace_xbot,
+            hook=True,
+        )
+        for item in config.hooks
+    ]
+    workspace_tools = [
+        _declaration(
+            item,
+            base_dir=workspace_xbot,
+        )
+        for item in config.workspace_tools
+    ]
+    from XBotv2.coretools.impl.filesystem import filesystem_tools
 
-    def apply(self, ctx: Context, config: CoreToolsConfig) -> None:
-        artifacts = ctx.artifacts
-        workspace_xbot = Path(ctx.workspace_root) / ".xbot"
-        hooks = [
-            _declaration(
-                item,
-                base_dir=workspace_xbot,
-                hook=True,
-            )
-            for item in config.hooks
-        ]
-        workspace_tools = [
-            _declaration(
-                item,
-                base_dir=workspace_xbot,
-            )
-            for item in config.workspace_tools
-        ]
-        from XBotv2.coretools.impl.filesystem import filesystem_tools
-        from XBotv2.coretools.impl.shell import shell_tools
+    async def select_executor():
+        return await ctx.serial(SELECT_FILESYSTEM_EXECUTOR, SelectFilesystemExecutor())
 
-        # ``read(mode=media)`` is the single model-facing content tool; it
-        # covers path, URL, and base64 media input (images today).
-        tools = (
-            *filesystem_tools(ctx.require(SANDBOX), artifacts),
-            *shell_tools(
-                ctx.require(SANDBOX),
-                ctx.require(JOBS),
-                str(ctx.workspace_root),
-                artifacts,
-                # Resolved lazily per call: order-independent whether or not
-                # the permissions plugin mounts.
-                approval_layer=lambda: ctx.get(PERMISSIONS, strict=False),
-                max_timeout_seconds=config.shell_max_timeout_seconds,
+    async def select_shell_executor():
+        return await ctx.serial(SELECT_SHELL_EXECUTOR, SelectShellExecutor())
+
+    async def authorize_media_url(url: str) -> str | None:
+        return await check_network_access(ctx, url)
+
+    tools = filesystem_tools(
+        artifacts,
+        workspace=Path(ctx.workspace_root),
+        select_executor=select_executor,
+        authorize_media_url=authorize_media_url,
+    ) + (
+        shell_tool(
+            default_cwd=str(ctx.workspace_root),
+            artifacts=artifacts,
+            select_executor=select_shell_executor,
+            max_timeout_seconds=config.shell_max_timeout_seconds,
+        ),
+    )
+    timed_tools = {tool.name for tool in tools if tool.name != "shell"}
+    unknown = config.tool_timeouts.keys() - timed_tools
+    if unknown:
+        raise ValueError(
+            f"tool_timeouts contains unsupported tools: {', '.join(sorted(unknown))}"
+        )
+    for tool in tools:
+        ctx.require(TOOLS).register(
+            tool,
+            timeout_seconds=(
+                None
+                if tool.name == "shell"
+                else config.tool_timeouts.get(tool.name, config.tool_timeout_seconds)
             ),
         )
-        timed_tools = {tool.name for tool in tools if tool.name != "shell"}
-        unknown = config.tool_timeouts.keys() - timed_tools
-        if unknown:
-            raise ValueError(
-                f"tool_timeouts contains unsupported tools: {', '.join(sorted(unknown))}"
-            )
-        for tool in tools:
-            ctx.require(TOOLS).register(
-                tool,
-                timeout_seconds=(
-                    None if tool.name == "shell"
-                    else config.tool_timeouts.get(tool.name, config.tool_timeout_seconds)
-                ),
-            )
 
-        for declaration in hooks:
-            ctx.on(
-                declaration.stage,
-                _resolve_hook_target(declaration),
-            )
-        for declaration in workspace_tools:
-            exported = _resolve_workspace_target(declaration, directory="tools")
-            tools = exported if isinstance(exported, (list, tuple)) else (exported,)
-            if not tools:
-                raise ValueError(
-                    f"Workspace Tool export is empty: {declaration.target}"
+    for declaration in hooks:
+        ctx.on(
+            _HOOK_EVENTS.get(declaration.stage, declaration.stage),
+            _resolve_hook_target(declaration),
+        )
+    for declaration in workspace_tools:
+        exported = _resolve_workspace_target(declaration, directory="tools")
+        tools = exported if isinstance(exported, (list, tuple)) else (exported,)
+        if not tools:
+            raise ValueError(f"Workspace Tool export is empty: {declaration.target}")
+        for tool in tools:
+            if not isinstance(tool, Tool):
+                raise TypeError(
+                    f"Workspace Tool export {declaration.target!r} must contain "
+                    "XBotv2.core.Tool values"
                 )
-            for tool in tools:
-                if not isinstance(tool, Tool):
-                    raise TypeError(
-                        f"Workspace Tool export {declaration.target!r} must contain "
-                        "XBotv2.core.Tool values"
-                    )
-                ctx.require(TOOLS).register(tool, namespace="workspace")
+            ctx.require(TOOLS).register(tool, namespace="workspace")
 
 
 @dataclass(frozen=True)
@@ -142,9 +168,7 @@ def _resolve_hook_target(declaration: _Declaration) -> Callable[..., object]:
         try:
             callback = getattr(module, attr_name)
         except AttributeError as exc:
-            raise ImportError(
-                f"Hook target {declaration.target!r} does not exist"
-            ) from exc
+            raise ImportError(f"Hook target {declaration.target!r} does not exist") from exc
     if not callable(callback):
         raise TypeError(f"Hook target {declaration.target!r} is not callable")
     return callback
@@ -181,15 +205,4 @@ def _resolve_workspace_target(
     try:
         return getattr(module, attr_name)
     except AttributeError as exc:
-        raise ImportError(
-            f"Workspace target {declaration.target!r} does not exist"
-        ) from exc
-
-
-def mount_thread(ctx, config):
-    CoreToolsComponent().apply(ctx, config)
-
-
-mount_thread.inject = getattr(CoreToolsComponent, "inject", ())
-mount_thread.provide = ()
-mount_thread.Config = getattr(CoreToolsComponent, "Config", None)
+        raise ImportError(f"Workspace target {declaration.target!r} does not exist") from exc

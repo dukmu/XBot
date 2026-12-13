@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
+from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -11,10 +13,26 @@ from urllib.parse import unquote, urlsplit
 from XBotv2.browser.api.models import BrowserSessionPolicy, NetworkPolicy
 from XBotv2.core.api.artifacts import ArtifactKind, ArtifactStorePort
 from XBotv2.core.api.tools import ToolOutcome, failed_text, succeeded_text
-from XBotv2.sandbox.api.models import SandboxPort
-from .network import BrowserProxy, network_disabled, validate_url
+from .network import BrowserProxy, NetworkAuthorizer, network_disabled, validate_url
 
 logger = logging.getLogger("xbotv2.browser")
+
+
+async def _complete_resource_operation(operation: Coroutine[Any, Any, None]) -> None:
+    task = asyncio.create_task(operation)
+    try:
+        await asyncio.shield(task)
+    except asyncio.CancelledError as cancelled:
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        if not task.cancelled() and (failure := task.exception()) is not None:
+            cancelled.add_note(str(failure))
+        raise
 
 
 _SNAPSHOT_SCRIPT = """
@@ -78,19 +96,21 @@ class BrowserSession:
         network_policy: NetworkPolicy,
         session_policy: BrowserSessionPolicy,
         artifacts: ArtifactStorePort,
-        sandbox: SandboxPort,
+        authorize_network: NetworkAuthorizer,
+        resolve_file: Callable[[str], Awaitable[Path]],
     ) -> None:
         self.network_policy = network_policy
         self.session_policy = session_policy
         self.artifacts = artifacts
         self.timeout_ms = int(session_policy.timeout * 1000)
-        # Bound at construction: the guard route reads it outside any call.
-        self._sandbox = sandbox
+        self._authorize_network = authorize_network
+        self._resolve_file = resolve_file
         self._playwright: Any = None
         self._browser: Any = None
         self._context: Any = None
         self._page: Any = None
         self._proxy: BrowserProxy | None = None
+        self._lifecycle = asyncio.Lock()
 
     @property
     def active(self) -> bool:
@@ -99,8 +119,8 @@ class BrowserSession:
     async def open(self, url: str) -> ToolOutcome:
         try:
             if urlsplit(url.strip()).scheme.lower() != "file":
-                if not self._sandbox.network:
-                    return network_disabled()
+                if denial := await self._authorize_network():
+                    return network_disabled(denial)
             target = await self._target_url(url)
             page = await self._ensure_page()
             await page.goto(target, wait_until="domcontentloaded", timeout=self.timeout_ms)
@@ -111,25 +131,18 @@ class BrowserSession:
     async def _target_url(self, url: str) -> str:
         stripped = url.strip()
         if urlsplit(stripped).scheme.lower() == "file":
-            return self._file_url(stripped)
+            return await self._file_url(stripped)
         checked = await validate_url(stripped, self.network_policy)
         return checked.request_url
 
-    def _file_url(self, url: str) -> str:
+    async def _file_url(self, url: str) -> str:
         parsed = urlsplit(url)
         if parsed.scheme.lower() != "file":
             raise ValueError("URL scheme must be file")
         if parsed.netloc not in {"", "localhost"} or not parsed.path.startswith("/"):
             raise ValueError("file:// requires an absolute local path")
-        raw = unquote(parsed.path)
-        target = self._sandbox.resolve_read_path(raw)
-        issues = self._sandbox.check_filesystem_access(
-            "read_bytes",
-            {"path": raw},
-        )
-        if any(issue.get("decision") != "allow" for issue in issues):
-            raise ValueError("File URL is outside the sandbox-approved paths")
-        return "file://" + str(target)
+        target = await self._resolve_file(unquote(parsed.path))
+        return target.as_uri()
 
     async def snapshot(self) -> ToolOutcome:
         if not self.active:
@@ -180,7 +193,7 @@ class BrowserSession:
         except Exception as exc:
             return failed_text("browser_screenshot_failed", f"Screenshot failed: {exc}")
         artifact = await self.artifacts.put(
-            ArtifactKind.BROWSER,
+            ArtifactKind.MEDIA,
             payload,
             media_type="image/png",
             name=name,
@@ -200,6 +213,10 @@ class BrowserSession:
         )
 
     async def shutdown(self) -> None:
+        async with self._lifecycle:
+            await _complete_resource_operation(self._close_resources())
+
+    async def _close_resources(self) -> None:
         # Teardown must proceed, but a failed close is a real signal: record
         # it instead of discarding it.
         failures: list[str] = []
@@ -229,17 +246,28 @@ class BrowserSession:
             raise RuntimeError("; ".join(failures))
 
     async def _ensure_page(self) -> Any:
-        if self.active:
-            return self._page
+        async with self._lifecycle:
+            if self.active:
+                return self._page
+            if self._proxy is not None:
+                await _complete_resource_operation(self._close_resources())
+            return await self._start_page()
+
+    async def _start_page(self) -> Any:
         from playwright.async_api import async_playwright
 
         self._proxy = BrowserProxy(
             self.network_policy,
-            network_enabled=self._sandbox.network,
+            authorize_network=self._authorize_network,
         )
+
+        async def start_driver():
+            self._playwright = await async_playwright().start()
+
         try:
             proxy_server = await self._proxy.start()
-            self._playwright = await async_playwright().start()
+            # Startup hands back the handle needed to stop the driver.
+            await _complete_resource_operation(start_driver())
             self._browser = await self._playwright.chromium.launch(
                 headless=self.session_policy.headless,
                 proxy={"server": proxy_server, "bypass": "<-loopback>"},
@@ -249,15 +277,18 @@ class BrowserSession:
             self._page = await self._context.new_page()
             self._page.set_default_timeout(self.timeout_ms)
             return self._page
-        except Exception:
-            await self.shutdown()
+        except BaseException as original:
+            try:
+                await _complete_resource_operation(self._close_resources())
+            except Exception as cleanup:
+                original.add_note(str(cleanup))
             raise
 
     async def _guard_request(self, route: Any, request: Any) -> None:
         scheme = urlsplit(request.url).scheme
         if scheme == "file":
             try:
-                self._file_url(request.url)
+                await self._file_url(request.url)
             except Exception:
                 await route.abort("blockedbyclient")
                 return
@@ -266,10 +297,9 @@ class BrowserSession:
         if scheme in {"about", "blob", "data"}:
             await route.continue_()
             return
-        if not self._sandbox.network:
-            await route.abort("blockedbyclient")
-            return
         try:
+            if denial := await self._authorize_network():
+                raise ValueError(denial)
             await validate_url(request.url, self.network_policy)
         except Exception:
             await route.abort("blockedbyclient")

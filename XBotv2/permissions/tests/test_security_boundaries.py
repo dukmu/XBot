@@ -139,3 +139,30 @@ async def test_non_escaping_call_uses_the_normal_permission_decision():
         _escaping_registration(),
     ) is None
     assert approval.calls == 0
+
+
+async def test_host_directory_operations_enforce_descendant_permissions(tmp_path):
+    from XBotv2.permissions.api.paths import FilesystemPolicy, PathResource
+    from XBotv2.permissions.impl.paths import FilesystemPermissions
+
+    project = tmp_path / "project"
+    private = project / "private"
+    private.mkdir(parents=True)
+    (private / "hidden.txt").write_text("match private")
+    (project / "visible.txt").write_text("match visible")
+    (project / "symlink.txt").symlink_to(private / "hidden.txt")
+    paths = FilesystemPermissions(
+        FilesystemPolicy(resources=(PathResource(path=str(private), access="deny"),)),
+        workspace_root=project, data_root=tmp_path / "data",
+    )
+
+    result = await paths.filesystem("search", {"path": ".", "pattern": "match"})
+    assert [match["path"] for match in result["matches"]] == ["visible.txt"]
+    result = await paths.filesystem("list", {"path": ".", "recursive": True})
+    assert [entry["relative_path"] for entry in result["entries"]] == ["visible.txt"]
+    with pytest.raises(PermissionError, match="private"):
+        await paths.filesystem("delete", {"path": ".", "recursive": True})
+    with pytest.raises(PermissionError, match="private"):
+        await paths.filesystem("copy", {"source": ".", "destination": "backup"})
+    assert (private / "hidden.txt").is_file()
+    assert not (project / "backup").exists()

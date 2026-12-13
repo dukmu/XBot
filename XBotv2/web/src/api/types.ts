@@ -1,6 +1,10 @@
 export const PROTOCOL_VERSION = "xbotv2.v3";
 
 export type JsonObject = Record<string, unknown>;
+export type InputDelivery = "queue" | "next-step" | "steer";
+export type PendingInputAction =
+  | { action: "edit"; content: string }
+  | { action: "remove" | "steer" | "next-step" };
 
 export interface MediaInput {
   data: string;
@@ -15,7 +19,7 @@ export interface AttachmentInput extends MediaInput {
 export interface MessageRequest {
   content: string;
   request_id: string;
-  delivery: "queue" | "steer";
+  delivery?: InputDelivery;
   media: MediaInput[];
   attachments: AttachmentInput[];
 }
@@ -183,27 +187,9 @@ export interface PendingInteraction {
 export interface PendingInput {
   message_id: string;
   content: string;
-  target: "next-turn" | "next-step";
+  target: "next-turn" | "next-step" | "steer";
   media_count: number;
   artifact_count: number;
-}
-
-export type PermissionDecision = "allow" | "deny" | "ask";
-export type SandboxAccess = "allow" | "deny" | "readonly" | "readwrite";
-
-export interface SessionPolicy {
-  session_id: string;
-  permissions: Record<string, JsonObject[]>;
-  effective_permissions: Record<string, JsonObject[]>;
-  sandbox: JsonObject;
-  effective_sandbox: JsonObject;
-}
-
-export interface SessionPolicyPatch {
-  permissions?: Record<string, PermissionDecision>;
-  remove_permissions?: string[];
-  sandbox?: JsonObject;
-  remove_sandbox?: string[];
 }
 
 export type PluginConfigScope = "global" | "workspace" | "session";
@@ -363,6 +349,7 @@ export interface PermissionRequest {
   reason: string;
   tool_call: ToolCall;
   resume_supported: boolean;
+  session_scope_label?: string;
 }
 
 export interface UserInputRequest {

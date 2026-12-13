@@ -11,6 +11,11 @@ changes, and do not commit runtime sessions, logs, generated Web bundles, or
 evaluation output. Do not add a compatibility shim merely to preserve an old
 internal path.
 
+The application wheel includes the repository's XCore source under its `xcore`
+import name. Installing `xbotv2` resolves its third-party dependencies through
+the package manager. It needs no separate XCore distribution. `XCore/` remains
+the source and test location for the embedded core.
+
 ## Verification
 
 Run focused tests first, then the appropriate core/integration suite:
@@ -28,9 +33,8 @@ They parse source with AST and do not import application modules. Migrated
 plugins define public declarations in `api/`, keep implementation in `impl/`,
 and expose no package-root facade. The audits check cross-plugin imports
 against that boundary and report remaining legacy declarations separately.
-The [core](../core/doc/design.md), [loop](../agentloop/doc/design.md) and
-[context builder](../context_builder/doc/design.md) owner guides define their
-current boundaries and remaining storage/runtime migration work.
+The [core](../core/doc/design.md) and [AgentLoop](../agentloop/doc/design.md)
+owner guides describe canonical contracts, context assembly and runtime ownership.
 Focused tests live beside their plugin; the default pytest discovery includes
 them and the central integration/client suites. A green test suite does not prove interactive
 Web/TUI behavior, provider interoperability, socket permissions, or
@@ -38,7 +42,7 @@ documentation accuracy.
 
 ## Embedded process composition
 
-Use `XBotv2.main.open_runtime(paths=...)` for the same process startup used by
+Use `XBotv2.runtime.open_runtime(paths=...)` for the same process startup used by
 CLI, HTTP and ACP. It creates one root and mounts the loader's process facets.
 Open a thread through `root.require(SESSIONS).open(OpenSession(...))`, which
 returns its real Context. Resolve tools, loop execution, permissions or other
@@ -50,31 +54,42 @@ factory, parallel runtime service bag or session business-forwarding layer.
 
 ## Installed distribution checks
 
-Build the Web assets first, then build both workspace wheels from the checkout:
+Build the single `xbotv2` wheel from a clean checkout. The wheel contains XCore
+under its public `xcore` import name.
 
 ```bash
-cd XBotv2/web && npm run build
-cd ../..
-uv build --all-packages --wheel --out-dir /tmp/xbot-wheels
+uv build --wheel --out-dir /tmp/xbot-wheels
+uv venv /tmp/xbot-installed
+uv pip install --python /tmp/xbot-installed/bin/python /tmp/xbot-wheels/xbotv2-*.whl
 ```
 
-Install frontend dependencies with `npm ci` if they are not present. The ignored
-`XBotv2/web_dist` directory is a build input; the wheel contains its index and
-assets, and `xbot web` never invokes npm. Build the wheel directly from the
-checkout after generating these files. Use a clean checkout: setuptools can
-retain deleted modules in a previous `build/` directory. Install
-both wheels in a separate uv environment and run its `xbot` from outside the
-checkout with `PYTHONPATH` unset. Check `xbot --help`, then start `xbot serve`
-with a disposable data directory, query `/health` and `/sessions`, and shut it
-down. Startup must not create any session records.
+Run the installed `xbot` from outside the checkout with `PYTHONPATH` unset.
+Check `xbot --help`, then start `xbot serve` with a disposable data directory,
+query `/health` and `/sessions`, and shut it down. Startup must leave the
+session list empty. For release verification, install the checked-in lock into
+the new environment before installing the wheel.
 
-Inspect the actual wheel contents as well: `XBotv2/xcore.yaml`, both packages'
-`py.typed` markers, runtime documentation and the bundled plugin development
-skill, and the built `web_dist` index and assets must be present. Generated Web
-assets remain ignored by Git but are included in the wheel. Tests, Web source,
-`node_modules`, build intermediates and local runtime data must be absent. Provider interoperability and the final
-post-refactor distribution require their own checks; a healthy idle server
-only proves this installation and startup path.
+```bash
+uv export --locked --no-dev --no-emit-project --format requirements-txt \
+  --output-file /tmp/xbot-dependencies.txt
+uv pip sync --python /tmp/xbot-installed/bin/python /tmp/xbot-dependencies.txt
+uv pip install --no-deps --python /tmp/xbot-installed/bin/python /tmp/xbot-wheels/xbotv2-*.whl
+uv pip check --python /tmp/xbot-installed/bin/python
+```
+
+The base lock export installs the web search and fetch tools. Use
+`uv sync --extra browser` for interactive browser development. Add
+`--extra browser` to `uv export` when verifying the optional install.
+Run `python -m playwright install chromium` with the browser-enabled interpreter
+before exercising browser navigation.
+
+Inspect the wheel for `XBotv2/xcore.yaml`, both packages' `py.typed` markers,
+runtime documentation and the bundled plugin development skill. Tests, Web
+source, `node_modules`, build intermediates and local runtime data must be
+absent. If the distribution includes the Web interface, run `npm ci` as needed
+and `npm run build` in `XBotv2/web` before building the wheel. The generated
+`XBotv2/web_dist` index and assets are bundled from that build, and `xbot web`
+serves them directly.
 
 The focused runtime acceptance command exercises real CLI processes, the
 loopback OpenAI-compatible provider, streamed tool execution and history/artifact
@@ -100,8 +115,11 @@ command does not assert those behaviors or replace each plugin's own tests.
 When a public contract, route, tree entry, state owner, or security behavior
 changes, update the matching page and run a link/source-reference check. Keep
 the API declarations and HTTP route table derived from the current source.
-The bundled `xbot-plugin-development` skill is maintained separately
-but must point to these documents and use the same ownership vocabulary.
+Use the [plugin design template](plugin-template.md) and update the owning
+[plugin contract](plugins.md#bundled-plugin-contracts) when its loading, events,
+model context, cache, or lifecycle changes. The bundled skill links to these
+owners. Validate its [sample wheel](../.agents/skills/xbot-plugin-development/references/first-plugin.md#verify-a-wheel-outside-its-source-tree)
+from the installed XBot distribution.
 
 ## Before a commit
 

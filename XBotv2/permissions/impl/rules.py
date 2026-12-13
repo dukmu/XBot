@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from pathlib import Path
 from pydantic import JsonValue
+from XBotv2.core.api.filesystem import PATH_ACCESS
+from XBotv2.core.api.process import shell_cwd
 from XBotv2.core.api.tools import ToolCall
+from XBotv2.coretools.api.filesystem import resolve_operation
 from XBotv2.permissions.api.models import PermissionDecision, PermissionRule
-from XBotv2.permissions.impl.patterns import compile_pattern
 
 
 def effective_args(
@@ -15,29 +17,36 @@ def effective_args(
     args: dict[str, JsonValue],
     workspace: str | None,
 ) -> dict[str, JsonValue]:
-    """Match the shell's omitted/empty cwd using its runtime workspace default."""
-    if tool == "shell" and not args.get("cwd") and workspace is not None:
-        return {**args, "cwd": workspace}
+    """Match permission rules against the arguments the operation will use."""
+    if tool in {"shell", "start_shell"} and workspace is not None:
+        cwd = args.get("cwd")
+        path = Path(shell_cwd(workspace, cwd if isinstance(cwd, str) else None))
+        return {**args, "cwd": str(path.resolve())}
+    if tool == "path":
+        return {"operation": "mkdir", "overwrite": False, **args}
     return args
 
 
-def requested_permission_rule(
-    value: Mapping[str, JsonValue],
-    *,
-    decision: PermissionDecision,
-) -> PermissionRule:
-    tool = str(value.get("tool") or "").strip()
-    params = value.get("params") or {}
-    if not tool or not isinstance(params, dict):
-        raise ValueError("Named permission requires a tool and parameter mapping")
-    for pattern in params.values():
-        compile_pattern(str(pattern))
-    return PermissionRule(
-        tool_pattern=re.escape(tool),
-        param_patterns={str(name): str(pattern) for name, pattern in params.items()},
-        path_scope=None,
-        decision=decision,
-    )
+def resolved_paths(
+    tool: str, args: dict[str, JsonValue], workspace: str | Path | None, artifacts=None,
+) -> dict[str, str]:
+    """Resolve declared filesystem operands for both policy matching and review."""
+    fields = PATH_ACCESS.get(resolve_operation(tool, args) or "", ())
+    paths = {}
+    for field, _access in fields:
+        value = args.get(field)
+        if not isinstance(value, str):
+            raise ValueError(f"Missing path argument: {field}")
+        if artifacts is not None:
+            value = artifacts.resolve_model_path(value)
+        path = Path(value).expanduser()
+        if not path.is_absolute():
+            if workspace is None:
+                raise ValueError("Relative path needs a workspace")
+            path = Path(workspace) / path
+        paths[field] = str(path.resolve())
+    return paths
+
 
 def permission_rule_for_tool_call(
     tool_call: ToolCall,
@@ -69,6 +78,5 @@ def permission_rule_for_tool_call(
     return PermissionRule(
         tool_pattern=re.escape(tool_name),
         param_patterns=params,
-        path_scope=None,
         decision=decision,
     )

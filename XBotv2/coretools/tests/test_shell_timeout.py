@@ -1,35 +1,44 @@
 """Shell deadlines through the production tool dispatch and job lifecycle."""
 
-from XBotv2.agentloop.api.contracts import TOOLS
 import asyncio
 import sys
+import json
 import pytest
 from pydantic import ValidationError
 from XBotv2.agentloop.impl.tool_registry import ToolRegistry
-from XBotv2.agentloop.impl.tool_runtime import execute_tools
-from XBotv2.persistence.impl.artifacts import ArtifactStore
-from XBotv2.core.api.paths import RuntimePaths
+from XBotv2.agentloop.impl.tools import execute_tools
+from XBotv2.agentloop.impl.artifacts import ArtifactStore
 from XBotv2.core.api.tools import ToolCall, ToolFailed, ToolSucceeded
 from XBotv2.coretools.api.models import CoreToolsConfig
-from XBotv2.coretools.impl.shell import shell_tools, wait_shell
-from XBotv2.coretools.impl.shell import ShellJobResult, ShellJobSpec, ShellRunner
+from XBotv2.coretools.impl.shell import shell_tool
+from XBotv2.jobs.impl.shell import ShellJobResult, ShellJobSpec, ShellRunner, shell_job_tool
 from XBotv2.core.api.artifacts import ArtifactKind, ArtifactRef
 from XBotv2.jobs.impl.registry import JobRegistry
+from XBotv2.jobs.impl.tools import build_job_tool
+
+
+async def unused_history(job_id, cursor):
+    pytest.fail("This test does not access saved jobs")
 
 
 @pytest.fixture
-def runtime(tmp_path):
+def runtime(tmp_path, artifact_store):
     jobs = JobRegistry()
-    artifacts = ArtifactStore(RuntimePaths.from_data_dir(tmp_path / "data").session("s").thread("t"))
     registry = ToolRegistry()
-    for tool in shell_tools(None, jobs, str(tmp_path), artifacts, max_timeout_seconds=0.15):
-        registry.register(tool)
+    async def executor():
+        return None
+    registry.register(shell_tool(
+        default_cwd=str(tmp_path), artifacts=artifact_store,
+        select_executor=executor, max_timeout_seconds=0.15,
+    ))
+    registry.register(shell_job_tool(jobs, str(tmp_path), artifact_store, executor))
+    registry.register(build_job_tool(jobs, artifact_store, unused_history))
     return registry, jobs
 
 
-async def invoke(registry, **args):
+async def invoke(registry, *, name="shell", **args):
     results = [result async for result in execute_tools(
-        [ToolCall(id="test", name="shell", args=args)], registry,
+        [ToolCall(id="test", name=name, args=args)], registry,
     )]
     return results[0].message.outcome
 
@@ -81,13 +90,15 @@ async def test_short_foreground_output_is_returned_without_artifact(
     if expected_error:
         assert isinstance(result, ToolFailed)
         assert result.error.code == expected_error
+        if expected_error == "command_failed":
+            assert result.error.details == {"exit_code": 7}
     else:
         assert isinstance(result, ToolSucceeded)
 
 
 async def test_negative_background_timeout_does_not_create_job(runtime):
     registry, jobs = runtime
-    result = await invoke(registry, command="printf unexpected", background=True, timeout_seconds=-1)
+    result = await invoke(registry, name="start_shell", command="printf unexpected", timeout_seconds=-1)
     assert isinstance(result, ToolFailed)
     assert result.error.code == "invalid_arguments"
     assert not jobs.all()
@@ -97,11 +108,11 @@ async def test_negative_background_timeout_does_not_create_job(runtime):
 async def test_background_ignores_foreground_cap_and_wait_timeout(runtime, tmp_path, timeout):
     registry, jobs = runtime
     args = {} if timeout is None else {"timeout_seconds": timeout}
-    result = await invoke(registry, command="sleep 0.25; printf finished", background=True, **args)
+    result = await invoke(registry, name="start_shell", command="sleep 0.25; printf finished", **args)
     assert isinstance(result, ToolSucceeded)
     job = jobs.all()[0]
     try:
-        polled = await wait_shell([job.id], timeout_ms=0, job_registry=jobs)
+        polled = await invoke(registry, name="job", action="wait", ids=[job.id], poll=True)
         assert isinstance(polled, ToolSucceeded)
         assert '"timed_out": true' in polled.output.parts[0].text
         await jobs.wait([job.id], timeout=2)
@@ -112,7 +123,7 @@ async def test_background_ignores_foreground_cap_and_wait_timeout(runtime, tmp_p
 
 async def test_background_deadline_is_failed_not_cancelled(runtime, tmp_path):
     registry, jobs = runtime
-    await invoke(registry, command="sleep 0.4; touch late", background=True, timeout_seconds=0.05)
+    await invoke(registry, name="start_shell", command="sleep 0.4; touch late", timeout_seconds=0.05)
     job = jobs.all()[0]
     await jobs.wait([job.id], timeout=2)
     assert job.status == "failed_running"
@@ -122,7 +133,7 @@ async def test_background_deadline_is_failed_not_cancelled(runtime, tmp_path):
     await jobs.shutdown()
 
 
-async def test_wait_returns_artifact_even_when_job_is_evicted_after_wait():
+async def test_wait_returns_artifact_even_when_job_is_evicted_after_wait(artifact_store):
     class EvictingRegistry(JobRegistry):
         async def wait(self, ids=None, **kwargs):
             result = await super().wait(ids, **kwargs)
@@ -142,19 +153,20 @@ async def test_wait_returns_artifact_even_when_job_is_evicted_after_wait():
     jobs = EvictingRegistry()
     job = await jobs.create(spec=ShellJobSpec("command", None, False, "command"), owner="test")
     jobs.start(job.id, Runner())
-    result = await wait_shell([job.id], timeout_ms=1000, job_registry=jobs)
+    registry = ToolRegistry()
+    registry.register(build_job_tool(jobs, artifact_store, unused_history))
+    result = await invoke(registry, name="job", action="wait", ids=[job.id], timeout_seconds=1)
     assert jobs.get_or_none(job.id) is None
     assert result.output.artifacts == (ref,)
-    import json
     ready = json.loads(result.output.parts[0].text)["ready"]
-    assert ready[0]["output_artifact_id"] == ref.id
-    assert ready[0]["exit_code"] == 7
+    assert ready[0]["result"]["exit_code"] == 7
+    assert ready[0]["result"]["output_artifact_id"] == ref.id
     await jobs.shutdown()
 
 
-async def test_shell_result_budget_counts_reference_not_artifact_content(tmp_path):
+async def test_shell_result_budget_counts_reference_not_artifact_content(artifact_store):
     jobs = JobRegistry(completed_bytes=5_000)
-    artifacts = ArtifactStore(RuntimePaths.from_data_dir(tmp_path / "data").session("s").thread("t"))
+    artifacts = artifact_store
     spec = ShellJobSpec(f"{sys.executable} -c 'print(\"x\" * 20000)'", None, False, "output")
     job = await jobs.create(spec=spec, owner="test")
     jobs.start(job.id, ShellRunner(spec, artifacts=artifacts))

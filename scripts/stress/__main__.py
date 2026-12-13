@@ -9,7 +9,7 @@ from .config import parse_args
 from .models import ScenarioReport, StressReport
 from .report import print_report, write_report
 from .resources import snapshot
-from .scenarios import run_server_scenarios
+from .scenarios import SERVER_SCENARIOS, run_server_scenarios, run_stream_failure
 from .server import (
     LiveMockServerHarness,
     MockServerHarness,
@@ -32,16 +32,27 @@ async def _run_client_layers(config, report, layers) -> None:
 async def _run_managed_server(config, report, layers) -> None:
     """Start disposable server state and run all dependent probes in scope."""
     requested = {value.strip() for value in config.scenario.split(",") if value.strip()}
-    failure_mode = ""
-    if "incomplete" in requested:
-        failure_mode = "http_truncate"
-    elif "stream_failure" in requested:
-        failure_mode = config.failure_mode
     live_http = (
         config.in_process_http
         or (config.auto_server and not config.in_process)
         or bool(layers & {"tui", "web"})
     )
+    if "server" in layers and live_http:
+        if "all" in requested:
+            requested = set(SERVER_SCENARIOS)
+        # Each fault consumes the first matching connection. Other scenarios
+        # must neither consume it early nor inherit a broken provider.
+        for name, mode in (("stream_failure", config.failure_mode), ("incomplete", "http_truncate")):
+            if name not in requested:
+                continue
+            requested.remove(name)
+            async with LiveMockServerHarness(config.timeout, failure_mode=mode) as probe:
+                report.scenarios.append(await run_stream_failure(
+                    probe.client, replace(config, failure_mode=mode),
+                ))
+        if not requested and layers == {"server"}:
+            return
+        config = replace(config, scenario=",".join(sorted(requested)))
     if config.servers > 1:
         async with MultiMockServerHarness(
             config.servers,
@@ -49,7 +60,6 @@ async def _run_managed_server(config, report, layers) -> None:
             live_http=live_http,
             data_dir=config.data_dir,
             mock_tools=config.mock_tools,
-            failure_mode=failure_mode,
         ) as multi:
             effective = replace(
                 config,
@@ -58,7 +68,6 @@ async def _run_managed_server(config, report, layers) -> None:
                 in_process=False,
                 in_process_http=live_http,
                 auto_server=False,
-                failure_mode=failure_mode or config.failure_mode,
             )
             async def server_probe():
                 return await run_server_scenarios(
@@ -85,7 +94,6 @@ async def _run_managed_server(config, report, layers) -> None:
         config.timeout,
         config.data_dir,
         mock_tools=config.mock_tools,
-        failure_mode=failure_mode,
     ) as harness:
         if harness.client is None:
             raise RuntimeError("stress harness did not create a client")
@@ -96,7 +104,6 @@ async def _run_managed_server(config, report, layers) -> None:
             in_process=False,
             in_process_http=live_http,
             auto_server=False,
-            failure_mode=failure_mode or config.failure_mode,
         )
         async def server_probe():
             return await run_server_scenarios(

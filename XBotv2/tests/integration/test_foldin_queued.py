@@ -12,7 +12,7 @@ batch) must:
 
 from __future__ import annotations
 
-from XBotv2.agentloop.impl.tool_runtime import invoke_tool_function
+from XBotv2.agentloop.impl.tools import invoke_tool_function
 import asyncio
 import json
 from pathlib import Path
@@ -22,7 +22,7 @@ import yaml
 import httpx
 from XBotv2.core.api.paths import RuntimePaths
 from XBotv2.core.api.artifacts import ArtifactKind
-from XBotv2.coretools.impl.shell import ShellJobResult
+from XBotv2.jobs.impl.shell import ShellCommandError, ShellJobResult
 from XBotv2.agentloop.api.contracts import AGENT_LOOP, INBOX, TOOLS, AllTools
 from XBotv2.agentloop.api.state import LOOP_STATE
 from XBotv2.session.api.contracts import OpenSession, THREAD_EVENTS
@@ -31,7 +31,7 @@ from XBotv2.permissions.api.models import PERMISSIONS
 from XBotv2.jobs.api.contracts import JOBS, JobRegistryClosed
 from XBotv2.core.api.tools import Tool, ToolSucceeded
 from XBotv2.llm.impl.mock import MockLLM
-from XBotv2.main import open_runtime
+from XBotv2.runtime import open_runtime
 from XBotv2.loader.api.contracts import PluginOverlay
 from XBotv2.agentloop.api.outputs import (
     AssistantCompleted,
@@ -311,7 +311,7 @@ async def test_default_steer_is_wrapped_only_for_model_and_survives_resume(foldi
     assert not any(isinstance(event, TurnCancelled) for event in first_events)
     assert all(isinstance(message.outcome, ToolSucceeded) for message in messages if isinstance(message, ToolMessage))
 
-    def assert_model_wrapper(request):
+    def assert_model_input(request):
         ordinary = next(
             message for message in request.messages
             if isinstance(message, ProviderUser) and TextPart(text="first request") in message.parts
@@ -321,12 +321,11 @@ async def test_default_steer_is_wrapped_only_for_model_and_survives_resume(foldi
             message for message in request.messages
             if isinstance(message, ProviderUser) and TextPart(text="second queued") in message.parts
         )
-        assert len(steered.parts) == 2
-        instruction = steered.parts[0].text.lower()
-        assert "temporary" in instruction and "unless" in instruction
-        assert "interrupt" in instruction
+        instruction, text = steered.parts
+        assert "temporary" in instruction.text.lower()
+        assert text == TextPart(text="second queued")
 
-    assert_model_wrapper(llm.request_history[-1])
+    assert_model_input(llm.request_history[-1])
     await foldin_app.state.manager.close_session("foldin")
     resumed_llm = MockLLM(responses=[{"content": "resumed"}])
     resumed = await _open(foldin_app.state.manager,
@@ -336,11 +335,101 @@ async def test_default_steer_is_wrapped_only_for_model_and_survives_resume(foldi
     )
     resumed_events = await _collect(_runtime_command(resumed, "next request", "after-resume"))
     assert not any(isinstance(event, LoopError) for event in resumed_events)
-    assert_model_wrapper(resumed_llm.request_history[-1])
+    assert_model_input(resumed_llm.request_history[-1])
     assert [
         message.steering for message in resumed.require(LOOP_STATE).messages
         if isinstance(message, HumanInputMessage)
     ] == [False, True, False]
+
+
+@pytest.mark.parametrize(("phase", "configured_delivery"), [
+    ("reasoning", "steer"), ("reply", "steer"), ("reply", "queue"), ("reply", "next-step"),
+])
+async def test_steer_cancels_the_provider_read_in_the_same_turn(
+    foldin_app, phase, configured_delivery,
+):
+    from XBotv2.core.api.domain import InboxTarget, InterruptedStop
+    from XBotv2.core.api.messages import AssistantMessage, HumanInputMessage
+    from XBotv2.core.api.stream import ReasoningDelta, TextDelta, ToolCallDelta
+
+    waiting = asyncio.Event()
+    closed = asyncio.Event()
+    requests = []
+
+    class PausedModel(MockLLM):
+        async def _astream_once(self, request):
+            requests.append(request)
+            if len(requests) == 1:
+                try:
+                    if phase == "reasoning":
+                        yield ReasoningDelta(text="Visible reasoning")
+                    else:
+                        yield TextDelta(text="Visible reply")
+                    yield ToolCallDelta(call_id="partial", name_delta="unstarted_tool")
+                    waiting.set()
+                    await asyncio.Future()
+                finally:
+                    closed.set()
+            else:
+                assert closed.is_set()
+                async for event in super()._astream_once(request):
+                    yield event
+
+    model = PausedModel(responses=[{"content": "Steered answer"}, {"content": "Queued answer"}])
+    scope = await _open(
+        foldin_app.state.manager,
+        session_id="live-steer", thread_id="t", provider_name="default",
+        workspace_root=str(foldin_app.state.paths.data_dir),
+        no_plugins=True, llm_override=model,
+        plugin_configs={"agentloop": {"default_delivery": configured_delivery}},
+    )
+    loop = scope.require(AGENT_LOOP)
+    async with asyncio.timeout(5):
+        await loop.send_message("Original task", "original")
+        await waiting.wait()
+        queued = await loop.send_message("Later task", "queued", delivery="queue")
+        next_step = await loop.send_message("Step note", "step", delivery="next-step")
+        assert queued.target is InboxTarget.NEXT_TURN
+        assert next_step.target is InboxTarget.NEXT_STEP
+        assert not closed.is_set()
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=foldin_app), base_url="http://test",
+        ) as client:
+            submitted = await client.post(
+                "/sessions/live-steer/threads/t/messages",
+                json={"content": "Change direction", "request_id": "steer"},
+            )
+            assert submitted.status_code == 202
+            if configured_delivery != "steer":
+                items = {item.message_id: item for item in loop.pending_inputs()}
+                assert items["steer"].target is InboxTarget.for_delivery(configured_delivery, busy=True)
+                assert not closed.is_set()
+                queue_url = "/sessions/live-steer/threads/t/queue/steer"
+                if configured_delivery == "queue":
+                    moved = await client.patch(queue_url, json={"action": "next-step"})
+                    assert moved.status_code == 200
+                    assert not closed.is_set()
+                moved = await client.patch(queue_url, json={"action": "steer"})
+                assert moved.status_code == 200
+        while loop.busy or loop.pending_input_count:
+            await asyncio.sleep(0.005)
+
+    assert len(requests) == 3
+    assert [message.parts[-1].text for message in requests[1].messages
+            if message.role == "user"] == ["Original task", "Step note", "Change direction"]
+    assert requests[2].messages[-1].parts == (TextPart(text="Later task"),)
+    assert "Visible reasoning" not in str(requests[1].messages)
+    history = scope.require(LOOP_STATE).messages
+    assert [message.id for message in history if isinstance(message, HumanInputMessage)] == [
+        "original", "step", "steer", "queued",
+    ]
+    interrupted = [message for message in history if isinstance(message, AssistantMessage)
+                   and isinstance(message.exchange.stop, InterruptedStop)]
+    assert [tuple(part.text for part in message.parts) for message in interrupted] == [
+        ("Visible reasoning" if phase == "reasoning" else "Visible reply",),
+    ]
+    assert scope.require(LOOP_STATE).turn_count == 2
 
 
 async def _run_multi_queue(app, llm):
@@ -466,8 +555,6 @@ async def test_background_task_completion_reaches_tui_job_panel(foldin_app) -> N
     completion notice the TUI never applies); no terminal ``job_updated``
     reached live clients, so tasks stayed "running" forever."""
 
-    from XBotv2.coretools.impl.shell import shell_tools
-
     ctx = await _open(foldin_app.state.manager,
         session_id="task-panel",
         thread_id="t",
@@ -480,27 +567,17 @@ async def test_background_task_completion_reaches_tui_job_panel(foldin_app) -> N
 
     registry = ctx.require(JOBS)
     assert registry is not None
-    tools = {
-        tool.name: tool
-        for tool in shell_tools(
-            None,
-            registry,
-            str(foldin_app.state.paths.data_dir),
-            ctx.require("artifacts"),
-        )
-    }
-    assert set(tools["shell"].parameters["properties"]) == {
+    start_shell = ctx.require(TOOLS).resolve("start_shell", include_disabled=True)
+    assert start_shell is not None
+    assert set(start_shell.parameters["properties"]) == {
         "command",
         "cwd",
-        "background",
         "name",
         "sandbox_permissions",
         "justification",
         "timeout_seconds",
     }
-    started = await invoke_tool_function(tools["shell"],
-        {"command": "echo done", "background": True},
-    )
+    started = await invoke_tool_function(start_shell, {"command": "echo done"})
     job_id = started.output.parts[0].text.removeprefix("Started ")
     await registry.wait([job_id])
 
@@ -522,9 +599,10 @@ async def test_background_job_failure_and_cancel_notices_are_consumed_once(
     foldin_app,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from XBotv2.coretools.impl.shell import ShellCommandError, shell_tools
-
-    llm = MockLLM(responses=[{"content": "acknowledged"}])
+    llm = MockLLM(responses=[
+        {"content": "Failure acknowledged"}, {"content": "Cancellation acknowledged"},
+        {"content": "Reviewed"}, {"content": "Done"},
+    ])
     ctx = await _open(foldin_app.state.manager,
         session_id="job-terminal-states",
         thread_id="t",
@@ -545,65 +623,62 @@ async def test_background_job_failure_and_cancel_notices_are_consumed_once(
         ref = await _kwargs["artifacts"].put(ArtifactKind.TOOL_RESULT, b"completed")
         return ShellJobResult(ref, 0)
 
-    monkeypatch.setattr("XBotv2.coretools.impl.shell.run_shell_command", run)
-    tools = {
-        tool.name: tool
-        for tool in shell_tools(
-            None,
-            ctx.require(JOBS),
-            str(foldin_app.state.paths.data_dir),
-            ctx.require("artifacts"),
-        )
-    }
+    monkeypatch.setattr("XBotv2.jobs.impl.shell.run_shell_command", run)
+    start_shell = ctx.require(TOOLS).resolve("start_shell", include_disabled=True)
+    assert start_shell is not None
 
     async def start(command: str) -> str:
-        result = await invoke_tool_function(tools["shell"],
-            {"command": command, "background": True},
-        )
+        result = await invoke_tool_function(start_shell, {"command": command})
         return result.output.parts[0].text.removeprefix("Started ")
 
+    async def wait_for_idle_turn(job_id: str):
+        states = []
+        completion = None
+        ended = False
+        async with asyncio.timeout(3):
+            while not ended or completion is None:
+                event = (await anext(events)).event
+                if isinstance(event, JobUpdatedEvent) and event.view.id == job_id:
+                    states.append(event.view.state)
+                elif isinstance(event, JobCompletedEvent) and event.view.id == job_id:
+                    completion = event.view.state
+                elif isinstance(event, LoopTurnEnded):
+                    ended = True
+        return states, completion
+
     failed_id = await start("fail")
+    failed, failure = await wait_for_idle_turn(failed_id)
     cancelled_id = await start("block")
-    await blocked_started.wait()
+    await asyncio.wait_for(blocked_started.wait(), timeout=3)
     await ctx.require(JOBS).cancel(cancelled_id)
-    await ctx.require(JOBS).wait([failed_id, cancelled_id], timeout=1)
+    cancelled, cancellation = await wait_for_idle_turn(cancelled_id)
 
-    updates: dict[str, list[str]] = {failed_id: [], cancelled_id: []}
-    completions: list[JobCompletedEvent] = []
-    async with asyncio.timeout(1):
-        while any(not states or states[-1] not in {
-            "failed_running", "cancelled_running",
-        } for states in updates.values()) or len(completions) < 2:
-            event = (await anext(events)).event
-            if isinstance(event, JobUpdatedEvent) and event.view.id in updates:
-                updates[event.view.id].append(event.view.state)
-            elif isinstance(event, JobCompletedEvent):
-                completions.append(event)
-
-    assert updates[failed_id][0] == "queued"
-    assert updates[failed_id][-1] == "failed_running"
-    assert updates[cancelled_id][0] == "queued"
-    assert updates[cancelled_id][-1] == "cancelled_running"
-    assert updates[failed_id].count("failed_running") == 1
-    assert updates[cancelled_id].count("cancelled_running") == 1
-    assert {
-        item.view.id: item.view.state for item in completions
-    } == {
-        failed_id: "failed_running",
-        cancelled_id: "cancelled_running",
-    }
-    assert len(ctx.require(INBOX)) == 2
-    assert llm.call_count == 0
+    assert failed[0] == cancelled[0] == "queued"
+    assert failed[-1] == failure == "failed_running"
+    assert cancelled[-1] == cancellation == "cancelled_running"
+    assert failed.count("failed_running") == cancelled.count("cancelled_running") == 1
+    assert len(ctx.require(INBOX)) == 0
+    assert llm.call_count == 2
+    assert [message.kind for message in ctx.require(LOOP_STATE).messages] == [
+        "runtime_notice", "assistant", "runtime_notice", "assistant",
+    ]
 
     await asyncio.wait_for(
         _collect(_runtime_command(ctx, "review jobs", "review-jobs")),
         timeout=3,
     )
-    assert llm.call_count == 1
+    assert llm.call_count == 3
+    await asyncio.wait_for(
+        _collect(_runtime_command(ctx, "next turn", "next-turn")),
+        timeout=3,
+    )
+    first, second = llm.request_history[-2:]
+    assert second.messages[:len(first.messages)] == first.messages
     assert len(ctx.require(INBOX)) == 0
-    assert [message.kind for message in ctx.require(LOOP_STATE).messages] == [
-        "runtime_notice", "runtime_notice", "human_input", "assistant",
-    ]
+    assert [
+        message.source for message in ctx.require(LOOP_STATE).messages
+        if message.kind == "runtime_notice"
+    ] == [failed_id, cancelled_id]
 
 
 @pytest.mark.asyncio
@@ -611,8 +686,6 @@ async def test_shell_output_pages_are_continuable_through_shell_tools(
     foldin_app,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from XBotv2.coretools.impl.shell import shell_tools
-
     ctx = await _open(foldin_app.state.manager,
         session_id="shell-output-pages",
         thread_id="t",
@@ -629,23 +702,15 @@ async def test_shell_output_pages_are_continuable_through_shell_tools(
         ref = await _kwargs["artifacts"].put(ArtifactKind.TOOL_RESULT, payload)
         return ShellJobResult(ref, 0)
 
-    monkeypatch.setattr("XBotv2.coretools.impl.shell.run_shell_command", run)
-    tools = {
-        tool.name: tool
-        for tool in shell_tools(
-            None,
-            jobs,
-            str(foldin_app.state.paths.data_dir),
-            ctx.require("artifacts"),
-        )
-    }
-    started = await invoke_tool_function(tools["shell"],
-        {"command": "emit output", "background": True},
-    )
+    monkeypatch.setattr("XBotv2.jobs.impl.shell.run_shell_command", run)
+    tools = ctx.require(TOOLS)
+    start_shell = tools.resolve("start_shell", include_disabled=True)
+    job_tool = tools.resolve("job", include_disabled=True)
+    assert start_shell is not None and job_tool is not None
+
+    started = await invoke_tool_function(start_shell, {"command": "emit output"})
     job_id = started.output.parts[0].text.removeprefix("Started ")
-    empty_started = await invoke_tool_function(tools["shell"],
-        {"command": "emit empty", "background": True},
-    )
+    empty_started = await invoke_tool_function(start_shell, {"command": "emit empty"})
     empty_id = empty_started.output.parts[0].text.removeprefix("Started ")
     waited = await jobs.wait([job_id, empty_id], mode="all", timeout=1)
     assert waited.reason == "ready" and not waited.pending
@@ -654,11 +719,11 @@ async def test_shell_output_pages_are_continuable_through_shell_tools(
     assert job.result.output_ref.kind.value == "tool_results"
     assert (await ctx.require("artifacts").read(job.result.output_ref)) == b"abcdef"
 
-    first = await invoke_tool_function(tools["read_shell"],
-        {"id": job_id, "cursor": None, "max_bytes": 3},
+    first = await invoke_tool_function(job_tool,
+        {"action": "read", "id": job_id, "max_bytes": 3},
     )
-    second = await invoke_tool_function(tools["read_shell"],
-        {"id": job_id, "cursor": 3, "max_bytes": 3},
+    second = await invoke_tool_function(job_tool,
+        {"action": "read", "id": job_id, "cursor": 3, "max_bytes": 3},
     )
     assert isinstance(first, ToolSucceeded)
     assert isinstance(second, ToolSucceeded)
@@ -675,7 +740,7 @@ async def test_shell_output_pages_are_continuable_through_shell_tools(
         "truncated": False,
     }
 
-    empty_page = await invoke_tool_function(tools["read_shell"], {"id": empty_id})
+    empty_page = await invoke_tool_function(job_tool, {"action": "read", "id": empty_id})
     assert isinstance(empty_page, ToolSucceeded)
     assert json.loads(empty_page.output.parts[0].text) == {
         "data": "",
@@ -690,8 +755,6 @@ async def test_session_close_cancels_and_removes_owned_background_job(
     foldin_app,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from XBotv2.coretools.impl.shell import shell_tools
-
     ctx = await _open(foldin_app.state.manager,
         session_id="job-session-close",
         thread_id="t",
@@ -713,21 +776,10 @@ async def test_session_close_cancels_and_removes_owned_background_job(
             command_cancelled.set()
             raise
 
-    monkeypatch.setattr("XBotv2.coretools.impl.shell.run_shell_command", run)
-    shell_tool = next(
-        tool
-        for tool in shell_tools(
-            None,
-            jobs,
-            str(foldin_app.state.paths.data_dir),
-            ctx.require("artifacts"),
-        )
-        if tool.name == "shell"
-    )
-    result = await invoke_tool_function(shell_tool,
-        {"command": "block", "background": True},
-    )
-    job_id = result.output.parts[0].text.removeprefix("Started ")
+    monkeypatch.setattr("XBotv2.jobs.impl.shell.run_shell_command", run)
+    start_shell = ctx.require(TOOLS).resolve("start_shell", include_disabled=True)
+    assert start_shell is not None
+    await invoke_tool_function(start_shell, {"command": "block"})
     await command_started.wait()
 
     await foldin_app.state.manager.close_session(
@@ -880,27 +932,22 @@ async def test_close_before_turn_start_preserves_runtime_input_without_terminal(
             id="runtime-before-start", target=InboxTarget.NEXT_STEP,
             input=RuntimeInput(source="test", event="notice", content="preserved"),
         ),
-        wake=False,
+        wake=True,
     )
-    assert runtime.require(AGENT_LOOP).resume_pending_inputs()
     await asyncio.wait_for(entered.wait(), 3)
     await manager.close_session("pre-start-close", reason="client_disconnected")
     events = await asyncio.wait_for(frames, 3)
     assert not any(isinstance(event, LoopTurnEnded) for event in events)
 
-    rollout = foldin_app.state.paths.session("pre-start-close").thread("t").rollout_file
-    records = [json.loads(line) for line in rollout.read_text(encoding="utf-8").splitlines()]
-    assert any(
-        record["kind"] == "input_accepted"
-        and record["data"]["item"]["id"] == "runtime-before-start"
-        for record in records
-    )
-    assert not any(record["kind"] == "input_committed" for record in records)
+    archive = runtime.root.require(ARCHIVE)
+    item, state = await archive.input_for_id("pre-start-close", "t", "runtime-before-start")
+    assert item.input.content == "preserved"
+    assert state.status == "pending"
 
     options["llm_override"] = MockLLM(responses=[{"content": "done"}])
     resumed = await _open(manager, mode="resume", **options)
     async with asyncio.timeout(5):
-        while resumed.require(AGENT_LOOP).busy or resumed.require(AGENT_LOOP).pending_input_count:
+        while resumed.require(AGENT_LOOP).busy or resumed.require(AGENT_LOOP).pending_inputs():
             await asyncio.sleep(0.001)
     messages = await resumed.require(ARCHIVE).surface("pre-start-close", "t")
     assert sum(
@@ -957,6 +1004,17 @@ async def test_queued_user_and_explicit_runtime_wakes_drain_in_order(foldin_app)
         assert completed == [("first",), ("q1",), ("q2",), ("runtime-1",), ("runtime-2",)]
         assert llm.call_count == 6
         assert loop.pending_input_count == 0
+        boundaries = ("first", "q1", "q2", "runtime-1", "runtime-2")
+        assert ctx.require(LOOP_STATE).history.turn_starts() == boundaries
     finally:
         release.set()
         await stream.aclose()
+
+    manager = foldin_app.state.manager
+    await manager.close_session("queue-wakes", reason="client_disconnected")
+    reopened = await _open(
+        manager, mode="resume", session_id="queue-wakes", thread_id="t",
+        provider_name="default", workspace_root=str(foldin_app.state.paths.data_dir),
+        no_plugins=True, llm_override=MockLLM(responses=[]),
+    )
+    assert reopened.require(LOOP_STATE).history.turn_starts() == boundaries

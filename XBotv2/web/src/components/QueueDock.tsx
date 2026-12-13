@@ -1,10 +1,8 @@
 /* Queue dock adapted from DeepSeek Harness ui-conversation/client/queue/QueueDock.tsx (MIT). */
-import { Check, ChevronDown, ChevronUp, Edit3, ListOrdered, Send, Trash2, X } from "lucide-react";
+import { Check, ChevronDown, ChevronUp, Edit3, ListOrdered, Send, StepForward, Trash2, X } from "lucide-react";
 import { useEffect, useId, useMemo, useState } from "react";
-import type { PendingInput } from "../api/types";
+import type { PendingInput, PendingInputAction } from "../api/types";
 import styles from "./QueueDock.module.css";
-
-type QueueAction = { action: "edit"; content: string } | { action: "remove" | "steer" };
 
 // Ported copy: the count header, the row actions, and the two unavailable hints
 // are the strings the queue-actions scenario reads.
@@ -21,9 +19,8 @@ export const QUEUE_STEER_UNAVAILABLE = "Steering is available only while the age
  * Queue strip above the composer: one queued message renders directly, several
  * default to a collapsible count header, and an empty queue renders nothing.
  *
- * Only `next-turn` items belong here. A message the running turn has taken for
- * its next step leaves the queue and renders as a pending steering row in the
- * transcript instead.
+ * A steering message renders in the transcript. Next-step and next-turn
+ * messages stay editable in the dock until claimed.
  */
 export function QueueDock({
   items,
@@ -32,9 +29,9 @@ export function QueueDock({
 }: {
   items: PendingInput[];
   running: boolean;
-  onUpdate: (messageId: string, action: QueueAction) => Promise<boolean>;
+  onUpdate: (messageId: string, action: PendingInputAction) => Promise<boolean>;
 }) {
-  const queued = useMemo(() => items.filter((item) => item.target === "next-turn"), [items]);
+  const queued = useMemo(() => items.filter((item) => item.target !== "steer"), [items]);
   const [editing, setEditing] = useState<{ id: string; text: string } | null>(null);
   const [busy, setBusy] = useState("");
   const [collapsed, setCollapsed] = useState(true);
@@ -50,7 +47,7 @@ export function QueueDock({
   const expanded = !collapsed || interactionActive;
   const listVisible = queued.length === 1 || expanded;
 
-  const apply = async (messageId: string, action: QueueAction) => {
+  const apply = async (messageId: string, action: PendingInputAction) => {
     setBusy(messageId);
     try {
       return await onUpdate(messageId, action);
@@ -88,8 +85,9 @@ export function QueueDock({
             <li key={item.message_id} className={styles.row}>
               {queued.length === 1 && <ListOrdered size={14} className={styles.lead} />}
               {editing?.id === item.message_id ? (
-                <input
+                <textarea
                   autoFocus
+                  rows={2}
                   className={styles.editor}
                   aria-label={QUEUE_EDIT}
                   value={editing.text}
@@ -99,14 +97,17 @@ export function QueueDock({
                       event.stopPropagation();
                       setEditing(null);
                     }
-                    if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+                    if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
                       event.preventDefault();
                       void save();
                     }
                   }}
                 />
               ) : (
-                <span className={styles.preview}>{preview(item)}</span>
+                <span className={styles.preview}>
+                  {item.target === "next-step" && <small>Next step · </small>}
+                  {preview(item)}
+                </span>
               )}
               <div className={styles.actions}>
                 {editing?.id === item.message_id ? (
@@ -127,6 +128,15 @@ export function QueueDock({
                       <Edit3 size={14} />
                     </Action>
                     <Action label={QUEUE_REMOVE} disabled={Boolean(busy)} onClick={() => void apply(item.message_id, { action: "remove" })}><Trash2 size={14} /></Action>
+                    {item.target === "next-turn" && running && (
+                      <Action
+                        label="Send at next step"
+                        disabled={Boolean(busy)}
+                        onClick={() => void apply(item.message_id, { action: "next-step" })}
+                      >
+                        <StepForward size={14} />
+                      </Action>
+                    )}
                     <Action
                       label={QUEUE_STEER}
                       title={running ? undefined : QUEUE_STEER_UNAVAILABLE}

@@ -2,34 +2,29 @@
 
 This page records the boundary rules. The executable schemas, guard order,
 approval payloads, regex examples, and test patterns are in the skill's
-[permissions](../.agents/skills/xbot-plugin-development/references/plugins/permissions.md)
-and [sandbox](../.agents/skills/xbot-plugin-development/references/plugins/sandbox.md)
+[permissions](../permissions/doc/design.md)
+and [sandbox](../sandbox/doc/design.md)
 references.
 
-## Two independent controls
+## Permissions and execution isolation
 
-The sandbox is a hard capability ceiling: mounts, network, workspace access,
-runtime data visibility, and host execution are decided by sandbox policy.
-The permission system is a Tool-call policy: it matches Tool names, parameter
-values, and supported resolved filesystem paths using bounded full-match
-regular expressions.
+Permissions owns tool rules, filesystem rules and approvals. Tool rules use
+bounded full-match regular expressions. Filesystem rules check the resolved path
+against the workspace, explicit resource rules and the parent thread's access.
+Sandbox builds subprocess mounts from those rules and enforces isolation and
+network settings.
 
-Approval cannot widen the sandbox. If a sandbox guard rejects a call, that
-permission-layer attempt is consumed as an authorization attempt but execution
-does not occur.
+## Approvals
 
-## Permission requests and approvals
-
-`request_permission` asks for a future rule and never executes its target Tool.
-It carries a Tool name, parameter patterns, and a reason. A running Tool's
-`ask` decision carries the actual Tool call; these are deliberately different
-payloads and share only the approval transport.
+There are two approval kinds. A permission request covers an ordinary `ask`
+or a path grant via `request_access`. A sandbox escape covers a shell command that needs
+host execution. An ancestor `ask` can be satisfied by approving the requesting
+child's operation. Any applicable ancestor `deny` blocks it.
 
 - `once`: one matching permission authorization attempt.
-- `session`: persisted in the current Agent thread's permissions namespace;
-  it survives restart/resume of that thread and is inherited by child Agents
-  through the parent permission chain.
-- `deny`: always wins over an allow at the same effective policy layer.
+- `session`: an option for human reviewers. Tool grants, including scoped shell
+  escapes, persist for the requesting thread. Other threads use their own grants.
+- `deny`: blocks a matching operation through the effective parent chain.
 
 `check()` is a read-only policy query. The registered permission guard owns the
 authorization attempt and consumes a matching one-shot grant only after the
@@ -40,24 +35,21 @@ failure class.
 While a turn is live, a client that reloads or reconnects rebuilds an
 unanswered dialog from `OpenSessionResponse.pending_interactions`; clients must
 not rely on the bounded event-replay window for a request that requires an
-answer. Deciding when an unanswered request may be abandoned is a client
-concern, not a server-side timeout.
+answer. TUI discovers pending requests across live threads in the session and
+routes replies to the requesting thread. The owner's lifecycle controls when
+a pending interaction closes.
 
 ## Sandbox and cwd
 
-The shell workspace is the default cwd. Omitted cwd and the explicit workspace
-cwd are normalized consistently. Host execution requires
-`sandbox_permissions=require_escalated` and a nonempty justification. The
-human `/sandbox` command and the authenticated session-policy route are the
-configuration surfaces for changing the policy; an Agent cannot rewrite the
-policy through shell text.
+With a sandbox active, `shell` and `start_shell` request host execution with
+`sandbox_permissions=require_escalated` and a justification. A human session
+grant matches the same tool, command, resolved cwd, and escape mode. A blanket
+tool allow still prompts for host execution. When every sandbox layer is off,
+ordinary calls use the host executor under tool permission rules.
 
-The escalation parameter belongs to the shell Tool, not to permission policy.
-The shell declares a typed per-call sandbox-escape predicate on its Tool
-registration. The generic execution, permission, and sandbox layers consume
-that declaration without hard-coding the shell name or its argument values. A
-blanket Tool allow therefore still asks for approval unless an explicit allow
-rule constrains the declared escape argument.
+`request_access` asks for a path grant within the parent thread’s access.
+An explicit deny still applies. A one-use grant covers a single matching file
+operation. `/permission` edits path policy and `/sandbox` edits isolation.
 
 ## Paths
 
@@ -65,12 +57,8 @@ rule constrains the declared escape argument.
 absolute model-facing paths. Artifact IDs remain logical and persisted. A
 relative Tool path resolves inside the workspace; `session/...` is an ordinary
 workspace path, not a virtual storage prefix.
-Permission `path_scope` is a bounded full-match regex over every resolved path
-argument supported by the Tool operation. Config variables use `$${NAME}` and
-are expanded by the shared configuration loader before plugin validation;
-`${...}` remains literal. Variable values are inserted verbatim, including
-regex metacharacters. See the [permission configuration guide](../.agents/skills/xbot-plugin-development/references/plugins/permissions.md#yaml-configuration-and-variable-expansion)
-for rule fields, matching, examples, and precedence.
+Configure filesystem resource roots in `permissions.paths.resources`. The same resource policy serves
+preflight checks, approvals and the execution sandbox. Tool rules govern action approval.
 
 ## Limits
 

@@ -1,9 +1,10 @@
 # HTTP and SSE API
 
-This page is the endpoint index. The detailed request/response schemas,
-operation ownership, SSE payloads, and router contribution examples are in the
-skill's [HTTP route references](../.agents/skills/xbot-plugin-development/references/plugins/README.md)
-and [XBot API guide](../.agents/skills/xbot-plugin-development/references/xbot-api.md).
+This page records resource routes and their transport contracts. The
+running server's OpenAPI schema publishes request and response models.
+The handbook's [client guide](../.agents/skills/xbot-plugin-development/references/client-runtime.md)
+describes client behavior, and its [API map](../.agents/skills/xbot-plugin-development/references/xbot-api.md)
+points to owner declarations.
 
 The server is FastAPI with typed Pydantic wire models. The route owner is the
 plugin's `api/protocol.py`; `impl/plugin.py` contributes the router when the
@@ -16,8 +17,68 @@ protocol handshake is `POST /hello`.
 |---|---|---|---|
 | GET | `/health` | `health` | `HealthResponse` |
 | POST | `/hello` | `hello` | `HelloResponse`; rejects unsupported protocol versions with 426 |
+| GET | `/operations` | Discover operations | Owner catalog |
+| POST | `/operations` | Invoke an operation | Owner result |
+
+For a client that can connect to either runtime, send
+`{"protocol_version":"xbot.v4"}` to `POST /hello`. The reply includes the
+selected version and runtime name. An omitted or blank thread selects `main`.
+Both session opening routes return HTTP 409 with retryable code `busy` if a
+different process holds the session writer lease. Reuse the owning server or
+let it close the session before resuming elsewhere.
+Existing Python clients can continue to use `xbotv2.v3` and the resource routes
+below. The operation catalog reflects the plugins available in this process.
+
+Send `{"operation":"configuration.read","request":{"id":"config:overlay","scope":"global"}}`
+to read the plugin YAML. `configuration.list` accepts a thread selector, or `{}`
+for the global and launch workspace overlays. With a `thread` containing
+`session_id` and `thread_id`, `configuration.read` uses the workspace of that
+thread. The session scope requires the same thread selector. An omitted selector
+for the workspace scope uses the server's launch workspace. `configuration.validate` and `configuration.apply`
+accept `key`, the revision from the read result, and the proposed YAML `content`.
+Validation checks YAML and the plugin declaration format, leaving the file
+untouched. Apply checks the document revision and writes the original text.
+Both return `document` or `error`. A stale draft returns `revision_conflict`.
+Invalid YAML returns `invalid_document` with a line and column when available.
+Runtime plugins interpret their own settings when the saved overlay loads.
+Overlay operations can resolve a stored thread before it attaches. This lets a
+TUI repair settings when model selection prevents the thread from opening.
+When thread creation encounters malformed overlay YAML, it returns HTTP 400
+with `invalid_overlay_yaml`, the source path, and the YAML position when available.
+
+`configuration.outline` accepts a YAML draft in `content` and returns an ordered
+list of node labels, nesting depths, and zero-based line and character positions.
+It reads the supplied draft and leaves the saved revision untouched. A large
+outline can return a partial list with `truncated` set to true.
+An editable single-line value includes a `scalar` range with UTF-8 byte offsets
+`start` and `end`. `configuration.edit_value` accepts the same draft as
+`content`, the zero-based node `index`, and a new YAML literal as `value`.
+It returns an updated draft or an error. Save the result through
+`configuration.apply` with the original revision.
+
+`configuration.edit_list` accepts the draft as `content`, the zero-based node
+`index`, and an `operation` of `add`, `remove`, `move_up`, or `move_down`.
+Pass one single-line YAML `value` for `add`. An add on a list appends to it,
+and an add on an item inserts after that item. Other operations apply to items.
+Use the returned draft with `configuration.apply` to save it.
+
+`configuration.edit_mapping` accepts `content`, node `index`, and `operation`.
+Pass one single-line `key: value` entry as `value` for `add` or `add_sibling`.
+`add` uses the selected mapping when available, or the mapping containing the
+selected key. `add_sibling` always uses the containing mapping. `remove` deletes
+the selected key and its value. The reply contains the edited draft or an error.
 
 ## Sessions and threads
+
+The common operation catalog exposes `session.scope.open`,
+`session.scope.inspect`, and `session.scope.activate`. Pass the `session_id`
+and `thread_id` as explicit selectors when referring to an existing scope.
+Open accepts `mode` (`new`, `reuse`, or `resume`) and an optional
+`workspace_root`. It returns a `scope` with the selected `key`, `workspace_root`,
+`status`, `kind`, and `activated` state. Activate persists a live scope so it can
+be explicitly resumed. Display titles are supplied by the runtime, with
+`title_source` included when known. Use the resource routes below for the
+existing Python clients.
 
 | Method | Path | Operation | Result |
 |---|---|---|---|
@@ -69,6 +130,62 @@ Use `kind=main&limit=1` to locate a session's main thread, or
 `GET /sessions/{session_id}/threads/{thread_id}` for an exact thread.
 
 ## Messages, history, queue, and stream
+
+The shared operation catalog exposes `agent.input.submit`,
+`agent.input.inspect`, `agent.input.wait`, `agent.input.update`,
+`agent.input.cancel`, and `agent.input.interrupt` for conversation input. Submit
+uses `scope`, a client-generated `message_id`, and
+`input` with `kind: "human"` and `content`. The reply reports the scheduled
+target and whether that input already existed. Reusing an identity with
+different content returns HTTP 409 `input_id_conflict`.
+An optional `delivery` of `steer`, `next-step`, or `queue` overrides the
+thread's configured `agentloop.default_delivery` for this input.
+
+Inspect accepts the scope and returns queue status and pending inputs. Wait
+accepts `scope`, `message_id`, and `timeout_seconds`. It returns the input's
+terminal status and the available result. A timed-out wait returns HTTP 408
+`wait_timeout` while the runtime continues processing the input. After
+reopening the scope, the client can fetch a completed result by the same ID.
+Update accepts `scope`, `message_id`, and `operation`. Use `replace` with an
+optional `input` and `delivery` to change the pending body and target together.
+Use `remove` to discard a pending input. Updates return the current queue
+state. Updating an input that has left the queue returns HTTP 409
+`input_not_pending`.
+Cancel accepts `scope` and `message_id`. It removes a queued input or requests
+an interruption of the running turn that owns that ID. Interrupt takes a scope
+and stops its current turn. It returns `idle` when there is no running turn.
+`agent.input.wait` reports the terminal result of a requested interruption.
+The resource routes below continue to serve the Python clients.
+
+For the common stream envelope, add `protocol_version=xbot.v4` to the thread
+events URL. The shared lifecycle events are `turn/start` and `turn/end`.
+Each carries the scope, a sequence, and a typed lifecycle payload. The terminal
+status is `idle`, `cancelled`, or `error`. Both runtimes publish live text as
+`assistant.delta` and provider reasoning as `assistant.reasoning`. The payload's
+`event` holds `text`, `message_id`, and `offset`. Offsets count UTF-8 bytes
+starting at zero, separately for each message and channel. Other event kinds
+follow the runtime's plugin contracts.
+
+On the Python event stream, `turn_usage=true` includes the reported turn
+usage and the number of completed model requests in `turn_ended`. The Python
+client requests these fields. The shared `xbot.v4` lifecycle envelope keeps
+its existing shape.
+
+Use `server.stream.inspect` to read `first_cursor` and `last_event_id` for a
+scope. Add `snapshot=1` to read the retained window and close the response.
+To resume, pass the last SSE event ID in `Last-Event-ID` or set `after`
+explicitly. A cursor outside the retained window returns HTTP 409
+`stream_cursor_expired`. Refresh the scope and read a new snapshot. For
+durable results, use `agent.input.wait` with the original input ID.
+
+`agent.input.recovery.list` takes a thread scope and returns `items` in
+newest-first order. Each item has a `message_id` and a short `preview`.
+`agent.input.recovery.read` takes that `scope` and `message_id` and returns
+the full `content` when available. These operations read text interrupted
+while queued in the shared journal. The TUI's `/recover` puts the selected
+text in the composer for review and explicit submission.
+With `literal: true`, `agent.input.submit` treats a leading slash as part
+of the message on both runtimes. Use `command.execute_raw` to run commands.
 
 | Method | Path | Operation | Result |
 |---|---|---|---|
@@ -124,8 +241,10 @@ A client that does not want the whole conversation asks for a bounded window:
   window. A newly opened thread with no persisted records returns an empty
   page with `newest_position=0`; an unknown thread returns not found.
 
-`MessageRequest` supports `content`, `request_id`, `delivery` (`queue` or
-`steer`), `media`, and `attachments`. Each media upload contains base64 `data`,
+`MessageRequest` supports `content`, `request_id`, `delivery`, `media`, and
+`attachments`. Omit `delivery` to use the thread's configured default.
+Set it to `steer` to interrupt generation, `next-step` to deliver after
+the current step, or `queue` to start a later turn. Each media upload contains base64 `data`,
 `media_type`, and an optional `name`. A media-only message is valid. Persisted
 inputs and history records expose `media` as complete `ArtifactRef` values
 (`id`, `kind`, `media_type`, `name`, `size`, `sha256`); download the original bytes
@@ -197,11 +316,24 @@ an unsupported kind instead of silently skipping it.
 
 | Method | Path | Operation | Result |
 |---|---|---|---|
+| GET | `/sessions/{session_id}/interactions/pending` | `list_pending_interactions` | `PendingSessionInteractions` |
 | POST | `/sessions/{session_id}/threads/{thread_id}/interactions/permission-response` | `respond_permission` | `InteractionResponse` |
+| POST | `/sessions/{session_id}/threads/{thread_id}/interactions/permission-review/takeover` | `take_over_permission_review` | `bool` |
 | POST | `/sessions/{session_id}/threads/{thread_id}/interactions/user-input` | `respond_user_input` | `InteractionResponse` |
 
 Permission response bodies are owned by `permissions`; user-input bodies are
 owned by `interactions`. A response ID is opaque and is not parsed by clients.
+The session-level list returns pending requests in active threads as
+`{thread_id, request}` items. Use the originating `thread_id` when responding.
+Each thread's stream and pending list still report its own requests.
+
+The takeover body accepts an optional `request_id`. A main thread may take
+over its own or a child thread's current review. Use the ID when known so a
+delayed action cannot take over a newer request. `true` means the takeover was
+accepted. `false` means there was no matching
+interruptible review. Wait for the ordinary permission request in the origin
+thread before sending a response. Takeover leaves the turn running and the
+session's review mode unchanged.
 
 ## Commands and Tools
 
@@ -241,6 +373,14 @@ name or declaration alone.
 | POST | `/sessions/{session_id}/threads/{thread_id}/commands` | `run_command` | `CommandResponse` |
 | GET | `/sessions/{session_id}/threads/{thread_id}/tools` | `list_tools` | `ToolListResponse` |
 
+With `xbot.v4`, read the scoped command catalog from the GET route and use
+`command.execute_raw` through `/operations` with `session_id`, `thread_id`, and
+`raw` to run a registered server command. For example, `/goal status` reads the
+active scope's goal. The result exposes `command`, `status`, `message`,
+`effects`, and `include_client_commands`. Preserve `raw` as typed. The command
+owner resolves its name and interprets its arguments. An empty command returns
+400, while an unknown command returns a command result with `status: "error"`.
+
 ## Agent and model selection
 
 | Method | Path | Operation | Result |
@@ -251,24 +391,26 @@ name or declaration alone.
 | PUT | `/sessions/{session_id}/threads/{thread_id}/provider` | `select_provider` | `ProviderSelectionResponse` |
 | PUT | `/sessions/{session_id}/threads/{thread_id}/effort` | `select_effort` | `EffortSelectionResponse` |
 
-Agent source documents select global or workspace scope and include raw frontmatter, prompt text, and a revision. Saves validate the definition, reject stale revisions, and refresh the current session's Agent catalogs; an active Agent must be selected again to use the new definition. Other existing sessions retain their mounted catalogs.
+`ProviderCatalog.providers` lists configurations that passed loading. `warnings` lists provider configuration diagnostics. In a session, `/provider list` reports diagnostics for that session's mounted configuration along with the valid choices.
 
-## Policy, Todo, and jobs
+Agent definitions use the `agent:<name>` configuration resource in global
+or workspace scope. Its document content is Markdown with YAML frontmatter.
+Saves validate the definition, reject stale revisions, and refresh the
+current session's Agent catalogs. Select the Agent again to apply its
+updated definition.
+
+## Todo and jobs
 
 | Method | Path | Operation | Result |
 |---|---|---|---|
-| GET | `/sessions/{session_id}/policy` | `get_session_policy` | `SessionPolicyResponse` |
-| PATCH | `/sessions/{session_id}/policy` | `update_session_policy` | `SessionPolicyResponse` |
 | GET | `/sessions/{session_id}/threads/{thread_id}/todos` | `get_todos` | Todo response |
 | GET | `/sessions/{session_id}/threads/{thread_id}/jobs` | `list_jobs` | `JobListResponse` |
 | POST | `/sessions/{session_id}/threads/{thread_id}/jobs/{job_id}/stop` | `stop_job` | `JobStopResponse` |
 | POST | `/sessions/{session_id}/threads/{thread_id}/jobs/stop` | `stop_all_jobs` | `JobStopResponse` |
 
-The policy PATCH accepts `replace_permissions` and `replace_sandbox` for complete validated session policy replacements. A replacement cannot be combined with a partial patch for the same policy. Successful changes are persisted and propagated to active session threads.
-
 ## Plugin configuration
 
-Configuration resource owners publish a catalog at `GET /sessions/{session_id}/threads/{thread_id}/configuration`. Each resource supplies its id, title, supported scopes, format, and a description of when changes apply. Read and replace a document using `GET` and `PUT /sessions/{session_id}/threads/{thread_id}/configuration/{resource_id}?scope=...`. A document contains `id`, `scope`, `revision`, `content`, and optional `config_schema`. The PUT body is the document returned by GET with edited content. Stale revisions return 409; unknown resources return 404. The raw plugin overlay resource validates loader structure before an atomic write; plugin-specific configuration is validated when its plugin next mounts.
+Configuration resource owners publish a catalog at `GET /sessions/{session_id}/threads/{thread_id}/configuration`. Each resource supplies its id, title, supported scopes, format, and a description of when changes apply. Read and replace a document using `GET` and `PUT /sessions/{session_id}/threads/{thread_id}/configuration/{resource_id}?scope=...`. A document contains `id`, `scope`, `revision`, `content`, and optional `config_schema`. The PUT body is the document returned by GET with edited content. Stale revisions return 409; unknown resources return 404. The raw plugin overlay uses the same merge and validation path as `configuration.apply` before writing. Its `source` identifies the file being edited.
 
 | Method | Path | Operation | Result |
 |---|---|---|---|
@@ -281,6 +423,9 @@ effective merged value, and an opaque content revision. The Web client uses
 the same generic editor for every plugin; it does not contain plugin-name
 specific controls. A PATCH must send the revision returned by GET, so a stale
 tab receives `plugin_config_conflict` rather than overwriting another edit.
+Use the `permissions` and `sandbox` entries to edit each plugin's policy.
+Both read the session configuration on reopen and apply session updates to
+active threads.
 
 `global` writes `<data-dir>/config/plugins.yaml`, `workspace` writes the
 active workspace `.xbot/plugins.yaml`, and `session` writes the active

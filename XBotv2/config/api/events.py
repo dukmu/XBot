@@ -1,21 +1,13 @@
-"""Typed configuration notifications owned by Settings."""
-
-from __future__ import annotations
+"""Notifications for persisted configuration edits."""
 
 from dataclasses import dataclass
-from xcore.api.events import EventKey
-from pydantic import JsonValue
-from XBotv2.permissions.api.models import PermissionPolicy
 
+from xcore.api.events import EventKey
 
 
 @dataclass(frozen=True, slots=True)
-class PolicyChanged:
-    policy: dict[str, JsonValue]
-    permission_policies: tuple[PermissionPolicy, ...]
-    effective_sandbox: dict[str, JsonValue]
+class PluginConfigChanged:
+    plugin_id: str
 
 
-POLICY_CHANGED = EventKey[PolicyChanged]("config/policy-changed")
-
-__all__ = ["POLICY_CHANGED", "PolicyChanged"]
+PLUGIN_CONFIG_CHANGED: EventKey[PluginConfigChanged] = EventKey("config/plugin-changed")

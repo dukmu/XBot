@@ -4,7 +4,6 @@
 __pycache__/
 
 # Dependencies
-uv.lock
 node_modules/
 
 # Web builds

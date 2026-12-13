@@ -1,11 +1,12 @@
 import { Check, Clock3, FolderCog, Globe2, Layers3, Monitor, Moon, Palette, PanelLeftClose, PanelLeftOpen, Settings2, Sun, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { PluginConfigPanel, type PluginConfigPanelProps } from "./PluginConfigPanel";
+import { PluginConfigPanel, type PluginConfigEdits, type PluginConfigPanelProps } from "./PluginConfigPanel";
 
 export type ThemePreference = "system" | "light" | "dark";
 type SettingsScope = "global" | "workspace" | "session" | "temporary";
 
 interface SettingsDialogProps {
+  open: boolean;
   themePreference: ThemePreference;
   onThemeChange: (preference: ThemePreference) => void;
   sessionId?: string;
@@ -36,8 +37,9 @@ function readNavOpen(): boolean {
   }
 }
 
-export function SettingsDialog({ themePreference, onThemeChange, sessionId, threadId, loadPluginConfig, updatePluginConfig, onClose }: SettingsDialogProps) {
+export function SettingsDialog({ open, themePreference, onThemeChange, sessionId, threadId, loadPluginConfig, updatePluginConfig, onClose }: SettingsDialogProps) {
   const [scope, setScope] = useState<SettingsScope>("global");
+  const [edits, setEdits] = useState<PluginConfigEdits>({});
   const [navOpen, setNavOpen] = useState(readNavOpen);
   const closeButton = useRef<HTMLButtonElement>(null);
 
@@ -53,13 +55,16 @@ export function SettingsDialog({ themePreference, onThemeChange, sessionId, thre
   };
 
   useEffect(() => {
+    if (!open) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") onClose();
     };
     document.addEventListener("keydown", onKeyDown);
     closeButton.current?.focus();
     return () => document.removeEventListener("keydown", onKeyDown);
-  }, [onClose]);
+  }, [open, onClose]);
+
+  if (!open) return null;
 
   return (
     <div className="settings-backdrop" role="presentation" onMouseDown={(event) => {
@@ -107,36 +112,28 @@ export function SettingsDialog({ themePreference, onThemeChange, sessionId, thre
             </button>
           </header>
 
-          {scope === "global" ? (
-            <GlobalSettings
-              themePreference={themePreference}
-              onThemeChange={onThemeChange}
-              sessionId={sessionId}
-              threadId={threadId}
-              loadPluginConfig={loadPluginConfig}
-              updatePluginConfig={updatePluginConfig}
-            />
-          ) : scope === "workspace" ? (
-            <WorkspaceSettings
-              sessionId={sessionId}
-              threadId={threadId}
-              loadPluginConfig={loadPluginConfig}
-              updatePluginConfig={updatePluginConfig}
-            />
-          ) : scope === "session" ? (
-            <SessionSettings
-              sessionId={sessionId}
-              threadId={threadId}
-              loadPluginConfig={loadPluginConfig}
-              updatePluginConfig={updatePluginConfig}
-            />
-          ) : <TemporarySettings />}
+          <div className="settings-sections">
+            {scope === "global" && (
+              <ClientSettings themePreference={themePreference} onThemeChange={onThemeChange} />
+            )}
+            {scope === "temporary" ? <TemporarySettings /> : (
+              <PluginConfigPanel
+                key={JSON.stringify([sessionId, threadId, scope])}
+                sessionId={sessionId}
+                threadId={threadId}
+                scope={scope}
+                edits={edits}
+                setEdits={setEdits}
+                load={loadPluginConfig}
+                update={updatePluginConfig}
+              />
+            )}
+          </div>
         </div>
       </section>
     </div>
   );
 }
-
 const scopeOptions: readonly { value: SettingsScope; label: string; icon: typeof Globe2 }[] = [
   { value: "global", label: "Global", icon: Globe2 },
   { value: "workspace", label: "Workspace", icon: FolderCog },
@@ -162,56 +159,13 @@ function scopeTitle(scope: SettingsScope): string {
         : "Temporary settings";
 }
 
-function GlobalSettings({
-  themePreference,
-  onThemeChange,
-  sessionId,
-  threadId,
-  loadPluginConfig,
-  updatePluginConfig,
-}: Pick<SettingsDialogProps, "themePreference" | "onThemeChange" | "sessionId" | "threadId" | "loadPluginConfig" | "updatePluginConfig">) {
-  return (
-    <div className="settings-sections">
-      <ClientSettings themePreference={themePreference} onThemeChange={onThemeChange} />
-      <PluginConfigPanel
-        sessionId={sessionId}
-        threadId={threadId}
-        scope="global"
-        load={loadPluginConfig}
-        update={updatePluginConfig}
-      />
-    </div>
-  );
-}
-
 function TemporarySettings() {
   return (
-    <div className="settings-sections">
-      <section className="settings-empty" aria-label="Temporary settings unavailable">
-        <Clock3 size={24} />
-        <strong>No temporary settings yet</strong>
-        <p>This scope is intentionally empty. Nothing here changes the saved global or session configuration.</p>
-      </section>
-    </div>
-  );
-}
-
-function WorkspaceSettings({
-  sessionId,
-  threadId,
-  loadPluginConfig,
-  updatePluginConfig,
-}: Pick<SettingsDialogProps, "sessionId" | "threadId" | "loadPluginConfig" | "updatePluginConfig">) {
-  return (
-    <div className="settings-sections">
-      <PluginConfigPanel
-        sessionId={sessionId}
-        threadId={threadId}
-        scope="workspace"
-        load={loadPluginConfig}
-        update={updatePluginConfig}
-      />
-    </div>
+    <section className="settings-empty" aria-label="Temporary settings unavailable">
+      <Clock3 size={24} />
+      <strong>No temporary settings yet</strong>
+      <p>This scope is intentionally empty. Nothing here changes the saved global or session configuration.</p>
+    </section>
   );
 }
 
@@ -247,24 +201,5 @@ function ClientSettings({ themePreference, onThemeChange }: Pick<SettingsDialogP
         </div>
       </section>
     </>
-  );
-}
-
-function SessionSettings({
-  sessionId,
-  threadId,
-  loadPluginConfig,
-  updatePluginConfig,
-}: Pick<SettingsDialogProps, "sessionId" | "threadId" | "loadPluginConfig" | "updatePluginConfig">) {
-  return (
-    <div className="settings-sections">
-      <PluginConfigPanel
-        sessionId={sessionId}
-        threadId={threadId}
-        scope="session"
-        load={loadPluginConfig}
-        update={updatePluginConfig}
-      />
-    </div>
   );
 }

@@ -16,31 +16,38 @@ scroll container, which is the only thing that actually knows.
 from __future__ import annotations
 
 import asyncio
-from typing import Sequence
+from weakref import ReferenceType, ref
 
 from rich.markdown import Markdown
 from rich.text import Text
+from textual import on
 from textual.containers import VerticalScroll
 from textual.events import MouseScrollDown, MouseScrollUp
+from textual.geometry import Size
+from textual.layout import DockArrangeResult
 from textual.message import Message
+from textual.scrollbar import ScrollDown, ScrollTo, ScrollUp
 from textual.widget import Widget
 from textual.widgets import Static
 
 from XBotv2.tui.impl.state import (
     HistoryAvailable,
     OlderHistory,
+    HistoryWindow,
     SessionState,
 )
 from XBotv2.tui.impl.timeline import AssistantEntry, Entry, ToolEntry
+from XBotv2.tui.impl.config import DEFAULT_EXPANDED_BLOCK_LINES
+from XBotv2.tui.impl.view.blocks import ClampedBlock, LazyBodyBlock
 from XBotv2.tui.impl.view.entries import (
-    BlockVisibility,
+    ArchivedMessageBody,
     EntryWidget,
     entry_body_changed,
     entry_widget,
     prepare_entry_body,
     update_entry_widget,
 )
-from XBotv2.tui.impl.view.plan import ViewPlan, newer_anchor, older_anchor, plan_window
+from XBotv2.tui.impl.view.plan import ViewPlan, plan_entries
 
 
 class TranscriptScroll(VerticalScroll):
@@ -53,107 +60,196 @@ class TranscriptScroll(VerticalScroll):
     """
 
     can_focus = True
+    DEFAULT_CSS = "TranscriptScroll { scrollbar-gutter: stable; }"
 
     class HistoryEdge(Message):
         def __init__(self, *, older: bool) -> None:
             super().__init__()
             self.older = older
 
-    def on_mouse_scroll_up(self, event: MouseScrollUp) -> None:
-        if self.scroll_y <= 0:
-            self.post_message(self.HistoryEdge(older=True))
+    def scroll_history(self, *, older: bool, rows: float | None = None) -> None:
+        """Move the reader and load an adjacent page at the requested edge."""
+        distance = self.scrollable_content_region.height if rows is None else rows
+        self._reading_block = None
+        self.cancel_tail_follow()
+        self.clear_reader_anchor()
+        target = self.scroll_y + (-distance if older else distance)
+        self.scroll_to(y=target, animate=False, immediate=True)
+        at_edge = self.scroll_y <= 0 if older else self.is_vertical_scroll_end
+        if at_edge:
+            self.post_message(self.HistoryEdge(older=older))
 
-    def on_mouse_scroll_down(self, event: MouseScrollDown) -> None:
-        if self.is_vertical_scroll_end:
-            self.post_message(self.HistoryEdge(older=False))
+    @on(MouseScrollUp)
+    @on(MouseScrollDown)
+    def _scroll_history_by_wheel(self, event: MouseScrollUp | MouseScrollDown) -> None:
+        if event.ctrl or event.shift:
+            return
+        event.prevent_default()
+        event.stop()
+        self.scroll_history(older=isinstance(event, MouseScrollUp), rows=self.app.scroll_sensitivity_y)
+
+    @on(ScrollUp)
+    @on(ScrollDown)
+    def _scroll_history_by_track(self, event: ScrollUp | ScrollDown) -> None:
+        event.prevent_default()
+        event.stop()
+        self.scroll_history(older=isinstance(event, ScrollUp))
+
+    @on(ScrollTo)
+    def _scroll_history_by_thumb(self, event: ScrollTo) -> None:
+        if event.y is None or event.y == self.scroll_y:
+            return
+        event.prevent_default()
+        event.stop()
+        self.scroll_history(older=event.y < self.scroll_y, rows=abs(event.y - self.scroll_y))
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
-        self._reader_anchor: Widget | None = None
-        self._reader_anchor_y: int | None = None
-        self._navigation_generation = 0
-        self._navigating = False
+        self._reader_anchor: EntryWidget | None = None
+        self._reader_anchor_y = 0
+        self._reading_block: ReferenceType[ClampedBlock] | None = None
         self._tail_follow_pending = False
-        self._tail_follow_remaining = 0
         self._tail_follow_generation = 0
-        self._reader_restore_generation = 0
+        self._reader_viewport = self.size
+        self._anchor_refresh_pending = False
+        self._archive_refresh_pending = False
 
     @property
     def following_tail(self) -> bool:
-        """Whether the reader is at the tail or a post-layout tail pin is due."""
+        """Whether incoming transcript rows may move the viewport."""
+        block = self._reading_block() if self._reading_block is not None else None
+        if block is not None and block.is_attached and block.expanded:
+            return False
         return self._tail_follow_pending or self.is_vertical_scroll_end
+
+    @on(ClampedBlock.Reading)
+    def _pause_for_block_reader(self, event: ClampedBlock.Reading) -> None:
+        if self._reading_block is not None and self._reading_block() is event.block:
+            return
+        self._reading_block = ref(event.block)
+        self.cancel_tail_follow()
+        self.preserve_reader_position()
+
+    def reveal_block(self, block: ClampedBlock) -> None:
+        """Keep the requested heading visible while the expanded body loads."""
+        self.cancel_tail_follow()
+        self.clear_reader_anchor()
+        self._reading_block = ref(block)
+
+        def reveal() -> None:
+            if (
+                self._reading_block is not None and self._reading_block() is block
+                and block.is_attached and block.expanded
+            ):
+                self.scroll_to_widget(block, top=True, animate=False, immediate=True)
+                self.load_visible_archive_after_refresh()
+
+        self.call_after_refresh(reveal)
+
+    def resume_live_body(self) -> None:
+        block = self._reading_block() if self._reading_block is not None else None
+        self._reading_block = None
+        if block is not None and block.is_attached and block.expanded and block.plan.streaming:
+            block.scroll_end(animate=False, immediate=True)
 
     def watch_scroll_y(self, old_value: float, new_value: float) -> None:
         super().watch_scroll_y(old_value, new_value)
         if old_value == new_value:
             return
-        if not self._navigating and new_value <= 0 and old_value > new_value:
-            self.post_message(self.HistoryEdge(older=True))
-        elif not self._navigating and self.is_vertical_scroll_end and new_value > old_value:
-            self.post_message(self.HistoryEdge(older=False))
-        if self.is_vertical_scroll_end:
-            self._reader_anchor = None
-        else:
-            self.call_after_refresh(self._remember_reader_anchor)
+        self.load_visible_archive_after_refresh()
+        self.clear_reader_anchor()
+        if not self.is_vertical_scroll_end and not self._anchor_refresh_pending:
+            self._anchor_refresh_pending = True
+            self.call_after_refresh(self._refresh_reader_anchor)
+
+    def _refresh_reader_anchor(self) -> None:
+        self._anchor_refresh_pending = False
+        if not self.is_vertical_scroll_end:
+            self.preserve_reader_position()
+
+    def arrange(self, size: Size, optimal: bool = False) -> DockArrangeResult:
+        arrangement = super().arrange(size, optimal)
+        if optimal:
+            return arrangement
+        bottom = max(0, arrangement.total_region.bottom - size.height)
+        anchor = self._reader_anchor
+        target = bottom if anchor is None and self.following_tail else self.scroll_y
+        if anchor is not None:
+            placement = next((item for item in arrangement.placements if item.widget is anchor), None)
+            if placement is None:
+                self.clear_reader_anchor()
+            else:
+                target = placement.region.y - self._reader_anchor_y
+        y = min(bottom, max(0, target))
+        if y != self.scroll_y:
+            # Page changes and rewrapping can shrink the scroll range before
+            # Textual updates max_scroll_y. Paint with the new range.
+            self.set_reactive(Widget.scroll_y, y)
+            self.set_reactive(Widget.scroll_target_y, y)
+            if self.show_vertical_scrollbar:
+                self.vertical_scrollbar.position = y
+        return arrangement
 
     def on_resize(self) -> None:
-        anchor = self._reader_anchor
-        y = self._reader_anchor_y
-        if anchor is not None and anchor.parent is self and y is not None:
-            self.call_after_refresh(lambda: self.scroll_relative(
-                y=anchor.region.y - self.region.y - y, animate=False, immediate=True
-            ))
-        else:
-            self.call_after_refresh(self.scroll_to_tail)
+        self.load_visible_archive_after_refresh()
+        size = self.size
+        if size == self._reader_viewport:
+            return
+        self._reader_viewport = size
+        if self._reader_anchor is None and self.following_tail:
+            self.follow_tail_after_refresh()
+        height = self.scrollable_content_region.height
+        for block in self.query(ClampedBlock):
+            block.fit_height(height)
+
+    def load_visible_archive_after_refresh(self) -> None:
+        if not self._archive_refresh_pending:
+            self._archive_refresh_pending = True
+            self.call_after_refresh(self._load_visible_archive)
+
+    def _load_visible_archive(self) -> None:
+        self._archive_refresh_pending = False
+        # Textual may still expose the previous frame after a scroll. Use the
+        # same indexed layout and current offset as the reader anchor.
+        height = self.scrollable_content_region.height
+        for entry, y in self.visible_entry_rows().items():
+            if not any(isinstance(child, (ArchivedMessageBody, LazyBodyBlock)) for child in entry.children):
+                continue
+            for item in entry.arrange(entry.content_size).placements:
+                if (isinstance(item.widget, (ArchivedMessageBody, LazyBodyBlock))
+                        and y + item.region.y < height and y + item.region.bottom > 0):
+                    item.widget.load_preview()
+
+    def visible_entry_rows(self) -> dict[EntryWidget, int]:
+        viewport = self.scrollable_content_region.size.region + self.scroll_offset
+        placements = super().arrange(viewport.size).get_visible_placements(viewport)
+        return {
+            item.widget: item.region.y - viewport.y
+            for item in placements
+            if isinstance(item.widget, EntryWidget) and item.region.height
+        }
 
     def _remember_reader_anchor(self) -> None:
-        viewport = self.region
-        for child in self.children:
-            if not isinstance(child, EntryWidget):
-                continue
-            region = child.region
-            if region.y < viewport.bottom and region.bottom > viewport.y:
-                self._reader_anchor = child
-                self._reader_anchor_y = region.y - viewport.y
-                return
-
-    def suppress_navigation_edges(self) -> None:
-        """Ignore scroll changes caused by restoring a navigation position."""
-        self._navigation_generation += 1
-        generation = self._navigation_generation
-        self._navigating = True
-        def finish() -> None:
-            if generation == self._navigation_generation:
-                self._navigating = False
-        self.call_after_refresh(lambda: self.call_after_refresh(finish))
+        rows = self.visible_entry_rows()
+        if rows:
+            self._reader_anchor = min(rows, key=rows.__getitem__)
+            self._reader_anchor_y = rows[self._reader_anchor]
 
     def preserve_reader_position(self) -> None:
-        """Keep the same transcript row at the same screen coordinate."""
-        self._reader_restore_generation += 1
-        generation = self._reader_restore_generation
-        self._remember_reader_anchor()
-        anchor = self._reader_anchor
-        if anchor is None or anchor.parent is not self:
-            return
-        visible_y = anchor.region.y
+        if self._reader_anchor is None or self._reader_anchor.parent is not self:
+            self._remember_reader_anchor()
 
-        def restore() -> None:
-            if generation != self._reader_restore_generation:
-                return
-            if anchor.parent is not self:
-                return
-            delta = anchor.region.y - visible_y
-            if delta:
-                self.scroll_relative(y=delta, animate=False, immediate=True)
+    def position_reader(self, anchor: EntryWidget, row: int) -> None:
+        self._reader_anchor, self._reader_anchor_y = anchor, row
+        self.refresh(layout=True)
 
-        self.call_after_refresh(restore)
-
-    def cancel_reader_restore(self) -> None:
-        """Invalidate deferred anchor restores before explicit navigation."""
-        self._reader_restore_generation += 1
+    def clear_reader_anchor(self) -> None:
+        """Clear the old position before explicit navigation."""
+        self._reader_anchor = None
 
     def scroll_to_tail(self) -> None:
         """Show the tail without preserving an invalid offset after shrink."""
+        self.clear_reader_anchor()
         if self.max_scroll_y <= 0:
             self.scroll_home(animate=False, immediate=True)
         else:
@@ -161,7 +257,6 @@ class TranscriptScroll(VerticalScroll):
 
     def follow_tail_after_refresh(self) -> None:
         """Settle the newest layout without stacking another scroll chain."""
-        self._tail_follow_remaining = 3
         if self._tail_follow_pending:
             return
         self._tail_follow_pending = True
@@ -174,19 +269,15 @@ class TranscriptScroll(VerticalScroll):
                 or generation != self._tail_follow_generation
             ):
                 return
+            self._tail_follow_pending = False
             self.scroll_to_tail()
-            self._tail_follow_remaining -= 1
-            if self._tail_follow_remaining:
-                self.call_after_refresh(follow)
-            else:
-                self._tail_follow_pending = False
 
         self.call_after_refresh(follow)
 
     def cancel_tail_follow(self) -> None:
         """Cancel deferred tail pins before explicit reader navigation."""
+        self.anchor(False)
         self._tail_follow_pending = False
-        self._tail_follow_remaining = 0
         self._tail_follow_generation += 1
 
 
@@ -199,13 +290,13 @@ class ThinkingActivity(Static):
         width: 1fr;
         margin-bottom: 0;
         padding-left: 1;
-        color: $text-muted;
-        text-style: italic;
+        color: ansi_default;
+        text-style: dim;
     }
     """
 
-    def __init__(self, text: str = "✳ Thinking…") -> None:
-        super().__init__(text, id="thinking-activity")
+    def __init__(self) -> None:
+        super().__init__("✳ Thinking…", id="thinking-activity")
 
 
 def older_history_label(older: OlderHistory) -> str | None:
@@ -226,18 +317,20 @@ class TranscriptView:
         container: TranscriptScroll,
         *,
         limit: int = 100,
+        expanded_block_lines: int = DEFAULT_EXPANDED_BLOCK_LINES,
         assistant_label: str = "Assistant",
-        visibility: BlockVisibility | None = None,
         body_reader=None,
     ) -> None:
         if limit < 1:
             raise ValueError("transcript window limit must be positive")
         self.container = container
         self.body_reader = body_reader
+        self._body_reads = asyncio.Semaphore(4)
         self._identity = None
         self.limit = limit
+        self.expanded_block_lines = expanded_block_lines
         self.assistant_label = assistant_label
-        self.visibility = visibility or BlockVisibility()
+        self.live_reasoning = True
         self._widgets: dict[str, Widget] = {}
         self._mounted: tuple[str, ...] = ()
         # The reader's only view of what the client does not hold. It is mounted
@@ -270,16 +363,13 @@ class TranscriptView:
     def widget_count(self) -> int:
         return len(self._widgets)
 
-    def set_visibility(self, visibility: BlockVisibility) -> bool:
-        """Change what the optional blocks show; report whether anything did.
-
-        Every mounted entry is rendered again, because the preference is not part
-        of an entry's value: it only changes how that value is shown.
-        """
-        if visibility == self.visibility:
+    def set_live_reasoning(self, enabled: bool, stream_id: str | None = None) -> bool:
+        """Apply the default disclosure to the active stream and later ones."""
+        if enabled == self.live_reasoning:
             return False
-        self.visibility = visibility
-        self._rendered.clear()
+        self.live_reasoning = enabled
+        if stream_id is not None:
+            self._rendered.pop(stream_id, None)
         return True
 
     @property
@@ -290,57 +380,50 @@ class TranscriptView:
     def widget_for(self, entry_id: str) -> Widget | None:
         return self._widgets.get(entry_id)
 
-    def window(self, state: SessionState) -> ViewPlan:
+    def window(self, state: SessionState | HistoryWindow) -> ViewPlan:
         """The plan this view would apply for ``state`` right now."""
-        return plan_window(
-            state.timeline.ids(),
-            self._mounted,
-            anchor=self._anchor,
-            limit=self.limit,
-        )
+        window = state.timeline.window(size=self.limit, end=self._anchor)
+        return plan_entries(window.ids, self._mounted)
 
     # --- rendering ----------------------------------------------------
 
-    async def render(self, state: SessionState, *, thinking: str | bool = False) -> bool:
+    async def render(self, state: SessionState | HistoryWindow, *, thinking: bool = False) -> bool:
         """Bring the mounted window in line with ``state``; report if it moved."""
         async with self._lock:
             return await self._render_locked(state, thinking=thinking)
 
-    async def render_activity(self, text: str | bool) -> None:
-        """Update the transient activity without rebuilding the transcript."""
-        async with self._lock:
-            if self._thinking_activity is not None:
-                await self._sync_thinking_activity(text)
-
     async def _render_locked(
-        self, state: SessionState, *, thinking: str | bool | None = None
+        self, state: SessionState | HistoryWindow, *, thinking: bool | None = None,
+        page_newer: bool | None = None,
     ) -> bool:
         identity = (state.session_id, state.thread_id)
-        if self._identity != identity:
-            for widget in self._widgets.values():
-                if widget.parent is not None:
-                    await widget.remove()
+        switching = self._identity != identity
+        retired = ()
+        if switching:
+            retired = tuple(widget for widget in self._widgets.values() if widget.parent is self.container)
             self._widgets.clear()
             self._rendered.clear()
             self._mounted = ()
             self._anchor = None
             self._identity = identity
-        ids = state.timeline.ids()
-        if self._anchor is not None and self._anchor not in ids:
+        if self._anchor is not None and self._anchor not in state.timeline:
             # The anchored entry left the timeline (history rewritten, or the
             # state window moved past it). Fall back to the tail, because the
             # only alternative is inventing a position.
             self._anchor = None
-        plan = self._reuse_transition_widget(state, self.window(state))
+        plan = self._reuse_transition_widgets(state, self.window(state))
         prepared: dict[str, tuple[Entry, Text | Markdown | None]] = {}
+        to_mount = set(plan.mount)
         for entry_id in plan.mounted:
             entry = state.timeline.get(entry_id)
             previous = self._rendered.get(entry_id)
-            if entry is None or (entry == previous and entry_id not in plan.mount):
+            if entry is None or (entry is previous and entry_id not in to_mount):
                 continue
             body = (
-                await prepare_entry_body(entry, self.container, visibility=self.visibility)
-                if entry_id in plan.mount or entry_body_changed(entry, previous, visibility=self.visibility)
+                await prepare_entry_body(
+                    entry, self.container, mounted=self._widgets.get(entry_id),
+                )
+                if entry_id in to_mount or entry_body_changed(entry, previous)
                 else None
             )
             prepared[entry_id] = (entry, body)
@@ -348,31 +431,66 @@ class TranscriptView:
         # intent afterwards, but *before* the content grows: once the window is
         # taller than the viewport, "is at the end" is false by definition, and
         # asking afterwards would silently stop following the tail.
-        following = self.reader_at_end
-        if not following:
+        if switching:
+            self.container.cancel_tail_follow()
+            self.container.clear_reader_anchor()
+        paging = page_newer is not None
+        following = not paging and (switching or self.reader_at_end)
+        if not paging and not following and (prepared or plan.remove):
             self.container.preserve_reader_position()
+        # Textual places streamed rows at the new scroll offset during layout.
+        # Waiting until after refresh would first draw at the old offset, then
+        # repaint the viewport as it follows the new tail.
+        stream_id = state.stream_entry_id
+        follow_in_layout = (
+            following and bool(prepared) and not plan.remove and self.container.max_scroll_y > 0
+            and stream_id in self._rendered and stream_id in plan.mounted
+        )
         # A page or bounded-tail transition can remove and mount many widgets.
         # Every individual DOM operation is awaited; without one Textual repaint
         # batch the terminal may draw those intermediate, incomplete trees as a
         # visible full-window flash. State and widget identity are already
         # diffed above -- this makes their presentation atomic as well.
         with self.container.app.batch_update():
+            if paging:
+                self.container.cancel_tail_follow()
+                self.container.clear_reader_anchor()
+                rows = self.container.visible_entry_rows()
+                identities = reversed(plan.mounted) if page_newer else iter(plan.mounted)
+                for identity in identities:
+                    widget = self._widgets.get(identity)
+                    if isinstance(widget, EntryWidget) and widget in rows:
+                        self.container.position_reader(widget, rows[widget])
+                        break
+            if follow_in_layout:
+                self.container.cancel_tail_follow()
+                self.container.clear_reader_anchor()
+                self.container.anchor()
+                self.container.call_after_refresh(self.container.anchor, False)
+            if retired:
+                await self.container.remove_children(retired)
             changed = await self._render_older_notice(state)
             changed = await self._apply(plan, prepared) or changed
             changed = await self._refresh_changed(plan, prepared) or changed
-            changed = await self._sync_thinking_activity(thinking) or changed
-        if changed and following:
+            if thinking:
+                stream = state.timeline.get(state.stream_entry_id)
+                if isinstance(stream, AssistantEntry) and stream.reasoning:
+                    thinking = False
+            changed = await self._sync_thinking_activity(thinking) or changed or bool(retired)
+        if changed and following and not follow_in_layout:
             # The scroll target is only known after the new widgets have been
             # laid out. Recompute from the post-layout range: a block collapse
             # may leave the transcript shorter than its viewport.
             self.container.follow_tail_after_refresh()
+        if changed:
+            self.container.load_visible_archive_after_refresh()
         return changed
 
-    async def _render_older_notice(self, state: SessionState) -> bool:
+    async def _render_older_notice(self, state: SessionState | HistoryWindow) -> bool:
         """Show, above the window, what the client knows about older messages."""
         label = older_history_label(state.older)
-        if state.viewing_history:
-            label = "History · scroll to read · Ctrl+End live" + (f" · {label}" if label else "")
+        if isinstance(state, HistoryWindow):
+            label = "History" + (f" · {label}" if label else "")
         if label is None:
             if self._notice_mounted:
                 await self.older_notice.remove()
@@ -393,41 +511,75 @@ class TranscriptView:
         return True
 
     async def _apply(
-        self, plan: ViewPlan, prepared: dict[str, tuple[Entry, Text | Markdown | None]],
+        self,
+        plan: ViewPlan,
+        prepared: dict[str, tuple[Entry, Text | Markdown | None]],
     ) -> bool:
-        changed = False
+        removals = []
         for entry_id in plan.remove:
             widget = self._widgets.pop(entry_id, None)
             self._rendered.pop(entry_id, None)
             if widget is not None and widget.parent is not None:
-                await widget.remove()
-                changed = True
+                removals.append(widget)
+        if removals:
+            await self.container.remove_children(removals)
+        mounted = {}
         for entry_id in plan.mount:
             if entry_id not in prepared:
                 continue
             entry, body = prepared[entry_id]
             widget = entry_widget(
-                entry, body_renderable=body,
-                assistant_label=self.assistant_label, visibility=self.visibility,
-                body_reader=(lambda entry_id, field, offset, identity=self._identity: self.body_reader(*identity, entry_id, field, offset)) if self.body_reader else None,
+                entry,
+                body_renderable=body,
+                expanded_block_lines=self.expanded_block_lines,
+                assistant_label=self.assistant_label,
+                live_reasoning=self.live_reasoning,
+                body_reader=self._display_reader(),
+                before_body_layout=self._before_body_layout,
             )
             self._widgets[entry_id] = widget
             self._rendered[entry_id] = entry
-            reference = self._reference_widget(plan.mounted, entry_id)
-            if reference is not None:
-                await self.container.mount(widget, before=reference)
-            elif (
-                self._thinking_activity is not None
-                and self._thinking_activity.parent is not None
-            ):
-                await self.container.mount(widget, before=self._thinking_activity)
-            else:
-                await self.container.mount(widget)
-            changed = True
+            mounted[entry_id] = widget
+        if mounted:
+            group = []
+            for entry_id in plan.mounted:
+                if entry_id in mounted:
+                    group.append(mounted[entry_id])
+                elif group and (reference := self._widgets.get(entry_id)) is not None:
+                    await self.container.mount(*group, before=reference)
+                    group.clear()
+            if group:
+                reference = self._thinking_activity
+                await self.container.mount(
+                    *group,
+                    before=reference
+                    if reference is not None and reference.parent is not None
+                    else None,
+                )
         self._mounted = plan.mounted
-        return changed
+        return bool(removals or mounted)
 
-    async def _sync_thinking_activity(self, thinking: str | bool | None) -> bool:
+    def _display_reader(self):
+        if self.body_reader is not None:
+            identity = self._identity
+
+            async def read(entry_id, field, offset, *, limit=None):
+                async with self._body_reads:
+                    if limit is None:
+                        return await self.body_reader(*identity, entry_id, field, offset)
+                    return await self.body_reader(*identity, entry_id, field, offset, limit=limit)
+
+            return read
+        return None
+
+    def _before_body_layout(self) -> None:
+        if self.reader_at_end:
+            self.container.follow_tail_after_refresh()
+        else:
+            self.container.preserve_reader_position()
+        self.container.load_visible_archive_after_refresh()
+
+    async def _sync_thinking_activity(self, thinking: bool | None) -> bool:
         """Mount the controller's transient activity after the timeline tail."""
         if thinking is None:
             return False
@@ -436,11 +588,8 @@ class TranscriptView:
                 self._thinking_activity is not None
                 and self._thinking_activity.parent is not None
             ):
-                text = thinking if isinstance(thinking, str) else "✳ Thinking…"
-                if str(self._thinking_activity.content) != text:
-                    self._thinking_activity.update(text)
                 return False
-            self._thinking_activity = ThinkingActivity(thinking if isinstance(thinking, str) else "✳ Thinking…")
+            self._thinking_activity = ThinkingActivity()
             await self.container.mount(self._thinking_activity)
             return True
         if self._thinking_activity is None:
@@ -452,70 +601,32 @@ class TranscriptView:
         await activity.remove()
         return True
 
-    def _reuse_transition_widget(
-        self, state: SessionState, plan: ViewPlan
-    ) -> ViewPlan:
-        """Keep presentation state when a live row adopts its record id.
-
-        Assistant streams and running tools begin with transient ids and finish
-        with durable record ids. That data identity change is not a new visual
-        row; rebuilding it causes a visible flash and loses block state.
-        """
-        if (
-            len(plan.remove) != 1
-            or len(plan.mount) != 1
-            or not self._mounted
-            or not plan.mounted
-        ):
+    def _reuse_transition_widgets(self, state: SessionState | HistoryWindow, plan: ViewPlan) -> ViewPlan:
+        """Keep mounted rows when a batch gives live entries their record IDs."""
+        adopted = {}
+        for entry_id in plan.mount:
+            if entry_id in self._widgets:
+                continue
+            entry = state.timeline.get(entry_id)
+            if isinstance(entry, AssistantEntry):
+                previous_id = entry.stream_id
+            elif isinstance(entry, ToolEntry):
+                previous_id = entry.call_id
+            else:
+                continue
+            if previous_id not in self._widgets or previous_id in state.timeline:
+                continue
+            previous = self._rendered.get(previous_id)
+            if isinstance(entry, ToolEntry) and not isinstance(previous, ToolEntry):
+                continue
+            self._widgets[entry_id] = self._widgets.pop(previous_id)
+            if previous is not None:
+                self._rendered[entry_id] = self._rendered.pop(previous_id)
+            adopted[previous_id] = entry_id
+        if not adopted:
             return plan
-
-        previous_id = plan.remove[0]
-        current_id = plan.mount[0]
-        if self._mounted.index(previous_id) != plan.mounted.index(current_id):
-            return plan
-
-        previous = self._rendered.get(previous_id)
-        current = state.timeline.get(current_id)
-        widget = self._widgets.get(previous_id)
-        assistant_transition = (
-            isinstance(previous, AssistantEntry)
-            and previous.streaming
-            and isinstance(current, AssistantEntry)
-            and not current.streaming
-        )
-        tool_transition = (
-            isinstance(previous, ToolEntry)
-            and previous.status in {"pending", "running"}
-            and isinstance(current, ToolEntry)
-            and current.status not in {"pending", "running"}
-            and previous.call_id == current.call_id
-        )
-        if assistant_transition and (
-            (current.body_ref and current.body_ref.length > len(current.body_ref.preview))
-            or (current.reasoning_ref and current.reasoning_ref.length > len(current.reasoning_ref.preview))
-        ):
-            return plan
-        if tool_transition and (
-            current.artifacts
-            or (current.args_ref and current.args_ref.length > len(current.args_ref.preview))
-            or (current.result_ref and current.result_ref.length > len(current.result_ref.preview))
-        ):
-            return plan
-        if widget is None or not (assistant_transition or tool_transition):
-            return plan
-
-        self._widgets.pop(previous_id)
-        self._rendered.pop(previous_id)
-        self._widgets[current_id] = widget
-        # Preserve the prior value as the diff baseline. The normal refresh
-        # below applies the canonical record to this same widget in place.
-        self._rendered[current_id] = previous
-        return ViewPlan(
-            mounted=plan.mounted,
-            mount=(),
-            remove=(),
-            at_tail=plan.at_tail,
-        )
+        self._mounted = tuple(adopted.get(entry_id, entry_id) for entry_id in self._mounted)
+        return plan_entries(plan.mounted, self._mounted)
 
     async def _refresh_changed(
         self, plan: ViewPlan, prepared: dict[str, tuple[Entry, Text | Markdown | None]],
@@ -531,7 +642,7 @@ class TranscriptView:
             if entry_id not in prepared:
                 continue
             entry, body = prepared[entry_id]
-            if self._rendered.get(entry_id) == entry:
+            if self._rendered.get(entry_id) is entry:
                 continue
             widget = self._widgets.get(entry_id)
             if widget is None:
@@ -540,9 +651,12 @@ class TranscriptView:
                 widget,
                 entry,
                 body_renderable=body,
+                expanded_block_lines=self.expanded_block_lines,
                 assistant_label=self.assistant_label,
-                visibility=self.visibility,
+                live_reasoning=self.live_reasoning,
                 previous=self._rendered.get(entry_id),
+                body_reader=self._display_reader(),
+                before_body_layout=self._before_body_layout,
             )
             if not applied:
                 # The widget has not composed yet; leave it un-recorded so the
@@ -552,73 +666,29 @@ class TranscriptView:
             changed = True
         return changed
 
-    def _reference_widget(self, mounted: Sequence[str], entry_id: str) -> Widget | None:
-        """The next mounted widget, so an entry can be inserted in order."""
-        seen = False
-        for candidate in mounted:
-            if candidate == entry_id:
-                seen = True
-                continue
-            if not seen:
-                continue
-            widget = self._widgets.get(candidate)
-            if widget is not None and widget.parent is not None:
-                return widget
-        return None
-
     # --- paging -------------------------------------------------------
 
-    async def page_older(self, state: SessionState) -> bool:
-        """Move the window one page towards the oldest entry."""
-        ids = state.timeline.ids()
-        current = self.window(state).mounted
-        if not current:
-            return False
-        anchor = older_anchor(ids, current)
-        if anchor is None:
-            return False
-        previous_first = current[0]
-        widget = self._widgets.get(previous_first)
-        screen_y = widget.region.y if widget is not None else None
-        self.container.suppress_navigation_edges()
-        self.container.cancel_tail_follow()
-        self._anchor = anchor
-        async with self._lock:
-            await self._render_locked(state)
-        self._keep_reader_place(state, previous_first, screen_y)
-        self.container.suppress_navigation_edges()
-        return True
+    async def page_older(self, state: SessionState | HistoryWindow) -> bool:
+        return await self._page(state, newer=False)
 
-    async def page_newer(self, state: SessionState) -> bool:
-        """Move the window one page towards the newest entry, or to the tail."""
-        ids = state.timeline.ids()
-        current = self.window(state).mounted
-        if not current:
-            return False
-        anchor = newer_anchor(ids, current, limit=self.limit)
-        if anchor is None:
-            if self._anchor is None:
+    async def page_newer(self, state: SessionState | HistoryWindow) -> bool:
+        return await self._page(state, newer=True)
+
+    async def _page(self, state: SessionState | HistoryWindow, *, newer: bool) -> bool:
+        async with self._lock:
+            if self._anchor is not None and self._anchor not in state.timeline:
                 return False
-            self._anchor = None
-        else:
+            window = state.timeline.window(size=self.limit, end=self._anchor)
+            if not window.ids or (newer and self._anchor is None):
+                return False
+            anchor = state.timeline.page_anchor(window, size=self.limit, newer=newer)
+            if not newer and anchor is None:
+                return False
             self._anchor = anchor
-        previous_last = current[-1]
-        self.container.suppress_navigation_edges()
-        self.container.cancel_tail_follow()
-        async with self._lock:
-            await self._render_locked(state)
-        widget = self._widgets.get(previous_last)
-        if widget is not None:
-            self.container.cancel_tail_follow()
-            self.container.cancel_reader_restore()
-            self._schedule(lambda: self.container.scroll_to(
-                y=max(0, widget.virtual_region.bottom - self.container.size.height),
-                animate=False, immediate=True,
-            ))
-        self.container.suppress_navigation_edges()
+            await self._render_locked(state, page_newer=newer)
         return True
 
-    def reveal_loaded_older(self, state: SessionState, boundary_id: str) -> None:
+    def reveal_loaded_older(self, state: SessionState | HistoryWindow, boundary_id: str) -> None:
         """Move into a prepended page when it still fits the mounted window.
 
         The server's default history page is smaller than the transcript DOM
@@ -633,52 +703,25 @@ class TranscriptView:
             return
         if boundary == 0:
             return
-        target = self._widgets.get(boundary_id)
-        if target is not None:
-            self.container.suppress_navigation_edges()
-            self.container.cancel_tail_follow()
-            self.container.cancel_reader_restore()
-            self._schedule(
-                lambda: self.container.scroll_to(
-                    y=target.virtual_region.y, animate=False, immediate=True
-                )
-            )
+        for identity in ids[boundary:]:
+            target = self._widgets.get(identity)
+            if isinstance(target, EntryWidget) and target.display:
+                self.container.cancel_tail_follow()
+                self.container.position_reader(target, 0)
+                break
 
-    async def go_to_tail(self, state: SessionState) -> None:
+    async def go_to_tail(self, state: SessionState | HistoryWindow) -> None:
         self._anchor = None
+        self.container.resume_live_body()
         async with self._lock:
             await self._render_locked(state)
         # This is a command, not an incidental render.  Its contract is to put
         # the reader at the live tail even when the mounted window was already
         # the newest one and only a surrounding layout change moved the
         # viewport.
-        self.container.cancel_reader_restore()
-        self._schedule(
+        self.container.clear_reader_anchor()
+        self.container.app.call_after_refresh(
             self.container.scroll_to_tail
         )
-
-    def _keep_reader_place(self, state: SessionState, anchor_entry: str, screen_y: int | None) -> None:
-        """After paging up, hold the entry that was at the top of the viewport.
-
-        Anchoring that entry to the top needs no height arithmetic, so it cannot
-        drift the way a measured compensation did.
-        """
-        widget = self._widgets.get(anchor_entry)
-        if widget is None:
-            return
-        if screen_y is not None:
-            self.container.cancel_reader_restore()
-            self._schedule(lambda: self.container.scroll_relative(
-                y=widget.region.y - screen_y, animate=False, immediate=True
-            ))
-
-    def _schedule(self, callback) -> None:
-        app = getattr(self.container, "app", None)
-        schedule = getattr(app, "call_after_refresh", None)
-        if callable(schedule):
-            schedule(callback)
-        else:  # pragma: no cover - only before the widget is attached to an app
-            callback()
-
 
 __all__ = ["TranscriptScroll", "TranscriptView"]

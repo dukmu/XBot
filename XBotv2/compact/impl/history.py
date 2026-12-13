@@ -5,8 +5,10 @@ from __future__ import annotations
 from typing import Sequence
 from XBotv2.core.api.messages import (
     AssistantMessage,
+    CompactionSummaryMessage,
     ConversationMessage,
     HumanInputMessage,
+    RuntimeNoticeMessage,
     ToolMessage,
 )
 from XBotv2.core.api.parts import TextPart
@@ -16,36 +18,29 @@ from XBotv2.core.api.tools import ToolCall, tool_outcome_parts
 def history_chars(messages: Sequence[ConversationMessage]) -> int:
     total = 0
     for message in messages:
-        if isinstance(message, (HumanInputMessage, AssistantMessage)):
+        if isinstance(message, (HumanInputMessage, RuntimeNoticeMessage, AssistantMessage)):
             total += sum(len(part.text) for part in message.parts if isinstance(part, TextPart))
-        if isinstance(message, ToolMessage):
+        elif isinstance(message, ToolMessage):
             total += sum(
                 len(part.text)
                 for part in tool_outcome_parts(message.outcome)
                 if isinstance(part, TextPart)
             )
+        elif isinstance(message, CompactionSummaryMessage):
+            total += len(message.summary)
     return total
 
 
-def compact_prefix_end(messages: Sequence[ConversationMessage], keep_recent_turns: int) -> int:
+def compact_prefix_ends(
+    messages: Sequence[ConversationMessage], turn_starts: Sequence[str], keep_recent_turns: int,
+) -> frozenset[int]:
     if keep_recent_turns < 1:
         raise ValueError("keep_recent_turns must be >= 1")
-    user_indexes = [i for i, m in enumerate(messages) if isinstance(m, HumanInputMessage)]
-    if len(user_indexes) > keep_recent_turns:
-        candidate = user_indexes[-keep_recent_turns]
-    else:
-        assistant_indexes = [i for i, m in enumerate(messages) if isinstance(m, AssistantMessage)]
-        if len(assistant_indexes) <= keep_recent_turns:
-            return 0
-        candidate = assistant_indexes[-keep_recent_turns]
+    if len(turn_starts) <= keep_recent_turns:
+        return frozenset()
+    eligible = set(turn_starts[1 : len(turn_starts) - keep_recent_turns + 1])
     boundaries = tool_pairing_boundaries(messages)
-    while candidate > 0 and not boundaries[candidate]:
-        candidate -= 1
-    return candidate
-
-
-def leading_system_messages(messages: Sequence[ConversationMessage]) -> list[ConversationMessage]:
-    return []
+    return frozenset(i for i, message in enumerate(messages) if message.id in eligible and boundaries[i])
 
 
 def tool_pairing_boundaries(messages: Sequence[ConversationMessage]) -> list[bool]:
@@ -66,4 +61,4 @@ def tool_pairing_boundaries(messages: Sequence[ConversationMessage]) -> list[boo
     return boundaries
 
 
-__all__ = ["compact_prefix_end", "history_chars", "leading_system_messages", "tool_pairing_boundaries"]
+__all__ = ["compact_prefix_end", "history_chars", "tool_pairing_boundaries"]

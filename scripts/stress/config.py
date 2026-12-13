@@ -120,7 +120,7 @@ def parse_args(argv: list[str] | None = None) -> StressConfig:
     parser.add_argument(
         "--llama-cpp-url",
         default=os.environ.get("XBOT_LLAMA_CPP_URL", ""),
-        help="optional llama.cpp OpenAI-compatible endpoint for llama_cpp",
+        help="llama-server root URL for a live XBot compaction and restart",
     )
     parser.add_argument(
         "--llama-cpp-model",

@@ -12,7 +12,12 @@ from XBotv2.agents.api.contracts import (
     InheritGeneration,
     AgentCatalogPort,
 )
-from XBotv2.agents.api.events import AGENT_CONFIGURED, AgentConfigured
+from XBotv2.agents.api.events import (
+    AGENT_CONFIGURED,
+    COLLECT_AGENT_PLUGIN_SETTINGS,
+    AgentConfigured,
+    AgentPluginSettings,
+)
 from XBotv2.agentloop.api.events import THREAD_INITIALIZED
 from XBotv2.agentloop.api.events import ThreadInitialized
 from XBotv2.session.api.contracts import ThreadInfo
@@ -21,7 +26,6 @@ from XBotv2.agentloop.api.contracts import (
     AGENT_LOOP,
     AgentLoopPort,
     ToolsPort,
-    Inbox,
 )
 from XBotv2.agentloop.api.state import LoopState
 from XBotv2.config.api.contracts import RuntimeConfig, SettingsPort
@@ -29,9 +33,7 @@ from XBotv2.config.api.contracts import ConfigPluginConfig
 from XBotv2.coretools.api.models import CoreToolsConfig
 from XBotv2.loader.api.contracts import PluginTree
 from XBotv2.core.api.errors import OperationError
-from XBotv2.core.api.artifacts import ArtifactStorePort
 from XBotv2.core.api.metadata import (
-    MetadataReady,
     MetadataUninitialized,
     ThreadMetadata,
 )
@@ -39,9 +41,8 @@ from XBotv2.core.api.domain import (
     AgentExecutionLimits,
     ReasoningGenerationMode,
     StandardGenerationMode,
-    GenerationSettings,
+    GenerationMode,
     ModelRoute,
-    ResolvedModelSelection,
     ResolvedRuntimeSelection,
 )
 from XBotv2.core.api.runtime_logging import RuntimeLog
@@ -117,53 +118,64 @@ class AgentsService(AgentRuntimePort):
         effort_override = (
             stored_metadata.effort_override if stored_metadata is not None else None
         )
-        if (
-            stored_metadata is None
-            and options.provider_name is not None
-            and not (
-                definition is not None
-                and isinstance(definition.model_policy.route, ModelRoute)
-            )
-        ):
-            provider_override = options.provider_name
+        role_route = definition.model_policy.route if definition is not None else None
+        fixed_role = isinstance(role_route, ModelRoute)
+        use_model_default = False
+        if stored_metadata is None:
+            parent = options.parent_model
+            inherited_route = role_route if fixed_role else None
+            if not fixed_role and options.provider_name is not None:
+                provider_override = options.provider_name
+            elif not fixed_role and parent is not None:
+                inherited_route = parent.route
+                provider_override, model_override = parent.route.provider, parent.route.model
+                if definition is None or isinstance(definition.model_policy.generation, InheritGeneration):
+                    mode = parent.generation.mode
+                    effort_override = mode.effort if isinstance(mode, ReasoningGenerationMode) else ""
+            requested = options.selection_override
+            if requested is not None:
+                provider_override, model_override = requested.route.provider, requested.route.model
+                if requested.route != inherited_route:
+                    effort_override = None
+                    use_model_default = True
+                if requested.reasoning_effort is not None:
+                    effort_override = requested.reasoning_effort
         provider_name = provider_override or self._resolve_provider(
             launch, definition, None
         )
         provider = self._providers.provider_config(provider_name)
+        model_name = model_override
+        if model_name is None and fixed_role and role_route.provider != provider_name:
+            model_name = provider.default_model
         model_config = self._resolve_model_config(
-            provider, definition, model=model_override
+            provider, definition, model=model_name,
         )
+        if use_model_default and effort_override is None:
+            effort_override = model_config.model_mode
+        generation_mode = None
         if effort_override is not None:
-            if effort_override not in (model_config.effort or ()):
+            if effort_override and not model_config.supports_effort(effort_override):
                 raise ValueError(
-                    f"Saved effort {effort_override!r} is unavailable for {provider_name}/{model_config.model}"
+                    f"Effort {effort_override!r} is unavailable for {provider_name}/{model_config.model}"
                 )
             model_config = model_config.model_copy(
-                update={"reasoning_effort": effort_override}
+                update={"reasoning_effort": effort_override or None}
             )
+            generation_mode = (ReasoningGenerationMode(effort=effort_override)
+                               if effort_override else StandardGenerationMode())
         self._restrict_tools(self._tools, config, definition)
         runtime_selection = self._resolved_runtime_selection(
             config=config,
             definition=definition,
             provider_name=provider_name,
             model_config=model_config,
+            generation_mode=generation_mode,
         )
-        if effort_override is not None:
-            runtime_selection = runtime_selection.model_copy(
-                update={
-                    "model": runtime_selection.model.model_copy(
-                        update={
-                            "generation": runtime_selection.model.generation.model_copy(
-                                update={
-                                    "mode": ReasoningGenerationMode(
-                                        effort=effort_override
-                                    )
-                                }
-                            )
-                        }
-                    )
-                }
-            )
+        if stored_metadata is None and options.parent_model is not None:
+            provider_override = runtime_selection.model.route.provider
+            model_override = runtime_selection.model.route.model
+            mode = runtime_selection.model.generation.mode
+            effort_override = mode.effort if isinstance(mode, ReasoningGenerationMode) else ""
         metadata = ThreadMetadata(
             runtime_selection=runtime_selection,
             provider_override=provider_override,
@@ -200,6 +212,7 @@ class AgentsService(AgentRuntimePort):
     async def announce_initialized(self) -> None:
         """Notify fully mounted plugins after the dependency graph is running."""
         definition = self.active_definition()
+        await self._validate_plugin_settings(definition)
         await self._events.emit(
             THREAD_INITIALIZED,
             ThreadInitialized(
@@ -219,6 +232,17 @@ class AgentsService(AgentRuntimePort):
 
     def definition(self, name: str) -> AgentDefinition | None:
         return self.catalog.get(name)
+
+    async def _validate_plugin_settings(self, definition: AgentDefinition | None) -> None:
+        if definition is None or not definition.plugin_config:
+            return
+        settings = AgentPluginSettings()
+        await self._events.emit(COLLECT_AGENT_PLUGIN_SETTINGS, settings)
+        for name, config in definition.plugin_config.items():
+            validator = settings.validators.get(name)
+            if validator is None:
+                raise ValueError(f"Agent {definition.name!r} declares unsupported settings for plugin {name!r}")
+            validator(config)
 
     def _require_engine(self) -> AgentLoopPort:
         return self._events.require(AGENT_LOOP)
@@ -300,13 +324,13 @@ class AgentsService(AgentRuntimePort):
     async def activate(self, name: str) -> AgentSelection:
         """Atomically apply a registered primary Agent to the live driver."""
         definition = self.catalog.get(name)
-        if definition is None or definition.mode == "subagent":
+        if definition is None or not definition.supports_thread(subagent=False):
             raise ValueError(f"Unknown primary Agent: {name}")
+        await self._validate_plugin_settings(definition)
 
         engine = self._require_engine()
         state = self._state
         config = self.runtime_config()
-        current = state.metadata.value.runtime_selection
         policy_route = definition.model_policy.route
         saved = state.metadata.value
         provider_name = (
@@ -330,6 +354,7 @@ class AgentsService(AgentRuntimePort):
         engine.configure(
             model_client=self._model,
             max_iterations=definition.limits.max_turns,
+            max_tool_calls=definition.limits.max_tool_calls,
         )
         runtime = self._resolved_runtime_selection(
             config=config,
@@ -450,7 +475,8 @@ class AgentsService(AgentRuntimePort):
         the provider client is rebuilt with the new tier.
         """
         engine = self._require_engine()
-        runtime = self._state.metadata.value.runtime_selection
+        state = self._state
+        runtime = state.metadata.value.runtime_selection
         provider_name = runtime.model.route.provider
         model_name = runtime.model.route.model
         entry = self._providers.provider_config(provider_name)
@@ -512,9 +538,9 @@ class AgentsService(AgentRuntimePort):
         ``OperationError("agent_not_found")``.
         """
         definition = self.definition(name)
-        if definition is None or definition.mode == "subagent":
+        if definition is None or not definition.supports_thread(subagent=False):
             raise OperationError("agent_not_found", f"Unknown primary Agent: {name}")
-        engine = self._require_engine()
+        self._require_engine()
         if definition.name != self._state.metadata.value.runtime_selection.agent_name:
             await self.activate(definition.name)
         return self.current_selection()
@@ -526,7 +552,7 @@ class AgentsService(AgentRuntimePort):
         metadata,
     ) -> AgentDefinition | None:
         definition = options.agent_definition
-        stored_name = metadata.agent_ref if metadata is not None else None
+        stored_name = metadata.agent_ref if metadata is not None and metadata.agent_ref else None
 
         selected = options.selected_agent
         if selected is not None and stored_name is not None and selected != stored_name:
@@ -538,27 +564,24 @@ class AgentsService(AgentRuntimePort):
             selected = stored_name
         if selected is None and definition is None:
             default = self.catalog.get("default")
-            if default is not None and default.mode != "subagent":
+            if default is not None and default.supports_thread(subagent=launch.is_subagent):
                 selected = default.name
         if selected is not None:
             registered = self.catalog.get(selected)
             if definition is None:
-                if registered is None or (
-                    registered.mode == "subagent" and not launch.is_subagent
-                ):
-                    raise ValueError(f"Unknown primary agent: {selected}")
+                if registered is None:
+                    kind = "subagent" if launch.is_subagent else "primary agent"
+                    raise ValueError(f"Unknown {kind}: {selected}")
                 definition = registered
             elif definition.name != selected:
                 raise ValueError(
                     f"Stored Agent {definition.name!r} does not match {selected!r}"
                 )
-        if (
-            definition is not None
-            and definition.mode == "subagent"
-            and not launch.is_subagent
-        ):
+        if definition is None or definition.supports_thread(subagent=launch.is_subagent):
+            return definition
+        if not launch.is_subagent:
             raise ValueError(f"Unknown primary agent: {definition.name}")
-        return definition
+        raise ValueError(f"Agent {definition.name!r} is a primary-only role")
 
     def _resolve_provider(
         self,
@@ -616,17 +639,18 @@ class AgentsService(AgentRuntimePort):
         definition: AgentDefinition | None,
         provider_name: str,
         model_config: ModelConfig,
+        generation_mode: GenerationMode | None = None,
     ) -> ResolvedRuntimeSelection:
-        if model_config.max_output_tokens is None:
-            raise ValueError(
-                f"Model {provider_name}/{model_config.model} must declare "
-                "max_output_tokens before it can become a runtime selection"
-            )
-        mode = (
-            ReasoningGenerationMode(effort=model_config.model_mode)
-            if model_config.model_mode
-            else StandardGenerationMode()
-        )
+        selection = model_config.selection(provider_name)
+        role = definition.model_policy if definition is not None else None
+        if generation_mode is None and role is not None and not isinstance(role.generation, InheritGeneration):
+            generation_mode = role.generation
+        if generation_mode is not None:
+            selection = selection.model_copy(update={
+                "generation": selection.generation.model_copy(update={"mode": generation_mode})
+            })
+        if role is not None and role.context_window is not None:
+            selection = selection.model_copy(update={"context_window": role.context_window})
         return ResolvedRuntimeSelection(
             agent_name=(definition.name if definition is not None else "XBotv2"),
             prompt=self._resolved_prompt(config, definition),
@@ -634,33 +658,7 @@ class AgentsService(AgentRuntimePort):
                 definition.limits if definition is not None else AgentExecutionLimits()
             ),
             enabled_tools=tuple(tool.name for tool in self._tools.enabled()),
-            model=ResolvedModelSelection(
-                route=ModelRoute(provider=provider_name, model=model_config.model),
-                generation=GenerationSettings(
-                    mode=(
-                        definition.model_policy.generation
-                        if definition is not None
-                        and not isinstance(
-                            definition.model_policy.generation,
-                            InheritGeneration,
-                        )
-                        else mode
-                    ),
-                    temperature=(
-                        definition.model_policy.temperature
-                        if definition is not None
-                        and definition.model_policy.temperature is not None
-                        else model_config.temperature
-                    ),
-                    max_output_tokens=model_config.max_output_tokens,
-                ),
-                context_window=(
-                    definition.model_policy.context_window
-                    if definition is not None
-                    and definition.model_policy.context_window is not None
-                    else model_config.max_context_tokens
-                ),
-            ),
+            model=selection,
         )
 
     @staticmethod
@@ -670,15 +668,7 @@ class AgentsService(AgentRuntimePort):
         *,
         model: str | None = None,
     ) -> ModelConfig:
-        """Resolve the catalog model for an Agent definition.
-
-        A concrete Agent route selects one catalog entry (default when inherited);
-        Agent-level sampling overrides apply on top of that entry.  A model
-        declared by the Agent frontmatter but absent from the catalog
-        inherits the provider default entry's settings (with the frontmatter
-        overrides applied); explicit provider/model selection stays
-        fail-closed (see ``select_provider``).
-        """
+        """Apply role sampling settings to the selected catalog model."""
         route = definition.model_policy.route if definition is not None else None
         model_config = provider.resolve(
             model
@@ -703,13 +693,12 @@ class AgentsService(AgentRuntimePort):
         config: RuntimeConfig,
         definition: AgentDefinition | None,
     ) -> None:
-        selection = config.enabled_tools
+        tools.restrict(config.enabled_tools)
         if definition is not None and not isinstance(
             definition.tool_policy.enabled,
             AllTools,
         ):
-            selection = definition.tool_policy.enabled
-        tools.restrict(selection)
+            tools.narrow(definition.tool_policy.enabled)
         if definition is not None and definition.tool_policy.disabled:
             tools.exclude(list(definition.tool_policy.disabled))
 

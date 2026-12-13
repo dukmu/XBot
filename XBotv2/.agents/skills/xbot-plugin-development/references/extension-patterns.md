@@ -1,382 +1,115 @@
-# XBot Plugin Extension Patterns
+# Choose an extension boundary
 
-Use the smallest pattern that matches the user boundary. These examples are
-complete enough to adapt, but names and domain types should remain owned by the
-plugin package.
+The [sample plugin](first-plugin.md) demonstrates composition. Use the
+owning `api` contract for each additional integration, and check the
+[owner contracts](../../../../docs/plugins.md#bundled-plugin-contracts) before taking a dependency.
 
-## Tool: Work Requested by the Agent
+## Register tools and commands
 
-A Tool is model-visible work. Dependencies belong on a named handler, while
-the only core-provided invocation metadata is an optional keyword-only
-`ToolCall`.
+A typed callable passed to `Tool.from_function(handler)` defines the
+provider schema. Inject dependencies into its owner before registration.
+A keyword-only `ToolInvocation` parameter receives the canonical assistant message and Tool call IDs without
+becoming a schema argument. Return `succeeded_text(text)` or
+`failed_text(code, message)` as appropriate. Register through
+`ctx.require(TOOLS).register(tool, owner=ctx)`. The registry checks duplicate
+names and removes fiber-owned registrations on unload. Calling the handler
+directly skips permission, sandbox, timeout, history and event processing. See [Tool contracts](tool-contracts.md) for metadata and output types.
 
-```python
-from typing import Protocol
+Add `disclosure_group` for capabilities used on demand. Tool selection can
+exclude even registered tools. Discovery only reveals available schemas.
+A child thread needs an opt-in facet and a compatible parent tool
+selection, permission policy and sandbox ceiling. A child request can ask
+the human for approval within that boundary. A readiness listener cannot
+grant those capabilities to itself.
 
-from XBotv2.core.api.tools import Tool, ToolCall, ToolOutcome, succeeded_text
+For a human action register
+`Command(name=…, description=…, handler=…, usage=…)` through `COMMANDS`.
+The default kind is `server`. Its async handler receives the raw argument
+string and returns `CommandResult(message, status, effects)`. Use
+`split_command_args` for quoted tokens and return usage for invalid input.
+A `prompt` command has no handler and enters normal input processing. A
+`client` command runs where the UI lives. Share a domain method when a tool
+and command perform the same business action.
 
+## Publish a fact or intercept a hook
 
-class WeatherClient(Protocol):
-    async def current(self, city: str) -> dict[str, object]: ...
-
-
-class WeatherTools:
-    def __init__(self, client: WeatherClient) -> None:
-        self._client = client
-
-    async def weather(
-        self,
-        city: str,
-        *,
-        tool_call: ToolCall,
-    ) -> ToolOutcome:
-        """Return current weather for one city."""
-        report = await self._client.current(city)
-        return succeeded_text(
-            f"Weather loaded for {city}: {report} (call {tool_call.id})"
-        )
-
-
-class WeatherPlugin:
-    name = "weather"
-    inject = ["tools", "weather_client"]
-
-    def apply(self, ctx, config=None) -> None:
-        handler = WeatherTools(ctx.weather_client)
-        ctx.tools.register(
-            Tool.from_function(handler.weather),
-            namespace="weather",
-            timeout_seconds=30,
-        )
-
-
-plugin = WeatherPlugin()
-```
-
-Return `ToolFailed(error=ToolError(...), output=ToolOutput())` (or the
-`failed_text(...)` helper) for an expected domain
-failure. Let programming errors propagate; do not convert every exception into
-success text. Keep structured output JSON-compatible. Never call the
-handler directly from production Agent flow—the standard registry path owns
-schema validation, guards, permissions, dispatch, and after-call events.
-
-## Command: Direct Human Control
-
-A slash command receives the raw text after the command name. Parse it at the
-command boundary and return `CommandResult`; do not manufacture a ToolCall.
+Publish a typed key once in the owner's public module and import that
+same object in consumers.
 
 ```python
-from XBotv2.commands.api.contracts import (
-    Command,
-    CommandResult,
-    command_usage,
-    split_command_args,
-)
-
-
-class GreetingCommands:
-    async def greet(self, raw_args: str) -> CommandResult:
-        args = split_command_args(raw_args)
-        if len(args) != 1:
-            return command_usage("/greet <name>")
-        return CommandResult(f"Hello, {args[0]}!")
-
-
-class GreetingPlugin:
-    name = "greeting-command"
-    inject = ["commands"]
-
-    def apply(self, ctx, config=None) -> None:
-        handler = GreetingCommands()
-        ctx.commands.register(Command(
-            name="greet",
-            description="Greet one person",
-            usage="/greet <name>",
-            examples=("/greet Ada",),
-            parameters={"name": "Person to greet"},
-            handler=handler.greet,
-        ))
-```
-
-Test quoted input, empty input, invalid syntax, the success result, and unload.
-Use a `kind="prompt"` command only for client-side prompt expansion; it has no
-server handler.
-
-## Typed Event: A Fact With Zero or More Observers
-
-The package that owns the fact owns its payload and event name. Put them in a
-small public `contracts.py`, then let producers emit and observers listen.
-
-```python
-# contracts.py
 from dataclasses import dataclass
-
-TASK_COMPLETED = "example/task-completed"
-
+from xcore.api.events import EventKey
 
 @dataclass(frozen=True, slots=True)
-class TaskCompleted:
-    task_id: str
-    output: str
+class NoteSaved:
+    note_id: str
+
+NOTE_SAVED = EventKey[NoteSaved]("example.notes/saved")
 ```
 
-```python
-# observer.py
-from .contracts import TASK_COMPLETED, TaskCompleted
-
-
-class CompletionObserver:
-    def __init__(self, audit) -> None:
-        self._audit = audit
-
-    async def on_completed(self, event: TaskCompleted) -> None:
-        await self._audit.record(event.task_id, event.output)
-
-
-class ObserverPlugin:
-    name = "completion-observer"
-    inject = ["audit"]
-
-    def apply(self, ctx, config=None) -> None:
-        observer = CompletionObserver(ctx.audit)
-        ctx.on(TASK_COMPLETED, observer.on_completed)
-```
-
-Emit with `await ctx.emit(TASK_COMPLETED, TaskCompleted(...))`. Observers
-normally return `None`. Use `serial` only when the event contract explicitly
-defines a short-circuit result; use `chain` for a documented transformation
-pipeline and `waterfall` for around-middleware. Do not reuse `EventContext` as
-an arbitrary cross-plugin payload.
-
-## Service: A Capability Consumed by Another Plugin
-
-Define the narrow consumer contract as a `Protocol` in the owning public
-package. The provider publishes one service; the consumer declares it in
-`inject` and resolves it once in `apply`.
-
-```python
-from typing import Protocol
-
-
-class NotesPort(Protocol):
-    async def add(self, text: str) -> str: ...
-
-
-class NotesService:
-    def __init__(self, state) -> None:
-        self._state = state
-
-    async def add(self, text: str) -> str:
-        notes = list(await self._state.get("items", []))
-        notes.append(text)
-        await self._state.set("items", notes)
-        return str(len(notes))
-
-
-class NotesProvider:
-    name = "notes-provider"
-
-    def apply(self, ctx, config=None) -> None:
-        ctx.set("notes", NotesService(ctx.state.namespace("notes")))
-
-
-class NotesConsumer:
-    name = "notes-consumer"
-    inject = ["notes"]
-
-    def apply(self, ctx, config=None) -> None:
-        handler = ConsumerHandler(ctx.notes)
-        ctx.on("example/save-note", handler.save)
-```
-
-When `notes-provider` unloads, XCore removes the service and rolls the consumer
-back to pending. When it returns, the consumer is composed again. Do not build
-a reload event, callback hole, or polling loop for this dependency lifecycle.
-
-## State: One Logical Namespace, One Typed Snapshot
-
-For related fields, store a versioned snapshot under one key instead of
-writing several keys that can describe different moments.
-
-```python
-from typing import Literal
-
-from pydantic import BaseModel, ConfigDict
-
-
-class Checklist(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    version: Literal[1] = 1
-    items: tuple[str, ...]
-```
-
-```python
-class ChecklistStore:
-    def __init__(self, state) -> None:
-        self._state = state
-
-    async def load(self) -> Checklist:
-        raw = await self._state.get("snapshot")
-        return Checklist(items=()) if raw is None else Checklist.model_validate(raw)
-
-    async def save(self, checklist: Checklist) -> None:
-        await self._state.set("snapshot", checklist.model_dump(mode="json"))
-```
-
-`None` is valid here because an absent persisted key is an explicit initial
-state, not because a required runtime dependency might be missing. Reject
-malformed or unsupported versions at this ownership boundary. Do not write
-`plugin_state/foo.json`, mix configuration into the snapshot, duplicate
-conversation history, or manually serialize XBot `Message` objects.
-
-## External Resource: Explicit Owner and Cleanup
-
-When the plugin owns a client, process, page, or connection, give it a named
-owner and register one cleanup effect. Construct the owner only after validated
-configuration and required services are available.
-
-```python
-class SearchRuntime:
-    def __init__(self, client) -> None:
-        self.client = client
-
-    async def close(self) -> None:
-        await self.client.aclose()
-
-
-class SearchPlugin:
-    name = "search-runtime"
-
-    async def apply(self, ctx, config) -> None:
-        runtime = SearchRuntime(make_client(config["endpoint"]))
-        ctx.dispose(runtime.close)
-        ctx.set("search_runtime", runtime)
-```
-
-Effects are unwound in reverse order. Register cleanup immediately after the
-resource is acquired, before later registrations that may fail.
-
-## Runtime Discovery: Transactional Registration
-
-Static registrations made during `apply` are already fiber-owned. If the
-plugin discovers items later, it must track exactly what it added and roll back
-the partial batch on failure.
-
-```python
-class DynamicTools:
-    def __init__(self, tools) -> None:
-        self._tools = tools
-        self._names: set[str] = set()
-
-    def replace(self, definitions: list[Tool]) -> None:
-        added: list[str] = []
-        try:
-            for definition in definitions:
-                added.append(self._tools.register(definition, namespace="dynamic"))
-        except Exception:
-            for name in reversed(added):
-                self._tools.unregister(name)
-            raise
-        previous, self._names = self._names, set(added)
-        for name in previous:
-            self._tools.unregister(name)
-
-    def close(self) -> None:
-        for name in tuple(self._names):
-            self._tools.unregister(name)
-        self._names.clear()
-```
-
-Production replacement may need a collision-safe two-phase strategy depending
-on names. The invariant is that failed discovery leaves the previous complete
-set or no set—never an undocumented mixture. Test the failure in the middle of
-a batch and a repeated identical discovery.
-
-## HTTP/SSE route: transport adapter at the carrier boundary
-
-Only a server-profile plugin should add a public route. Keep request and
-response models in the owning package's `protocol.py`; the domain service
-returns its own typed result. Contribute an `APIRouter` through the server
-carrier so the route and its exception handlers are one fiber-owned effect:
-
-```python
-from fastapi import APIRouter
-from XBotv2.server import contribute_router
-from xcore.api.context import Context
-
-
-class NotesRoutes:
-    def __init__(self, notes) -> None:
-        self._notes = notes
-
-    async def list_notes(self):
-        return await self._notes.list()
-
-
-async def mount_http(ctx: Context) -> None:
-    router = APIRouter()
-    routes = NotesRoutes(ctx.notes)
-    router.add_api_route("/notes", routes.list_notes, methods=["GET"])
-    await contribute_router(ctx, owner="notes.http", router=router)
-
-
-class NotesPlugin:
-    name = "notes"
-
-    async def apply(self, ctx: Context, config=None) -> None:
-        await ctx.inject(["server", "notes"], mount_http)
-
-
-plugin = NotesPlugin()
-```
-
-The owning `notes/plugin.py` is the only plugin export. Its named HTTP mount
-waits for the carrier and the domain service without creating a second
-`notes/http/plugin.py` entry. `NotesRoutes` is a named handler whose constructor receives the narrow
-`notes` port; it exposes an `async list_notes()` method. In a real plugin,
-return a typed Pydantic response model and handle domain errors at this
-boundary. Keeping the handler named makes ownership, testing, and cleanup
-explicit.
-
-This compact example is suitable for a read-only route only. For a real
-contract, define a Pydantic request/response model and translate the domain
-value explicitly. Do not put FastAPI objects in a Tool, expose the Agent
-`Context` through a route, or call an HTTP handler from a human slash command.
-The server's `http/route` event uses a single carrier; duplicate method/path
-or exception-handler registrations fail loudly and unload removes exactly the
-contribution.
-
-## Client-facing runtime events
-
-Agent-loop lifecycle events, application runtime stream events, and
-client-visible interaction contracts are separate typed surfaces. Do not
-attach ad-hoc client events to a Tool outcome: `ToolOutcome` has no
-`client_events` field. For permission or user-input interactions, use the
-owning typed interaction service; for UI streaming, follow the documented
-application event producer and transport contract. Do not create a second
-socket, waiter, or polling channel. Keep runtime-only waiters in their owning
-service and cancel them when that service's lifecycle ends.
-
-## Blocking and asynchronous handlers
-
-An `async` event handler still runs on the event loop. Use async file/network
-APIs or `asyncio.to_thread` around genuinely blocking work. Do not create a
-fire-and-forget task from `apply` or an event callback without retaining and
-cancelling it from a named owner. A synchronous handler is acceptable for
-small in-memory mutation and is often easier to debug. Listener errors follow
-the selected dispatch primitive; hiding them in a task changes the contract.
-
-## Boundary Review
-
-Before adding code, answer:
-
-1. Who requests the work: model, human, client, another plugin, or lifecycle?
-2. Which package owns the contract and its typed payload?
-3. Which services are truly required for activation?
-4. Which object owns runtime resources and cleanup?
-5. Which data is durable, and what is its single canonical snapshot?
-6. What public observation proves behavior and teardown?
-
-If those answers are unclear, do not solve the uncertainty with `Any`, a
-whole-Context field, nested closures, `getattr`, or `if dependency is None`.
+Commit the change, then `await events.emit(NOTE_SAVED, NoteSaved(note_id))`
+from the owning fiber. Consumers attach `ctx.on(NOTE_SAVED, handler)` in
+the declared scope. `emit` awaits listeners in order and propagates a
+failure. A post-commit listener failure therefore leaves the owner change
+committed. Keep external side effects idempotent. A typed in-memory event
+has no durable replay or delivery guarantee. For a workflow that requires
+retryable delivery, persist its delivery state with the owner.
+
+Use an existing hook's declared return type for interception. XCore's
+`serial` stops at the first value other than `None` and `False`. Even 0 and
+an empty list stop dispatch. In an AgentLoop short-circuit hook,
+returning a `Keep…` result stops other interceptors too. Return `None` to
+observe and continue. `CONTEXT_COMPONENTS_BUILT` uses `emit`. It shares
+one build-scoped mutable component list with all listeners.
+
+Declare the publisher, payload and visibility when introducing an event.
+Events stay in the publishing scope by default. Ancestors may subscribe
+to descendants explicitly. A sibling requires a deliberate owner-level
+routing contract. For client notices use the existing owner projection,
+such as `RUNTIME_EVENT` with the supported `ClientNotice` model. For a
+question use `INTERACTIONS` and its pending resolution path. For model-visible
+data use the [context or inbox](context-and-cache.md) surface. These choices
+have different reconnect, persistence, model visibility and wake behavior.
+
+## Bind owner data and release resources
+
+Declare Peewee `Record` models and bind them with
+`PERSISTENCE.bind(owner, *models)` in a process facet. Publish the resulting
+`Models` under your own key if another facet needs it. A thread
+facet can open `domain.at(ThreadScope(session_id, thread_id), lease)`
+using `THREAD_INFO` and `SESSION_LEASE`. See the
+[release-note implementation](../assets/release-note/src/xbot_release_note/plugin.py)
+for a transaction with exact key deduplication. Use indexed bounded
+`PageRequest(rows, bytes, after)` reads when a collection can grow.
+`run_file_io` moves synchronous store work off the event loop. Transaction
+objects are valid only inside their synchronous callback.
+
+A process owner with session or thread rows must handle `COPY_SESSION`.
+Session supplies scope identities and both leases. Clean-copy and intentional
+reset policies both finish by adding the owner to `event.completed`.
+Missing owners fail the staged fork with `fork_owner_unavailable`. Use
+`copy_models` for bounded copying of declared models. Persist logical
+artifact IDs. AgentLoop resolves authorized originals for its working set.
+Keep pending waits, live streams, child handles and provider clients in
+their owning fibers. Use `pre_stop` to stop intake and drain existing work,
+then `dispose` to free resources. Register cleanup immediately after
+acquisition so failed activation unwinds it.
+
+## Apply config and choose a scope
+
+Declare a Pydantic model with explicit defaults and constraints and use
+`ConfigDict(extra="forbid")` when unknown keys should fail. Expose a
+supported live update through `SETTINGS` and `PLUGIN_CONFIG_CHANGED`.
+The change payload identifies the tree ID. The consumer reads and validates
+its own effective config under its own scope. An Agent Markdown override
+is a separate typed contribution through `COLLECT_AGENT_PLUGIN_SETTINGS`
+for supported fields. For changes that require remount,
+document the valid entry point for that action.
+
+A required service consumer declares `inject`, resolves it once during
+composition, and holds a narrow object or Protocol. A true optional
+service has a defined mode when it is absent. For a dynamic integration
+that should exist only while another service is mounted, use a nested
+`ctx.inject` and let XCore remove its effects when that dependency unloads.
+This is how owners such as Sandbox add commands without turning the
+command registry into a requirement of the enforcement capability.

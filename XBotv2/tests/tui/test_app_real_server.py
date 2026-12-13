@@ -21,6 +21,7 @@ import shutil
 import subprocess
 import sys
 import uuid
+from contextlib import aclosing
 from pathlib import Path
 from typing import AsyncIterator, Callable
 from urllib.parse import urlsplit
@@ -31,7 +32,6 @@ import yaml
 from rich.cells import cell_len
 from fastapi import FastAPI, Request
 from fastapi.responses import StreamingResponse
-from textual.widgets import Static
 from XBotv2.client import XBotClient, XBotClientError
 from XBotv2.core.api.domain import ProviderError
 from XBotv2.core.api.history import SurfaceReplaced
@@ -42,14 +42,13 @@ from XBotv2.interactions.api.models import UserInputRequest
 from XBotv2.llm.impl.mock import MockLLM
 from XBotv2.permissions.api.models import PermissionRequest
 from XBotv2.llm.api.contracts import LLM
-from XBotv2.main import open_runtime
+from XBotv2.runtime import open_runtime
 from XBotv2.loader.api.contracts import PluginOverlay
 from XBotv2.session.api.records import AssistantRecord, HumanInputRecord, ToolRecord
 from XBotv2.tui.tests.factories import PNG_BYTES, tui_app
 from XBotv2.tui.impl.app import TuiApp
 from XBotv2.tui.impl.transport import TransportConfig
 from XBotv2.tui.impl.view.composer import Composer, composer_can_submit
-from XBotv2.tui.impl.view.jobs import JobPanel
 from XBotv2.tui.impl.view.status_bar import StatusBar
 from XBotv2.tui.impl.view.transcript import TranscriptScroll
 
@@ -57,6 +56,8 @@ SESSION_ID = "tui-e2e"
 THREAD_ID = "main"
 REPLY = "hello from the real server"
 CAPTION = "A title from the caption plugin"
+RESUMED_REPLY_END = "The end of the archived answer is visible."
+RUNNING_TOOL_COMMAND = "sleep 3; printf shell-complete # " + "x" * 800 + "-INPUT-END"
 _LONG_HISTORY_GATE: asyncio.Event | None = None
 
 
@@ -75,12 +76,14 @@ async def base_url(
     _LONG_HISTORY_GATE = None
     data_dir = tmp_path / "data"
     scenario = getattr(request, "param", "core")
+    auto_review = scenario in {"permission_review_unavailable", "permission_review_takeover"}
     no_plugins = scenario in {
-        "core", "existing_state", "permission", "permission_deny", "interaction", "thinking_stream",
+        "core", "existing_state", "resume_history", "permission", "permission_deny", "interaction", "thinking_stream",
+        "permission_review_unavailable", "permission_review_takeover",
         "thinking_activity", "queue_stream", "long_history_stream",
-        "minimax_thinking", "transcript_product",
+        "minimax_thinking", "transcript_product", "catalog_effort",
         "unicode_tool",
-        "unicode_compact",
+        "unicode_compact", "turn_metrics",
         "partial_failure",
         "tool_failure",
     }
@@ -201,12 +204,14 @@ async def base_url(
                     "default_model": "test",
                     "models": [{
                         "model": "test",
-                        "max_context_tokens": 32768 if scenario == "transcript_product" else 4096,
+                        "max_context_tokens": 32768 if scenario in {"transcript_product", "compact"} else 4096,
                         "max_output_tokens": 1024,
                     }],
                 }
             },
         }
+    if scenario == "catalog_effort":
+        llm_config["providers"]["default"]["models"][0]["effort"] = ["none", "high"]
     plugin_entries = [
         {
             "id": "llm",
@@ -225,12 +230,13 @@ async def base_url(
                 }
             },
         },
-        {"id": "sandbox", "name": "sandbox", "config": {"enabled": False, "resources": []}},
+        {"id": "sandbox", "name": "sandbox", "config": {"enabled": False}},
         {
             "id": "permissions",
             "name": "permissions",
             "config": {
                 "default_decision": "allow",
+                "review": {"mode": "auto_review" if auto_review else "human", "model_route": None},
                 "rules": [
                     {"tool_pattern": "ask_user", "decision": "ask"},
                     {"tool_pattern": "edit", "decision": "ask"},
@@ -241,9 +247,9 @@ async def base_url(
     if not no_plugins:
         disabled_plugins = (
             "goal", "todolist", "skills", "mcp_plugin", "compact",
-            "subagents", "browser", "token_manager",
-            "workspace_instructions",
+            "subagents", "browser",
         )
+        plugin_entries.append({"id": "agents", "config": {"workspace_instructions": False}})
         plugin_entries.extend(
             {"id": plugin_id, "disabled": True}
             for plugin_id in disabled_plugins
@@ -256,6 +262,10 @@ async def base_url(
                 )
             )
         )
+    if scenario == "caption_retry":
+        plugin_entries.append({
+            "id": "caption", "config": {"model_caption": True, "model_route": None},
+        })
     if scenario == "compact":
         plugin_entries.append({
             "id": "compact",
@@ -282,8 +292,10 @@ async def base_url(
         }}]),
     )
     if scenario == "existing_state":
-        from XBotv2.persistence.api.contracts import PERSISTENCE
-        await server.require(PERSISTENCE).state().set("unrelated.setting", "preserved")
+        from XBotv2.workspaces.api.contracts import WORKSPACES
+        existing = tmp_path / "registered-workspace"
+        existing.mkdir()
+        await server.require(WORKSPACES).create(str(existing))
     answer = {
         "content": REPLY,
         "reasoning": "I am checking the request before answering.",
@@ -295,8 +307,9 @@ async def base_url(
     }
     model_responses = [answer] * 6
     model_factory = MockLLM
-    if scenario == "caption":
-        model_responses.insert(0, {"content": CAPTION})
+    if scenario == "resume_history":
+        long_reply = REPLY + "\n" + "Analysis stored with the conversation.\n" * 15 + RESUMED_REPLY_END
+        model_responses = [{**answer, "content": long_reply}] * 6
     elif scenario == "caption_retry":
         model_responses = [answer, {"content": CAPTION}, answer, *([answer] * 3)]
 
@@ -321,11 +334,11 @@ async def base_url(
                     yield event
 
         model_factory = FailureOnceMockLLM
-    elif scenario in {"permission", "permission_deny"}:
-        file_name = "approval.txt" if scenario == "permission" else "denied.txt"
+    elif auto_review or scenario in {"permission", "permission_deny"}:
+        file_name = "denied.txt" if scenario == "permission_deny" else "approval.txt"
         file_content = (
             "approved by the user"
-            if scenario == "permission"
+            if scenario != "permission_deny"
             else "must never be written"
         )
         model_responses = [
@@ -342,6 +355,21 @@ async def base_url(
             },
             answer,
         ]
+        if auto_review:
+            class ReviewModel(MockLLM):
+                async def _astream_once(self, request):
+                    if not request.tools and '"request_explanation":' in request.messages[-1].parts[0].text:
+                        if scenario == "permission_review_takeover":
+                            await asyncio.Event().wait()
+                        yield ModelFailed(error=ProviderError(
+                            code="http_503", message="Upstream unavailable", retryable=False,
+                            category="provider", provider_details={"status_code": 503},
+                        ))
+                        return
+                    async for event in super()._astream_once(request):
+                        yield event
+
+            model_factory = ReviewModel
     elif scenario == "interaction":
         model_responses = [
             {
@@ -383,7 +411,7 @@ async def base_url(
                 "tool_calls": [{
                     "id": "slow-shell",
                     "name": "shell",
-                    "args": {"command": "sleep 3; printf shell-complete"},
+                    "args": {"command": RUNNING_TOOL_COMMAND},
                 }],
             },
             {"content": REPLY},
@@ -438,36 +466,32 @@ async def base_url(
                 self._state.request_history.append(model_request)
                 call = self._state.call_count
                 self._state.call_count += 1
-                if call == 0:
-                    response = {
-                        "content": "First execution finished; continuing to verify.",
-                        "usage_metadata": {"input_tokens": 11, "output_tokens": 4},
-                    }
-                elif call == 1:
-                    response = {"tool_calls": [{
-                        "id": "read-current-goal",
-                        "name": "get_goal",
-                        "args": {},
-                    }]}
-                elif call == 2:
+                if call in {0, 2}:
                     visible = "\n".join(
                         part.text
                         for message in model_request.messages
                         for part in message.parts
                         if hasattr(part, "text")
                     )
-                    match = re.search(r"Goal: ([^\s]+) revision (\d+)", visible)
-                    assert match is not None, visible
+                    goal_id, revision = re.findall(
+                        r'goal_id="([a-f0-9]+)", revision=(\d+)', visible,
+                    )[-1]
+                    action = (
+                        {"action": "checkpoint", "progress": "Release notes checked.",
+                         "next_action": "Verify the deliverable."}
+                        if call == 0
+                        else {"action": "complete", "reason": "Verified through the real TUI flow."}
+                    )
                     response = {"tool_calls": [{
-                        "id": "complete-current-goal",
-                        "name": "update_goal",
-                        "args": {
-                            "goal_id": match.group(1),
-                            "revision": int(match.group(2)),
-                            "status": "complete",
-                            "reason": "Verified through the real TUI flow.",
-                        },
+                        "id": f"goal-{call}",
+                        "name": "goal",
+                        "args": {"goal_id": goal_id, "revision": int(revision), **action},
                     }]}
+                elif call == 1:
+                    response = {
+                        "content": "First execution finished; continuing to verify.",
+                        "usage_metadata": {"input_tokens": 11, "output_tokens": 4},
+                    }
                 else:
                     response = {
                         "content": "Goal verification complete.",
@@ -493,6 +517,23 @@ async def base_url(
                 "reasoning": "Checking cell widths before the final reply.",
             },
         ]
+    elif scenario == "turn_metrics":
+        model_responses = [{
+            "content": "A measured answer",
+            "chunks": [{"content": "A measured "}, {"content": "answer"}],
+            "chunk_delay_ms": 200,
+            "usage_metadata": {
+                "input_tokens": 60, "output_tokens": 24,
+                "cache_read_input_tokens": 30, "cache_creation_input_tokens": 10,
+            },
+        }, {
+            "content": "A second measured answer",
+            "chunks": [{"content": "A second "}, {"content": "measured answer"}],
+            "chunk_delay_ms": 200,
+            "usage_metadata": {
+                "input_tokens": 7, "output_tokens": 6, "cache_read_input_tokens": 96,
+            },
+        }]
     elif scenario == "queue_stream":
         model_responses = [
             {
@@ -504,6 +545,7 @@ async def base_url(
                 ],
                 "chunk_delay_ms": 6000,
             },
+            {"content": "redirected response"},
             {"content": "queued follow-up complete"},
         ]
     elif scenario == "long_history_stream":
@@ -533,12 +575,11 @@ async def base_url(
         model_factory = GatedLongHistoryMockLLM
     elif scenario == "compact":
         model_responses = [
-            {"content": CAPTION},
             *[{'content': f'answer {index}'} for index in range(5)],
             {
                 "content": "summary of the earlier discussion",
                 "chunks": [{"content": "summary of the earlier discussion"}],
-                "chunk_delay_ms": 400,
+                "chunk_delay_ms": 800,
             },
             {"content": "answer after compact resume"},
         ]
@@ -551,11 +592,16 @@ async def base_url(
             def __init__(self, **kwargs):
                 super().__init__(responses=[])
                 self.parent_responses = [
-                    {"content": "Subagent review"},
+                    {"tool_calls": [{
+                        "id": "discover-reviewer-tools",
+                        "name": "discover_tools",
+                        "args": {"group": "subagents", "query": "subagent interact"},
+                    }]},
                     {"tool_calls": [{
                         "id": "spawn-reviewer",
-                        "name": "spawn_subagent",
+                        "name": "subagent",
                         "args": {
+                            "action": "spawn",
                             "agent": "reviewer",
                             "prompt": "Inspect the proposed change.",
                         },
@@ -565,8 +611,8 @@ async def base_url(
                     self.parent_responses.extend([
                         {"tool_calls": [{
                             "id": "wait-reviewer",
-                            "name": "wait_subagent",
-                            "args": {"mode": "all"},
+                            "name": "interact",
+                            "args": {"action": "wait", "mode": "all"},
                         }]},
                         {"content": "The delegated review is complete."},
                     ])
@@ -732,13 +778,13 @@ async def socket_cut_proxy(base_url: str) -> AsyncIterator[tuple[str, SocketCutP
         await proxy.stop()
 
 
-def tui(client: XBotClient) -> TuiApp:
+def tui(client: XBotClient, *, mode="new") -> TuiApp:
     return tui_app(
         client,
         config=TransportConfig(
             session_id=SESSION_ID,
             thread_id=THREAD_ID,
-            mode="new",
+            mode=mode,
             reconnect_delays=(0.05, 0.1, 0.25),
         ),
         render_interval=0.01,
@@ -762,7 +808,11 @@ def connected_and_idle(app: TuiApp) -> bool:
 
 
 def pty_connected(screen: str) -> bool:
-    return "❯" in screen and ("default/test" in screen or "minimax/MiniMax-M3" in screen)
+    return "❯" in screen and any(
+        ("default/test" in line or "minimax/MiniMax-M3" in line)
+        and not line.lstrip().startswith(("Connecting", "Disconnected"))
+        for line in screen.splitlines()
+    )
 
 
 def transcript_text(app: TuiApp) -> str:
@@ -943,17 +993,13 @@ async def test_real_cli_tui_pty_completes_permission_and_user_input_round_trip(
         permission_screen = await _wait_for_tmux_screen(
             session_name,
             lambda screen: "ask_user" in screen
-            and "ID:" in screen
             and "Allow once" in screen
             and "Allow for this session" in screen
-            and "Deny" in screen,
+            and "Deny" in screen
+            and any(line.lstrip().startswith("● ask_user") for line in screen.splitlines()),
             description="the permission request rendered in the real TTY",
         )
         assert '"options": [' not in permission_screen
-        assert any(
-            line.lstrip().startswith("● ask_user")
-            for line in permission_screen.splitlines()
-        ), "the running tool step needs a compact action marker"
         assert "Tool: ask_user" in permission_screen
         assert "Enter confirm · Esc deny" in permission_screen
         (captures / "permission.txt").write_text(
@@ -985,8 +1031,7 @@ async def test_real_cli_tui_pty_completes_permission_and_user_input_round_trip(
                 and "Tool: ask_user" in screen
                 and "Allow for this session" in screen
                 and "Enter confirm · Esc deny" in screen
-                and "╮" in screen
-                and "╯" in screen
+                and "? Shortcuts" in screen
             ),
             description="the permission card after an 80x24 resize",
         )
@@ -999,7 +1044,7 @@ async def test_real_cli_tui_pty_completes_permission_and_user_input_round_trip(
         _tmux("send-keys", "-t", session_name, "C-o")
         tool_expanded = await _wait_for_tmux_screen(
             session_name,
-            lambda screen: "ctrl+o collapses" in screen and '"options"' in screen,
+            lambda screen: "▾" in screen and '"options"' in screen,
             description="expanded tool arguments in the transcript",
         )
         assert "Permission required" in tool_expanded
@@ -1025,11 +1070,7 @@ async def test_real_cli_tui_pty_completes_permission_and_user_input_round_trip(
             thread_id=THREAD_ID,
             mode="resume",
         )
-        permission = next(
-            item
-            for item in opened.data.pending_interactions
-            if isinstance(item, PermissionRequest)
-        )
+        assert [item["kind"] for item in opened.data.pending_interactions] == ["permission_request"]
         _tmux("send-keys", "-t", session_name, "Enter")
         question_screen = await _wait_for_tmux_screen(
             session_name,
@@ -1037,11 +1078,12 @@ async def test_real_cli_tui_pty_completes_permission_and_user_input_round_trip(
             and "Tuesday" in screen
             and "Thursday" in screen
             and "Requested by ask_user" in screen
-            and "Enter confirm · Esc dismiss" in screen,
+            and "Enter confirm · Esc skip" in screen,
             description="the user-input request after permission approval",
         )
         assert "Requested by ask_user" in question_screen
-        assert "Enter confirm · Esc dismiss" in question_screen
+        assert "Enter confirm · Esc skip" in question_screen
+        assert "Write your own answer" in question_screen
         (captures / "question.txt").write_text(question_screen, encoding="utf-8")
 
         await socket_cut_proxy[1].cut_and_wait_for_reconnect()
@@ -1050,7 +1092,7 @@ async def test_real_cli_tui_pty_completes_permission_and_user_input_round_trip(
             lambda screen: (
                 "Which deployment window?" in screen
                 and "▸ Tuesday" in screen
-                and "Enter confirm · Esc dismiss" in screen
+                and "Enter confirm · Esc skip" in screen
             ),
             description="the selected question after a real socket reconnect",
         )
@@ -1067,7 +1109,7 @@ async def test_real_cli_tui_pty_completes_permission_and_user_input_round_trip(
                 and "Which deployment window?" in screen
                 and "Requested by ask_user" in screen
                 and "Thursday" in screen
-                and "Enter confirm · Esc dismiss" in screen
+                and "Enter confirm · Esc skip" in screen
             ),
             description="the question card after an 80x24 resize",
         )
@@ -1082,11 +1124,7 @@ async def test_real_cli_tui_pty_completes_permission_and_user_input_round_trip(
             thread_id=THREAD_ID,
             mode="resume",
         )
-        question = next(
-            item
-            for item in opened.data.pending_interactions
-            if isinstance(item, UserInputRequest)
-        )
+        assert [item["kind"] for item in opened.data.pending_interactions] == ["user_input_required"]
         _tmux("send-keys", "-t", session_name, "Enter")
         answer_screen = await _wait_for_tmux_screen(
             session_name,
@@ -1127,7 +1165,7 @@ async def test_real_cli_tui_pty_completes_permission_and_user_input_round_trip(
         paste_screen = await _wait_for_tmux_screen(
             session_name,
             lambda screen: "long paste word" in screen
-            and "turn:1" in screen,
+            and pty_connected(screen),
             description="the bracketed paste to finish in the composer",
         )
         (captures / "paste-composer.txt").write_text(
@@ -1136,7 +1174,7 @@ async def test_real_cli_tui_pty_completes_permission_and_user_input_round_trip(
         _tmux("send-keys", "-t", session_name, "-l", "!")
         edited_screen = await _wait_for_tmux_screen(
             session_name,
-            lambda screen: "word!" in screen and "turn:1" in screen,
+            lambda screen: "word!" in screen and pty_connected(screen),
             description="continuing to edit after the paste",
         )
         (captures / "paste-edited.txt").write_text(
@@ -1145,13 +1183,15 @@ async def test_real_cli_tui_pty_completes_permission_and_user_input_round_trip(
         _tmux("send-keys", "-t", session_name, "Enter")
         follow_up_screen = await _wait_for_tmux_screen(
             session_name,
-            lambda screen: screen.count(REPLY) >= 2,
+            lambda screen: screen.count(REPLY) >= 2 and "word!" in screen
+            and "Ask XBot anything" in screen,
             description="a long bracketed paste edited before the second turn",
         )
         (captures / "follow-up.txt").write_text(
             follow_up_screen, encoding="utf-8"
         )
-        assert "▸ message" in follow_up_screen
+        assert "❯ follow-up question" in follow_up_screen
+        assert "word!" in follow_up_screen
         history = await real_client.list_messages(
             session_id,
             THREAD_ID,
@@ -1272,23 +1312,22 @@ async def test_real_cli_tui_pty_shows_thinking_block_while_reasoning_streams(
             session_name,
             lambda screen: (
                 REPLY in screen
-                and "Think" in screen
+                and "▸ Think" in screen
                 and "the request before answering." in screen
                 and "show your reasoning" in screen
             ),
             description="the same Think block after the assistant completes",
         )
-        assert "ctx:~" in completed
+        assert "ctx ~" in completed
         assert len(completed.splitlines()) == 24
         assert max(map(len, completed.splitlines()), default=0) <= 80
         (captures / "thinking-completed.txt").write_text(
             completed, encoding="utf-8"
         )
-        assert completed.count("Think") == 1
+        assert completed.count("▸ Think") == 1
         assert "✳ Thinking…" not in completed
         assert "show your reasoning" in completed
         assert "▸ Think" in completed
-        assert "ctrl+o expands" in completed
         assert not any("█ █ ▸ Think" in line for line in completed.splitlines())
 
         _tmux("send-keys", "-t", session_name, "-l", "follow-up after thinking")
@@ -1296,8 +1335,7 @@ async def test_real_cli_tui_pty_shows_thinking_block_while_reasoning_streams(
         follow_up = await _wait_for_tmux_screen(
             session_name,
             lambda screen: "follow-up after thinking" in screen
-            and REPLY in screen
-            and "turn:2" in screen,
+            and screen.count(REPLY) >= 2,
             description="a second turn following the streamed-thinking reply",
         )
         (captures / "follow-up-turn.txt").write_text(
@@ -1357,7 +1395,11 @@ async def test_real_cli_keeps_long_unicode_tool_payload_operable_at_80x24(
         _tmux("send-keys", "-t", session_name, "Enter")
         completed = await _wait_for_tmux_screen(
             session_name,
-            lambda screen: "Unicode complete" in screen,
+            lambda screen: (
+                "Unicode complete" in screen
+                and "streaming" not in screen
+                and "✳ Thinking" not in screen
+            ),
             description="the long Unicode tool turn to complete",
         )
         assert len(completed.splitlines()) == 24
@@ -1371,15 +1413,10 @@ async def test_real_cli_keeps_long_unicode_tool_payload_operable_at_80x24(
         expanded = await _wait_for_tmux_screen(
             session_name,
             lambda screen: (
-                "ctrl+o collapses" in screen
+                "▾" in screen
                 and "漢字" in screen
-                and (
-                    not same_frame
-                    or (
-                        "⎿ Done" in screen
-                        and '"command"' in screen
-                    )
-                )
+                and "Command" in screen
+                and (not same_frame or "STDOUT / STDERR" in screen)
             ),
             description="the Unicode tool disclosure to expand",
         )
@@ -1387,14 +1424,25 @@ async def test_real_cli_keeps_long_unicode_tool_payload_operable_at_80x24(
         (captures / "unicode-tool-expanded-80x24.txt").write_text(
             expanded, encoding="utf-8"
         )
+        if not same_frame:
+            for _ in range(24):
+                if "STDOUT / STDERR" in _capture_tmux_screen(session_name):
+                    break
+                _tmux("send-keys", "-t", session_name, "-H", *map("{:02x}".format, b"\x1b[<65;22;7M"))
+                await asyncio.sleep(0.08)
+            stdout = await _wait_for_tmux_screen(
+                session_name, lambda screen: "STDOUT / STDERR" in screen and "漢字" in screen,
+                description="mouse-wheel access to stdout in the same tool disclosure",
+            )
+            (captures / "unicode-stdout-80x24.txt").write_text(stdout, encoding="utf-8")
         if same_frame:
             # The expanded payload is taller than the transcript viewport. The
             # tool header is visible again after the reader folds the payload.
             _tmux("send-keys", "-t", session_name, "C-o")
             folded = await _wait_for_tmux_screen(
                 session_name,
-                lambda screen: "shell(command:" in screen
-                and "ctrl+o expands" in screen
+                lambda screen: "Ran printf" in screen
+                and "▸" in screen
                 and "Unicode complete" in screen,
                 description="the Unicode tool disclosure to fold again",
             )
@@ -1489,10 +1537,10 @@ async def test_minimax_thinking_runs_through_provider_server_and_textual_pty(
         completed = await _wait_for_tmux_screen(
             session_name,
             lambda screen: (
-                "Think" in screen
-                and "Checking the request." in screen
+                "▸ Think" in screen
                 and "MiniMax response." in screen
                 and "explain the next step" in screen
+                and "✳ Thinking" not in screen
             ),
             description="provider reasoning and final text in the completed turn",
         )
@@ -1501,11 +1549,10 @@ async def test_minimax_thinking_runs_through_provider_server_and_textual_pty(
         assert max(map(cell_len, streaming.splitlines()), default=0) <= width
         assert len(completed.splitlines()) == height
         assert max(map(cell_len, completed.splitlines()), default=0) <= width
-        assert completed.count("Think") == 1
+        assert completed.count("▸ Think") == 1
         assert "✳ Thinking…" not in completed
         assert "explain the next step" in completed
         assert "▸ Think" in completed
-        assert "ctrl+o expands" in completed
         assert not any("█ █ ▸ Think" in line for line in completed.splitlines())
 
         _tmux("send-keys", "-t", session_name, "C-o")
@@ -1615,10 +1662,9 @@ async def test_real_cli_tui_pty_shows_thinking_activity_without_reasoning(
 
         completed = await _wait_for_tmux_screen(
             session_name,
-            lambda screen: REPLY in screen,
+            lambda screen: REPLY in screen and "Thinking" not in screen,
             description="the normal answer to replace its transient thinking activity",
         )
-        assert "Thinking" not in completed
         assert len(completed.splitlines()) == 24
         (captures / "completed.txt").write_text(completed, encoding="utf-8")
     finally:
@@ -1633,23 +1679,20 @@ async def test_real_cli_tui_pty_shows_thinking_activity_without_reasoning(
 
 
 @pytest.mark.parametrize("base_url", ["core"], indirect=True)
-async def test_real_cli_settings_overlay_uses_f2_and_preserves_draft(
+async def test_real_cli_settings_command_edits_reviews_and_saves_an_overlay(
     real_client: XBotClient,
     base_url: str,
     tmp_path: Path,
 ) -> None:
-    """The generic resource editor saves through HTTP without consuming the draft."""
+    """The command focuses source, previews a draft and saves through HTTP."""
     if shutil.which("tmux") is None:
         pytest.skip("tmux is required for the real TTY interaction smoke")
     await real_client.open_session(session_id=SESSION_ID, thread_id=THREAD_ID, mode="new")
     catalog = await real_client.list_configuration(SESSION_ID, THREAD_ID)
-    resource_index = next(index for index, resource in enumerate(catalog.resources) if resource.id == "config:overlay")
-    resource = catalog.resources[resource_index]
+    resource = next(resource for resource in catalog.resources if resource.id == "config:overlay")
     scope = resource.scopes[0]
     original = await real_client.get_configuration(SESSION_ID, THREAD_ID, resource.id, scope=scope)
-    rows = yaml.safe_load(original.content)
-    rows.append({"id": "coretools", "config": {"shell_max_timeout_seconds": 91}})
-    content = yaml.safe_dump(rows, sort_keys=False)
+    comment = "# Edited from the terminal\n"
     name = f"xbot-settings-{uuid.uuid4().hex[:10]}"
     captures = tmp_path / "settings-pty-captures"
     captures.mkdir()
@@ -1658,28 +1701,40 @@ async def test_real_cli_settings_overlay_uses_f2_and_preserves_draft(
         "--session", SESSION_ID, "--no-plugins", "--data-dir", str(tmp_path / "client-data"),
     ])
     try:
-        _tmux("new-session", "-d", "-s", name, "-x", "110", "-y", "40",
+        _tmux("new-session", "-d", "-s", name, "-x", "80", "-y", "24",
               "-c", str(Path(__file__).resolve().parents[3]), command)
-        _resize_tmux_window(name, 110, 40)
+        _resize_tmux_window(name, 80, 24)
         await _wait_for_tmux_screen(name, pty_connected, description="the client to attach")
-        _tmux("send-keys", "-t", name, "-l", "unsent draft")
-        _tmux("send-keys", "-t", name, "F2")
+        _tmux("send-keys", "-t", name, "-l", "/settings")
+        _tmux("send-keys", "-t", name, "Enter")
+        await _wait_for_tmux_screen(
+            name, lambda screen: "Runtime variables" in screen and "Inherited" in screen,
+            description="settings form with inherited values",
+        )
+        _tmux("send-keys", "-t", name, "Down", "Enter")
+        await _wait_for_tmux_screen(
+            name, lambda screen: "Read-only" in screen and "session_id" in screen,
+            description="the read-only runtime variables page",
+        )
+        _tmux("send-keys", "-t", name, "Down", "Enter")
         opened = await _wait_for_tmux_screen(
-            name, lambda screen: "Filter resources" in screen and "Plugin overlay" in screen,
-            description="the server-described configuration directory",
+            name, lambda screen: "Plugin overlay" in screen and "Edit plugin settings in YAML" in screen,
+            description="the default editable configuration resource",
         )
         (captures / "opened.txt").write_text(opened, encoding="utf-8")
-        _tmux("send-keys", "-t", name, *("Down" for _ in range(resource_index)), "Enter")
-        selected = await _wait_for_tmux_screen(
-            name, lambda screen: "Raw plugin declarations" in screen,
-            description="the selected resource's document and owner description",
-        )
-        (captures / "selected.txt").write_text(selected, encoding="utf-8")
-        _tmux("send-keys", "-t", name, "Tab", "Tab", "F7")
-        _tmux("set-buffer", "-b", name, "--", content)
+        assert original.source not in opened
+        _tmux("set-buffer", "-b", name, "--", comment)
         _tmux("paste-buffer", "-p", "-r", "-d", "-b", name, "-t", name)
-        await asyncio.sleep(.1)
-        (captures / "edited.txt").write_text(_capture_tmux_screen(name), encoding="utf-8")
+        await _wait_for_tmux_screen(
+            name, lambda screen: "# Edited from the terminal" in screen,
+            description="the bracketed paste applied to the editor",
+        )
+        _tmux("send-keys", "-t", name, "C-g")
+        reviewed = await _wait_for_tmux_screen(
+            name, lambda screen: "+# Edited from the terminal" in screen,
+            description="the unsaved change in the review",
+        )
+        (captures / "reviewed.txt").write_text(reviewed, encoding="utf-8")
         _tmux("send-keys", "-t", name, "C-s")
         saved = await _wait_for_tmux_screen(
             name, lambda screen: "Saved." in screen,
@@ -1687,16 +1742,18 @@ async def test_real_cli_settings_overlay_uses_f2_and_preserves_draft(
         )
         (captures / "saved.txt").write_text(saved, encoding="utf-8")
         document = await real_client.get_configuration(SESSION_ID, THREAD_ID, resource.id, scope=scope)
-        assert document.content == content
+        assert document.content == comment + original.content
         _tmux("send-keys", "-t", name, "Escape")
         closed = await _wait_for_tmux_screen(
-            name, lambda screen: "Filter resources" not in screen and "unsent draft" in screen,
-            description="returning to the untouched composer draft",
+            name, lambda screen: "Edit plugin settings in YAML" not in screen and pty_connected(screen),
+            description="returning to the conversation",
         )
         (captures / "closed.txt").write_text(closed, encoding="utf-8")
     finally:
         try:
             await _stop_tmux_tui(name)
+        except AssertionError:
+            pass
         finally:
             try:
                 _tmux("kill-session", "-t", name)
@@ -1704,10 +1761,9 @@ async def test_real_cli_settings_overlay_uses_f2_and_preserves_draft(
                 pass
 
 @pytest.mark.parametrize("base_url", ["queue_stream"], indirect=True)
-async def test_real_cli_enter_steers_during_a_running_turn_and_renders_the_pending_prompt(
+async def test_real_cli_supports_all_three_delivery_modes(
     real_client: XBotClient,
     base_url: str,
-    tmp_path: Path,
 ) -> None:
     """The key gesture, server queue, and compact visible strip must agree."""
     if shutil.which("tmux") is None:
@@ -1715,9 +1771,8 @@ async def test_real_cli_enter_steers_during_a_running_turn_and_renders_the_pendi
 
     session_name = f"xbot-queue-{uuid.uuid4().hex[:10]}"
     repo_root = Path(__file__).resolve().parents[3]
-    xbot = Path(sys.executable).with_name("xbot")
     command = shlex.join([
-        str(xbot),
+        sys.executable, "-m", "XBotv2.main",
         "tui",
         "--server",
         base_url,
@@ -1725,8 +1780,6 @@ async def test_real_cli_enter_steers_during_a_running_turn_and_renders_the_pendi
         SESSION_ID,
         "--no-plugins",
     ])
-    captures = tmp_path / "queue-pty-captures"
-    captures.mkdir()
     try:
         await real_client.open_session(
             session_id=SESSION_ID,
@@ -1761,49 +1814,45 @@ async def test_real_cli_enter_steers_during_a_running_turn_and_renders_the_pendi
         )
 
         _tmux("send-keys", "-t", session_name, "-l", "queued follow-up")
-        _tmux("send-keys", "-t", session_name, "Enter")
+        _tmux("send-keys", "-t", session_name, "M-j")
+        _tmux("send-keys", "-t", session_name, "-l", "second line")
+        _tmux("send-keys", "-t", session_name, "Tab")
         strip = await _wait_for_tmux_screen(
             session_name,
             lambda screen: (
                 "queued follow-up" in screen
-                and "next-step" in screen
+                and "next-turn" in screen
                 and "Thinking" in screen
             ),
-            description="the steered prompt visible above the composer during the first turn",
+            description="the queued prompt visible above the composer during the first turn",
         )
-        (captures / "queue-strip.txt").write_text(strip, encoding="utf-8")
         pending = await real_client.list_pending_inputs(SESSION_ID, THREAD_ID)
-        assert [item.content for item in pending.items] == ["queued follow-up"]
+        assert [item.content for item in pending.items] == ["queued follow-up\nsecond line"]
         assert "queued follow-up" in strip
 
-        _tmux("send-keys", "-t", session_name, "-l", "steer request")
-        _tmux("send-keys", "-t", session_name, "M-s")
-        deadline = asyncio.get_running_loop().time() + 5.0
-        while True:
-            pending = await real_client.list_pending_inputs(SESSION_ID, THREAD_ID)
-            if len(pending.items) == 2:
-                break
-            if asyncio.get_running_loop().time() >= deadline:
-                raise AssertionError(
-                    "Alt+S did not add a next-step input; "
-                    f"pending={pending.items!r}\nscreen:\n{_capture_tmux_screen(session_name)}"
-                )
-            await asyncio.sleep(0.05)
+        _tmux("send-keys", "-t", session_name, "-l", "next step request")
+        _tmux("send-keys", "-t", session_name, "M-n")
+        await _wait_for_tmux_screen(
+            session_name,
+            lambda screen: "next step request" in screen and "next-step" in screen,
+            description="Alt+N holding a message until the next step",
+        )
+        pending = await real_client.list_pending_inputs(SESSION_ID, THREAD_ID)
         assert [(item.content, item.target) for item in pending.items] == [
-            ("queued follow-up", "next-step"),
-            ("steer request", "next-step"),
+            ("next step request", "next-step"),
+            ("queued follow-up\nsecond line", "next-turn"),
         ]
-        steered = await _wait_for_tmux_screen(
+        _tmux("send-keys", "-t", session_name, "-l", "steer request")
+        _tmux("send-keys", "-t", session_name, "Enter")
+        completed = await _wait_for_tmux_screen(
             session_name,
             lambda screen: (
-                "steer request" in screen
-                and "queued follow-up" in screen
-                and "Enter/Alt+S steer" in screen
+                "redirected response" in screen
+                and "queued follow-up complete" in screen
             ),
-            description="the accepted Alt+S steer alongside the queued input",
+            description="steered reply and queued follow-up after Enter",
         )
-        (captures / "queue-and-steer.txt").write_text(steered, encoding="utf-8")
-        assert "Enter/Alt+S steer" in steered
+        assert "now completing" not in completed
     finally:
         try:
             await _stop_tmux_tui(session_name)
@@ -1861,6 +1910,9 @@ async def test_real_cli_pages_long_history_without_tail_stream_or_resize_jumps(
         "--thread",
         THREAD_ID,
     ])
+    def at_earlier_turn(screen: str) -> bool:
+        return re.search(r"history turn 1\b", screen) is not None
+
     captures = tmp_path / "long-history-pty-captures"
     captures.mkdir()
     try:
@@ -1876,18 +1928,36 @@ async def test_real_cli_pages_long_history_without_tail_stream_or_resize_jumps(
         )
         (captures / "tail.txt").write_text(tail, encoding="utf-8")
 
-        _tmux("send-keys", "-t", session_name, "PageUp")
+        for _ in range(12):
+            _tmux("send-keys", "-t", session_name, "-H", *map("{:02x}".format, b"\x1b[<64;25;9M"))
+            await asyncio.sleep(0.035)
+            if "history turn 29" not in _capture_tmux_screen(session_name):
+                break
+        await _wait_for_tmux_screen(
+            session_name,
+            lambda screen: "history turn" in screen and "history turn 29" not in screen,
+            description="wheel scrolling away from the live tail",
+        )
+
+        for _ in range(16):
+            _tmux("send-keys", "-t", session_name, "PageUp")
+            await asyncio.sleep(0.12)
+            if at_earlier_turn(_capture_tmux_screen(session_name)):
+                break
         older = await _wait_for_tmux_screen(
             session_name,
-            lambda screen: "history turn 1" in screen,
+            lambda screen: at_earlier_turn(screen) and "Jump to bottom" in screen,
             description="PageUp to the earlier history window",
         )
         (captures / "older-page.txt").write_text(older, encoding="utf-8")
+        reader_prompt = re.search(r"❯ history turn \d+\b", older)
+        assert reader_prompt is not None
+        anchor = re.compile(re.escape(reader_prompt.group()) + r"\b")
 
         _tmux("send-keys", "-t", session_name, "C-o")
         expanded = await _wait_for_tmux_screen(
             session_name,
-            lambda screen: "history turn 1" in screen and "ctrl+o collapses" in screen,
+            lambda screen: anchor.search(screen) is not None and "▾" in screen,
             description="folded blocks to expand without losing the older page",
         )
         (captures / "older-expanded.txt").write_text(expanded, encoding="utf-8")
@@ -1903,7 +1973,7 @@ async def test_real_cli_pages_long_history_without_tail_stream_or_resize_jumps(
         streaming = await _wait_for_tmux_screen(
             session_name,
             lambda screen: (
-                "history turn 1" in screen
+                anchor.search(screen) is not None
                 and "stream while reading history" not in screen
                 and "Checking the long conversation" not in screen
             ),
@@ -1917,7 +1987,7 @@ async def test_real_cli_pages_long_history_without_tail_stream_or_resize_jumps(
         resized = await _wait_for_tmux_screen(
             session_name,
             lambda screen: (
-                "history turn 1" in screen
+                anchor.search(screen) is not None
                 and "stream while reading history" not in screen
                 and max(map(cell_len, screen.splitlines()), default=0) == 100
             ),
@@ -1939,7 +2009,7 @@ async def test_real_cli_pages_long_history_without_tail_stream_or_resize_jumps(
 
         completed_anchored = await _wait_for_tmux_screen(
             session_name,
-            lambda screen: "history turn 1" in screen,
+            lambda screen: anchor.search(screen) is not None,
             description="the older reader anchor after streaming completes",
             seconds=12,
         )
@@ -1947,14 +2017,15 @@ async def test_real_cli_pages_long_history_without_tail_stream_or_resize_jumps(
             completed_anchored, encoding="utf-8"
         )
 
-        _tmux("send-keys", "-t", session_name, "C-End")
+        _tmux("send-keys", "-t", session_name, "Escape")
         live_tail = await _wait_for_tmux_screen(
             session_name,
             lambda screen: (
                 "stream while reading history" in screen
                 and REPLY in screen
-                and "▸ Think · 1 line · ctrl+o expands" in screen
+                and "▸ Think · 1 line" in screen
                 and "I am checking the request before answering." in screen
+                and "Jump to bottom" not in screen
             ),
             description="return to the settled collapsed live tail",
         )
@@ -2059,7 +2130,7 @@ async def test_two_real_cli_tuis_keep_sessions_isolated_and_resume_from_disk(
         _tmux("send-keys", "-t", tmux_a, "C-o")
         expanded = await _wait_for_tmux_screen(
             tmux_a,
-            lambda screen: "ctrl+o collapses" in screen,
+            lambda screen: "▾" in screen,
             description="the real reasoning block to expand",
         )
         (captures / "session-a-expanded.txt").write_text(
@@ -2095,6 +2166,7 @@ async def test_two_real_cli_tuis_keep_sessions_isolated_and_resume_from_disk(
             lambda screen: (
                 "alpha first turn" in screen
                 and REPLY in screen
+                and pty_connected(screen)
             ),
             description="a new TUI process to hydrate session A from disk",
         )
@@ -2218,19 +2290,23 @@ async def test_real_goal_runs_two_executions_and_completes_on_screen(
         composer = app.query_one("#composer", Composer)
         composer.load_text("/goal verify the release")
         await pilot.press("enter")
-        await wait_for(
-            pilot,
-            lambda: (
-                "complete · verify the release" in transcript_text(app)
-                and "Goal verification complete." in transcript_text(app)
-                # The model's closing line is the last thing to arrive; it
-                # doubles as the barrier that keeps this wait from returning
-                # before the second execution is fully rendered.
-                and "Verified through the real TUI flow." in transcript_text(app)
-                and connected_and_idle(app)
-            ),
-            description="the real goal to finish its second execution",
-        )
+        try:
+            await wait_for(
+                pilot,
+                lambda: (
+                    "complete · verify the release" in transcript_text(app)
+                    and "Goal verification complete." in transcript_text(app)
+                    # The model's closing line is the last thing to arrive; it
+                    # doubles as the barrier that keeps this wait from returning
+                    # before the second execution is fully rendered.
+                    and "Verified through the real TUI flow." in transcript_text(app)
+                    and connected_and_idle(app)
+                ),
+                description="the real goal to finish its second execution",
+            )
+        except AssertionError:
+            status = await real_client.get_thread(SESSION_ID, THREAD_ID)
+            pytest.fail(f"goal {status.status_slots!r}, transcript {transcript_text(app)!r}")
         rendered = transcript_text(app)
         assert "Verified through the real TUI flow." in rendered
         assert "Approval Req" not in rendered
@@ -2244,7 +2320,7 @@ async def test_real_goal_runs_two_executions_and_completes_on_screen(
 
         history = await real_client.list_messages(SESSION_ID, THREAD_ID, limit=50)
         tools = [item.call.name for item in history.items if isinstance(item, ToolRecord)]
-        assert tools == ["get_goal", "update_goal"]
+        assert tools == ["goal", "goal"]
 
 
 @pytest.mark.parametrize("base_url", ["partial_failure"], indirect=True)
@@ -2379,16 +2455,15 @@ async def test_failed_tool_output_remains_visible_and_follow_up_works(
 
 @pytest.mark.parametrize("base_url", ["caption"], indirect=True)
 async def test_caption_updates_the_real_tui_session(real_client: XBotClient) -> None:
+    title = "plan a trip to Kyoto"
     app = tui(real_client)
     async with app.run_test(size=(100, 24)) as pilot:
         await wait_for(pilot, lambda: connected_and_idle(app), description="Ready")
-        app.query_one("#composer", Composer).load_text("plan a trip to Kyoto")
+        app.query_one("#composer", Composer).load_text(title)
         await pilot.press("enter")
         await wait_for(
             pilot,
-            lambda: REPLY in transcript_text(app)
-            or CAPTION in transcript_text(app)
-            or "error" in status_text(app).lower(),
+            lambda: REPLY in transcript_text(app) and connected_and_idle(app),
             description="the model reply after captioning",
         )
         assert REPLY in transcript_text(app), (
@@ -2398,7 +2473,7 @@ async def test_caption_updates_the_real_tui_session(real_client: XBotClient) -> 
         assert await app.controller.transport.watchdog_once() is True
         await pilot.pause()
 
-        assert app.controller.state.title == CAPTION
+        assert app.controller.state.title == title
 
         # Switching away and back must adopt the persisted thread title.
         await real_client.open_session(
@@ -2421,19 +2496,19 @@ async def test_caption_updates_the_real_tui_session(real_client: XBotClient) -> 
             pilot,
             lambda: app.controller is not None
             and app.controller.state.session_id == SESSION_ID
-            and app.controller.state.title == CAPTION,
+            and app.controller.state.title == title,
             description="restore the persisted caption after switching back",
         )
 
     await real_client.close_session(SESSION_ID)
     stored = await real_client.get_session(SESSION_ID)
-    assert stored.title == CAPTION
+    assert stored.title == title
     resumed = await real_client.open_session(
         session_id=SESSION_ID,
         thread_id=THREAD_ID,
         mode="resume",
     )
-    assert resumed.data.metadata.title == CAPTION
+    assert resumed.data.metadata.title == title
 
 
 @pytest.mark.parametrize("base_url", ["caption_retry"], indirect=True)
@@ -2448,7 +2523,7 @@ async def test_caption_retries_after_a_real_first_turn_provider_failure(
         await pilot.press("enter")
         await wait_for(
             pilot,
-            lambda: REPLY in transcript_text(app),
+            lambda: REPLY in transcript_text(app) and connected_and_idle(app),
             description="first answer despite caption provider failure",
         )
         assert app.controller is not None
@@ -2495,16 +2570,15 @@ async def test_real_permission_request_can_be_approved_from_the_tui(
         assert app.controller is not None
         request = next(iter(app.controller.state.pending_interactions.values()))
         assert isinstance(request, PermissionRequest)
-        assert f"ID: {request.interaction_id}" in transcript_text(app)
-        from XBotv2.tui.impl.view.selection import SelectionScreen
+        assert "Permission required · edit" in transcript_text(app)
+        from XBotv2.tui.impl.view.selection import SelectionPanel
 
         await wait_for(
             pilot,
-            lambda: isinstance(app.screen, SelectionScreen),
+            lambda: bool(app.query(SelectionPanel)),
             description="the permission chooser",
         )
-        chooser = app.screen
-        assert isinstance(chooser, SelectionScreen)
+        chooser = app.query_one(SelectionPanel)
         assert chooser.rendered_rows == (
             "▸ Allow once",
             "  Allow for this session",
@@ -2521,6 +2595,65 @@ async def test_real_permission_request_can_be_approved_from_the_tui(
             encoding="utf-8"
         ) == "approved by the user"
         assert app.screen.focused is composer.input
+
+
+@pytest.mark.parametrize("base_url", ["permission_review_unavailable"], indirect=True)
+async def test_real_review_failure_denies_and_displays_the_reason(real_client, tmp_path):
+    from XBotv2.tui.impl.view.selection import SelectionPanel
+
+    app = tui(real_client)
+    async with app.run_test(size=(68, 20)) as pilot:
+        await wait_for(pilot, lambda: connected_and_idle(app), description="Ready")
+        app.query_one("#composer", Composer).load_text("Write the sample once I approve it.")
+        await pilot.press("enter")
+        await wait_for(pilot, lambda: REPLY in transcript_text(app), description="reply after automatic denial")
+        assert "Auto-review · edit · Denied" in transcript_text(app)
+        assert "Review provider returned HTTP 503." in transcript_text(app)
+        assert not app.query(SelectionPanel)
+        assert not (tmp_path / "workspace" / "approval.txt").exists()
+
+
+@pytest.mark.parametrize("base_url", ["permission_review_takeover"], indirect=True)
+@pytest.mark.parametrize("reattach_before_escape", [False, True])
+async def test_real_escape_takes_over_review_and_keeps_the_turn_running(
+    real_client, tmp_path, reattach_before_escape,
+):
+    from XBotv2.tui.impl.view.selection import SelectionPanel
+
+    app = tui(real_client)
+    target = tmp_path / "workspace" / "approval.txt"
+    reason = "Automatic review was interrupted for manual approval."
+    async with app.run_test(size=(68, 20)) as pilot:
+        await wait_for(pilot, lambda: connected_and_idle(app), description="Ready")
+        app.query_one("#composer", Composer).load_text("Write the sample once I approve it.")
+        await pilot.press("enter")
+        await wait_for(pilot, lambda: "Esc for manual approval" in transcript_text(app), description="running review")
+        assert app.controller is not None and app.controller.state.reviewing_permission is not None
+        request_id = app.controller.state.reviewing_permission.interaction_id
+        if not reattach_before_escape:
+            await pilot.press("escape")
+            await wait_for(pilot, lambda: bool(app.query(SelectionPanel)), description="manual approval")
+            assert reason in app.query_one(SelectionPanel).description_text
+            assert not target.exists()
+
+    resumed = tui(real_client, mode="resume")
+    async with resumed.run_test(size=(68, 20)) as pilot:
+        if reattach_before_escape:
+            await wait_for(
+                pilot, lambda: bool(resumed.controller and resumed.controller.state.thread),
+                description="reattached thread",
+            )
+            assert resumed.controller.state.reviewing_permission is None
+            await pilot.press("escape")
+        await wait_for(pilot, lambda: bool(resumed.query(SelectionPanel)), description="pending approval after reconnect")
+        chooser = resumed.query_one(SelectionPanel)
+        assert reason in chooser.description_text
+        assert all(row.tooltip is None for row in chooser.query(".selection-row"))
+        assert set(resumed.controller.state.pending_interactions) == {request_id}
+        assert not await real_client.take_over_permission_review(SESSION_ID, THREAD_ID, request_id=request_id)
+        await pilot.press("enter")
+        await wait_for(pilot, lambda: REPLY in transcript_text(resumed), description="reply after manual approval")
+        assert target.read_text(encoding="utf-8") == "approved by the user"
 
 
 @pytest.mark.parametrize("base_url", ["permission_deny"], indirect=True)
@@ -2542,12 +2675,12 @@ async def test_real_permission_request_can_be_denied_from_the_tui(
         assert app.controller is not None
         request = next(iter(app.controller.state.pending_interactions.values()))
         assert isinstance(request, PermissionRequest)
-        assert f"ID: {request.interaction_id}" in transcript_text(app)
-        from XBotv2.tui.impl.view.selection import SelectionScreen
+        assert "Permission required · edit" in transcript_text(app)
+        from XBotv2.tui.impl.view.selection import SelectionPanel
 
         await wait_for(
             pilot,
-            lambda: isinstance(app.screen, SelectionScreen),
+            lambda: bool(app.query(SelectionPanel)),
             description="the permission chooser",
         )
         await pilot.press("down", "down", "enter")
@@ -2563,9 +2696,17 @@ async def test_real_permission_request_can_be_denied_from_the_tui(
 
 
 @pytest.mark.parametrize("base_url", ["interaction"], indirect=True)
+@pytest.mark.parametrize(
+    ("answer", "custom"),
+    [("Thursday", False), ("After 22:00", True), ("", True), (None, False), (None, True)],
+    ids=["suggestion", "custom", "empty", "skip", "skip-custom"],
+)
 async def test_real_user_input_request_can_be_answered_from_the_tui(
-    real_client: XBotClient,
+    real_client: XBotClient, answer: str | None, custom: bool,
 ) -> None:
+    from textual.widgets import Input
+    from XBotv2.tui.impl.view.interaction import InteractionInputPanel
+
     app = tui(real_client)
     async with app.run_test(size=(120, 40)) as pilot:
         await wait_for(pilot, lambda: connected_and_idle(app), description="Ready")
@@ -2580,12 +2721,12 @@ async def test_real_user_input_request_can_be_answered_from_the_tui(
         assert app.controller is not None
         permission = next(iter(app.controller.state.pending_interactions.values()))
         assert isinstance(permission, PermissionRequest)
-        assert f"ID: {permission.interaction_id}" in transcript_text(app)
-        from XBotv2.tui.impl.view.selection import SelectionScreen
+        assert "Permission required · ask_user" in transcript_text(app)
+        from XBotv2.tui.impl.view.selection import SelectionPanel
 
         await wait_for(
             pilot,
-            lambda: isinstance(app.screen, SelectionScreen),
+            lambda: bool(app.query(SelectionPanel)),
             description="the permission chooser for ask_user",
         )
         assert any(child.has_class("user") for child in app.view.transcript.container.children), "prompt before resize"
@@ -2603,23 +2744,31 @@ async def test_real_user_input_request_can_be_answered_from_the_tui(
             ),
             description="the user-input question after approval",
         )
-        question = next(
-            request
-            for request in app.controller.state.pending_interactions.values()
-            if isinstance(request, UserInputRequest)
-        )
-        assert f"ID: {question.interaction_id}" in transcript_text(app)
+        assert "Question" in transcript_text(app)
         await wait_for(
             pilot,
-            lambda: isinstance(app.screen, SelectionScreen)
-            and app.screen.title_text == "Question",
+            lambda: any(panel.title_text == "Question" for panel in app.query(SelectionPanel)),
             description="the user-input option chooser",
         )
-        assert "Which deployment window?" in app.screen.description_text
+        assert "Which deployment window?" in app.query_one(SelectionPanel).description_text
         assert any(child.has_class("user") for child in app.view.transcript.container.children), "prompt before question resize"
+        session_id, thread_id = app.controller.state.session_id, app.controller.state.thread_id
+        before = await real_client.open_session(session_id=session_id, thread_id=thread_id, mode="resume")
         await pilot.resize_terminal(80, 24)
         await pilot.resize_terminal(120, 40)
-        await pilot.press("down", "enter")
+        if custom:
+            await pilot.press("up", "enter")
+            await wait_for(
+                pilot, lambda: bool(app.query(InteractionInputPanel)),
+                description="the custom answer editor",
+            )
+            editor = app.query_one("#interaction-input", Input)
+            assert app.screen.focused is editor
+            if answer is not None:
+                editor.value = answer
+        elif answer is not None:
+            await pilot.press("down")
+        await pilot.press("escape" if answer is None else "enter")
         await wait_for(
             pilot,
             lambda: REPLY in transcript_text(app),
@@ -2627,6 +2776,18 @@ async def test_real_user_input_request_can_be_answered_from_the_tui(
         )
         assert not app.controller.state.pending_interactions
         assert app.screen.focused is composer.input
+        assert not (await real_client.list_pending_interactions(session_id)).items
+        async with asyncio.timeout(5), aclosing(real_client.stream_events(
+            session_id, thread_id, after=before.data.event_cursor,
+        )) as stream:
+            async for event in stream:
+                if event.kind == "user_input_recorded":
+                    resolution = event.payload["resolution"]
+                    if answer is None:
+                        assert resolution["kind"] == "cancelled"
+                    else:
+                        assert resolution == {"kind": "answered", "answer": answer}
+                    break
         await pilot.pause()
         scroll = app.query_one("#transcript", TranscriptScroll)
         prompts = list(app.query("EntryWidget.user"))
@@ -2660,17 +2821,17 @@ async def test_real_reasoning_and_usage_reach_the_tui(real_client: XBotClient) -
         assert app.controller is not None
         counters = app.controller.state.usage.total_counters
         assert (counters.input, counters.output, counters.cache_read) == (120, 35, 30)
-        assert "ctx:~" in status
-        assert "/4.1k" in status
+        assert "ctx ~" in status
 
 
 @pytest.mark.parametrize("base_url", ["compact"], indirect=True)
 async def test_real_tui_compact_command_renders_event_and_persists_summary_trajectory(
-    real_client: XBotClient,
+    real_client: XBotClient, base_url: str,
 ) -> None:
     """The TUI command, event stream, transcript and durable history agree."""
-    app = tui(real_client)
-    async with app.run_test(size=(120, 30)) as pilot:
+    client = XBotClient(base_url)
+    app = tui(client)
+    async with client, app.run_test(size=(120, 30)) as pilot:
         await wait_for(pilot, lambda: connected_and_idle(app), description="Ready")
         await wait_for(
             pilot,
@@ -2695,24 +2856,35 @@ async def test_real_tui_compact_command_renders_event_and_persists_summary_traje
                     f"transcript={transcript_text(app)!r}"
                 ) from exc
 
+        assert app.view is not None
+        entry_id = app.view.transcript.mounted_ids[0]
+        original_entry = app.view.transcript.widget_for(entry_id)
+        # Apply the short ordinary request deadline only for the command check.
+        # Building a session can take longer on a busy runner.
+        client._http.timeout = 0.25
         composer.load_text("/compact")
         await pilot.press("enter")
         await wait_for(
             pilot,
-            lambda: "Compacting" in status_text(app)
+            lambda: app.controller is not None
+            and app.controller.state.facts.compaction
+            and "Compacting" in status_text(app)
             and "Compacting" in composer.hint_text,
             description="the server compaction state in status and composer",
         )
         assert app.controller is not None
-        assert not composer_can_submit(
-            app.controller.composer_model(), text="another turn"
-        )
+        assert not composer_can_submit(app.controller.composer_model(), text="another turn")
+        await pilot.press("x")
+        assert composer.text == "x"
         await wait_for(
             pilot,
             lambda: "Conversation compacted" in transcript_text(app)
             and "summary of the earlier discussion" in transcript_text(app),
             description="the live compaction event and summary in the transcript",
         )
+        assert app.view.transcript.widget_for(entry_id) is original_entry
+        assert not app.controller.state.facts.compaction
+        assert "/compact failed" not in transcript_text(app)
 
         sessions = await real_client.list_sessions()
         assert len(sessions.sessions) == 1
@@ -2807,9 +2979,13 @@ async def test_real_cli_compaction_survives_process_resume_and_continues(
             resumed_name,
             lambda screen: (
                 "question 4" in screen
+                and "Conversation compacted" in screen
+                and "summary of the earlier discussion" in screen
+                and pty_connected(screen)
             ),
-            description="the preserved transcript and lifetime turn count after resume",
+            description="the preserved transcript and compaction summary after resume",
         )
+        assert resumed.count("Conversation compacted") == 1
         (captures / "resumed.txt").write_text(resumed, encoding="utf-8")
 
         _tmux("send-keys", "-t", resumed_name, "-l", "continue after compact")
@@ -2981,12 +3157,27 @@ async def test_two_real_turns_in_a_row(real_client: XBotClient) -> None:
         ]
         assert contents == ["question 1", REPLY, "question 2", REPLY]
 
+        composer.load_text("/help status")
+        await pilot.press("enter")
+        await pilot.pause()
+        composer.load_text("unsent draft")
+        for key, expected in (
+            ("up", "/help status"), ("up", "question 2"),
+            ("down", "/help status"), ("down", "unsent draft"),
+        ):
+            await pilot.press(key)
+            await pilot.pause()
+            assert composer.text == expected
 
+
+@pytest.mark.parametrize("base_url", ["resume_history"], indirect=True)
 async def test_switching_sessions_swaps_the_transcript_and_keeps_chatting(
     real_client: XBotClient,
 ) -> None:
     """The capability the deleted transport test covered: resume another session
     mid-run over a real socket and continue the conversation there."""
+    from XBotv2.tui.impl.view.selection import SelectionPanel
+
     app = tui(real_client)
     async with app.run_test(size=(100, 24)) as pilot:
         await wait_for(pilot, lambda: connected_and_idle(app), description="Ready")
@@ -3010,17 +3201,31 @@ async def test_switching_sessions_swaps_the_transcript_and_keeps_chatting(
         ):
             if frame.kind == "turn_ended":
                 break
+        stored = await real_client.list_display_messages("other-e2e", THREAD_ID)
+        assistant = next(item for item in stored.items if item.kind == "assistant")
+        assert assistant.fields["content"].length > len(assistant.fields["content"].preview)
+        assert RESUMED_REPLY_END not in assistant.fields["content"].preview
 
         # Switch from the TUI.
-        composer.load_text("/session other-e2e")
+        composer.load_text("/session")
+        await pilot.press("enter")
+        await wait_for(pilot, lambda: bool(app.query(SelectionPanel)), description="the session chooser")
+        await pilot.press(*"other")
+        assert app.query_one(SelectionPanel).model.current.value == "other-e2e"
         await pilot.press("enter")
         await wait_for(
             pilot,
-            lambda: "hello B" in transcript_text(app),
-            description="the other session's history",
+            lambda: app.controller.state.session_id == "other-e2e",
+            description="the selected session to attach",
+        )
+        await wait_for(
+            pilot,
+            lambda: RESUMED_REPLY_END in transcript_text(app),
+            description="the other session's full archived answer beyond preview length",
         )
         assert app.controller is not None
         assert app.controller.state.session_id == "other-e2e"
+        assert "hello B" in transcript_text(app)
         assert "hello A" not in transcript_text(app), "the transcript was replaced"
         assert "Switched to other-e2e" in transcript_text(app)
 
@@ -3071,13 +3276,79 @@ async def screen_text(app: TuiApp) -> str:
     return "\n".join(parts)
 
 
-# --- /thread over the real HTTP contract ----------------------------------
+# --- Session and thread pickers over HTTP -------------------------------
+
+
+async def test_the_real_session_picker_archives_restores_and_deletes(real_client: XBotClient) -> None:
+    from XBotv2.tui.impl.view.selection import SelectionPanel
+
+    app = tui(real_client)
+    async with app.run_test(size=(49, 22)) as pilot:
+        await wait_for(pilot, lambda: connected_and_idle(app), description="Connected")
+        composer = app.query_one("#composer", Composer)
+        target = "saved-session"
+        opened = await real_client.open_session(session_id=target, thread_id=THREAD_ID, mode="new")
+        await real_client.send_message(target, THREAD_ID, "Save a recoverable conversation")
+        async with aclosing(real_client.stream_events(target, THREAD_ID, after=opened.data.event_cursor)) as events:
+            async for event in events:
+                if event.kind == "turn_ended":
+                    break
+
+        async def choose(value: str, *, key: str = "enter") -> None:
+            await wait_for(
+                pilot,
+                lambda: any(option.value == value for panel in app.query(SelectionPanel) for option in panel.model.options),
+                description=f"Picker containing {value!r}",
+            )
+            panel = app.query_one(SelectionPanel)
+            options = panel.model.options
+            index = next(i for i, option in enumerate(options) if option.value == value)
+            await pilot.press(*(["down"] * ((index - panel.model.index) % len(options))), key)
+
+        async def command(text: str) -> None:
+            composer.load_text(text)
+            await pilot.press("enter")
+
+        await command("/session")
+        await choose(target, key="d")
+        await choose("archive")
+        await wait_for(pilot, lambda: f"Archived {target}" in transcript_text(app), description="Archive confirmation")
+        assert (await real_client.list_archived_sessions()).archived_session_ids == [target]
+
+        await command("/session")
+        await choose("\0archived")
+        await choose(target, key="d")
+        await choose("restore")
+        await wait_for(pilot, lambda: f"Restored {target}" in transcript_text(app), description="Restore confirmation")
+        assert not (await real_client.list_archived_sessions()).sessions
+
+        await command(f"/session {target}")
+        await wait_for(pilot, lambda: app.controller.state.session_id == target, description="Resume the restored session")
+        await command("/session")
+        await choose(target, key="d")
+        await choose("delete")
+        await choose("cancel")
+        assert (await real_client.get_session(target)).session_id == target
+        await command("/session")
+        await choose(target, key="d")
+        await choose("delete")
+        await wait_for(
+            pilot,
+            lambda: any(option.value == "cancel" for panel in app.query(SelectionPanel) for option in panel.model.options),
+            description="Permanent delete confirmation",
+        )
+        await choose("delete")
+        await wait_for(pilot, lambda: f"Deleted {target}" in transcript_text(app), description="Delete confirmation")
+        assert app.controller.state.session_id != target
+        with pytest.raises(XBotClientError) as missing:
+            await real_client.get_session(target)
+        assert missing.value.status_code == 404
 
 
 async def test_the_real_thread_picker_lists_the_sessions_threads(
     real_client: XBotClient,
 ) -> None:
-    from XBotv2.tui.impl.view.selection import SelectionScreen
+    from XBotv2.tui.impl.view.selection import SelectionPanel
 
     app = tui(real_client)
     async with app.run_test(size=(100, 24)) as pilot:
@@ -3087,7 +3358,7 @@ async def test_the_real_thread_picker_lists_the_sessions_threads(
         await pilot.press("enter")
         await wait_for(
             pilot,
-            lambda: isinstance(app.screen, SelectionScreen),
+            lambda: bool(app.query(SelectionPanel)),
             description="the thread picker",
         )
         assert THREAD_ID in await screen_text(app)
@@ -3123,7 +3394,7 @@ async def test_switching_to_the_real_main_thread_keeps_the_client_writable(
 async def test_real_subagent_can_be_inspected_read_only_and_returns_to_main(
     real_client: XBotClient,
 ) -> None:
-    from XBotv2.tui.impl.view.selection import SelectionScreen
+    from XBotv2.tui.impl.view.selection import SelectionPanel
 
     app = tui(real_client)
     async with app.run_test(size=(100, 28)) as pilot:
@@ -3164,7 +3435,7 @@ async def test_real_subagent_can_be_inspected_read_only_and_returns_to_main(
             widget = app.view.transcript.widget_for(notice.id)
             assert widget is not None
             block = widget.query_one(ClampedBlock)
-            assert f"Context · {notice.source} · {notice.event}" in block.head_text
+            assert f"context({notice.source}) · {notice.event}" in block.head_text
             assert block.shown_text == ""
             block.toggle()
             await pilot.pause()
@@ -3175,17 +3446,17 @@ async def test_real_subagent_can_be_inspected_read_only_and_returns_to_main(
         await pilot.press("ctrl+t")
         await wait_for(
             pilot,
-            lambda: isinstance(app.screen, SelectionScreen),
+            lambda: bool(app.query(SelectionPanel)),
             description="the agent thread picker",
         )
-        assert child_id in await screen_text(app)
         child_index = next(
             index
-            for index, option in enumerate(app.screen.model.options)
+            for index, option in enumerate(app.query_one(SelectionPanel).model.options)
             if option.value == child_id
         )
         for _ in range(child_index):
             await pilot.press("down")
+        assert child_id in await screen_text(app)
         await pilot.press("enter")
         await wait_for(
             pilot,
@@ -3230,12 +3501,12 @@ async def test_real_subagent_can_be_inspected_read_only_and_returns_to_main(
         await pilot.press("ctrl+t")
         await wait_for(
             pilot,
-            lambda: isinstance(resumed.screen, SelectionScreen),
+            lambda: bool(resumed.query(SelectionPanel)),
             description="the resumed agent thread picker",
         )
         child_index = next(
             index
-            for index, option in enumerate(resumed.screen.model.options)
+            for index, option in enumerate(resumed.query_one(SelectionPanel).model.options)
             if option.value == child_id
         )
         for _ in range(child_index):
@@ -3255,7 +3526,7 @@ async def test_real_subagent_can_be_inspected_read_only_and_returns_to_main(
 async def test_second_real_tui_hydrates_an_already_running_subagent(
     real_client: XBotClient,
 ) -> None:
-    from XBotv2.tui.impl.view.selection import SelectionScreen
+    from XBotv2.tui.impl.view.selection import SelectionPanel
 
     first = tui(real_client)
     async with first.run_test(size=(100, 28)) as first_pilot:
@@ -3296,9 +3567,9 @@ async def test_second_real_tui_hydrates_an_already_running_subagent(
                            description="the second TUI to attach")
             assert second.controller is not None
             await second_pilot.press("ctrl+t")
-            await wait_for(second_pilot, lambda: isinstance(second.screen, SelectionScreen),
+            await wait_for(second_pilot, lambda: bool(second.query(SelectionPanel)),
                            description="the second TUI's thread picker")
-            options = second.screen.model.options
+            options = second.query_one(SelectionPanel).model.options
             index = next(index for index, option in enumerate(options) if option.value == running_id)
             assert "working" in options[index].detail
             for _ in range(index):
@@ -3365,11 +3636,15 @@ async def test_real_cli_subagent_thread_is_read_only_and_survives_process_resume
         _tmux("send-keys", "-t", name, "C-t")
         await _wait_for_tmux_screen(
             name,
-            lambda screen: "Subagents" in screen and child_id in screen,
+            lambda screen: "Threads" in screen,
             description="the real agent thread picker",
         )
         for _ in range(child_index):
             _tmux("send-keys", "-t", name, "Down")
+        await _wait_for_tmux_screen(
+            name, lambda screen: child_id in screen,
+            description="the selected thread identity",
+        )
         _tmux("send-keys", "-t", name, "Enter")
         return await _wait_for_tmux_screen(
             name,
@@ -3403,7 +3678,7 @@ async def test_real_cli_subagent_thread_is_read_only_and_survives_process_resume
         )
         assert "<runtime_event" not in parent
         assert '"kind": "job_completed"' not in parent
-        assert "ctx:~" in parent and "!" in parent
+        assert "ctx ~over limit" in parent
         (captures / "parent-complete.txt").write_text(parent, encoding="utf-8")
 
         threads = (await real_client.list_threads(SESSION_ID)).threads
@@ -3443,7 +3718,7 @@ async def test_real_cli_subagent_thread_is_read_only_and_survives_process_resume
         )
         assert "<runtime_event" not in resumed_parent
         assert '"kind": "job_completed"' not in resumed_parent
-        assert "ctx:~" in resumed_parent and "!" in resumed_parent
+        assert "ctx ~over limit" in resumed_parent
         (captures / "parent-resumed.txt").write_text(
             resumed_parent, encoding="utf-8"
         )
@@ -3499,9 +3774,10 @@ async def test_the_real_catalogue_is_discovered_not_hardcoded(
     async with app.run_test(size=(100, 24)) as pilot:
         await wait_for(pilot, lambda: connected_and_idle(app), description="Ready")
         assert app.controller is not None
-        server_catalog = await app.controller.commands()
+        server_catalog = await app.controller.transport.list_commands()
         assert any(spec.name == "status" for spec in server_catalog)
-        assert "status" not in app.commands.names()
+        assert app.commands.client_command("status") is not None
+        assert app.commands.get("status") is not None
         composer = app.query_one("#composer", Composer)
         composer.load_text("/help")
         await pilot.press("enter")
@@ -3541,76 +3817,168 @@ async def test_a_real_server_command_runs_and_answers(real_client: XBotClient) -
 # --- the client-side report and the pickers, over real HTTP ---------------
 
 
-async def test_status_is_rendered_from_server_command(real_client: XBotClient) -> None:
+async def test_status_transcript_reports_the_attached_thread_over_http(real_client: XBotClient) -> None:
     app = tui(real_client)
     async with app.run_test(size=(100, 24)) as pilot:
         await wait_for(pilot, lambda: connected_and_idle(app), description="connected")
+        opened = await real_client.open_session(
+            session_id=SESSION_ID, thread_id=THREAD_ID, mode="resume", include_history=False,
+        )
+        await real_client.send_message(SESSION_ID, THREAD_ID, "inspect the request")
+        await wait_for(pilot, lambda: REPLY in transcript_text(app), description="a completed request")
+        async with asyncio.timeout(5), aclosing(real_client.stream_events(
+            SESSION_ID, THREAD_ID, after=opened.data.event_cursor,
+        )) as stream:
+            async for event in stream:
+                if event.kind == "model_step_started":
+                    context = event.payload["context"]
+                    assert context["turn"] == context["step"] == 1
+                    assert sum(context["token_breakdown"].values()) == context["estimated_tokens"]
+                    break
         app.query_one("#composer", Composer).load_text("/status")
         await pilot.press("enter")
         await wait_for(
-            pilot,
-            lambda: f"ID: {SESSION_ID}" in transcript_text(app),
-            description="server status report",
+            pilot, lambda: "Latest model request" in transcript_text(app),
+            description="status output in the conversation",
         )
-        rendered = transcript_text(app)
-        assert f"Thread: {THREAD_ID}" in rendered
-        assert "State:" in rendered
+        report = transcript_text(app)
+        assert app._active_panel is None
+        assert SESSION_ID in report
+        assert f"{THREAD_ID} · main" in report
+        assert "Context and thread usage" in report
+        assert "Latest model request" in report and "Turn 1 · Step 1" in report
+        assert "Instructions" in report and "Conversation" in report and "Output budget" in report
+        assert "Last turn" in report
 
 
-async def test_the_provider_picker_reads_the_real_catalogue(real_client: XBotClient) -> None:
-    from XBotv2.tui.impl.view.selection import SelectionScreen
+@pytest.mark.parametrize("base_url", ["turn_metrics"], indirect=True)
+async def test_real_cli_reports_turn_usage_and_rates_at_narrow_width(
+    base_url: str, tmp_path: Path, real_client: XBotClient,
+) -> None:
+    if shutil.which("tmux") is None:
+        pytest.skip("tmux is required for the real TTY interaction smoke")
+    name = f"xbot-metrics-{uuid.uuid4().hex[:8]}"
+    run = shlex.join([sys.executable, "-m", "XBotv2.main", "tui", "--server", base_url, "--no-plugins"])
+    try:
+        _tmux("new-session", "-d", "-s", name, "-x", "64", "-y", "26", run)
+        _resize_tmux_window(name, 64, 26)
+        await _wait_for_tmux_screen(name, pty_connected, description="the narrow terminal to attach")
+        _tmux("send-keys", "-t", name, "-l", "show a measured answer")
+        _tmux("send-keys", "-t", name, "Enter")
+        completed = await _wait_for_tmux_screen(
+            name, lambda screen: "100 in / 24 out" in screen and "30% cache hit" in screen,
+            description="the completed live turn summary",
+        )
+        assert completed.count("Worked for") == 1
+        assert "A measured answer" in completed
+        (tmp_path / "turn-summary.txt").write_text(completed, encoding="utf-8")
 
+        _tmux("send-keys", "-t", name, "-l", "measure a different request")
+        _tmux("send-keys", "-t", name, "Enter")
+        second = await _wait_for_tmux_screen(
+            name, lambda screen: "103 in / 6 out" in screen and "93% cache hit" in screen,
+            description="only the second turn's reported model usage",
+        )
+        assert "A second measured answer" in second
+        assert "203 in / 30 out" not in second
+
+        _tmux("send-keys", "-t", name, "-l", "/sta")
+        await _wait_for_tmux_screen(
+            name, lambda screen: "/statusline" in screen and "/status " in screen,
+            description="the two aligned slash matches",
+        )
+        _tmux("send-keys", "-t", name, "Enter")
+        report = await _wait_for_tmux_screen(
+            name, lambda screen: "Input rate" in screen and "Output rate" in screen,
+            description="the status report in the transcript",
+        )
+        assert "in t/s" in report
+        (tmp_path / "status-rates.txt").write_text(report, encoding="utf-8")
+        _tmux("send-keys", "-t", name, "-l", "/statusline")
+        await _wait_for_tmux_screen(
+            name, lambda screen: "❯ /statusline" in screen,
+            description="the composer to receive the statusline command",
+        )
+        _tmux("send-keys", "-t", name, "Enter")
+        picker = await _wait_for_tmux_screen(
+            name, lambda screen: "Status line" in screen and "Space toggle" in screen,
+            description="the status line item picker and preview on the real terminal",
+        )
+        assert "Model with reasoning" in picker and "Workspace" in picker
+        (tmp_path / "statusline-picker.txt").write_text(picker, encoding="utf-8")
+        session_id = (await real_client.list_sessions()).sessions[0].session_id
+        _tmux("send-keys", "-t", name, "Escape")
+        await _stop_tmux_tui(name)
+        resume = f"{run} --session {shlex.quote(session_id)}"
+        _tmux("new-session", "-d", "-s", name, "-x", "64", "-y", "26", resume)
+        _resize_tmux_window(name, 64, 26)
+        archived = await _wait_for_tmux_screen(
+            name, lambda screen: "103 in / 6 out" in screen and "93% cache hit" in screen,
+            description="the second turn's summary after opening a fresh TUI",
+        )
+        assert "A second measured answer" in archived
+        assert "203 in / 30 out" not in archived
+        await _stop_tmux_tui(name)
+    finally:
+        try:
+            _tmux("kill-session", "-t", name)
+        except AssertionError:
+            pass
+
+
+async def test_provider_commands_use_the_real_catalogue(real_client: XBotClient) -> None:
     app = tui(real_client)
     async with app.run_test(size=(100, 24)) as pilot:
         await wait_for(pilot, lambda: connected_and_idle(app), description="Ready")
+        assert app.controller is not None
+        provider = app.controller.state.provider
+        assert provider
         composer = app.query_one("#composer", Composer)
-        composer.load_text("/provider")
+        composer.load_text("/provider list")
         await pilot.press("enter")
         await wait_for(
             pilot,
-            lambda: isinstance(app.screen, SelectionScreen),
-            description="the provider picker",
+            lambda: "Providers:" in transcript_text(app) and provider in transcript_text(app),
+            description="the provider catalogue",
         )
-        assert app.controller is not None
-        current = app.controller.state.provider
-        assert current, "the thread read names the provider"
-        await pilot.press(*current)
-        await pilot.pause()
-        assert current in await screen_text(app), "the picker filters to it"
+        composer.load_text(f"/provider use {provider}")
         await pilot.press("enter")
-        for _ in range(60):
-            if f"Provider: {current}" in transcript_text(app):
-                break
-            await asyncio.sleep(0.05)
-            await pilot.pause()
-        assert f"Provider: {current}" in transcript_text(app), transcript_text(app)
+        await wait_for(
+            pilot,
+            lambda: f"Provider switched to {provider}" in transcript_text(app),
+            description="the provider selection",
+        )
 
 
-async def test_the_model_picker_reads_the_real_catalogue(real_client: XBotClient) -> None:
-    from XBotv2.tui.impl.view.selection import SelectionScreen
-
+@pytest.mark.parametrize("base_url", ["catalog_effort"], indirect=True)
+async def test_model_commands_use_the_real_catalogue(real_client: XBotClient) -> None:
     app = tui(real_client)
     async with app.run_test(size=(100, 24)) as pilot:
         await wait_for(pilot, lambda: connected_and_idle(app), description="Ready")
-        composer = app.query_one("#composer", Composer)
-        composer.load_text("/model")
-        await pilot.press("enter")
-        await wait_for(
-            pilot,
-            lambda: isinstance(app.screen, SelectionScreen),
-            description="the model picker",
-        )
         assert app.controller is not None
-        current = app.controller.state.model
-        assert current, "the thread read names the model"
-        await pilot.press(*current)
-        await pilot.pause()
-        assert current in await screen_text(app), "the picker filters to it"
+        provider, model = app.controller.state.provider, app.controller.state.model
+        assert provider and model
+        composer = app.query_one("#composer", Composer)
+        composer.load_text("/model list")
         await pilot.press("enter")
         await wait_for(
             pilot,
-            lambda: f"Model: {current}" in transcript_text(app),
-            description="the selection applied",
+            lambda: "Models:" in transcript_text(app) and f"{provider}: {model}" in transcript_text(app),
+            description="the model catalogue",
+        )
+        composer.load_text(f"/model use {model}")
+        await pilot.press("enter")
+        await wait_for(
+            pilot,
+            lambda: f"Model switched to {provider} ({model})" in transcript_text(app),
+            description="the model selection",
+        )
+        composer.load_text("/effort high")
+        await pilot.press("enter")
+        await wait_for(
+            pilot,
+            lambda: f"{provider}/{model} (high)" in status_text(app),
+            description="the live reasoning effort in the footer",
         )
 
 
@@ -3668,9 +4036,12 @@ async def test_a_real_window_pages_back_and_names_the_same_nodes(
         assert app.view is not None
         assert app.view.transcript.widget_for(first_id) is not None
         assert controller.state.timeline.ids() == (last_id,)
-        await controller.go_to_tail()
+        jump = app.query_one("#jump-to-bottom")
+        assert jump.display
+        await pilot.press("escape")
         await wait_for(pilot, lambda: REPLY in transcript_text(app),
                        description="return to the live record")
+        assert not jump.display
         assert app.view.transcript.widget_for(last_id) is not None
 
 
@@ -3752,8 +4123,39 @@ async def test_a_real_regenerate_leaves_one_prompt_and_one_answer(
 
 
 @pytest.mark.parametrize("base_url", ["transcript_product"], indirect=True)
-async def test_real_cli_fullscreen_transcript_stream_and_tool_clock(base_url, tmp_path):
-    """The production CLI fills its PTY, keeps reasoning, and ticks during tools."""
+async def test_real_tui_can_open_long_tool_arguments_before_the_result(real_client):
+    from XBotv2.tui.impl.view.blocks import ClampedBlock
+
+    app = tui(real_client)
+    async with app.run_test(size=(100, 30)) as pilot:
+        await wait_for(pilot, lambda: connected_and_idle(app), description="Ready")
+        app.query_one("#composer", Composer).load_text("run the shell tool")
+        await pilot.press("enter")
+        await wait_for(pilot, lambda: "Running sleep 3" in transcript_text(app), description="the running tool")
+        block = app.query_one(".tool-call", ClampedBlock)
+        assert await pilot.click(block.head_widget)
+        await wait_for(pilot, lambda: "-INPUT-END" in block.shown_text, description="the full live input")
+        assert "Running" in block.head_text
+        assert block.shown_text.startswith("Command\nsleep 3")
+        assert "STDOUT / STDERR" not in block.shown_text
+        assert block.head_widget.tooltip is None
+
+        with pytest.raises(XBotClientError) as missing:
+            await real_client.read_display_body(SESSION_ID, THREAD_ID, "slow-shell", field="args")
+        assert (missing.value.status_code, missing.value.code) == (404, "message_not_found")
+
+        await wait_for(pilot, lambda: "STDOUT / STDERR\nshell-complete" in block.shown_text, description="the output in the open tool block")
+        assert app.query_one(".tool-call", ClampedBlock) is block
+        assert block.expanded
+        history = await real_client.list_display_messages(SESSION_ID, THREAD_ID)
+        shell = next(item for item in history.items if item.tool_name == "shell")
+        body = await real_client.read_display_body(SESSION_ID, THREAD_ID, shell.id, field="argument:command")
+        assert body.content.startswith("sleep 3") and "-INPUT-END" in body.content
+
+
+@pytest.mark.parametrize("base_url", ["transcript_product"], indirect=True)
+async def test_real_cli_fullscreen_transcript_stream_and_tool_progress(base_url, tmp_path):
+    """The terminal shows a tool's own progress through a streamed turn."""
     if shutil.which("tmux") is None:
         pytest.skip("tmux is required for the real TTY interaction smoke")
     name = f"xbot-transcript-{uuid.uuid4().hex[:10]}"
@@ -3768,7 +4170,7 @@ async def test_real_cli_fullscreen_transcript_stream_and_tool_clock(base_url, tm
               "-c", str(Path(__file__).resolve().parents[3]), command)
         _resize_tmux_window(name, 100, 35)
         ready = await _wait_for_tmux_screen(
-            name, lambda screen: "default/test" in screen and "❯" in screen,
+            name, pty_connected,
             description="the default fullscreen client",
         )
         assert len(ready.splitlines()) == 35
@@ -3777,29 +4179,52 @@ async def test_real_cli_fullscreen_transcript_stream_and_tool_clock(base_url, tm
         _tmux("send-keys", "-t", name, "-l", "check the complete transcript")
         _tmux("send-keys", "-t", name, "Enter")
         thinking = await _wait_for_tmux_screen(
-            name, lambda screen: "REASONING-TAIL" in screen and "Tool · turn:" not in screen,
+            name, lambda screen: "REASONING-TAIL" in screen,
             description="reasoning beyond the old preview limit, while still streaming",
         )
         assert "Live preview" not in thinking
         (captures / "thinking.txt").write_text(thinking, encoding="utf-8")
         tool = await _wait_for_tmux_screen(
-            name, lambda screen: re.search(r"Tool · turn:1 [\d.]+s", screen) is not None,
-            description="the running tool and elapsed time",
+            name, lambda screen: "Running sleep 3" in screen,
+            description="the running shell command",
         )
-        first_clock = re.search(r"Tool · turn:1 ([\d.]+)s", tool).group(1)
-        ticking = await _wait_for_tmux_screen(
-            name,
-            lambda screen: (match := re.search(r"Tool · turn:1 ([\d.]+)s", screen))
-            is not None and float(match.group(1)) >= float(first_clock) + .4,
-            description="the clock advancing without new tool events",
-        )
-        (captures / "tool-ticking.txt").write_text(ticking, encoding="utf-8")
+        assert "turn:1" not in tool
+        assert "✳ Thinking" not in tool
+        (captures / "tool-running.txt").write_text(tool, encoding="utf-8")
         complete = await _wait_for_tmux_screen(
-            name, lambda screen: REPLY in screen and "Tool · turn:" not in screen,
+            name, lambda screen: REPLY in screen and "Ran sleep 3" in screen,
             description="the completed turn",
         )
         assert "shell-output.txt" not in complete
         (captures / "completed.txt").write_text(complete, encoding="utf-8")
+
+        def think_heading(screen, marker):
+            return next(
+                (line.index("Think") + 1, number)
+                for number, line in enumerate(screen.splitlines(), 1)
+                if f"{marker} Think" in line
+            )
+
+        def click_cell(x, y):
+            _tmux("send-keys", "-t", name, "-l", f"\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m")
+
+        click_cell(*think_heading(complete, "▸"))
+        expanded = await _wait_for_tmux_screen(
+            name, lambda screen: "▾ Think" in screen, description="the clicked Think heading",
+        )
+        x, y = think_heading(expanded, "▾")
+        _tmux("send-keys", "-t", name, "-l", f"\x1b[<65;{x};{y + 2}M" * 12)
+        scrolled = await _wait_for_tmux_screen(
+            name, lambda screen: "REASONING-TAIL" in screen and "▾ Think" in screen,
+            description="the end of the Think body alongside its heading",
+        )
+        assert think_heading(scrolled, "▾") == (x, y)
+        click_cell(x, y)
+        await _wait_for_tmux_screen(
+            name, lambda screen: "▸ Think" in screen and REPLY in screen,
+            description="the Think body folded by clicking its heading after scrolling",
+        )
+
         _resize_tmux_window(name, 80, 45)
         _tmux("send-keys", "-t", name, "-l", "draft after resize")
         resized = await _wait_for_tmux_screen(
@@ -3807,6 +4232,8 @@ async def test_real_cli_fullscreen_transcript_stream_and_tool_clock(base_url, tm
             description="the composer at the bottom of the resized fullscreen PTY",
         )
         assert len(resized.splitlines()) == 45
+        assert "default/test" in resized.splitlines()[-1]
+        assert resized.splitlines()[-1].rstrip().endswith("? Shortcuts")
         (captures / "resized.txt").write_text(resized, encoding="utf-8")
     finally:
         try:
@@ -3816,3 +4243,60 @@ async def test_real_cli_fullscreen_transcript_stream_and_tool_clock(base_url, tm
                 _tmux("kill-session", "-t", name)
             except AssertionError:
                 pass
+
+
+async def test_resume_workspace_picker_and_cd_keep_the_same_live_session(real_client, tmp_path):
+    from XBotv2.tui.api.service import LocalSessionNavigation
+    from XBotv2.tui.impl.view.selection import SelectionPanel
+
+    old = tmp_path / "original"
+    launch = tmp_path / "launch"
+    new = launch / "next directory"
+    old.mkdir()
+    new.mkdir(parents=True)
+    opened = await real_client.open_session(session_id=SESSION_ID, workspace_root=str(old))
+    await real_client.send_message(SESSION_ID, THREAD_ID, "remember this turn", request_id="workspace-turn")
+    async with aclosing(real_client.stream_events(SESSION_ID, THREAD_ID, after=opened.data.event_cursor)) as events:
+        async for frame in events:
+            if frame.kind == "turn_ended":
+                break
+
+    def resume():
+        return tui_app(
+            real_client,
+            config=TransportConfig(session_id=SESSION_ID, thread_id=THREAD_ID, mode="resume"),
+            local_navigation=LocalSessionNavigation(launch_workspace=launch),
+        )
+
+    app = resume()
+    async with app.run_test(size=(105, 27)) as pilot:
+        await wait_for(pilot, lambda: bool(app.query(SelectionPanel)), description="workspace choice")
+        await pilot.press("escape")
+        await wait_for(pilot, lambda: connected_and_idle(app), description="saved workspace")
+        assert app.workspace == str(old)
+
+    app = resume()
+    async with app.run_test(size=(105, 27)) as pilot:
+        await wait_for(pilot, lambda: bool(app.query(SelectionPanel)), description="workspace choice")
+        await pilot.press("down", "enter")
+        await wait_for(pilot, lambda: app.workspace == str(launch), description="current directory")
+        await wait_for(pilot, lambda: connected_and_idle(app), description="ready in current directory")
+        assert "remember this turn" in transcript_text(app)
+        composer = app.query_one("#composer", Composer)
+        composer.load_text('/cd "next directory"')
+        await pilot.press("enter")
+        try:
+            await wait_for(pilot, lambda: app.workspace == str(new), description="relative directory changed")
+        except AssertionError as error:
+            raise AssertionError(transcript_text(app)) from error
+        assert app.controller.state.session_id == SESSION_ID
+        assert "remember this turn" in transcript_text(app)
+
+        composer.load_text("/pwd")
+        await pilot.press("enter")
+        await wait_for(pilot, lambda: str(new) in transcript_text(app), description="workspace printed")
+        composer.load_text("continue in the new workspace")
+        await pilot.press("enter")
+        await wait_for(pilot, lambda: transcript_text(app).count(REPLY) == 2, description="second reply")
+
+    assert (await real_client.get_thread(SESSION_ID, THREAD_ID)).workspace_root == str(new)

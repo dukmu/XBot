@@ -1,20 +1,19 @@
 """Validate task tool arguments."""
 from collections.abc import Sequence
-from typing import cast
+from typing import cast, get_args
 from XBotv2.todolist.api.models import (
-    TASK_STATUSES,
-    TaskStatusInput,
+    TaskStatus,
     TaskValidationError,
     _sort_ids,
 )
 
-def parse_task_status(value: object) -> TaskStatusInput:
-    if not isinstance(value, str) or value not in TASK_STATUSES:
+def parse_task_status(value: object) -> TaskStatus:
+    if not isinstance(value, str) or value not in get_args(TaskStatus):
         raise TaskValidationError(
             "invalid_task_status",
             f"Unsupported task status: {value!r}",
         )
-    return cast(TaskStatusInput, value)
+    return cast(TaskStatus, value)
 
 
 def parse_task_text(

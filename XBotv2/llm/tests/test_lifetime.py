@@ -2,7 +2,8 @@ import asyncio
 
 import pytest
 
-from XBotv2.llm.api.contracts import LlmConfig, ModelConfig, ProviderConfig
+from XBotv2.llm.api.contracts import InvalidProviderConfig, LlmConfig, ModelConfig, ProviderConfig
+from XBotv2.llm.impl.config import MountLlmConfig
 from XBotv2.llm.impl.plugin import ProviderDirectories
 from XBotv2.llm.impl.service import ModelService
 
@@ -30,6 +31,58 @@ def config(name="one"):
 
 
 @pytest.mark.asyncio
+async def test_mount_rejects_only_the_invalid_provider():
+    raw = config().model_dump()
+    raw["providers"]["broken"] = {"default_model": "absent", "models": [{"model": "present"}]}
+    raw["default_provider"] = "broken"
+    directories = ProviderDirectories()
+    mounted = MountLlmConfig.model_validate(raw)
+    service = directories.acquire(mounted)
+    del raw["providers"]["test"]["request_timeout_seconds"]
+    equivalent = MountLlmConfig.model_validate(raw)
+    equivalent_service = directories.acquire(equivalent)
+    try:
+        assert equivalent_service is service
+        assert service.names() == ("test",)
+        catalog = service.catalog()
+        assert [provider.name for provider in catalog.providers] == ["test"]
+        assert len(catalog.warnings) == 1
+        assert "Invalid provider 'broken'" in catalog.warnings[0]
+        assert "default_model" in catalog.warnings[0]
+        assert service.provider_config("test").default_model == "one"
+        with pytest.raises(InvalidProviderConfig, match="Invalid provider 'broken'.*default_model"):
+            service.provider_config("default")
+    finally:
+        directories.release(mounted, service)
+        directories.release(equivalent, equivalent_service)
+
+
+@pytest.mark.asyncio
+async def test_client_leases_share_only_identical_expanded_headers():
+    directories = ProviderDirectories()
+    observed = []
+
+    def factory(provider, model):
+        observed.append(provider.headers)
+        return BlockingProvider()
+
+    directories._factories = {"fake": factory}
+    cfg = config()
+    route = cfg.providers["test"]
+    first_route = route.model_copy(update={"headers": {"X-Session": "first"}})
+    other_route = route.model_copy(update={"headers": {"X-Session": "other"}})
+    service = directories.acquire(cfg)
+    first = service.acquire(first_route)
+    follow_up = service.acquire(first_route)
+    other = service.acquire(other_route)
+
+    assert observed == [{"X-Session": "first"}, {"X-Session": "other"}]
+    for lease in (first, follow_up, other):
+        await lease.close()
+    await directories.close()
+
+
+@pytest.mark.asyncio
 async def test_shared_bindings_streams_churn_and_shutdown():
     directories = ProviderDirectories()
     made = []
@@ -54,7 +107,7 @@ async def test_shared_bindings_streams_churn_and_shutdown():
     task = asyncio.create_task(anext(stream))
     await old.started.wait()
     await a.close()
-    await directories.release(first, service)
+    directories.release(first, service)
     assert old.closed == 0
     other = config("two")
     await b.replace(service.acquire(other.providers["test"]))
@@ -68,14 +121,14 @@ async def test_shared_bindings_streams_churn_and_shutdown():
     assert made[1].closed == 0
     await b.close()
     assert made[1].closed == 1
-    await directories.release(first, service)
+    directories.release(first, service)
     for i in range(5):
         cfg = config(str(i))
         item = directories.acquire(cfg)
         model = ModelService()
         await model.replace(item.acquire(cfg.providers["test"]))
         await model.close()
-        await directories.release(cfg, item)
+        directories.release(cfg, item)
     assert not directories._catalogs
     assert all(client.closed == 1 for client in made)
 
@@ -101,7 +154,7 @@ async def test_shared_bindings_streams_churn_and_shutdown():
 async def test_loader_releases_only_closed_thread(tmp_path, monkeypatch):
     from XBotv2.core.api.paths import RuntimePaths
     from XBotv2.llm.api.contracts import LLM, MODEL
-    from XBotv2.main import open_runtime
+    from XBotv2.runtime import open_runtime
     from XBotv2.session.api.contracts import OpenSession, SESSIONS
 
     monkeypatch.setenv("MINIMAX_API_TOKEN", "test")
@@ -177,7 +230,7 @@ async def test_direct_use_keeps_stream_alive_after_release():
     assert await request == "ok"
     await stream.aclose()
     assert client.closed == 1
-    await directories.release(cfg, service)
+    directories.release(cfg, service)
     await directories.close()
 
 
@@ -186,7 +239,7 @@ async def test_cancelled_selection_finishes_old_close_and_updates_binding(tmp_pa
     from XBotv2.agents.api.contracts import AGENT_RUNTIME
     from XBotv2.core.api.paths import RuntimePaths
     from XBotv2.llm.api.contracts import LLM, MODEL
-    from XBotv2.main import open_runtime
+    from XBotv2.runtime import open_runtime
     from XBotv2.session.api.contracts import OpenSession, SESSIONS
 
     monkeypatch.setenv("MINIMAX_API_TOKEN", "test")
@@ -258,7 +311,7 @@ async def test_early_stream_close_waits_for_provider_cleanup():
     finally:
         finish.set()
         await closing
-        await directories.release(cfg, service)
+        directories.release(cfg, service)
         await directories.close()
     assert client.closed == 1
 
@@ -349,6 +402,6 @@ async def test_openai_stream_cleanup_precedes_release_with_shared_use(cancel):
                 await closing
         else:
             await closing
-        await directories.release(cfg, service)
+        directories.release(cfg, service)
         await directories.close()
     assert closed == ["stream", "stream", "client"]

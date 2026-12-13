@@ -6,7 +6,6 @@ from xcore.api.services import ServiceKey
 from XBotv2.core.api.history import History
 from XBotv2.core.api.metadata import Metadata
 from XBotv2.core.api.variables import RuntimeVariables
-from XBotv2.core.api.messages import ConversationMessage
 
 if TYPE_CHECKING:
     from XBotv2.session.api.contracts import SessionKey
@@ -39,15 +38,6 @@ class LoopState(Protocol):
     def messages(self) -> History: ...
     @property
     def turn_count(self) -> int: ...
-    async def replace_message_range(
-        self,
-        start: int,
-        end: int,
-        messages: list[ConversationMessage],
-        *,
-        operation: str,
-        preserve_transcript: bool = False,
-    ) -> None: ...
 
 
 LOOP_STATE: ServiceKey[LoopState] = ServiceKey("loop_state")

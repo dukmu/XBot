@@ -20,11 +20,31 @@ TUI_CSS = """
 }
 Screen {
     layout: vertical;
+    layers: default overlay;
+    background: ansi_default;
+    color: ansi_default;
+}
+#transcript-frame {
+    height: 1fr;
+    layers: default transcript-controls;
+    align: right bottom;
 }
 #transcript {
     height: 1fr;
     width: 1fr;
     padding: 0 1;
+}
+#jump-to-bottom {
+    layer: transcript-controls;
+    display: none;
+    height: 1;
+    width: auto;
+    min-width: 0;
+    margin-right: 2;
+    padding: 0 1;
+    border: none;
+    background: ansi_default;
+    color: ansi_bright_black;
 }
 #inline-panel {
     height: auto;
@@ -32,12 +52,25 @@ Screen {
     width: 1fr;
     display: none;
 }
-Screen.editing-configuration #transcript {
+#overlay-panel {
+    position: absolute;
+    layer: overlay;
+    width: 100%;
+    height: 100%;
+    align: center middle;
     display: none;
 }
-Screen.editing-configuration #inline-panel {
-    height: 1fr;
-    max-height: 100%;
+#overlay-panel > Panel {
+    width: 92%;
+    max-width: 86;
+    max-height: 82%;
+    background: ansi_default;
+    border: round ansi_bright_black;
+    padding: 0 1;
+}
+#overlay-panel > Panel.editor {
+    width: 100%; height: 100%; max-width: 100%; max-height: 100%;
+    border: none; padding: 0;
 }
 #completion {
     height: auto;
@@ -60,7 +93,15 @@ Screen.editing-configuration #inline-panel {
     height: auto;
     padding: 0;
     border-top: none;
+    background: ansi_default;
+    background-tint: transparent;
 }
+#job-panel > CollapsibleTitle {
+    color: ansi_default;
+    text-style: dim;
+    background: ansi_default;
+}
+#job-panel > CollapsibleTitle:focus { text-style: bold; }
 #queue {
     height: auto;
     max-height: 4;
@@ -71,18 +112,24 @@ Screen.editing-configuration #inline-panel {
 }
 #composer {
     padding: 0 1;
-    background: $background;
+    margin: 1 0;
+    background: ansi_default;
 }
-#status {
-    background: $background;
-    color: $text-muted;
-}
-#footer {
-    height: 1;
+#bottom-bar {
+    height: auto;
+    min-height: 1;
     width: 1fr;
-    padding: 0 1;
-    background: $background;
-    color: $text-muted;
+    padding: 0 1 0 3;
+    background: ansi_default;
+}
+#shortcut-hint {
+    height: 1;
+    width: auto;
+    margin-left: 2;
+    background: ansi_default;
+    color: ansi_default;
+    link-style: none;
+    link-style-hover: underline;
 }
 """
 

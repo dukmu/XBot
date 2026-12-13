@@ -74,6 +74,7 @@ async def _turn(client: XBotClient, *, cursor: int, number: int):
     await client.send_message(
         SESSION_ID, THREAD_ID, f"acceptance input {number}",
         request_id=f"acceptance-{number}",
+        delivery="steer",
         attachments=[{
             "name": "acceptance.txt", "media_type": "text/plain",
             "data": base64.b64encode(ATTACHMENT).decode("ascii"),

@@ -8,15 +8,19 @@ import json
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Generic, Literal, Protocol, TypeAlias, TypeVar, overload
+from typing import TYPE_CHECKING, Generic, Literal, Protocol, TypeAlias, TypeVar, overload
 from XBotv2.core.api.domain import (
     Cursor,
     HistoryRevision,
     TransactionEnded,
+    TransactionRef,
     TransactionStarted,
 )
 from XBotv2.core.api.messages import ConversationMessage
 from pydantic import BaseModel, ConfigDict, Field
+
+if TYPE_CHECKING:
+    from XBotv2.core.api.provider import ModelRequest
 
 
 class HistoryRevisionConflict(ValueError):
@@ -76,29 +80,22 @@ class TrajectoryRead:
     newest_position: int
 
 
-class HistoryReader(Protocol):
-    def page(
-        self,
-        *,
-        limit: int,
-        cursor: Cursor | None = None,
-    ) -> HistoryPage[ConversationMessage]: ...
-
-
 class HistorySink(Protocol):
     """Append-only trajectory boundary used by one conversation history."""
 
     async def surface_state(
         self, after_version: int | None = None
-    ) -> tuple[int, tuple[ConversationMessage, ...]] | None: ...
-    async def begin_turn(self, input_id: str) -> int: ...
+    ) -> tuple[int, tuple[ConversationMessage, ...], tuple[str, ...]] | None: ...
+
+    async def last_request_prefix(self) -> ModelRequest | None: ...
     async def page_transcript(
         self, *, limit: int, cursor: Cursor | None = None
     ) -> HistoryPage[ConversationMessage]: ...
 
     async def append(
-        self, messages: Sequence[ConversationMessage], *, expected_version: int
-    ) -> int: ...
+        self, messages: Sequence[ConversationMessage], *, expected_version: int,
+        starts_turn: bool = False,
+    ) -> tuple[int, int]: ...
 
     async def replace_surface(
         self,
@@ -108,6 +105,7 @@ class HistorySink(Protocol):
         operation: str,
         preserve_transcript: bool,
         expected_version: int,
+        complete_transaction: TransactionRef | None = None,
     ) -> int: ...
 
     async def record(self, event: DurableEvent, *, durable: bool = False) -> None: ...
@@ -126,19 +124,27 @@ class History(Protocol):
     """
 
     async def synchronize(self) -> None: ...
-    async def begin_turn(self, input_id: str) -> int | None: ...
 
     def snapshot(self) -> tuple[ConversationMessage, ...]: ...
 
     def ids(self) -> tuple[str, ...]: ...
 
+    def turn_starts(self) -> tuple[str, ...]:
+        """First effective message of each recorded turn, in history order."""
+        ...
+
+    async def last_request_prefix(self) -> ModelRequest | None:
+        """The last committed leading system message, tool schemas and model selection."""
+        ...
+
+    def get(self, message_id: str) -> ConversationMessage | None: ...
+
     @property
     def surface_revision(self) -> HistoryRevision: ...
 
-    @property
-    def transcript_revision(self) -> HistoryRevision: ...
-
-    async def append(self, message: ConversationMessage) -> None: ...
+    async def append(
+        self, message: ConversationMessage, *, starts_turn: bool = False
+    ) -> int | None: ...
 
     async def extend(self, messages: Iterable[ConversationMessage]) -> None: ...
 
@@ -154,6 +160,7 @@ class History(Protocol):
         *,
         operation: str,
         preserve_transcript: bool = False,
+        complete_transaction: TransactionRef | None = None,
     ) -> None: ...
 
     async def record(self, event: DurableEvent, *, durable: bool = False) -> None: ...

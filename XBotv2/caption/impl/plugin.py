@@ -1,7 +1,7 @@
 """Session captioning plugin registration."""
 
 from __future__ import annotations
-from XBotv2.llm.api.contracts import MODEL
+from XBotv2.llm.api.contracts import LLM, MODEL
 from XBotv2.session.api.contracts import SESSIONS
 
 from XBotv2.agentloop.api.contracts import TOOLS
@@ -11,37 +11,27 @@ from XBotv2.agentloop.api.events import Events
 from XBotv2.caption.api.models import CaptionConfig
 from XBotv2.caption.impl.service import CaptionService
 from XBotv2.caption.impl.tools import build_caption_tool
+from XBotv2.loader.api.facets import facet
 
 
-class CaptionPlugin:
-    inject = [TOOLS, MODEL, LOOP_STATE, "thread_info", "usage", SESSIONS]
-    name = "caption"
-    Config = CaptionConfig
-
-    def apply(self, ctx: Context, config: CaptionConfig) -> None:
-        is_subagent = ctx.thread_info.is_subagent
-        service = CaptionService(
-            events=ctx,
-            model=ctx.require(MODEL),
-            state=ctx.require(LOOP_STATE).metadata,
-            sessions=ctx.require(SESSIONS),
-            usage=ctx.usage,
-            session_id=ctx.thread_info.session_id,
-            config=config,
-            is_subagent=is_subagent,
-        )
-        # An independent observer: it never short-circuits and must run even
-        # when another listener answers BEFORE_CONTEXT first.
-        ctx.on(Events.BEFORE_CONTEXT_BUILD, service._on_before_context, prepend=True)
-        if config.allow_access and not is_subagent:
-            ctx.require(TOOLS).register(build_caption_tool(service))
-        ctx.set("caption", service)
-
-
-def mount_thread(ctx, config):
-    CaptionPlugin().apply(ctx, config)
-
-
-mount_thread.inject = getattr(CaptionPlugin, "inject", ())
-mount_thread.provide = ("caption",)
-mount_thread.Config = getattr(CaptionPlugin, "Config", None)
+@facet(
+    inject=(TOOLS, LLM, MODEL, LOOP_STATE, 'thread_info', SESSIONS),
+    provide=('caption',),
+    config=CaptionConfig,
+)
+def mount_thread(ctx: Context, config: CaptionConfig) -> None:
+    service = CaptionService(
+        events=ctx,
+        model=ctx.require(MODEL),
+        providers=ctx.require(LLM),
+        state=ctx.require(LOOP_STATE).metadata,
+        sessions=ctx.require(SESSIONS),
+        session_id=ctx.thread_info.session_id,
+        config=config,
+    )
+    # An independent observer: it never short-circuits and must run even
+    # when another listener answers BEFORE_CONTEXT first.
+    ctx.on(Events.BEFORE_CONTEXT_BUILD, service._on_before_context, prepend=True)
+    if config.allow_access:
+        ctx.require(TOOLS).register(build_caption_tool(service))
+    ctx.set("caption", service)

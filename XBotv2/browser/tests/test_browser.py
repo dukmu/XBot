@@ -12,7 +12,7 @@ from XBotv2.browser.api.models import BrowserSessionPolicy, NetworkPolicy
 from XBotv2.browser.impl.network import BrowserProxy, WebAccess, validate_url
 from XBotv2.core.api.artifacts import ArtifactKind
 from XBotv2.core.api.tools import ToolDenied, ToolFailed, ToolOutcome, ToolSucceeded, succeeded_text
-from XBotv2.agentloop.api.contracts import HumanInput, InboxItem
+from XBotv2.agentloop.api.contracts import HumanInput, InboxItem, TOOLS
 from XBotv2.core.api.domain import InboxTarget
 from XBotv2.agentloop.api.outputs import AssistantCompleted, LoopError, ToolCompleted
 from XBotv2.tests.runtime import thread_scope
@@ -40,6 +40,22 @@ def browser_approval_policy():
     }
 
 
+@pytest.mark.parametrize("playwright_installed", [False, True])
+async def test_interactive_tools_appear_only_with_playwright(tmp_path, monkeypatch, playwright_installed):
+    from XBotv2.browser.impl import plugin
+
+    monkeypatch.setattr(plugin, "find_spec", lambda _: object() if playwright_installed else None)
+    scope = await thread_scope(paths=RuntimePaths.from_data_dir(tmp_path), llm_override=MockLLM())
+    try:
+        tools = scope.require(TOOLS)
+        assert tools.resolve("web_search") is not None
+        assert tools.resolve("web_fetch") is not None
+        assert (tools.resolve("browser_open") is not None) == playwright_installed
+        assert (tools.resolve("browser_screenshot") is not None) == playwright_installed
+    finally:
+        await scope.root.close()
+
+
 def _text(result: ToolOutcome) -> str:
     if isinstance(result, ToolFailed):
         return "".join(part.text for part in result.output.parts)
@@ -47,39 +63,59 @@ def _text(result: ToolOutcome) -> str:
     return "".join(part.text for part in result.output.parts)
 
 
-class FakeBrowserSandbox:
-    network = True
+def _browser_access(workspace: Path, *, network: bool = True):
+    async def authorize_network():
+        return None if network else "Network disabled for this test"
 
-    def __init__(self, workspace: Path) -> None:
-        self.workspace = workspace
+    async def resolve_file(raw):
+        path = Path(raw)
+        if not path.is_relative_to(workspace):
+            raise ValueError("File URL is outside the approved filesystem scope")
+        return path
 
-    def resolve_read_path(self, path: str) -> Path:
-        candidate = Path(path)
-        return candidate if candidate.is_absolute() else self.workspace / candidate
-
-    def check_filesystem_access(self, _operation, args):
-        path = Path(str(args["path"]))
-        if path.is_relative_to(self.workspace):
-            return []
-        return [{"field": "path", "path": str(path), "write": False, "decision": "deny"}]
+    return {"authorize_network": authorize_network, "resolve_file": resolve_file}
 
 
-class NoNetworkSandbox(FakeBrowserSandbox):
-    network = False
+async def test_cancelled_browser_start_releases_the_proxy(tmp_path, artifact_store, monkeypatch):
+    fake_started = asyncio.Event()
+    finish_start = asyncio.Event()
+    stopped = asyncio.Event()
 
+    class Playwright:
+        async def start(self):
+            fake_started.set()
+            await finish_start.wait()
+            return self
 
+        async def stop(self):
+            stopped.set()
 
-
-
-
-
-
-
-
-
-
-
-
+    monkeypatch.setattr("playwright.async_api.async_playwright", Playwright)
+    browser = BrowserSession(
+        network_policy=NetworkPolicy(),
+        session_policy=BrowserSessionPolicy(timeout=5),
+        artifacts=artifact_store,
+        **_browser_access(tmp_path),
+    )
+    starting = asyncio.create_task(browser._ensure_page())
+    try:
+        await asyncio.wait_for(fake_started.wait(), 5)
+        proxy = browser._proxy
+        assert proxy._server.is_serving()
+        starting.cancel()
+        await asyncio.sleep(0)
+        assert not starting.done()
+        finish_start.set()
+        with pytest.raises(asyncio.CancelledError):
+            await starting
+        assert stopped.is_set()
+        assert proxy._server is None
+        assert browser._proxy is None
+    finally:
+        starting.cancel()
+        finish_start.set()
+        await asyncio.gather(starting, return_exceptions=True)
+        await browser.shutdown()
 
 
 @pytest.mark.asyncio
@@ -88,7 +124,7 @@ async def test_browser_open_http_uses_unified_network_guard(tmp_path, artifact_s
         network_policy=NetworkPolicy(),
         session_policy=BrowserSessionPolicy(timeout=5),
         artifacts=artifact_store,
-        sandbox=NoNetworkSandbox(tmp_path),
+        **_browser_access(tmp_path, network=False),
     )
 
     result = await browser.open("https://example.com/page")
@@ -114,7 +150,7 @@ async def test_browser_route_blocks_remote_subresources_when_sandbox_network_is_
         network_policy=NetworkPolicy(private_access=True),
         session_policy=BrowserSessionPolicy(timeout=5),
         artifacts=artifact_store,
-        sandbox=NoNetworkSandbox(tmp_path),
+        **_browser_access(tmp_path, network=False),
     )
     route = Route()
 
@@ -160,7 +196,7 @@ async def test_real_chromium_interaction_and_screenshot_artifact_lifecycle(
         network_policy=NetworkPolicy(private_access=True),
         session_policy=BrowserSessionPolicy(timeout=10),
         artifacts=artifact_store,
-        sandbox=FakeBrowserSandbox(tmp_path),
+        **_browser_access(tmp_path),
     )
 
     try:
@@ -189,7 +225,7 @@ async def test_real_chromium_interaction_and_screenshot_artifact_lifecycle(
         assert isinstance(screenshot, ToolSucceeded), _text(screenshot)
         assert len(screenshot.output.artifacts) == 1
         artifact = screenshot.output.artifacts[0]
-        assert artifact.kind is ArtifactKind.BROWSER
+        assert artifact.kind is ArtifactKind.MEDIA
         assert artifact.media_type == "image/png"
         assert artifact.name.endswith(".png")
 
@@ -240,7 +276,7 @@ async def test_real_chromium_blocks_private_subresource_from_sandboxed_file(
         network_policy=NetworkPolicy(),
         session_policy=BrowserSessionPolicy(timeout=10),
         artifacts=artifact_store,
-        sandbox=FakeBrowserSandbox(tmp_path),
+        **_browser_access(tmp_path),
     )
 
     try:
@@ -289,7 +325,7 @@ async def test_browser_close_reports_failure_after_attempting_all_resource_clean
         network_policy=NetworkPolicy(),
         session_policy=BrowserSessionPolicy(timeout=5),
         artifacts=artifact_store,
-        sandbox=FakeBrowserSandbox(tmp_path),
+        **_browser_access(tmp_path),
     )
     browser._page = Page()
     browser._context = Resource("context", fails=failed_resource == "context")
@@ -346,7 +382,7 @@ async def test_browser_actions_call_their_typed_locator_operations(
                 network_policy=NetworkPolicy(),
                 session_policy=BrowserSessionPolicy(timeout=5),
                 artifacts=artifact_store,
-                sandbox=FakeBrowserSandbox(tmp_path),
+                **_browser_access(tmp_path),
             )
             self._page = Page()
 
@@ -392,7 +428,7 @@ async def test_browser_actions_reject_invalid_and_stale_refs(
                 network_policy=NetworkPolicy(),
                 session_policy=BrowserSessionPolicy(timeout=5),
                 artifacts=artifact_store,
-                sandbox=FakeBrowserSandbox(tmp_path),
+                **_browser_access(tmp_path),
             )
             self._page = Page()
 
@@ -410,7 +446,7 @@ async def test_browser_actions_reject_invalid_and_stale_refs(
 @pytest.mark.asyncio
 async def test_web_search_normalizes_ddgs_results(monkeypatch):
     class FakeDDGS:
-        def __init__(self, timeout):
+        def __init__(self, timeout, proxy=None):
             self.timeout = timeout
             self.kwargs = {}
 
@@ -424,10 +460,11 @@ async def test_web_search_normalizes_ddgs_results(monkeypatch):
                     "date": "2026-07-29",
                 },
                 {"title": "No URL", "body": "skipped"},
+                {"title": "Repeated result", "href": "https://example.com/xbot"},
             ]
 
     fake = FakeDDGS(timeout=20)
-    monkeypatch.setattr("ddgs.DDGS", lambda timeout: fake)
+    monkeypatch.setattr("ddgs.DDGS", lambda timeout, proxy=None: fake)
     access = WebAccess(NetworkPolicy())
     try:
         result = await access.search(
@@ -442,14 +479,10 @@ async def test_web_search_normalizes_ddgs_results(monkeypatch):
         await access.close()
 
     assert isinstance(result, ToolSucceeded)
-    # The data is now embedded in content as JSON
-    payload = json.loads(_text(result).split("\n\n")[1])
-    assert payload["results"] == [{
-        "title": "XBot project",
-        "url": "https://example.com/xbot",
-        "snippet": "Readable Agent runtime",
-        "date": "2026-07-29",
-    }]
+    assert "1. XBot project (2026-07-29)" in _text(result)
+    assert _text(result).count("https://example.com/xbot") == 1
+    assert _text(result).count("Readable Agent runtime") == 1
+    assert "Repeated result" not in _text(result)
     assert fake.kwargs["query"] == "xbot"
     assert fake.kwargs["max_results"] == 5
     assert fake.kwargs["timelimit"] == "w"
@@ -458,7 +491,7 @@ async def test_web_search_normalizes_ddgs_results(monkeypatch):
 @pytest.mark.asyncio
 async def test_web_search_reports_ddgs_failure(monkeypatch):
     class FailingDDGS:
-        def __init__(self, timeout):
+        def __init__(self, timeout, proxy=None):
             del timeout
 
         def text(self, query, **kwargs):
@@ -482,16 +515,53 @@ async def test_web_search_reports_ddgs_failure(monkeypatch):
     assert result.error.code == "search_failed"
 
 
+async def test_web_search_fallback_override_and_safe_logs(monkeypatch, caplog):
+    from ddgs.exceptions import DDGSException
+
+    calls = []
+    monkeypatch.setenv("socks_proxy", "socks://user:private-password@proxy.test:1080")
+    monkeypatch.setenv("NO_PROXY", "search.yahoo.com")
+    monkeypatch.delenv("DDGS_PROXY", raising=False)
+    caplog.set_level("INFO", logger="xbotv2.browser")
+
+    class Search:
+        def __init__(self, timeout, proxy=None):
+            self.proxy = proxy
+
+        def text(self, query, *, backend, region, **kwargs):
+            calls.append((backend, region, self.proxy))
+            if backend == "yahoo":
+                raise DDGSException("sensitive error detail")
+            return [{"title": "Result", "href": "https://example.com/path?secret=value"}]
+
+    monkeypatch.setattr("ddgs.DDGS", Search)
+    access = WebAccess(NetworkPolicy())
+    options = {"max_results": 3, "freshness": None, "safesearch": "moderate"}
+    try:
+        fallback = await access.search("private query", backend="bing,brave", region="wt-wt", **options)
+        override = await access.search("private query", backend="duckduckgo", region="cn-zh", **options)
+    finally:
+        await access.close()
+
+    proxy = "socks5://user:private-password@proxy.test:1080"
+    assert calls == [("yahoo", "wt-wt", None), ("brave", "wt-wt", proxy), ("duckduckgo", "cn-zh", proxy)]
+    assert "via brave" in _text(fallback)
+    assert "via duckduckgo" in _text(override)
+    assert 'source="yahoo"' in caplog.text and "proxy_configured=false" in caplog.text
+    assert 'source="duckduckgo"' in caplog.text and "proxy_configured=true" in caplog.text
+    for private in ("private query", "private-password", "sensitive error detail", "secret=value"):
+        assert private not in caplog.text
+
+
 @pytest.mark.asyncio
 async def test_browser_file_url_resolves_inside_sandbox(tmp_path, artifact_store):
     page = tmp_path / "page.html"
     page.write_text("<h1>local</h1>", encoding="utf-8")
-    sandbox = FakeBrowserSandbox(tmp_path)
     browser = BrowserSession(
         network_policy=NetworkPolicy(),
         session_policy=BrowserSessionPolicy(timeout=5),
         artifacts=artifact_store,
-        sandbox=sandbox,
+        **_browser_access(tmp_path),
     )
 
     target = await browser._target_url(page.as_uri())
@@ -504,15 +574,14 @@ async def test_browser_file_url_rejects_path_outside_sandbox(
     tmp_path, artifact_store
 ):
     outside = tmp_path.parent / "outside.html"
-    sandbox = FakeBrowserSandbox(tmp_path)
     browser = BrowserSession(
         network_policy=NetworkPolicy(),
         session_policy=BrowserSessionPolicy(timeout=5),
         artifacts=artifact_store,
-        sandbox=sandbox,
+        **_browser_access(tmp_path),
     )
 
-    with pytest.raises(ValueError, match="outside the sandbox"):
+    with pytest.raises(ValueError, match="outside the approved filesystem scope"):
         await browser._target_url(outside.as_uri())
 
 
@@ -538,7 +607,7 @@ async def test_browser_open_accepts_file_url_with_sandbox(tmp_path, artifact_sto
         network_policy=NetworkPolicy(),
         session_policy=BrowserSessionPolicy(timeout=5),
         artifacts=artifact_store,
-        sandbox=FakeBrowserSandbox(tmp_path),
+        **_browser_access(tmp_path),
     )
 
     result = await browser.open(page.as_uri())
@@ -654,8 +723,11 @@ async def test_web_fetch_extracts_readable_html():
 
 @pytest.mark.asyncio
 async def test_web_fetch_follows_redirects_and_limits_response_size():
+    requested = []
+
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
+            requested.append(self.path)
             if self.path == "/redirect":
                 self.send_response(302)
                 self.send_header("Location", "/final")
@@ -676,9 +748,15 @@ async def test_web_fetch_follows_redirects_and_limits_response_size():
     thread.start()
     access = WebAccess(NetworkPolicy(max_bytes=64, private_access=True))
     base_url = f"http://127.0.0.1:{server.server_port}"
+
+    async def deny_redirect(url):
+        assert url == f"{base_url}/final"
+        return "Redirect denied by thread policy"
+
     try:
         redirected = await access.fetch(f"{base_url}/redirect")
         oversized = await access.fetch(f"{base_url}/large")
+        blocked = await access.fetch(f"{base_url}/redirect", authorize_redirect=deny_redirect)
     finally:
         await access.close()
         server.shutdown()
@@ -692,6 +770,9 @@ async def test_web_fetch_follows_redirects_and_limits_response_size():
     assert isinstance(oversized, ToolFailed)
     assert oversized.error.code == "fetch_failed"
     assert "size limit" in oversized.error.message
+    assert isinstance(blocked, ToolFailed)
+    assert "Redirect denied by thread policy" in blocked.error.message
+    assert requested == ["/redirect", "/final", "/large", "/redirect"]
 
 
 @pytest.mark.asyncio
@@ -718,11 +799,18 @@ async def test_web_fetch_rejects_redirect_to_private_destination(monkeypatch):
         lambda _hostname: {ipaddress.ip_address("93.184.216.34")},
     )
     monkeypatch.setattr(
+        "XBotv2.browser.impl.network.getproxies",
+        lambda: {"https": "http://proxy.test:80", "socks": "socks://proxy.test:1080"},
+    )
+
+    def client(**kwargs):
+        assert kwargs.pop("proxy") in {None, "socks5://proxy.test:1080"}
+        assert kwargs["trust_env"] is False
+        return real_async_client(transport=httpx.MockTransport(respond), **kwargs)
+
+    monkeypatch.setattr(
         "XBotv2.browser.impl.network.httpx.AsyncClient",
-        lambda **kwargs: real_async_client(
-            transport=httpx.MockTransport(respond),
-            **kwargs,
-        ),
+        client,
     )
     access = WebAccess(NetworkPolicy())
     try:
@@ -731,7 +819,7 @@ async def test_web_fetch_rejects_redirect_to_private_destination(monkeypatch):
         await access.close()
 
     assert isinstance(result, ToolFailed)
-    assert result.error.code == "fetch_failed"
+    assert result.error.code == "web_destination_blocked"
     assert "Private, local, or non-routable" in result.error.message
     assert requests == [(
         "https://93.184.216.34/redirect",
@@ -740,14 +828,58 @@ async def test_web_fetch_rejects_redirect_to_private_destination(monkeypatch):
     )]
 
 
+async def test_web_fetch_inherits_http_proxy_and_pins_the_destination(monkeypatch, caplog):
+    import ipaddress
+
+    proxy_requests = []
+
+    async def relay(reader, writer):
+        try:
+            proxy_requests.append(await reader.readuntil(b"\r\n\r\n"))
+            writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            await writer.drain()
+            proxy_requests.append(await reader.readuntil(b"\r\n\r\n"))
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+                b"Content-Length: 6\r\nConnection: close\r\n\r\npublic",
+            )
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    proxy = await asyncio.start_server(relay, "127.0.0.1", 0)
+    port = proxy.sockets[0].getsockname()[1]
+    monkeypatch.setattr(
+        "XBotv2.browser.impl.network.getproxies", lambda: {"http": f"http://127.0.0.1:{port}"},
+    )
+    monkeypatch.setattr(
+        "XBotv2.browser.impl.network._resolve_addresses",
+        lambda _: {ipaddress.ip_address("93.184.216.34")},
+    )
+    caplog.set_level("INFO", logger="xbotv2.browser")
+    access = WebAccess(NetworkPolicy())
+    try:
+        outcome = await access.fetch("http://public.example/path?secret=value")
+    finally:
+        await access.close()
+        proxy.close()
+        await proxy.wait_closed()
+
+    assert isinstance(outcome, ToolSucceeded)
+    assert "public" in _text(outcome)
+    assert proxy_requests[0].startswith(b"CONNECT 93.184.216.34:80 HTTP/1.1")
+    assert b"Host: public.example\r\n" in proxy_requests[1]
+    assert 'status=200' in caplog.text and 'route="http_proxy"' in caplog.text
+    assert "secret=value" not in caplog.text
+
+
 @pytest.mark.asyncio
 async def test_web_fetch_does_not_follow_dns_rebinding_to_private_address(
     monkeypatch
 ):
     import ipaddress
     import socket
-    import httpx
-
     private_requests = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -781,11 +913,7 @@ async def test_web_fetch_does_not_follow_dns_rebinding_to_private_address(
         "XBotv2.browser.impl.network._resolve_addresses",
         lambda _hostname: {ipaddress.ip_address("93.184.216.34")},
     )
-    real_async_client = httpx.AsyncClient
-    monkeypatch.setattr(
-        "XBotv2.browser.impl.network.httpx.AsyncClient",
-        lambda **kwargs: real_async_client(trust_env=False, **kwargs),
-    )
+    monkeypatch.setattr("XBotv2.browser.impl.network.getproxies", dict)
     monkeypatch.setattr(
         "XBotv2.browser.impl.network.socket.getaddrinfo",
         resolve_to_private_after_policy_check,
@@ -846,7 +974,7 @@ async def test_chromium_proxy_rejects_dns_rebinding_at_connection_boundary(
         network_policy=NetworkPolicy(timeout=5),
         session_policy=BrowserSessionPolicy(timeout=5),
         artifacts=artifact_store,
-        sandbox=FakeBrowserSandbox(tmp_path),
+        **_browser_access(tmp_path),
     )
     try:
         result = await browser.open(
@@ -862,9 +990,9 @@ async def test_chromium_proxy_rejects_dns_rebinding_at_connection_boundary(
         server.server_close()
 
 
-def test_browser_requires_sandbox_policy_at_construction(artifact_store):
-    """A browser cannot be constructed without its required policy owner."""
-    with pytest.raises(TypeError, match="sandbox"):
+def test_browser_requires_access_policy_at_construction(artifact_store):
+    """The browser needs explicit access checks before it can be used."""
+    with pytest.raises(TypeError, match="authorize_network"):
         BrowserSession(
             network_policy=NetworkPolicy(),
             session_policy=BrowserSessionPolicy(timeout=5),
@@ -874,7 +1002,10 @@ def test_browser_requires_sandbox_policy_at_construction(artifact_store):
 
 @pytest.mark.asyncio
 async def test_browser_proxy_rejects_a_connection_to_its_own_listener():
-    proxy = BrowserProxy(NetworkPolicy(private_access=True), network_enabled=True)
+    async def allow_network():
+        return None
+
+    proxy = BrowserProxy(NetworkPolicy(private_access=True), authorize_network=allow_network)
     server = await proxy.start()
     proxy_port = int(server.rsplit(":", 1)[1])
     try:

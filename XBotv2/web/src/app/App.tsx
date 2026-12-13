@@ -26,7 +26,7 @@ import { SubagentSessions } from "../components/SubagentSessions";
 import { GoalBar } from "../components/GoalBar";
 import { SettingsDialog, type ThemePreference } from "../components/SettingsDialog";
 import { commandCatalog, parseCommand } from "../commands";
-import type { CommandInfo, CommandResultData, DirectoryListingData, SessionSummary } from "../api/types";
+import type { CommandInfo, CommandResultData, DirectoryListingData, InputDelivery, SessionSummary } from "../api/types";
 
 export function App() {
   const runtime = useXBot();
@@ -92,11 +92,12 @@ export function App() {
   const sendComposerInput = async (
     content: string,
     attachments: PendingAttachment[],
+    delivery?: InputDelivery,
   ): Promise<boolean> => {
     const parsed = parseCommand(content);
     if (!parsed) {
       setCommandOutput(null);
-      return runtime.sendMessage(content, attachments);
+      return runtime.sendMessage(content, attachments, delivery);
     }
     const command = commands.find((item) => item.name === parsed.name);
     setCommandOutput(null);
@@ -105,7 +106,7 @@ export function App() {
       return true;
     }
     if (command.kind === "prompt") {
-      return runtime.sendMessage(content, attachments);
+      return runtime.sendMessage(content, attachments, delivery);
     }
     if (attachments.length) {
       setCommandOutput(localCommandResult(parsed.name, "Client and server commands do not accept attachments."));
@@ -215,15 +216,15 @@ export function App() {
   );
   const accessMode = (
     <AccessModeButton
-      policy={runtime.sessionPolicy}
+      mode={state.current?.status_slots.sandbox}
       disabled={state.loading || runtime.commandRunning || !state.current}
-      onSelect={(preset) => runtime.updateSessionPolicy(patchForPreset(preset))}
+      onSelect={(preset) => runtime.updateSessionSandbox(patchForPreset(preset))}
     />
   );
   // Pending steering renders in the transcript, so its identity is memoized:
   // a fresh array per render would re-render the whole timeline.
   const pendingSteering = useMemo(
-    () => state.pendingInputs.filter((item) => item.target === "next-step"),
+    () => state.pendingInputs.filter((item) => item.target === "steer"),
     [state.pendingInputs],
   );
   const queuedCount = useMemo(
@@ -331,7 +332,7 @@ export function App() {
           onClear={async () => setClearConfirmOpen(true)}
           surface={surface}
           onSurface={setSurface}
-          utilities={(
+          utilities={Object.keys(state.jobs).length > 0 && (
             <JobDock
               jobs={Object.values(state.jobs)}
               onStop={runtime.stopJob}
@@ -546,20 +547,19 @@ export function App() {
         />
       )}
 
-      {settingsOpen && (
-        <SettingsDialog
-          themePreference={themePreference}
-          onThemeChange={(preference) => {
-            setThemePreference(preference);
-            window.localStorage.setItem("xbot.theme", preference);
-          }}
-          sessionId={state.current?.session_id}
-          threadId={state.current?.thread_id}
-          loadPluginConfig={runtime.loadPluginConfig}
-          updatePluginConfig={runtime.updatePluginConfig}
-          onClose={closeSettings}
-        />
-      )}
+      <SettingsDialog
+        open={settingsOpen}
+        themePreference={themePreference}
+        onThemeChange={(preference) => {
+          setThemePreference(preference);
+          window.localStorage.setItem("xbot.theme", preference);
+        }}
+        sessionId={state.current?.session_id}
+        threadId={state.current?.thread_id}
+        loadPluginConfig={runtime.loadPluginConfig}
+        updatePluginConfig={runtime.updatePluginConfig}
+        onClose={closeSettings}
+      />
 
       {helpQuery !== null && (
         <CommandHelpDialog

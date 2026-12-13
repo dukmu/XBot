@@ -1,10 +1,22 @@
 """Transport models owned by this plugin."""
 from __future__ import annotations
 from typing import Literal
-from pydantic import Field, JsonValue
+from pydantic import Field
 from XBotv2.protocol.api.models import WireModel
 from XBotv2.agents.api.contracts import AgentDefinition, AgentModelPolicy, AgentToolPolicy
 from XBotv2.core.api.domain import AgentExecutionLimits
+
+WORKSPACE_AGENT_RESOURCE = "agent:workspace:"
+WORKSPACE_AGENT_TEMPLATE = (
+    "---\n"
+    "description: Review workspace material\n"
+    "mode: all\n"
+    "tool_policy:\n"
+    "  enabled: [read]\n"
+    "---\n"
+    "Review the requested workspace material and report the findings.\n"
+)
+
 
 class AgentInfo(WireModel):
     name: str = Field(min_length=1)

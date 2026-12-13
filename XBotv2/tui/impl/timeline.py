@@ -14,12 +14,13 @@ Nothing here imports Textual; the whole model is a plain data structure.
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum
 from itertools import islice
 from typing import Any, ClassVar, Iterator, Literal, Mapping
 
-from pydantic import JsonValue
+from pydantic import BaseModel, JsonValue
 from XBotv2.session.api.records import DisplayBody
 from XBotv2.core.api.artifacts import ArtifactRef
 
@@ -51,7 +52,7 @@ class Delivery(Enum):
 # row all speak one vocabulary, with no translation table to drift.
 ToolStatus = Literal["pending", "running", "success", "error", "denied", "cancelled"]
 
-_UNFINISHED_TOOL_STATUSES: frozenset[str] = frozenset({"pending", "running"})
+OPEN_TOOL_STATUSES: frozenset[str] = frozenset({"pending", "running"})
 
 
 @dataclass(frozen=True)
@@ -71,6 +72,7 @@ class Entry:
     """
 
     id: str
+    turn_footer: str = field(default="", kw_only=True)
 
     kind: ClassVar[EntryKind]
 
@@ -92,8 +94,10 @@ class AssistantEntry(Entry):
     content: str = ""
     reasoning: str = ""
     streaming: bool = False
+    completed: bool = True
     body_ref: DisplayBody | None = None
     reasoning_ref: DisplayBody | None = None
+    stream_id: str | None = None
 
     kind: ClassVar[EntryKind] = EntryKind.ASSISTANT
 
@@ -111,6 +115,8 @@ class ToolEntry(Entry):
     started_at: float = 0.0
     finished_at: float = 0.0
     args_ref: DisplayBody | None = None
+    live_args: str | None = None
+    text_args: Mapping[str, DisplayBody] = field(default_factory=dict, hash=False)
     result_ref: DisplayBody | None = None
     artifacts: tuple[ArtifactRef, ...] = ()
     media: tuple[ArtifactRef, ...] = ()
@@ -124,6 +130,7 @@ class NoticeEntry(Entry):
     text: str = ""
     detail: str = ""
     level: str = "info"
+    source: str = ""
     body_ref: DisplayBody | None = None
     body_field: str = "content"
     media: tuple[ArtifactRef, ...] = ()
@@ -135,6 +142,7 @@ class NoticeEntry(Entry):
 @dataclass(frozen=True)
 class ErrorEntry(Entry):
     message: str = ""
+    source: str = "runtime"
 
     kind: ClassVar[EntryKind] = EntryKind.ERROR
 
@@ -153,16 +161,15 @@ class TimelineWindow:
     newer_count: int
     total: int
 
-    @property
-    def at_tail(self) -> bool:
-        return self.newer_count == 0
-
 
 class Timeline:
     """Insertion-ordered entries, addressed by stable id."""
 
     def __init__(self) -> None:
         self._entries: OrderedDict[str, Entry] = OrderedDict()
+        self._sizes: dict[str, int] = {}
+        self._pending_sizes: set[str] = set()
+        self._text_bytes = 0
 
     # --- identity -----------------------------------------------------
     def upsert(self, entry: Entry) -> None:
@@ -172,33 +179,11 @@ class Timeline:
         in place while a user interjection stays where it was inserted.
         """
         self._entries[entry.id] = entry
-
-    def prepend(self, entries: Iterable[Entry]) -> tuple[str, ...]:
-        """Insert older entries ahead of everything held; return the new ids.
-
-        A loaded page is strictly older than the window it extends, so its order
-        is the reader's order. An entry the timeline already holds is *not* moved
-        to the front -- it is replaced where it stands, because a reader looking
-        at it must not see it jump. Ids already present are therefore left out of
-        the returned tuple: what comes back is exactly what the timeline gained.
-        """
-        page = [entry for entry in entries if entry.id not in self._entries]
-        for entry in entries:
-            self.upsert(entry)
-        if not page:
-            return ()
-        gained = {entry.id for entry in page}
-        self._entries = OrderedDict(
-            [(entry.id, entry) for entry in page]
-            + [
-                (entry_id, entry)
-                for entry_id, entry in self._entries.items()
-                if entry_id not in gained
-            ]
-        )
-        return tuple(entry.id for entry in page)
+        self._pending_sizes.add(entry.id)
 
     def remove(self, entry_id: str) -> bool:
+        self._pending_sizes.discard(entry_id)
+        self._text_bytes -= self._sizes.pop(entry_id, 0)
         return self._entries.pop(entry_id, None) is not None
 
     def replace_identity(self, previous_id: str, entry: Entry) -> None:
@@ -214,12 +199,65 @@ class Timeline:
             (entry.id, entry) if entry_id == previous_id else (entry_id, value)
             for entry_id, value in self._entries.items()
         )
+        self._pending_sizes.discard(previous_id)
+        self._text_bytes -= self._sizes.pop(previous_id, 0)
+        self._pending_sizes.add(entry.id)
+
+    def text_bytes(self) -> int:
+        """Refresh the retention estimate for entries changed since the last frame."""
+        for entry_id in self._pending_sizes:
+            size = sum(estimate_text_bytes(value) for value in vars(self._entries[entry_id]).values())
+            self._text_bytes += size - self._sizes.get(entry_id, 0)
+            self._sizes[entry_id] = size
+        self._pending_sizes.clear()
+        return self._text_bytes
+
+    def trim(self, *, limit: int, budget: int, protected: Callable[[Entry], bool]) -> bool:
+        """Drop the oldest eligible entries until both retention limits fit."""
+        remaining = len(self)
+        size = self.text_bytes()
+        evict = []
+        for entry_id, entry in self._entries.items():
+            if remaining <= 1 or (remaining <= limit and size <= budget):
+                break
+            if protected(entry):
+                continue
+            evict.append(entry_id)
+            remaining -= 1
+            size -= self._sizes[entry_id]
+        for entry_id in evict:
+            self.remove(entry_id)
+        return bool(evict)
+
+    def with_page(
+        self, page: Timeline, *, newer: bool, limit: int, budget: int,
+    ) -> tuple[Timeline, bool, bool]:
+        """Merge a history page while retaining the edge it was loaded from."""
+        merged = Timeline()
+        for source in (self, page) if newer else (page, self):
+            source.text_bytes()
+            merged._entries.update(source._entries)
+            merged._sizes.update(source._sizes)
+        merged._text_bytes = sum(merged._sizes.values())
+        boundary = self.tail_id() if newer else self.head_id()
+        removed_before = removed_after = False
+        while len(merged) > 2 and (len(merged) > limit or merged._text_bytes > budget):
+            first, last = next(iter(merged._entries)), next(reversed(merged._entries))
+            # Trim from the far edge unless that would remove the reading anchor.
+            from_start = first != boundary if newer else last == boundary
+            merged.remove(first if from_start else last)
+            removed_before |= from_start
+            removed_after |= not from_start
+        return merged, removed_before, removed_after
 
     def get(self, entry_id: str) -> Entry | None:
         return self._entries.get(entry_id)
 
     def ids(self) -> tuple[str, ...]:
         return tuple(self._entries)
+
+    def head_id(self) -> str | None:
+        return next(iter(self._entries), None)
 
     def tail_id(self) -> str | None:
         return next(reversed(self._entries), None)
@@ -240,6 +278,9 @@ class Timeline:
     def __iter__(self) -> Iterator[Entry]:
         return iter(self._entries.values())
 
+    def __reversed__(self) -> Iterator[Entry]:
+        return reversed(self._entries.values())
+
     # --- windows ------------------------------------------------------
     def window(self, *, size: int, end: str | None = None) -> TimelineWindow:
         """The last ``size`` entries ending at ``end`` (inclusive), or at the tail.
@@ -250,7 +291,10 @@ class Timeline:
         total = len(self._entries)
         end_index = total if end is None else self.index_of(end) + 1
         start_index = max(0, end_index - max(0, size))
-        ids = tuple(islice(self._entries, start_index, end_index))
+        if end is None:
+            ids = tuple(reversed(tuple(islice(reversed(self._entries), end_index - start_index))))
+        else:
+            ids = tuple(islice(self._entries, start_index, end_index))
         return TimelineWindow(
             ids=ids,
             start_index=start_index,
@@ -258,6 +302,35 @@ class Timeline:
             newer_count=total - end_index,
             total=total,
         )
+
+    def page_anchor(self, window: TimelineWindow, *, size: int, newer: bool) -> str | None:
+        """Advance an overlapping page, returning None at the selected edge."""
+        if not window.ids:
+            return None
+        if newer:
+            index = window.end_index - 1 + max(1, size // 2)
+            if index >= window.total - 1:
+                return None
+        else:
+            if window.start_index == 0:
+                return None
+            index = window.start_index + len(window.ids) // 2 - 1
+        if index < window.total // 2:
+            return next(islice(self._entries, index, None))
+        return next(islice(reversed(self._entries), window.total - index - 1, None))
+
+
+def estimate_text_bytes(value: Any) -> int:
+    if isinstance(value, str):
+        return len(value) * 4
+    if isinstance(value, dict):
+        return sum(estimate_text_bytes(key) + estimate_text_bytes(item) for key, item in value.items())
+    if isinstance(value, (list, tuple)):
+        return sum(estimate_text_bytes(item) for item in value)
+    if isinstance(value, BaseModel):
+        return sum(estimate_text_bytes(getattr(value, name)) for name in type(value).model_fields)
+    return 0
+
 
 
 __all__ = [

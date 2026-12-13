@@ -132,3 +132,22 @@ def test_context_overflow_does_not_match_unlisted_code_or_message():
         codes=frozenset({"context_length_exceeded"}),
         message_prefixes=("prompt is too long",),
     ) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status,kind,message,category", [
+    (400, "invalid_request_error", "prompt is too long for model", "context_overflow"),
+    (200, "invalid_request_error", "input tokens exceed the limit", "context_overflow"),
+    (413, "request_too_large", "Request byte limit exceeded", "provider"),
+])
+async def test_anthropic_only_compacts_on_context_limits(status, kind, message, category):
+    from XBotv2.llm.impl.anthropic import AnthropicProvider
+
+    provider = AnthropicProvider(api_key="fixture", base_url="https://api.example")
+    try:
+        error = _sdk_error(status_code=status, sdk="anthropic", body={
+            "error": {"type": kind, "message": message},
+        })
+        assert provider.normalize_provider_error(error).category == category
+    finally:
+        await provider.close()

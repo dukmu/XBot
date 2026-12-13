@@ -18,6 +18,7 @@ import enum
 import inspect
 import logging
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -113,6 +114,10 @@ class EffectOwner:
 
     def assert_active(self) -> None:
         raise NotImplementedError
+
+    async def fail_ready(self, error: Exception) -> bool:
+        """Return whether this owner can isolate a failed ready callback."""
+        return False
 
     def pre_stop(self, callback: Callable[[], Any]) -> Callable[[], bool]:
         self.assert_active()
@@ -247,16 +252,16 @@ class RootFiber(EffectOwner):
 # ---------------------------------------------------------------------------
 
 
-@dataclass
+@dataclass(frozen=True, slots=True)
 class PluginDef:
     """Normalized plugin definition (design §6.1)."""
 
     name: str
     key: Any  # registry identity: function / class / object instance
-    callback: Callable[..., Any]  # function / class / bound apply
+    callback: Callable[..., Any] | None  # None for a lifecycle-only scope
     config_schema: Any  # S schema | plain dict | None
-    inject: dict[str, bool]  # service name -> required
-    provided: list[str] = field(default_factory=list)
+    inject: Mapping[str, bool]  # service name -> required
+    provided: tuple[str, ...] = ()
 
 
 def _resolve_inject(inject: Any) -> dict[str, bool]:
@@ -273,7 +278,7 @@ def _resolve_inject(inject: Any) -> dict[str, bool]:
         for name in inject:
             result[service_name(name)] = True
         return result
-    if isinstance(inject, dict):
+    if isinstance(inject, Mapping):
         if "required" in inject or "optional" in inject:
             for name in inject.get("required") or []:
                 result[service_name(name)] = True
@@ -290,13 +295,13 @@ def _snake_case(name: str) -> str:
     return _SNAKE.sub("_", name).lower()
 
 
-def _as_name_list(value: Any) -> list[str]:
+def _as_name_list(value: Any) -> tuple[str, ...]:
     if value is None:
-        return []
+        return ()
     if isinstance(value, str):
-        return [value]
+        return (value,)
     if isinstance(value, (list, tuple)):
-        return [service_name(name) for name in value]
+        return tuple(service_name(name) for name in value)
     raise TypeError("provide must be a string or a list of strings")
 
 
@@ -308,6 +313,8 @@ def resolve_plugin(plugin: Any) -> PluginDef | None:
     bound methods are recreated on every attribute access and cannot serve as
     stable registry keys.
     """
+    if isinstance(plugin, PluginDef):
+        return plugin
     if inspect.isfunction(plugin):
         name = getattr(plugin, "name", None) or plugin.__name__
         return PluginDef(
@@ -376,6 +383,7 @@ class _Runtime:
     """Shared per-plugin record; one per registry key (design §6.2)."""
 
     definition: PluginDef
+    order: int
     fibers: list["Fiber"] = field(default_factory=list)
 
 
@@ -425,18 +433,29 @@ class Registry:
                 f"'apply' method, received {type(plugin).__name__}"
             )
         parent = parent_ctx if parent_ctx is not None else self.ctx
+        return self._mount(definition, config, parent)
+
+    def _open_scope(self, parent: Any, name: str, provides: tuple[str, ...]) -> Any:
+        definition = PluginDef(name, object(), None, None, {})
+        return self._mount(definition, None, parent, scope_provides=provides)._fiber.ctx
+
+    def _mount(
+        self, definition: PluginDef, config: Any, parent: Any, *,
+        scope_provides: tuple[str, ...] | None = None,
+    ) -> "PluginHandle":
         parent.fiber.assert_active()
+        self._counter += 1
         runtime = self._runtimes.get(definition.key)
         if runtime is None:
-            runtime = _Runtime(definition=definition)
+            runtime = _Runtime(definition=definition, order=self._counter)
             self._runtimes[definition.key] = runtime
-        self._counter += 1
         fiber = Fiber(
             parent=parent,
             definition=definition,
             raw_config=config,
             runtime=runtime,
             uid=self._counter,
+            scope_provides=scope_provides,
         )
         runtime.fibers.append(fiber)
         for name in fiber.inject:
@@ -512,6 +531,24 @@ class Registry:
             for runtime in self._runtimes.values()
             for fiber in runtime.fibers
         ]
+
+    def _fibers_in_scope(self, scope: Any) -> list["Fiber"]:
+        if scope is self.ctx:
+            return self._all_fibers()
+        fibers = []
+        pending = [scope]
+        while pending:
+            context = pending.pop()
+            pending.extend(context._children)
+            fiber = context.fiber
+            if (
+                fiber.ctx is context
+                and fiber.uid is not None
+                and self._runtimes.get(fiber.definition.key) is fiber.runtime
+            ):
+                fibers.append(fiber)
+        # Keep the same order as registry iteration, even for repeated plugins.
+        return sorted(fibers, key=lambda fiber: (fiber.runtime.order, fiber.uid))
 
     def _remove_dependencies(self, fiber: "Fiber") -> None:
         for name in fiber.inject:
@@ -590,13 +627,14 @@ class Fiber(EffectOwner):
         raw_config: Any,
         runtime: _Runtime,
         uid: int,
+        scope_provides: tuple[str, ...] | None = None,
     ) -> None:
         super().__init__()
         self.uid: int | None = uid
         self.parent = parent
         self.runtime = runtime
         self.definition = definition
-        self.inject: dict[str, bool] = definition.inject
+        self.inject = definition.inject
         self._raw_config = raw_config
         self.config: Any = None
         self.state = FiberState.PENDING
@@ -607,7 +645,7 @@ class Fiber(EffectOwner):
         self._parent_cleanup: Callable[[], Any] | None = None
         self._settle_lock = asyncio.Lock()
         self._settle_task: asyncio.Task | None = None
-        self.ctx = parent.extend(fiber=self)
+        self.ctx = parent.extend(fiber=self, _scope_provides=scope_provides)
 
     # -- identity -----------------------------------------------------------
 
@@ -646,11 +684,7 @@ class Fiber(EffectOwner):
         if old_state is new_state:
             return
         self.state = new_state
-        log = logger.info if new_state in {
-            FiberState.RUNNING,
-            FiberState.FAILED,
-            FiberState.DISPOSED,
-        } else logger.debug
+        log = logger.warning if new_state is FiberState.FAILED else logger.debug
         log(
             "plugin.state name=%s from=%s to=%s",
             self.name,
@@ -751,9 +785,10 @@ class Fiber(EffectOwner):
         except BaseException as exc:  # noqa: BLE001 - plugin failure is isolated
             await self._fail_activation(exc)
 
-    async def _fail_ready(self, error: Exception) -> None:
+    async def fail_ready(self, error: Exception) -> bool:
         async with self._settle_lock:
             await self._fail_activation(error)
+        return True
 
     async def _fail_activation(self, exc: BaseException) -> None:
         self._error = exc
@@ -777,6 +812,8 @@ class Fiber(EffectOwner):
 
     def _execute_callback(self) -> Any:
         callback = self.runtime.definition.callback
+        if callback is None:
+            return None
         if inspect.isclass(callback):
             instance = callback(self.ctx, self.config)
             self._instance = instance
@@ -816,7 +853,7 @@ class Fiber(EffectOwner):
             self.ctx.registry._remove_dependencies(self)
             if self in self.runtime.fibers:
                 self.runtime.fibers.remove(self)
-            if not self.runtime.fibers:
+            if not self.runtime.fibers and self.ctx.registry._runtimes.get(self.definition.key) is self.runtime:
                 self.ctx.registry._runtimes.pop(self.runtime.definition.key, None)
         else:
             self._set_state(FiberState.PENDING)
@@ -889,29 +926,23 @@ class PluginHandle:
     @property
     def activation_errors(self) -> tuple[tuple[str, BaseException], ...]:
         """Failures in this owner and its independently activated children."""
-        errors = []
-        for fiber in self._fiber.ctx.registry._all_fibers():
-            ancestor = fiber
-            while isinstance(ancestor, Fiber):
-                if ancestor is self._fiber:
-                    if fiber._error is not None:
-                        errors.append((fiber.name, fiber._error))
-                    break
-                ancestor = ancestor.parent.fiber
-        return tuple(errors)
+        ctx = self._fiber.ctx
+        return tuple(
+            (fiber.name, fiber._error)
+            for fiber in ctx.registry._fibers_in_scope(ctx)
+            if fiber._error is not None
+        )
 
     @property
     def missing_dependencies(self) -> tuple[str, ...]:
         """Required services currently unavailable to this plugin."""
-        missing = set()
-        for fiber in self._fiber.ctx.registry._all_fibers():
-            ancestor = fiber
-            while isinstance(ancestor, Fiber):
-                if ancestor is self._fiber:
-                    missing.update(name for name, required in fiber.inject.items()
-                                   if required and fiber.ctx.get(name, strict=True) is None)
-                    break
-                ancestor = ancestor.parent.fiber
+        ctx = self._fiber.ctx
+        missing = {
+            name
+            for fiber in ctx.registry._fibers_in_scope(ctx)
+            for name, required in fiber.inject.items()
+            if required and fiber.ctx.get(name, strict=True) is None
+        }
         return tuple(sorted(missing))
 
     async def dispose(self) -> None:

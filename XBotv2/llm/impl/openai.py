@@ -6,11 +6,12 @@ import json
 import logging
 from dataclasses import dataclass, field
 from typing import AsyncIterator
+from httpx import TransportError
+from openai import APITimeoutError
 from openai.types.chat.chat_completion_chunk import ChoiceDelta
 from openai.types.completion_usage import CompletionUsage
 from pydantic import JsonValue
 from XBotv2.core.api.provider import (
-    ProviderAssistant,
     ProviderMessage,
     ProviderSystem,
     ProviderTool,
@@ -34,16 +35,14 @@ from XBotv2.core.api.domain import (
     MeasurementUnavailable,
     ModelStop,
     ProviderExtensions,
-    ProviderMeasured,
     TokenCounters,
     ToolCallsRequestedStop,
     UsageDelta,
 )
 from XBotv2.core.api.tools import ToolCall
 from XBotv2.llm.impl.base import BaseProvider
-from XBotv2.llm.impl.config import merge_request_extras
+from XBotv2.core.api.domain import merge_json_objects
 from XBotv2.llm.impl.client import _parse_tool_args, _provider_arguments
-from XBotv2.llm.impl.provider_errors import normalize_sdk_provider_error, provider_context_overflow
 from XBotv2.llm.impl.helpers import attachment_prompt, tool_content, provider_usage, resolved_image_data
 
 
@@ -69,6 +68,7 @@ class OpenAICompatibleProvider(BaseProvider):
         request_timeout_seconds: float | None = 60.0,
         input_modalities: list[str] | None = None,
         output_token_parameter: str = "max_tokens",
+        replay_reasoning: bool = False,
     ) -> None:
         from openai import AsyncOpenAI
 
@@ -85,6 +85,7 @@ class OpenAICompatibleProvider(BaseProvider):
         if base_url:
             kwargs["base_url"] = base_url
         self._output_token_parameter = output_token_parameter
+        self._replay_reasoning = replay_reasoning
         self._extra_body = {} if extra_body is None else dict(extra_body)
         if extra_headers:
             kwargs["default_headers"] = dict(extra_headers)
@@ -93,12 +94,20 @@ class OpenAICompatibleProvider(BaseProvider):
     # Documented OpenAI-compatible overflow discriminators.  llama.cpp reports
     # the oversized-context case as a 400 with this type instead of a code.
     _OVERFLOW_TYPES = frozenset({"exceed_context_size_error"})
-    _OVERFLOW_CODES = frozenset({"context_length_exceeded", "prompt_too_long"})
+    _OVERFLOW_CODES = frozenset({
+        "context_length_exceeded", "context_window_exceeded", "max_context_length_exceeded",
+        "prompt_too_long", "input_too_long",
+    })
 
     async def close(self) -> None:
         await self.client.close()
 
     def normalize_provider_error(self, error: Exception):
+        from XBotv2.llm.impl.provider_errors import (
+            normalize_sdk_provider_error,
+            provider_context_overflow,
+        )
+
         overflow = provider_context_overflow(
             error,
             types=self._OVERFLOW_TYPES,
@@ -115,6 +124,7 @@ class OpenAICompatibleProvider(BaseProvider):
             "model": selection.route.model,
             "messages": openai_messages(
                 request.messages,
+                replay_reasoning=self._replay_reasoning,
             ),
             "tools": [openai_tool_schema(tool) for tool in request.tools] or None,
             "stream": True,
@@ -127,7 +137,7 @@ class OpenAICompatibleProvider(BaseProvider):
         if generation.mode.kind == "reasoning":
             api_kwargs["reasoning_effort"] = generation.mode.effort
         derived_extra_body: dict[str, JsonValue] = {}
-        extra_body = merge_request_extras(
+        extra_body = merge_json_objects(
             derived_extra_body,
             self._extra_body,
         )
@@ -189,6 +199,14 @@ class OpenAICompatibleProvider(BaseProvider):
                 if finish_reason:
                     stop_reason = finish_reason
 
+        except APITimeoutError as error:
+            from XBotv2.llm.impl.provider_errors import OpenAITransportError
+
+            # SDK 3 wraps SSE read timeouts in the same error used before headers.
+            cause = error.__cause__
+            if isinstance(cause, (TransportError, OpenAITransportError)):
+                raise cause from None
+            raise
         finally:
             await response.close()
 
@@ -258,9 +276,16 @@ def _openai_reasoning(delta: ChoiceDelta) -> str:
 
 def openai_messages(
     messages: tuple[ProviderMessage, ...],
+    *,
+    replay_reasoning: bool = False,
 ) -> list[dict[str, JsonValue]]:
     result: list[dict[str, JsonValue]] = []
+    # Parallel calls must all receive their tool replies before any user content.
+    media_results: list[dict[str, JsonValue]] = []
     for message in messages:
+        if media_results and not isinstance(message, ProviderTool):
+            result.extend(media_results)
+            media_results.clear()
         if isinstance(message, ProviderSystem):
             result.append({"role": "system", "content": "\n\n".join(part.text for part in message.parts)})
             continue
@@ -272,6 +297,12 @@ def openai_messages(
                     "tool_call_id": message.call_id,
                 }
             )
+            media = tuple(part for part in message.parts if isinstance(part, ResolvedMediaPart))
+            if media:
+                media_results.append({
+                    "role": "user",
+                    "content": _openai_content(media, f"Media output from tool call {message.call_id}"),
+                })
             continue
         role = "user" if isinstance(message, ProviderUser) else "assistant"
         parts = message.parts
@@ -282,12 +313,17 @@ def openai_messages(
                 attachment_prompt(message),
             ),
         }
+        if replay_reasoning and role == "assistant":
+            reasoning = "".join(part.text for part in parts if isinstance(part, ReasoningPart))
+            if reasoning:
+                item["reasoning_content"] = reasoning
         tool_calls = [part for part in parts if isinstance(part, ToolCall)]
         if tool_calls:
             item["tool_calls"] = [
                 openai_tool_call(tool_call) for tool_call in tool_calls
             ]
         result.append(item)
+    result.extend(media_results)
     return result
 
 
@@ -416,6 +452,7 @@ def create_openai_provider(provider_config, model_config):
         **_provider_arguments(provider_config, model_config),
         extra_headers=provider_config.headers or None,
         output_token_parameter=model_config.output_token_parameter,
+        replay_reasoning=provider_config.compatibility.replay_reasoning,
     )
 
 

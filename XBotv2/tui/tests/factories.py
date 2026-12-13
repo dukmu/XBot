@@ -124,7 +124,10 @@ def snapshot(**overrides: Any) -> OpenSessionResponse:
         status_slots=overrides.pop("status_slots", {}),
         event_cursor=overrides.pop("event_cursor", 0),
         pending_inputs=overrides.pop("pending_inputs", ()),
-        pending_interactions=overrides.pop("pending_interactions", ()),
+        pending_interactions=tuple(
+            item if isinstance(item, dict) else item.model_dump(mode="json")
+            for item in overrides.pop("pending_interactions", ())
+        ),
         **overrides,
     )
     return OpenSessionResponse(data=opened)
@@ -314,6 +317,7 @@ class ScriptedBackend:
     jobs_error: BaseException | None = None
     job_reads: list[tuple[str, str]] = field(default_factory=list)
     interrupts: int = 0
+    review_takeovers: list[tuple[str, str, str | None]] = field(default_factory=list)
     interaction_responses: list[dict[str, Any]] = field(default_factory=list)
     interrupt_cancelled: bool = True
     interrupt_error: BaseException | None = None
@@ -371,16 +375,6 @@ class ScriptedBackend:
     agents: Any = None
     agents_error: BaseException | None = None
     agent_reads: int = 0
-    policy: Any = None
-    policy_error: BaseException | None = None
-    policy_reads: int = 0
-    plugin_config: Any = None
-    plugin_config_error: BaseException | None = None
-    plugin_config_reads: int = 0
-    plugin_config_scopes: list[str] = field(default_factory=list)
-    plugin_config_updates: list[dict[str, Any]] = field(default_factory=list)
-    plugin_config_update_error: BaseException | None = None
-    plugin_config_update_result: Any = None
     selections: list[dict[str, Any]] = field(default_factory=list)
     selection_error: BaseException | None = None
 
@@ -396,63 +390,19 @@ class ScriptedBackend:
             raise self.agents_error
         return self.agents if self.agents is not None else agent_list()
 
-    async def list_configuration(self, session_id: str, thread_id: str):
+    async def list_configuration(self, session_id: str, thread_id: str, *, overlay_only=False):
         from XBotv2.config.api.resources import ConfigurationCatalog
         return ConfigurationCatalog(resources=())
 
-    async def get_configuration(self, session_id: str, thread_id: str, resource_id: str, *, scope: str):
+    async def get_configuration(
+        self, session_id: str, thread_id: str, resource_id: str, *, scope: str, overlay_only=False
+    ):
         raise ValueError("Unknown configuration resource")
 
-    async def save_configuration(self, session_id: str, thread_id: str, document):
+    async def save_configuration(
+        self, session_id: str, thread_id: str, document, *, overlay_only=False
+    ):
         raise ValueError("Unknown configuration resource")
-
-    async def get_session_policy(self, session_id: str) -> Any:
-        self.policy_reads += 1
-        if self.policy_error is not None:
-            raise self.policy_error
-        if self.policy is not None:
-            return self.policy
-        from XBotv2.config.api.protocol import SessionPolicyResponse
-
-        return SessionPolicyResponse(session_id=session_id)
-
-    async def list_plugin_config(
-        self, session_id: str, thread_id: str, *, scope: str = "workspace"
-    ) -> Any:
-        self.plugin_config_reads += 1
-        self.plugin_config_scopes.append(scope)
-        if self.plugin_config_error is not None:
-            raise self.plugin_config_error
-        if self.plugin_config is not None:
-            return self.plugin_config
-        from XBotv2.config.api.contracts import PluginConfigCatalog
-
-        return PluginConfigCatalog(
-            scope=scope, workspace_root="/workspace", revision="empty"
-        )
-
-    async def update_plugin_config(
-        self,
-        session_id: str,
-        thread_id: str,
-        plugin_id: str,
-        patch: Any,
-    ) -> Any:
-        self.plugin_config_updates.append(
-            {
-                "session_id": session_id,
-                "thread_id": thread_id,
-                "plugin_id": plugin_id,
-                "patch": patch,
-            }
-        )
-        if self.plugin_config_update_error is not None:
-            raise self.plugin_config_update_error
-        if self.plugin_config_update_result is not None:
-            return self.plugin_config_update_result
-        return await self.list_plugin_config(
-            session_id, thread_id, scope=patch.scope
-        )
 
     def _record_selection(self, **fields: Any) -> None:
         self.selections.append(fields)
@@ -534,7 +484,7 @@ class ScriptedBackend:
         return HistoryPage(items=(), older_cursor=None)
 
     async def list_display_messages(self, session_id: str, thread_id: str, *, cursor=None, limit=50, before_id=None, after_id=None):
-        from XBotv2.session.api.records import DisplayBody, DisplayRecord, AssistantRecord, HumanInputRecord, RuntimeNoticeRecord, ToolRecord, CompactionSummaryRecord
+        from XBotv2.session.api.records import DisplayBody, DisplayHistoryPage, DisplayRecord, AssistantRecord, HumanInputRecord, RuntimeNoticeRecord, ToolRecord, CompactionSummaryRecord
         import json
         if cursor is not None or before_id is not None or after_id is not None:
             page = await self.list_messages(session_id, thread_id, cursor=cursor, limit=limit, before_id=before_id, after_id=after_id)
@@ -556,7 +506,7 @@ class ScriptedBackend:
                 outcome = item.outcome
                 text = "".join(part.text for part in outcome.output.parts if hasattr(part, "text")) if hasattr(outcome, "output") else ""
                 records.append(DisplayRecord(kind=item.kind, id=item.id, fields={"args": preview(json.dumps({})), "result": preview(text)}, tool_name=item.call.name, call_id=item.call.id, outcome=outcome.kind, artifacts=outcome.output.artifacts if hasattr(outcome, "output") else ()))
-        return HistoryPage(tuple(records), page.older_cursor, page.newer_cursor)
+        return DisplayHistoryPage(items=tuple(records), older_cursor=page.older_cursor, newer_cursor=page.newer_cursor)
 
     # --- reads --------------------------------------------------------
     async def list_threads(self, session_id: str, *, limit: int = 100, cursor: str | None = None, parent_thread_id: str | None = None, kind: str | None = None) -> Any:
@@ -578,6 +528,10 @@ class ScriptedBackend:
             if item.thread_id == thread_id:
                 return item
         raise ValueError(f"thread {thread_id!r} not found")
+
+    async def list_pending_interactions(self, session_id: str):
+        from XBotv2.interactions.api.protocol import PendingSessionInteractions
+        return PendingSessionInteractions()
 
     async def list_jobs(self, session_id: str, thread_id: str) -> Any:
         self.job_reads.append((session_id, thread_id))
@@ -615,6 +569,12 @@ class ScriptedBackend:
              "status": "interrupting", "cancelled": self.interrupt_cancelled},
         )()
 
+    async def take_over_permission_review(
+        self, session_id: str, thread_id: str, *, request_id: str | None = None,
+    ) -> bool:
+        self.review_takeovers.append((session_id, thread_id, request_id))
+        return False
+
     async def respond_permission(
         self,
         session_id: str,
@@ -640,7 +600,8 @@ class ScriptedBackend:
         thread_id: str,
         *,
         request_id: str,
-        answer: str,
+        answer: str | None = None,
+        skip: bool = False,
     ) -> InteractionResponse:
         self.interaction_responses.append({
             "kind": "user_input",
@@ -648,6 +609,7 @@ class ScriptedBackend:
             "thread_id": thread_id,
             "request_id": request_id,
             "answer": answer,
+            **({"skip": True} if skip else {}),
         })
         return InteractionResponse(request_id=request_id)
 
@@ -727,7 +689,7 @@ class RecordingView:
     queues: list[Any] = field(default_factory=list)
     composers: list[Any] = field(default_factory=list)
     interactions: list[Any] = field(default_factory=list)
-    thinking_activity: list[str | bool] = field(default_factory=list)
+    thinking_activity: list[bool] = field(default_factory=list)
     pages: list[str] = field(default_factory=list)
     tail_calls: int = 0
     #: Whether the reader is following the tail; tests flip it to stand in for a
@@ -742,13 +704,10 @@ class RecordingView:
     def reader_at_end(self) -> bool:
         return self.at_end
 
-    async def render_transcript(self, state: Any, *, thinking: str | bool) -> bool:
+    async def render_transcript(self, state: Any, *, thinking: bool) -> bool:
         self.transcripts.append(state)
         self.thinking_activity.append(thinking)
         return True
-
-    async def render_activity(self, text: str | bool) -> None:
-        self.thinking_activity.append(text)
 
     def render_status(self, model: Any) -> None:
         self.statuses.append(model)

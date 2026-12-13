@@ -3,24 +3,29 @@
 The hint is a pure function of the facts (``composer_hint``), so the wording can
 be checked without a terminal. Two things it must get right:
 
-* while a turn runs, Enter and Ctrl+Enter/Alt+S steer the next model step;
+* Enter uses the configured mode, Alt+N waits for the next step, and Tab queues a new turn;
 * a blocking prompt outranks the running hint, because that is what the user has
   to act on.
 """
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
-from typing import Any, Awaitable, Callable, Literal
+from typing import Any
 
 from textual.containers import Horizontal, Vertical
 from textual.events import Key
 from textual.widgets import Static, TextArea
 
-from XBotv2.tui.impl.status import Connection, Interaction, Interrupt, ServerTurn, StatusFacts
+from XBotv2.core.api.domain import InputDelivery
+from XBotv2.tui.impl.status import Interaction, Interrupt, ServerTurn, StatusFacts
 
-InputDelivery = Literal["queue", "steer"]
-SubmitCallback = Callable[[str, InputDelivery], Awaitable[None] | None]
+SubmitCallback = Callable[[str, InputDelivery | None], Awaitable[None] | None]
+HistoryCallback = Callable[[int, bool], Awaitable[bool]]
+_SEND_KEYS: dict[str, InputDelivery | None] = {
+    "enter": None, "ctrl+enter": "steer", "alt+s": "steer", "alt+n": "next-step",
+}
 
 COMPOSER_CSS = """
 Composer {
@@ -30,8 +35,9 @@ Composer {
 Composer > .composer-hint {
     height: auto;
     width: 1fr;
-    padding: 0 1;
-    color: $text-muted;
+    padding-left: 2;
+    color: ansi_default;
+    text-style: dim;
 }
 Composer > .composer-row {
     height: auto;
@@ -40,7 +46,7 @@ Composer > .composer-row {
 Composer .composer-prompt {
     height: 1;
     width: 2;
-    color: $accent;
+    color: ansi_default;
     text-style: bold;
 }
 Composer #composer-input {
@@ -50,12 +56,22 @@ Composer #composer-input {
     width: 1fr;
     border: none;
     padding: 0;
-    background: $background;
+    background: ansi_default;
+    color: ansi_default;
 }
 Composer #composer-input:focus { border: none; }
+Composer #composer-input .text-area--cursor-line { background: transparent; }
+Composer #composer-input .text-area--placeholder {
+    color: ansi_default;
+    text-style: dim;
+}
+Composer #composer-input:ansi .text-area--cursor {
+    color: ansi_default;
+    background: transparent;
+    text-style: reverse;
+}
 """
 
-_DEFAULT_HINT = ""
 _READ_ONLY_HINT = "viewing another thread — read-only"
 
 
@@ -88,33 +104,28 @@ def _attachment_note(count: int) -> str:
     return f"{count} image{'s' if count != 1 else ''} attached"
 
 
-def composer_hint(model: ComposerModel) -> str:
+def composer_hint(model: ComposerModel, *, draft: str = "") -> str:
     facts = model.facts
-    running = facts.server_turn is ServerTurn.RUNNING or facts.turn_open
     if model.queue_editing:
         return "Editing queued input · Enter save · Esc cancel · Shift+Enter newline"
     if model.read_only:
         return _READ_ONLY_HINT
-    if facts.interaction is Interaction.PERMISSION:
-        return "Approval required — choose above"
-    if facts.interaction is Interaction.USER_INPUT:
-        return "Answer required — respond above"
+    if facts.interaction is not Interaction.NONE:
+        return ""
     if facts.interrupt is Interrupt.REQUESTED:
         return "Interrupting…"
     if model.submission_in_flight:
         return "Sending…"
     if facts.compaction:
         return "Compacting conversation…"
-    if model.pending_images > 0 and running:
-        return (
-            f"{_attachment_note(model.pending_images)} — "
-            "Enter/Ctrl+Enter/Alt+S steer"
-        )
-    if model.pending_images > 0:
-        return f"{_attachment_note(model.pending_images)} — Enter sends"
-    if running:
-        return ""
-    return _DEFAULT_HINT
+    hint = _attachment_note(model.pending_images) if model.pending_images else ""
+    content = draft.lstrip()
+    if not content or content.startswith("/"):
+        return hint
+    keys = "Enter send · Shift+Enter newline"
+    if facts.server_turn is ServerTurn.RUNNING or facts.turn_open:
+        keys = "Enter send · Ctrl+Enter steer · Alt+N next step · Tab queue"
+    return f"{hint} · {keys}" if hint else keys
 
 
 def composer_placeholder(model: ComposerModel) -> str:
@@ -128,7 +139,9 @@ def composer_placeholder(model: ComposerModel) -> str:
         return "waiting for an answer"
     if facts.compaction:
         return "compacting conversation"
-    return ""
+    if running:
+        return "Send a follow-up"
+    return "Ask XBot anything"
 
 
 class ComposerInput(TextArea):
@@ -142,23 +155,38 @@ class ComposerInput(TextArea):
         on_submit: SubmitCallback,
         id: str | None = None,
         completion: Any = None,
+        on_history: HistoryCallback | None = None,
     ) -> None:
         super().__init__("", id=id, soft_wrap=True, show_line_numbers=False, compact=True)
         self.on_submit = on_submit
         # An image-only message is legitimate; the model decides.
         self.may_submit_empty = False
         self.completion = completion
+        self.on_history = on_history
+        self.turn_running = False
+
+    def choose_completion(self, index: int | None = None, *, submit: bool = False) -> None:
+        if not self.completion.matches_text(self.text):
+            return
+        accepted = self.completion.accept(index, submit=submit)
+        if accepted is not None:
+            self.load_text(accepted)
+            self.cursor_location = (0, len(accepted))
+
+    def check_consume_key(self, key: str, character: str | None = None) -> bool:
+        if character == "?" and not self.text and not self.may_submit_empty:
+            return False
+        return super().check_consume_key(key, character)
 
     async def _on_key(self, event: Key) -> None:
         completion = self.completion
-        if completion is not None and completion.visible:
-            if event.key == "tab":
+        if completion is not None and completion.matches_text(self.text):
+            if event.key in {"tab", "enter"}:
                 event.stop()
                 event.prevent_default()
-                accepted = completion.accept()
-                if accepted is not None:
-                    self.load_text(accepted)
-                    self.cursor_location = (0, len(accepted))
+                self.choose_completion(submit=event.key == "enter")
+                if event.key == "enter":
+                    await self.submit()
                 return
             if event.key in {"up", "down"}:
                 event.stop()
@@ -170,17 +198,25 @@ class ComposerInput(TextArea):
                 event.prevent_default()
                 completion.dismiss()
                 return
-        if event.key in {"ctrl+enter", "alt+s"}:
+        if event.key in {"up", "down"} and self.on_history is not None:
+            direction = -1 if event.key == "up" else 1
+            row = self.wrapped_document.location_to_offset(self.cursor_location).y
+            edge = 0 if direction < 0 else self.wrapped_document.height - 1
+            if self.selection.is_empty and await self.on_history(direction, row == edge):
+                event.stop()
+                event.prevent_default()
+                return
+        if event.key in _SEND_KEYS:
             event.stop()
             event.prevent_default()
-            await self.submit(delivery="steer")
+            await self.submit(delivery=_SEND_KEYS[event.key])
             return
-        if event.key == "enter":
+        if event.key == "tab" and self.turn_running and (self.text.strip() or self.may_submit_empty):
             event.stop()
             event.prevent_default()
-            await self.submit(delivery="steer")
+            await self.submit(delivery="queue")
             return
-        if event.key == "shift+enter":
+        if event.key in {"shift+enter", "alt+j"}:
             event.stop()
             event.prevent_default()
             if not self.read_only:
@@ -188,7 +224,7 @@ class ComposerInput(TextArea):
             return
         await super()._on_key(event)
 
-    async def submit(self, *, delivery: InputDelivery) -> bool:
+    async def submit(self, *, delivery: InputDelivery | None = None) -> bool:
         """Hand the line to the app.
 
         Whether it may be *sent* is not decided here: a read-only thread view
@@ -215,6 +251,7 @@ class Composer(Vertical):
         on_submit: SubmitCallback,
         id: str | None = None,
         completion: Any = None,
+        on_history: HistoryCallback | None = None,
     ) -> None:
         super().__init__(id=id)
         self._hint_text = ""
@@ -223,7 +260,7 @@ class Composer(Vertical):
         self._hint = Static("", classes="composer-hint")
         self._prompt = Static("❯", classes="composer-prompt")
         self._input = ComposerInput(
-            on_submit=on_submit, id="composer-input", completion=completion
+            on_submit=on_submit, id="composer-input", completion=completion, on_history=on_history,
         )
 
     def compose(self):
@@ -260,12 +297,23 @@ class Composer(Vertical):
         """Apply a model: hint, placeholder, and whether input is accepted."""
         self._model = model
         model = replace(model, queue_editing=self._queue_editing)
-        self._hint_text = composer_hint(model)
-        if str(self._hint.content) != self._hint_text:
-            self._hint.update(self._hint_text)
-        self._hint.display = bool(self._hint_text)
+        self._update_hint(model)
         self._input.placeholder = composer_placeholder(model)
         self._input.may_submit_empty = model.pending_images > 0 and not model.queue_editing
+        self._input.turn_running = not model.queue_editing and (
+            model.facts.server_turn is ServerTurn.RUNNING or model.facts.turn_open
+        )
+
+    def on_text_area_changed(self, event: TextArea.Changed) -> None:
+        if self._model is not None and event.text_area is self._input:
+            self._update_hint(replace(self._model, queue_editing=self._queue_editing))
+
+    def _update_hint(self, model: ComposerModel) -> None:
+        hint = composer_hint(model, draft=self.text)
+        if hint != self._hint_text:
+            self._hint_text = hint
+            self._hint.update(hint)
+        self._hint.display = bool(hint)
 
 
 __all__ = [

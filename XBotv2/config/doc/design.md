@@ -1,25 +1,36 @@
 # Configuration
 
-The config plugin resolves plugin trees and session policy, expands runtime variables, and exposes session settings through `SETTINGS` (`api/contracts.py`). The shared `core.api.domain.UserContext` identity is used when constructing model context. Policy changes emit `POLICY_CHANGED` (`api/events.py`); HTTP wire models live in `api/protocol.py`.
+## Plugin contract
 
-It depends on loader tree types, permissions and sandbox policy models, runtime paths and variables. Resolution reads configuration and workspace files; policy updates write session overlays and emit an event. The service retains session paths and runtime options and resolves the tree when queried; session overlays are persisted on disk. `ConfigPluginConfig` defaults to an empty `instructions` string and a `UserContext` with `default-user`, `User`, `terminal` and `interactive`. Plugin trees combine built-in, global, workspace and session layers; runtime variables are expanded for the active thread when the tree is resolved. The runtime application and loader roots remain outside this migration.
+### Loading and configuration
 
-Session policy updates through the policy operation notify each active thread in that session. Each thread
-resolves the persisted overlay using its own variables and runtime overrides
-before its permission and sandbox handlers apply the change. Newly opened
-threads resolve the current overlay on startup. The generic plugin configuration
-editor retains its separate new-session application boundary.
+Tree `config` mounts process and thread facets in the Agent and server profiles. The process needs `runtime_paths`. The thread publishes `SETTINGS`. `ConfigPluginConfig` includes `instructions` and `user`. Raw overlay edits apply at the next startup.
 
-`RuntimeConfig` contains resolved instructions and tool selection for Agent composition. The Agent loop reads memory separately through `SETTINGS.memory()` when it constructs the engine.
+### Public surfaces and ownership
 
-The implementation owns routes, seed resources and persistence details. For example:
+`SETTINGS` resolves a plugin by tree ID. `CONFIG_RESOURCES` registers owner configuration resources for the generic HTTP/TUI editor. A revision mismatch returns 409.
 
-```python
-from XBotv2.config.api.contracts import SETTINGS, PatchPolicy
+### Events and failure behavior
 
-user = ctx.require(SETTINGS).user_context()
-await ctx.require(SETTINGS).update_policy(PatchPolicy(permissions={"shell": "ask"}))
-```
+After a structured session settings write, Config emits `PLUGIN_CONFIG_CHANGED(PluginConfigChanged(plugin_id))` in each live thread. Owners decide how to reload. `COPY_SESSION` stages the session overlay and `SESSION_DISCARDING` removes it.
+
+### Model context and cache
+
+Effective user identity and instructions reach the context builder through `SETTINGS`. Changing those values or expanding a different runtime variable can change the system message. Editing an unrelated owner document contributes no model text.
+
+### State and lifecycle
+
+The raw YAML overlay is the persisted source. The write barrier and revision check serialize updates. Plugin forms write block-style YAML with four spaces per nesting level and retain the file's opening comments. The YAML source editor preserves text as entered, including other comments and manual formatting. JSON schema and Runtime variables are projections of the mounted owner and thread.
+
+### Verification
+
+Use `tests/integration/test_http_transport.py` to exercise session configuration revisions and resume. Compare an untouched session's request to one with a changed user name or instruction.
+
+The Config plugin resolves built-in, global, workspace, and session overlays, expands runtime variables, and exposes the thread's settings through `SETTINGS`. Each mounted plugin validates and interprets its own configuration.
+
+A plugin can read its effective settings, raw session overrides, and the revision of the session document. Its structured commands can replace those overrides with a revision check. Config serializes the update with other YAML writes, then emits `PLUGIN_CONFIG_CHANGED` in each live thread of that session. Each subscriber resolves the updated configuration with its own thread variables. Newly opened threads read the saved overlay during loading. Raw YAML editing follows the next-start application boundary.
+
+The AgentLoop reads the shared user identity and memory through `SETTINGS.user_context()` and `SETTINGS.memory()`.
 
 The process-level `CONFIG_RESOURCES` service lets owning plugins register a
 namespace and contribute editable configuration resources. Clients enumerate
@@ -28,8 +39,28 @@ save a resource at the same path followed by `/{resource_id}?scope=...`.
 Documents carry the resource id, scope, revision, content, and optional JSON
 schema. A stale revision is rejected with 409; unknown resources return 404.
 Owners declare supported scopes, presentation format and when changes apply.
-The configuration owner contributes schema-backed plugin settings, the raw
-plugin overlay (including plugins without a schema), and immediate session
-policy. The Agents owner contributes Agent definition documents. Other plugins
-can add resources without changing the client. Session policy updates use the
-existing policy operation and notify live session scopes.
+Config contributes schema-backed settings, the raw overlay, and the read-only Runtime variables resource. Plugin forms show the selected scope's overrides and the lower-layer values. The settings catalog preserves variable references in source configuration. The Runtime variables resource reads the active thread's `$${name}` values from the session. Agents contributes Agent definition documents. Other plugins register their own configuration resources with the same service.
+
+Programmatic runtime overrides apply after file and per-launch overlays. The
+process, session, and thread share these overrides through the scope loader.
+
+## Complete configuration example
+
+Paste this overlay into the applicable [configuration file](../../loader/doc/design.md#configuration-files).
+
+Use `instructions` for standing instructions sent in the system context. An empty
+string adds no instructions. `user` supplies the four identity fields used by
+clients and thread startup. Keep a stable `user_id` when changing the visible
+`user_name`.
+
+```yaml
+plugins:
+- id: config
+  config:
+    instructions: ''
+    user:
+      user_id: default-user
+      user_name: User
+      platform: terminal
+      session_type: interactive
+```

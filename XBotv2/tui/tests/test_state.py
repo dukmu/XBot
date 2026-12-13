@@ -27,6 +27,7 @@ from XBotv2.agentloop.api.outputs import (
     AssistantTextDelta,
     LoopError,
     LoopTurnEnded,
+    UsageObserved,
     StartedToolCall,
     ToolCallsStarted as LoopToolCallsStarted,
     TurnCancelled as CancelledOutcome,
@@ -54,6 +55,7 @@ from XBotv2.core.api.domain import (
     TokenCounters,
     TurnId,
     TurnRequest,
+    UsageDelta,
     UsageSnapshot,
 )
 from XBotv2.core.api.history import HistoryPage
@@ -69,8 +71,6 @@ from XBotv2.core.api.tools import (
     ToolOutput,
     ToolSucceeded,
 )
-from XBotv2.goal.api.events import GoalChanged
-from XBotv2.goal.api.models import ActiveGoal, CompleteGoal, GoalSnapshot, GoalStats
 from XBotv2.interactions.api.models import (
     Answered,
     ClientNotice as ClientNoticeModel,
@@ -96,6 +96,7 @@ from XBotv2.tui.impl.events import (
     InteractionOpened,
     InteractionResolved,
     InterruptAsked,
+    InterruptFailed,
     InterruptSettled,
     StreamGapDetected,
     TurnCancelled,
@@ -109,7 +110,7 @@ from XBotv2.tui.impl.state import (
     SessionState,
     reduce,
 )
-from XBotv2.tui.impl.status import Connection, Interaction, Interrupt, ServerTurn, Status, derive
+from XBotv2.tui.impl.status import Connection, Interrupt, ServerTurn, Status, derive
 from XBotv2.tui.impl.timeline import (
     AssistantEntry,
     Delivery,
@@ -279,7 +280,7 @@ def configured(*, agent_name: str = "XBotv2", provider: str = "p", model: str = 
     return AgentConfiguredEvent(runtime_selection=selection)
 
 
-def notice(text: str = "heads up", level: str = "info") -> ClientNotice:
+def notice(text: str = "heads up", level: str = "info") -> ClientNoticeModel:
     return ClientNoticeModel(message=text, level=level, source="test")
 
 
@@ -514,6 +515,12 @@ def test_snapshot_does_not_invent_a_running_turn() -> None:
     assert derive(state.facts) is Status.READY
 
 
+def test_switching_threads_does_not_carry_the_previous_threads_turn() -> None:
+    state = session(connected(), snapshot(), turn_started(), snapshot(thread_id="child"))
+    assert state.facts.server_turn is ServerTurn.UNKNOWN
+    assert not state.facts.turn_open
+
+
 def test_watchdog_idle_settles_a_turn_whose_terminal_frame_was_lost() -> None:
     state = session(
         connected(),
@@ -589,64 +596,14 @@ def test_runtime_input_history_is_an_inspectable_context_notice() -> None:
     assert kinds(state) == [EntryKind.NOTICE]
     notice = state.timeline.get("notice-1")
     assert isinstance(notice, NoticeEntry)
-    assert notice.text == "Context · goal · round"
+    assert notice.text == "context(goal) · round"
     assert notice.detail == "reminder"
 
 
-def test_goal_notice_shows_public_state_executions_and_usage() -> None:
-    state = session(GoalChanged(snapshot=GoalSnapshot(
-        state=ActiveGoal(
-            goal_id="goal-1",
-            revision=2,
-            objective="Ship the release",
-            started_at=1.0,
-            stats=GoalStats(
-                rounds_started=3,
-                tool_calls=7,
-                input_tokens=120,
-                output_tokens=30,
-            ),
-        ),
-        activation="armed",
-    )))
-
-    notice = state.timeline.get("goal:active")
-    assert isinstance(notice, NoticeEntry)
-    assert notice.text == "Goal active · Ship the release"
-
-
-def test_disarmed_active_goal_reads_as_paused() -> None:
-    state = session(GoalChanged(snapshot=GoalSnapshot(
-        state=ActiveGoal(
-            goal_id="goal-1",
-            revision=2,
-            objective="Ship the release",
-            started_at=1.0,
-        ),
-        activation="disarmed",
-    )))
-
-    notice = state.timeline.get("goal:active")
-    assert isinstance(notice, NoticeEntry)
-    assert notice.text == "Goal paused · Ship the release"
-
-
-def test_terminal_goal_notice_names_the_state_and_objective() -> None:
-    state = session(GoalChanged(snapshot=GoalSnapshot(
-        state=CompleteGoal(
-            goal_id="goal-1",
-            revision=3,
-            objective="Ship the release",
-            started_at=1.0,
-            finished_at=4.0,
-            reason="Release published",
-            stats=GoalStats(rounds_started=3),
-        ),
-    )))
-
-    notice = state.timeline.get("goal:active")
-    assert isinstance(notice, NoticeEntry)
-    assert notice.text == "Goal complete · Ship the release"
+def test_plugin_status_slots_are_available_with_a_closed_thread() -> None:
+    slots = {"goal": "Goal paused", "other-plugin": "Available"}
+    state = session(thread(status="inactive", status_slots=slots))
+    assert state.status_slots == slots
 
 
 def test_live_runtime_input_matches_history_without_creating_a_user_turn() -> None:
@@ -1079,7 +1036,7 @@ def test_settled_interrupt_that_never_landed_does_not_claim_success() -> None:
     tools open for good. Ported from the runtime-compat work on
     ``fix-runtime-stream-context-compat``.
     """
-    state = session(connected(), turn_started(), InterruptAsked(), InterruptSettled(cancelled=False))
+    state = session(connected(), turn_started(), InterruptAsked(), InterruptSettled())
     assert state.facts.interrupt is Interrupt.NONE
     assert state.facts.server_turn is ServerTurn.IDLE
     assert state.facts.turn_open is False
@@ -1091,9 +1048,41 @@ def test_settled_interrupt_that_never_landed_does_not_claim_success() -> None:
 
 
 def test_settled_interrupt_ends_the_turn() -> None:
-    state = session(connected(), turn_started(), InterruptAsked(), InterruptSettled(cancelled=True))
+    state = session(connected(), turn_started(), InterruptAsked(), InterruptSettled())
     assert state.facts.turn_open is False
     assert derive(state.facts) is Status.READY
+
+
+def test_failed_interrupt_keeps_the_turn_and_its_tools_running() -> None:
+    state = session(
+        connected(), turn_started(), tool_started(call("c1")), InterruptAsked(),
+        InterruptFailed(message="Could not stop the task: connection lost"),
+    )
+    assert derive(state.facts) is Status.RUNNING
+    assert state.facts.interrupt is Interrupt.NONE
+    assert state.timeline.get("c1").status == "running"
+    assert any(getattr(entry, "message", "").endswith("connection lost") for entry in state.timeline)
+
+
+def test_turn_summary_uses_server_totals_when_some_events_were_missed() -> None:
+    def finish(turn, uncached, cached, output, requests):
+        counters = TokenCounters(input=uncached, cache_read=cached, output=output)
+        return TurnFinished(payload=LoopTurnEnded(
+            turn=turn, outcome=FinishedOutcome(stop_reason="completed"), duration_ms=1200,
+            usage=UsageDelta(counters=counters), model_requests=requests,
+        ))
+
+    state = session(
+        connected(), turn_started(1), finish(1, 20, 80, 12, 1),
+        turn_started(2), UsageObserved(usage=UsageDelta(counters=TokenCounters(input=4))),
+        finish(2, 5, 295, 7, 3),
+    )
+    first = state.timeline.get("local:turn-summary:1").text
+    second = state.timeline.get("local:turn-summary:2").text
+    assert "100 in / 12 out" in first and "1 model request" in first
+    assert "300 in / 7 out" in second and "3 model requests" in second
+    assert "5 cache-miss in" in second
+    assert state.last_turn_metrics.tokens.input == 5
 
 
 # --- interactions ---------------------------------------------------------
@@ -1186,6 +1175,9 @@ def test_context_tokens_track_the_reported_context_size() -> None:
 
 
 def test_compaction_makes_the_status_visible_then_returns_a_summary() -> None:
+    from XBotv2.session.api.records import DisplayBody, DisplayHistoryPage, DisplayRecord
+    from XBotv2.tui.impl.events import DisplayHistoryLoaded
+
     state = session(connected(), compaction_started())
     assert derive(state.facts) is Status.COMPACTING
     assert len(state.timeline) == 0
@@ -1194,6 +1186,14 @@ def test_compaction_makes_the_status_visible_then_returns_a_summary() -> None:
     entry = next(iter(state.timeline))
     assert isinstance(entry, NoticeEntry)
     assert entry.detail == "kept the gist"
+
+    summary = DisplayRecord(
+        id=entry.id, kind="compaction_summary",
+        fields={"summary": DisplayBody(preview="kept the gist", length=13)},
+    )
+    reduce(state, DisplayHistoryLoaded(DisplayHistoryPage(items=(), active_compaction=summary)))
+    reduce(state, compaction_completed(summary="kept the gist"))
+    assert state.timeline.ids() == (summary.id,)
 
 
 def test_failed_compaction_is_visible() -> None:
@@ -1260,13 +1260,13 @@ def test_running_jobs_are_visible_while_the_thread_is_idle() -> None:
     assert derive(state.facts) is Status.READY, "the thread itself is idle"
 
 
-def test_job_updates_replace_by_id_instead_of_appending() -> None:
+def test_terminal_job_updates_remove_the_active_row() -> None:
     state = session(
         connected(),
         JobUpdatedEvent(view=job("j1", "running")),
         JobUpdatedEvent(view=job("j1", "succeeded")),
     )
-    assert list(state.jobs) == ["j1"]
+    assert not state.jobs
     assert state.facts.jobs_running == 0
 
 
@@ -1277,6 +1277,7 @@ def test_terminal_jobs_do_not_count_as_running() -> None:
         JobUpdatedEvent(view=job("j2", "cancelled_before_start", "shell")),
     )
     assert state.facts.jobs_running == 0
+    assert not state.jobs
 
 
 def test_authoritative_job_snapshot_replaces_stale_thread_jobs() -> None:
@@ -1292,7 +1293,7 @@ def test_authoritative_job_snapshot_replaces_stale_thread_jobs() -> None:
         ),
     )
 
-    assert list(state.jobs) == ["current"]
+    assert not state.jobs
     assert state.facts.jobs_running == 0
 
 
@@ -1307,32 +1308,6 @@ def test_reduce_returns_the_same_state_object() -> None:
 def test_unknown_event_is_rejected_loudly() -> None:
     with pytest.raises(TypeError):
         reduce(SessionState(), object())  # type: ignore[arg-type]
-
-
-# --- turn duration lives in the state, not in a transcript row -------------
-
-
-def test_a_turn_records_when_it_started() -> None:
-    """Progress needs a start time; the previous client kept it in a widget that
-    a snapshot rebuild could drop, and the transcript grew a row per turn."""
-    state = SessionState()
-    reduce(state, connected(), now=100.0)
-    reduce(state, turn_started(3), now=104.0)
-    assert state.turn_started_at == 104.0
-    assert state.facts.turn_open is True
-
-
-def test_no_turn_has_no_duration() -> None:
-    assert SessionState().turn_started_at == 0.0
-
-
-def test_a_second_turn_restarts_the_clock() -> None:
-    state = SessionState()
-    reduce(state, connected(), now=0.0)
-    reduce(state, turn_started(1), now=10.0)
-    reduce(state, turn_finished(1), now=12.0)
-    reduce(state, turn_started(2), now=20.0)
-    assert state.turn_started_at == 20.0
 
 
 def test_a_submission_never_downgrades_a_confirmed_message() -> None:
@@ -1398,7 +1373,7 @@ def test_an_interrupt_that_found_nothing_running_settles_the_turn() -> None:
         turn_started(),
         tool_started(call("c1")),
         InterruptAsked(),
-        InterruptSettled(cancelled=False),
+        InterruptSettled(),
     )
     assert state.facts.server_turn is ServerTurn.IDLE, "the server's answer is adopted"
     assert state.facts.turn_open is False, "a local flag must not outlive it"
@@ -1465,11 +1440,11 @@ def test_task_notice_counts_completed_history_with_active_tasks() -> None:
     assert notice.text == "Tasks 2/3 completed"
 
 
-def test_large_live_completion_preserves_content_and_tool_arguments_use_previews() -> None:
+def test_large_live_completion_preserves_content_and_tool_arguments_until_result() -> None:
     from XBotv2.agentloop.api.outputs import AssistantReasoningDelta, AssistantTextDelta, StartedToolCall, ToolCallsStarted as StartedPayload
-    from XBotv2.core.api.domain import CompletedStop, ModelTiming
-    from XBotv2.core.api.tools import ToolCall
-    from XBotv2.session.api.records import AssistantRecord
+    from XBotv2.core.api.domain import CompletedStop, ModelTiming, ToolTiming
+    from XBotv2.core.api.tools import ToolCall, ToolCallRef, ToolSucceeded, text_output
+    from XBotv2.session.api.records import AssistantRecord, ToolRecord
     from XBotv2.tui.impl.state import SessionState, reduce
 
     large = "text" * (512 * 1024)
@@ -1488,20 +1463,24 @@ def test_large_live_completion_preserves_content_and_tool_arguments_use_previews
     tool = state.timeline.get("call")
     assert tool.args == {}
     assert len(tool.args_ref.preview) == 512 and tool.args_ref.length > len(large)
+    assert large in tool.live_args
+    reduce(state, ToolRecord(id="result", call=ToolCallRef(id="call", name="edit"), outcome=ToolSucceeded(output=text_output("ok")), timing=ToolTiming(duration_ms=1)))
+    assert state.timeline.get("call") is None
+    assert state.timeline.get("result").live_args is None
+    assert state.timeline.get("result").args_ref == tool.args_ref
 
 
 def test_replayed_tool_completion_merges_with_display_snapshot() -> None:
     from XBotv2.agentloop.api.outputs import StartedToolCall, ToolCallsStarted as StartedPayload
-    from XBotv2.core.api.history import HistoryPage
     from XBotv2.core.api.tools import ToolCall, ToolCallRef, ToolSucceeded, text_output
     from XBotv2.core.api.domain import ToolTiming
-    from XBotv2.session.api.records import DisplayBody, DisplayRecord, ToolRecord
+    from XBotv2.session.api.records import DisplayBody, DisplayHistoryPage, DisplayRecord, ToolRecord
     from XBotv2.tui.impl.events import DisplayHistoryLoaded
     from XBotv2.tui.impl.state import SessionState, reduce
 
     state = SessionState()
     display = DisplayRecord(kind="tool", id="tool-result", tool_name="read", call_id="call", outcome="succeeded", fields={"args": DisplayBody(preview="{}", length=2), "result": DisplayBody(preview="ok", length=2)})
-    reduce(state, DisplayHistoryLoaded(HistoryPage((display,), None)))
+    reduce(state, DisplayHistoryLoaded(DisplayHistoryPage(items=(display,))))
     reduce(state, StartedPayload(calls=(StartedToolCall(call=ToolCall(id="call", name="read"), category="tool"),)))
     reduce(state, ToolRecord(id="tool-result", call=ToolCallRef(id="call", name="read"), outcome=ToolSucceeded(output=text_output("ok")), timing=ToolTiming(duration_ms=1)))
     assert state.timeline.ids() == ("tool-result",)
@@ -1510,14 +1489,13 @@ def test_replayed_tool_completion_merges_with_display_snapshot() -> None:
 def test_replayed_assistant_completion_merges_with_display_snapshot() -> None:
     from XBotv2.agentloop.api.outputs import AssistantTextDelta
     from XBotv2.core.api.domain import CompletedStop, ModelTiming
-    from XBotv2.core.api.history import HistoryPage
-    from XBotv2.session.api.records import AssistantRecord, DisplayBody, DisplayRecord
+    from XBotv2.session.api.records import AssistantRecord, DisplayBody, DisplayHistoryPage, DisplayRecord
     from XBotv2.tui.impl.events import DisplayHistoryLoaded
     from XBotv2.tui.impl.state import SessionState, reduce
 
     state = SessionState()
     item = DisplayRecord(kind="assistant", id="answer", fields={"content": DisplayBody(preview="reply", length=5), "reasoning": DisplayBody(preview="", length=0)})
-    reduce(state, DisplayHistoryLoaded(HistoryPage((item,), None)))
+    reduce(state, DisplayHistoryLoaded(DisplayHistoryPage(items=(item,))))
     reduce(state, AssistantTextDelta(text="reply"))
     reduce(state, AssistantRecord(id="answer", content="reply", timing=ModelTiming(total_ms=0), stop=CompletedStop()))
     assert state.timeline.ids() == ("answer",)

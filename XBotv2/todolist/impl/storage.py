@@ -1,263 +1,283 @@
-"""Task-owned SQL state, with bounded active snapshots and historical reads."""
+"""The TaskBoard's durable tasks, dependency graph, and reminder state."""
 
-from XBotv2.todolist.api.models import (
-    TaskList,
-    Task,
-    DependencyEdge,
-    TaskValidationError,
+from __future__ import annotations
+
+from peewee import CompositeKey, IntegerField, Select, TextField
+
+from XBotv2.core.api.file_io import run_file_io
+from XBotv2.persistence.api.contracts import PageRequest
+from XBotv2.persistence.api.orm import Record, Repository, scoped_reference
+from XBotv2.session.api.storage import ThreadRepository
+from XBotv2.todolist.api.models import DependencyEdge, Task, TaskList, TaskValidationError
+
+
+class TaskRecord(Record):
+    id = TextField()
+    status = TextField()
+    subject = TextField()
+    description = TextField()
+    active_form = TextField()
+    owner = TextField()
+    ordinal = IntegerField()
+
+    class Meta:
+        table_name = "data:todolist:tasks"
+        without_rowid = True
+        primary_key = CompositeKey("scope", "id")
+        indexes = ((("scope", "ordinal"), True),)
+
+
+TaskRecord.add_index(
+    TaskRecord.index(TaskRecord.scope, TaskRecord.ordinal, name="todolist_active_order")
+    .where(TaskRecord.status != "completed")
 )
 
 
+class DependencyRecord(Record):
+    prerequisite = TextField()
+    dependent = TextField()
+
+    class Meta:
+        table_name = "data:todolist:dependencies"
+        without_rowid = True
+        primary_key = CompositeKey("scope", "prerequisite", "dependent")
+        indexes = ((("scope", "dependent", "prerequisite"), False),)
+        constraints = (
+            scoped_reference(("prerequisite",), TaskRecord, cascade=True),
+            scoped_reference(("dependent",), TaskRecord, cascade=True),
+        )
+
+
+class CounterRecord(Record):
+    version = IntegerField()
+    next_id = IntegerField()
+    active_count = IntegerField()
+    completed_count = IntegerField()
+    stale_turns = IntegerField()
+
+    class Meta:
+        table_name = "data:todolist:counters"
+        without_rowid = True
+        primary_key = CompositeKey("scope")
+
+
+_DEFAULTS = {"version": 0, "next_id": 1, "active_count": 0, "completed_count": 0, "stale_turns": 0}
+MODELS = (TaskRecord, DependencyRecord, CounterRecord)
+OWNER = "todolist"
+_PAGE_BYTES = 4 * 1024 * 1024
+_SCAN = PageRequest(200, _PAGE_BYTES)
+
+
+def _task(row) -> Task:
+    return Task.model_validate({name: row[name] for name in Task.model_fields})
+
+
+def _edge(row) -> DependencyEdge:
+    return DependencyEdge(prerequisite=row["prerequisite"], dependent=row["dependent"])
+
+
+def _missing(identity: str) -> TaskValidationError:
+    return TaskValidationError("task_not_found", f"Unknown task: #{identity}")
+
+
+def _blocked(identity: str, prerequisite: str) -> TaskValidationError:
+    return TaskValidationError("blocked", f"Task #{identity} is blocked by #{prerequisite}")
+
+
+def _task_query(tasks):
+    return tasks.select_from(tasks.c.ordinal, *(getattr(tasks.c, name) for name in Task.model_fields))
+
+
+def _reachable(tx, start, end):
+    edges = tx.relation(DependencyRecord)
+    base = Select((edges,), (edges.c.dependent,)).where(edges.c.prerequisite == start)
+    reach = base.cte("reachable_tasks", recursive=True, columns=("id",))
+    step = Select((edges,), (edges.c.dependent,)).join(reach, on=(edges.c.prerequisite == reach.c.id))
+    reach = reach.union(step)
+    return tx.one(reach.select_from(reach.c.id).where(reach.c.id == end).limit(1))
+
+
+def _related_task(tx, identity, *, prerequisite):
+    edges, tasks = tx.relation(DependencyRecord), tx.relation(TaskRecord)
+    if prerequisite:
+        source, target = edges.c.dependent, edges.c.prerequisite
+        condition = tasks.c.status != "completed"
+    else:
+        source, target = edges.c.prerequisite, edges.c.dependent
+        condition = tasks.c.status == "in_progress"
+    query = edges.select_from(tasks.c.id).join(tasks, on=(target == tasks.c.id))
+    return tx.one(query.where((source == identity) & condition).limit(1))
+
+
+def _change_dependencies(tx, additions, removals):
+    for edge in removals:
+        tx.delete(DependencyRecord, (edge.prerequisite, edge.dependent))
+    for edge in additions:
+        before, after = edge.prerequisite, edge.dependent
+        if before == after:
+            raise TaskValidationError("invalid_task_dependency", "A task cannot depend on itself")
+        if tx.get(DependencyRecord, (before, after)) is not None:
+            continue
+        prerequisite = tx.get(TaskRecord, (before,))
+        dependent = tx.get(TaskRecord, (after,))
+        if prerequisite is None or dependent is None:
+            raise _missing(before if prerequisite is None else after)
+        if _reachable(tx, after, before) is not None:
+            raise TaskValidationError(
+                "invalid_task_dependency", "Task dependencies must be acyclic"
+            )
+        if dependent["status"] == "in_progress" and prerequisite["status"] != "completed":
+            raise _blocked(after, before)
+        tx.insert(DependencyRecord, {"prerequisite": before, "dependent": after})
+
+
 class TaskStorage:
-    def __init__(self, state, thread_id, thread_repository):
-        self.domain = state.domain(
-            "todolist", ("todolist_tasks", "todolist_edges", "todolist_counters")
-        )
-        self.thread = thread_id
-        self.thread_repository = thread_repository
+    def __init__(self, data: Repository, thread: ThreadRepository) -> None:
+        self._data = data
+        self._thread = thread
 
-    @staticmethod
-    def _task(row):
-        return Task(
-            id=row[0],
-            subject=row[1],
-            description=row[2],
-            active_form=row[3],
-            owner=row[4],
-            status=row[5],
-        )
+    async def version(self) -> int:
+        row = await run_file_io(self._data.read, lambda tx: tx.get(CounterRecord, ()))
+        return row["version"] if row else 0
 
-    @staticmethod
-    def _pages(sql, query, params):
-        offset = 0
-        while True:
-            rows = sql.execute(query + " LIMIT 400 OFFSET ?", (*params, offset))
-            yield from rows
-            if len(rows) < 400:
-                break
-            offset += len(rows)
-
-    async def load(self):
-        if not await self.domain.exists():
-            return TaskList()
-
-        def read(sql):
-            counters = sql.execute(
-                "SELECT version,next_id,active_count,completed_count FROM todolist_counters WHERE thread_id=?",
-                (self.thread,),
-            )
-            count = counters[0][3] if counters else 0
-            tasks = tuple(
-                self._task(row)
-                for row in self._pages(
-                    sql,
-                    "SELECT task_id,subject,description,active_form,owner,status FROM todolist_tasks WHERE thread_id=? AND status IN ('pending','in_progress') ORDER BY ordinal",
-                    (self.thread,),
-                )
-            )
-            rows = tuple(
-                self._pages(
-                    sql,
-                    "SELECT e.prerequisite,e.dependent,p.status FROM todolist_tasks d CROSS JOIN todolist_edges AS e INDEXED BY todolist_edges_dependent CROSS JOIN todolist_tasks p WHERE d.thread_id=? AND d.status IN ('pending','in_progress') AND e.thread_id=d.thread_id AND e.dependent=d.task_id AND p.thread_id=e.thread_id AND p.task_id=e.prerequisite ORDER BY e.prerequisite,e.dependent",
-                    (self.thread,),
-                )
-            )
+    async def load(self) -> TaskList:
+        def read(tx):
+            counters = tx.get(CounterRecord, ())
+            if counters is None:
+                return TaskList()
+            tasks_table = tx.relation(TaskRecord)
+            active = _task_query(tasks_table).where(tasks_table.c.status != "completed")
+            tasks = tuple(_task(row) for row in tx.scan(active, _SCAN, order=("ordinal",)))
+            graph = tx.relation(DependencyRecord)
+            active_ids = Select((tasks_table,), (tasks_table.c.id,)).where(tasks_table.c.status != "completed")
+            dependency_rows = graph.select_from(graph.c.prerequisite, graph.c.dependent, tasks_table.c.status)
+            dependency_rows = dependency_rows.join(tasks_table, on=(tasks_table.c.id == graph.c.prerequisite))
+            edges = tuple(tx.scan(dependency_rows.where(graph.c.dependent.in_(active_ids)), _SCAN, order=("prerequisite", "dependent")))
             return TaskList(
-                version=counters[0][0] if counters else 0,
-                next_id=counters[0][1] if counters else 1,
+                version=counters["version"],
+                next_id=counters["next_id"],
                 tasks=tasks,
-                edges=tuple(
-                    DependencyEdge(prerequisite=a, dependent=b) for a, b, _ in rows
-                ),
+                edges=tuple(_edge(row) for row in edges),
                 completed_prerequisites=tuple(
-                    sorted({a for a, _, status in rows if status == "completed"})
+                    sorted({row["prerequisite"] for row in edges if row["status"] == "completed"})
                 ),
-                completed_count=count,
+                completed_count=counters["completed_count"],
             )
 
-        return await self.domain.transaction(read, write=False)
+        return await run_file_io(self._data.read, read)
 
-    async def get(self, task_id):
-        if not await self.domain.exists():
-            return None
+    async def creation_target(self, preferred: str | None) -> tuple[str, int]:
+        def read(tx):
+            counters = tx.get(CounterRecord, ()) or _DEFAULTS
+            if preferred is not None:
+                return preferred, counters["version"]
+            candidate = counters["next_id"]
+            while tx.get(TaskRecord, (str(candidate),)) is not None:
+                candidate += 1
+            return str(candidate), counters["version"]
 
-        def read(sql):
-            rows = sql.execute(
-                "SELECT task_id,subject,description,active_form,owner,status FROM todolist_tasks WHERE thread_id=? AND task_id=?",
-                (self.thread, task_id),
-            )
-            if not rows:
+        return await run_file_io(self._data.read, read)
+
+    async def get(self, identity):
+        def read(tx):
+            row = tx.get(TaskRecord, (identity,))
+            if row is None:
                 return None
-            edges = tuple(
-                DependencyEdge(prerequisite=a, dependent=b)
-                for a, b in self._pages(
-                    sql,
-                    "SELECT prerequisite,dependent FROM todolist_edges WHERE thread_id=? AND (prerequisite=? OR dependent=?) ORDER BY prerequisite,dependent",
-                    (self.thread, task_id, task_id),
-                )
+            graph = tx.relation(DependencyRecord)
+            incident = graph.select_from(graph.c.prerequisite, graph.c.dependent).where(
+                (graph.c.prerequisite == identity) | (graph.c.dependent == identity)
             )
-            return self._task(rows[0]), edges
+            edges = tuple(_edge(edge) for edge in tx.scan(incident, _SCAN, order=("prerequisite", "dependent")))
+            return _task(row), edges, tx.get(CounterRecord, ())["version"]
 
-        return await self.domain.transaction(read, write=False)
+        return await run_file_io(self._data.read, read)
 
     async def completed_page(self, after=0, limit=100):
         if after < 0 or not 1 <= limit <= 400:
-            raise ValueError(
-                "after must be nonnegative and limit must be between 1 and 400"
-            )
-        if not await self.domain.exists():
-            return ()
+            raise ValueError("after must be nonnegative and limit must be between 1 and 400")
 
-        def read(sql):
-            return tuple(
-                self._task(row)
-                for row in sql.execute(
-                    "SELECT task_id,subject,description,active_form,owner,status FROM todolist_tasks WHERE thread_id=? AND status='completed' AND CAST(task_id AS INTEGER)>? ORDER BY CAST(task_id AS INTEGER) LIMIT ?",
-                    (self.thread, after, limit),
-                )
-            )
+        def read(tx):
+            tasks = tx.relation(TaskRecord)
+            query = _task_query(tasks).where((tasks.c.status == "completed") & (tasks.c.ordinal > after))
+            page = tx.page(query, PageRequest(limit, _PAGE_BYTES), order=("ordinal",))
+            return tuple(_task(row) for row in page.rows), page.rows[-1][
+                "ordinal"
+            ] if page.next else None
 
-        return await self.domain.transaction(read, write=False)
+        return await run_file_io(self._data.read, read)
 
     async def change(
-        self, *, task=None, delete=None, additions=(), removals=(), max_tasks
+        self,
+        *,
+        expected_version,
+        task=None,
+        delete=None,
+        additions=(),
+        removals=(),
+        max_tasks,
+        create=False,
     ):
-        await self.thread_repository.ensure()
+        identity = delete if delete is not None else task.id
 
-        def write(sql):
-            sql.execute(
-                "CREATE TABLE IF NOT EXISTS todolist_tasks(thread_id TEXT,task_id TEXT,ordinal INTEGER,subject TEXT,description TEXT,active_form TEXT,owner TEXT,status TEXT,PRIMARY KEY(thread_id,task_id))"
+        def write(tx):
+            counter = tx.get(CounterRecord, ())
+            values = {key: counter[key] for key in _DEFAULTS} if counter else dict(_DEFAULTS)
+            if values["version"] != expected_version:
+                raise TaskValidationError(
+                    "task_version_conflict", "Task board changed during this operation"
+                )
+            existing = tx.get(TaskRecord, (identity,))
+            if create and existing is not None:
+                raise TaskValidationError("duplicate_task", f"Task #{identity} already exists")
+            if not create and existing is None:
+                raise _missing(identity)
+
+            was_active = (existing is not None and existing["status"] != "completed")
+            active = task is not None and task.status != "completed"
+            values["active_count"] += int(active) - int(was_active)
+            values["completed_count"] += int(task is not None and not active) - int(
+                existing is not None and not was_active
             )
-            sql.execute(
-                "CREATE TABLE IF NOT EXISTS todolist_edges(thread_id TEXT,prerequisite TEXT,dependent TEXT,PRIMARY KEY(thread_id,prerequisite,dependent))"
-            )
-            sql.execute(
-                "CREATE TABLE IF NOT EXISTS todolist_counters(thread_id TEXT PRIMARY KEY,version INTEGER,next_id INTEGER,active_count INTEGER NOT NULL DEFAULT 0,completed_count INTEGER NOT NULL DEFAULT 0)"
-            )
-            sql.execute(
-                "CREATE INDEX IF NOT EXISTS todolist_tasks_status_id ON todolist_tasks(thread_id,status,CAST(task_id AS INTEGER))"
-            )
-            sql.execute(
-                "CREATE INDEX IF NOT EXISTS todolist_edges_dependent ON todolist_edges(thread_id,dependent)"
-            )
-            sql.execute(
-                "INSERT OR IGNORE INTO todolist_counters(thread_id,version,next_id,active_count,completed_count) VALUES(?,0,1,0,0)",
-                (self.thread,),
-            )
-            version, next_id, active_count, completed_count = sql.execute(
-                "SELECT version,next_id,active_count,completed_count FROM todolist_counters WHERE thread_id=?",
-                (self.thread,),
-            )[0]
+            if values["active_count"] > max_tasks and active and not was_active:
+                raise TaskValidationError(
+                    "task_limit", f"A task list must not exceed {max_tasks} active tasks"
+                )
+
             if delete is not None:
-                status = sql.execute(
-                    "SELECT status FROM todolist_tasks WHERE thread_id=? AND task_id=?",
-                    (self.thread, delete),
-                )[0][0]
-                if status == "completed":
-                    completed_count -= 1
-                else:
-                    active_count -= 1
-                sql.execute(
-                    "DELETE FROM todolist_edges WHERE thread_id=? AND (prerequisite=? OR dependent=?)",
-                    (self.thread, delete, delete),
-                )
-                sql.execute(
-                    "DELETE FROM todolist_tasks WHERE thread_id=? AND task_id=?",
-                    (self.thread, delete),
-                )
+                tx.delete(TaskRecord, (identity,))
             else:
-                existing = sql.execute(
-                    "SELECT status FROM todolist_tasks WHERE thread_id=? AND task_id=?",
-                    (self.thread, task.id),
-                )
-                if task.status != "completed" and (
-                    not existing or existing[0][0] == "completed"
-                ):
-                    if active_count >= max_tasks:
-                        raise TaskValidationError(
-                            "task_limit",
-                            f"A task list must not exceed {max_tasks} active tasks",
-                        )
-                if not existing:
-                    if task.status == "completed":
-                        completed_count += 1
-                    else:
-                        active_count += 1
-                    if task.id != str(next_id):
-                        raise TaskValidationError(
-                            "invalid_task", "Task identity changed during creation"
-                        )
-                    next_id += 1
-                elif existing[0][0] != task.status:
-                    if existing[0][0] == "completed":
-                        completed_count -= 1
-                        active_count += 1
-                    elif task.status == "completed":
-                        active_count -= 1
-                        completed_count += 1
-                ordinal = int(task.id)
-                sql.execute(
-                    "INSERT INTO todolist_tasks VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(thread_id,task_id) DO UPDATE SET subject=excluded.subject,description=excluded.description,active_form=excluded.active_form,owner=excluded.owner,status=excluded.status",
-                    (
-                        self.thread,
-                        task.id,
-                        ordinal,
-                        task.subject,
-                        task.description,
-                        task.active_form,
-                        task.owner,
-                        task.status,
-                    ),
-                )
-                for edge in removals:
-                    sql.execute(
-                        "DELETE FROM todolist_edges WHERE thread_id=? AND prerequisite=? AND dependent=?",
-                        (self.thread, edge.prerequisite, edge.dependent),
-                    )
-                for edge in additions:
-                    if edge.prerequisite == edge.dependent:
-                        raise TaskValidationError(
-                            "invalid_task_dependency", "A task cannot depend on itself"
-                        )
-                    for target in (edge.prerequisite, edge.dependent):
-                        if not sql.execute(
-                            "SELECT 1 FROM todolist_tasks WHERE thread_id=? AND task_id=?",
-                            (self.thread, target),
-                        ):
-                            raise TaskValidationError(
-                                "task_not_found", f"Unknown task: #{target}"
-                            )
-                    cycle = sql.execute(
-                        "WITH RECURSIVE reach(id) AS (SELECT dependent FROM todolist_edges WHERE thread_id=? AND prerequisite=? UNION SELECT e.dependent FROM todolist_edges e JOIN reach r ON e.prerequisite=r.id WHERE e.thread_id=?) SELECT 1 FROM reach WHERE id=? LIMIT 1",
-                        (self.thread, edge.dependent, self.thread, edge.prerequisite),
-                    )
-                    if cycle:
-                        raise TaskValidationError(
-                            "invalid_task_dependency",
-                            "Task dependencies must be acyclic",
-                        )
-                    sql.execute(
-                        "INSERT OR IGNORE INTO todolist_edges VALUES(?,?,?)",
-                        (self.thread, edge.prerequisite, edge.dependent),
-                    )
-                blocked = sql.execute(
-                    "SELECT d.task_id,p.task_id FROM todolist_tasks d CROSS JOIN todolist_edges AS e INDEXED BY todolist_edges_dependent CROSS JOIN todolist_tasks p WHERE d.thread_id=? AND d.status='in_progress' AND e.thread_id=d.thread_id AND e.dependent=d.task_id AND p.thread_id=e.thread_id AND p.task_id=e.prerequisite AND p.status!='completed' LIMIT 1",
-                    (self.thread,),
-                )
-                if blocked:
-                    raise TaskValidationError(
-                        "blocked",
-                        f"Task #{blocked[0][0]} is blocked by #{blocked[0][1]}",
-                    )
-            sql.execute(
-                "UPDATE todolist_counters SET version=?,next_id=?,active_count=?,completed_count=? WHERE thread_id=?",
-                (version + 1, next_id, active_count, completed_count, self.thread),
-            )
+                fields = task.model_dump()
+                fields.pop("id")
+                if create:
+                    tx.insert(TaskRecord, {"id": identity, "ordinal": values["next_id"], **fields})
+                    values["next_id"] += 1
+                else:
+                    tx.update(TaskRecord, (identity,), fields)
+                _change_dependencies(tx, additions, removals)
+                if task.status == "in_progress" or (not active and (was_active or create)):
+                    blocker = _related_task(tx, identity, prerequisite=True)
+                    if blocker is not None:
+                        raise _blocked(identity, blocker["id"])
+                if existing is not None and not was_active and active:
+                    running = _related_task(tx, identity, prerequisite=False)
+                    if running is not None:
+                        raise _blocked(running["id"], identity)
+            values.update(version=expected_version + 1, stale_turns=0)
+            tx.put(CounterRecord, values)
 
-        size = len(task.model_dump_json().encode("utf-8")) if task else 0
-        size += len(delete.encode("utf-8")) if delete else 0
-        size += sum(
-            len(edge.model_dump_json().encode("utf-8"))
-            for edge in (*additions, *removals)
-        )
-        await self.domain.transaction(write, size=size)
+        await self._thread.ensure()
+        await run_file_io(self._data.write, write)
+
+    async def tick_reminder(self, threshold: int) -> bool:
+        def write(tx):
+            row = tx.get(CounterRecord, ())
+            if row is None or row["active_count"] == 0:
+                return False
+            turns = row["stale_turns"] + 1
+            due = turns >= threshold
+            tx.update(CounterRecord, (), {"stale_turns": 0 if due else turns})
+            return due
+
+        if not await run_file_io(self._data.read, lambda tx: tx.get(CounterRecord, ())):
+            return False
+        return await run_file_io(self._data.write, write)

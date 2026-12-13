@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from typing import Annotated, Literal, TypeAlias, TypeGuard
 from pydantic import BaseModel, ConfigDict, Field
-from XBotv2.core.api.domain import UsageDelta
+from XBotv2.agentloop.api.context import RequestContext
+from XBotv2.agentloop.api.turns import LoopTurnEnded, TurnCancelled, TurnFinished, TurnOutcome
+from XBotv2.core.api.domain import MessageId, UsageDelta
 from XBotv2.core.api.messages import AssistantMessage
 from XBotv2.core.api.tools import ToolCall, ToolExecution
 from XBotv2.agentloop.api.storage import ExecutionRecord
@@ -19,14 +21,23 @@ class LoopTurnStarted(_LoopEventModel):
     turn: int = Field(ge=1)
 
 
+class ModelStepStarted(_LoopEventModel):
+    kind: Literal["model_step_started"] = "model_step_started"
+    context: RequestContext
+
+
 class AssistantTextDelta(_LoopEventModel):
     kind: Literal["assistant_text_delta"] = "assistant_text_delta"
     text: str
+    message_id: MessageId | None = Field(default=None, exclude=True)
+    offset: int = Field(default=0, ge=0, exclude=True)
 
 
 class AssistantReasoningDelta(_LoopEventModel):
     kind: Literal["assistant_reasoning_delta"] = "assistant_reasoning_delta"
     text: str
+    message_id: MessageId | None = Field(default=None, exclude=True)
+    offset: int = Field(default=0, ge=0, exclude=True)
 
 
 class AssistantCompleted(_LoopEventModel):
@@ -62,30 +73,6 @@ class UsageObserved(_LoopEventModel):
     usage: UsageDelta
 
 
-class TurnFinished(BaseModel):
-    kind: Literal["finished"] = "finished"
-    stop_reason: str = Field(min_length=1)
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-
-class TurnCancelled(BaseModel):
-    kind: Literal["cancelled"] = "cancelled"
-    reason: str = Field(min_length=1)
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-
-TurnOutcome: TypeAlias = Annotated[
-    TurnFinished | TurnCancelled,
-    Field(discriminator="kind"),
-]
-
-
-class LoopTurnEnded(_LoopEventModel):
-    kind: Literal["turn_ended"] = "turn_ended"
-    turn: int = Field(ge=1)
-    outcome: TurnOutcome
-
-
 class LoopError(_LoopEventModel):
     kind: Literal["error"] = "error"
     code: str = Field(min_length=1)
@@ -95,6 +82,7 @@ class LoopError(_LoopEventModel):
 
 LoopEvent: TypeAlias = Annotated[
     LoopTurnStarted
+    | ModelStepStarted
     | AssistantTextDelta
     | AssistantReasoningDelta
     | AssistantCompleted
@@ -109,6 +97,7 @@ LoopEvent: TypeAlias = Annotated[
 
 _LOOP_EVENT_TYPES = (
     LoopTurnStarted,
+    ModelStepStarted,
     AssistantTextDelta,
     AssistantReasoningDelta,
     AssistantCompleted,

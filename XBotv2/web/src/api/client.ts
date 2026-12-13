@@ -11,13 +11,13 @@ import {
   type JsonObject,
   type MessageRequest,
   type PendingInput,
+  type PendingInputAction,
+  type InputDelivery,
   type PluginConfigCatalog,
   type PluginConfigScope,
   type ProviderInfo,
   type RegenerateRequest,
   type SessionListData,
-  type SessionPolicy,
-  type SessionPolicyPatch,
   type SessionSummary,
   type JobData,
   type ThreadSummary,
@@ -34,6 +34,7 @@ export class XBotApiError extends Error {
     readonly code: string,
     message: string,
     readonly retryable = false,
+    readonly details: JsonObject = {},
   ) {
     super(message);
     this.name = "XBotApiError";
@@ -168,14 +169,6 @@ export class XBotApi {
     return this.request("GET", `/sessions/${segment(sessionId)}/threads?${query}`);
   }
 
-  getSessionPolicy(sessionId: string): Promise<SessionPolicy> {
-    return this.request("GET", `/sessions/${segment(sessionId)}/policy`);
-  }
-
-  updateSessionPolicy(sessionId: string, patch: SessionPolicyPatch): Promise<SessionPolicy> {
-    return this.request("PATCH", `/sessions/${segment(sessionId)}/policy`, patch);
-  }
-
   listPluginConfig(
     sessionId: string,
     threadId: string,
@@ -199,6 +192,20 @@ export class XBotApi {
       "PATCH",
       `${threadPath(sessionId, threadId)}/plugin-config/${segment(pluginId)}?scope=${scope}`,
       { revision, config },
+    );
+  }
+
+  updatePluginConfigs(
+    sessionId: string,
+    threadId: string,
+    scope: PluginConfigScope,
+    revision: string,
+    configs: Record<string, JsonObject>,
+  ): Promise<PluginConfigCatalog> {
+    return this.request(
+      "PATCH",
+      `${threadPath(sessionId, threadId)}/plugin-config?scope=${scope}`,
+      { revision, configs },
     );
   }
 
@@ -388,7 +395,7 @@ export class XBotApi {
     sessionId: string,
     threadId: string,
     messageId: string,
-    action: { action: "edit"; content: string } | { action: "remove" | "steer" },
+    action: PendingInputAction,
   ) {
     return this.request<{ items: PendingInput[] }>(
       "PATCH",
@@ -405,7 +412,7 @@ export class XBotApi {
     attachments: AttachmentInput[],
     signal?: AbortSignal,
     requestId = crypto.randomUUID(),
-    delivery: "queue" | "steer" = "steer",
+    delivery?: InputDelivery,
   ): Promise<void> {
     const payload: MessageRequest = {
       content,
@@ -533,6 +540,7 @@ async function throwResponse(response: Response): Promise<never> {
     body?.code || String(response.status),
     body?.message || response.statusText || "XBot request failed",
     body?.retryable || false,
+    body?.details,
   );
 }
 

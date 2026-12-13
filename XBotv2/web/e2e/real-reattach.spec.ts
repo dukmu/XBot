@@ -8,7 +8,7 @@ test("reloads an active streamed turn from its snapshot cursor", async ({ page }
   await expect(composer).toBeEnabled();
   await composer.fill("Reload during streaming");
   await composer.press("Enter");
-  await expect(page.getByText("A real MockLLM response", { exact: false })).toBeVisible();
+  await expect(page.getByRole("button", { name: /Think I am checking the real/ })).toBeVisible();
   await expect(page.getByRole("button", { name: "Interrupt" })).toBeVisible();
   await page.reload();
   await expect(page.getByRole("button", { name: "Interrupt" })).toBeVisible();

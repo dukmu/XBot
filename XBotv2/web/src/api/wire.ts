@@ -33,7 +33,7 @@ export type ToolOutcome =
 export type ConversationRecord =
   | { kind: "human_input"; id: string; content: string; media: ArtifactRef[]; artifacts: ArtifactRef[] }
   | { kind: "runtime_notice"; id: string; source: string; event: string; content: string; media: ArtifactRef[]; artifacts: ArtifactRef[] }
-  | { kind: "assistant"; id: string; content: string; reasoning: string; tool_calls: ToolCall[]; timing: ModelTiming; stop: { kind: "completed" | "length_limited" | "tool_calls_requested" } }
+  | { kind: "assistant"; id: string; content: string; reasoning: string; tool_calls: ToolCall[]; timing: ModelTiming; stop: { kind: "completed" | "length_limited" | "tool_calls_requested" | "interrupted" } }
   | { kind: "tool"; id: string; call: { id: string; name: string }; outcome: ToolOutcome; timing: { duration_ms: number } }
   | { kind: "compaction_summary"; id: string; summary: string };
 
@@ -85,7 +85,7 @@ export interface ServerEvent {
 
 export type ConversationMessage =
   | { kind: "human_input" | "runtime_notice"; id: string; source?: string; event?: string; parts: ({ kind: "text"; text: string } | MediaPart)[]; artifacts: ArtifactRef[] }
-  | { kind: "assistant"; id: string; parts: ({ kind: "text" | "reasoning"; text: string } | ToolCall)[]; exchange: { timing: ModelTiming; stop: { kind: "completed" | "length_limited" | "tool_calls_requested" } } }
+  | { kind: "assistant"; id: string; parts: ({ kind: "text" | "reasoning"; text: string } | ToolCall)[]; exchange: { timing: ModelTiming; stop: { kind: "completed" | "length_limited" | "tool_calls_requested" | "interrupted" } } }
   | Extract<ConversationRecord, { kind: "tool" | "compaction_summary" }>;
 export type TrajectoryEntry =
   | { kind: "message_appended"; position: number; message: ConversationMessage }

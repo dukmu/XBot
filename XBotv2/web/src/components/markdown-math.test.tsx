@@ -1,4 +1,4 @@
-import { render } from "@testing-library/react";
+import { render, waitFor } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { MessageItem } from "./MessageItem";
 import type { TimelineEntry } from "../state/runtime";
@@ -49,16 +49,18 @@ const DONE = "MATH_RENDERING_DONE";
  * one the scenario snapshot describes.
  */
 describe("markdown math", () => {
-  it("renders every delimiter of the ported math scenario", () => {
+  it("renders every delimiter of the ported math scenario", async () => {
     const { container } = render(<MessageItem entry={assistant(FIXTURE)} />);
+    await waitFor(() => expect(container.querySelector("math")).not.toBeNull());
     expect(container.textContent).toContain(DONE);
     expect(container.querySelectorAll(".katex")).toHaveLength(6);
     expect(container.querySelectorAll(".katex-display")).toHaveLength(2);
     expect(container.querySelectorAll(".katex-error")).toHaveLength(0);
   });
 
-  it("marks inline TeX as math for assistive technology", () => {
+  it("marks inline TeX as math for assistive technology", async () => {
     const { container } = render(<MessageItem entry={assistant(FIXTURE)} />);
+    await waitFor(() => expect(container.querySelector("math")).not.toBeNull());
     const math = [...container.querySelectorAll("math")];
     // Inline, display and table-cell math all carry the MathML arm, which is
     // what the scenario reads as `math` nodes in the accessibility tree.

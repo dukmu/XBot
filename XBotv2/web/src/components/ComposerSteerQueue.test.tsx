@@ -59,7 +59,18 @@ describe("composer steer-queue gesture", () => {
     fireEvent.change(textarea, { target: { value: "hello" } });
     fireEvent.keyDown(textarea, { key: "Enter", metaKey: true });
     expect(onSteerAll).toHaveBeenCalledTimes(1);
-    expect(onSend).toHaveBeenCalledWith("hello", []);
+    expect(onSend).toHaveBeenCalledWith("hello", [], "steer");
+  });
+
+  it.each([
+    [{ key: "Enter" }, undefined],
+    [{ key: "Tab" }, "queue"],
+    [{ key: "n", code: "KeyN", altKey: true }, "next-step"],
+  ])("sends a draft with the chosen delivery mode", (key, delivery) => {
+    const { onSend, textarea } = composer();
+    fireEvent.change(textarea, { target: { value: "draft" } });
+    fireEvent.keyDown(textarea, key);
+    expect(onSend).toHaveBeenCalledWith("draft", [], delivery);
   });
 });
 

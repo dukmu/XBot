@@ -8,16 +8,17 @@ from __future__ import annotations
 from XBotv2.agentloop.api.contracts import AGENT_LOOP
 from XBotv2.commands.api.contracts import COMMANDS
 
-import json
+import logging
+from functools import partial
 from xcore.api.context import Context
 from XBotv2.agentloop.api.events import RUNTIME_EVENT
 from XBotv2.agentloop.api.events import RuntimeEvent
 from XBotv2.core.api.errors import OperationError
-from XBotv2.agentloop.api.contracts import AgentLoopPort, InboxItem, RuntimeInput
+from XBotv2.agentloop.api.contracts import TOOLS, AgentLoopPort, InboxItem, RuntimeInput
 from xcore.api.events import EventDispatch
-from XBotv2.agentloop.api.events import Events, SessionLifecycle
 from XBotv2.core.api.domain import InboxTarget
 from XBotv2.core.api.prompts import prompt_container, prompt_element
+from XBotv2.coretools.api.execution import SELECT_SHELL_EXECUTOR, SelectShellExecutor
 from XBotv2.jobs.impl.commands import build_jobs_commands
 from XBotv2.jobs.api.contracts import (
     JOBS,
@@ -33,15 +34,25 @@ from XBotv2.jobs.api.contracts import (
     JobView,
 )
 from XBotv2.jobs.impl.protocol import build_jobs_router
+from XBotv2.jobs.impl.tools import build_job_tool
+from XBotv2.jobs.impl.shell import shell_job_tool
 from XBotv2.jobs.api.protocol import job_completed_event, job_updated_event
 from XBotv2.jobs.impl.registry import JobRegistry
+from XBotv2.jobs.impl.history import JobHistory, JobRecord
+from XBotv2.persistence.api.contracts import PERSISTENCE, ThreadScope
+from XBotv2.persistence.api.orm import Models
+from XBotv2.session.api.storage import COPY_SESSION, SESSION_LEASE, THREAD_REPOSITORY
 from xcore.api.services import ServiceKey
 
+_log = logging.getLogger("xbotv2.jobs")
 JOB_REGISTRY = ServiceKey[JobRegistry]("jobs.registry")
+_HISTORY = ServiceKey[Models]("jobs.storage")
 from XBotv2.core.api.operations import EmptyRequest
 from XBotv2.session.api.contracts import PREPARE_FORK, PrepareFork
+from XBotv2.session.api.events import DEFER_IDLE_UNLOAD
 from XBotv2.agentloop.api.state import LOOP_STATE
 from XBotv2.server.api.contracts import contribute_router
+from XBotv2.loader.api.facets import facet
 
 
 async def mount_http(ctx: Context) -> None:
@@ -52,32 +63,59 @@ async def mount_http(ctx: Context) -> None:
     )
 
 
-class JobsRuntimeComponent:
-    inject = {
-        "required": [COMMANDS, "agent_loop", JOB_REGISTRY, LOOP_STATE],
+@facet(
+    inject=(AGENT_LOOP, JOB_REGISTRY, LOOP_STATE, _HISTORY, SESSION_LEASE,
+            THREAD_REPOSITORY, "artifacts", "workspace_root", TOOLS),
+    optional=(COMMANDS,),
+    provide=(JOBS,),
+    config=JobsConfig,
+    supports_subagents=True,
+)
+def mount_thread(ctx: Context, config: JobsConfig) -> None:
+    registry = ctx.require(JOB_REGISTRY)
+    budgets = {
+        "completed_limit": registry.completed_limit,
+        "completed_bytes": registry.completed_bytes,
     }
-    """Register the job registry as ``ctx.jobs``."""
+    for field, value in config.model_dump(exclude_unset=True).items():
+        if value != budgets[field]:
+            raise ValueError(f"jobs.{field} is process-scoped and cannot be overridden per thread")
 
-    name = "xbot.jobs"
-    Config = JobsConfig
+    scope = ctx.require(LOOP_STATE).session.key
+    history = JobHistory(
+        ctx.require(_HISTORY).at(
+            ThreadScope(scope.session_id, scope.thread_id), ctx.require(SESSION_LEASE)
+        ),
+        ctx.require(THREAD_REPOSITORY),
+    )
+    registry = ctx.require(JOB_REGISTRY).bind(
+        scope, ctx, ctx.require(AGENT_LOOP).inbox, history=history
+    )
+    ctx.set(JOBS, registry)
+    artifacts = ctx.require("artifacts")
+    review = partial(history.review, live=registry, artifacts=artifacts)
 
-    def apply(self, ctx: Context, config: JobsConfig) -> None:
-        # The registry publishes lifecycle transitions on the bus; this
-        # component subscribes with fiber-owned listeners, so notifications
-        # are delivered whenever the registry runs — never by assignment
-        # order inside apply.
-        registry = ctx.require(JOB_REGISTRY).bind(ctx.require(LOOP_STATE).session.key, ctx, ctx.require(AGENT_LOOP).inbox)
-        ctx.set(JOBS, registry)
-        for command in build_jobs_commands(registry):
-            ctx.require(COMMANDS).register(command)
-        handlers = JobHandlers(registry, ctx.require(AGENT_LOOP), ctx)
-        ctx.on(JOB_UPDATED, handlers.publish_update)
-        ctx.on(JOB_COMPLETED, handlers.publish_completion)
-        ctx.on(LIST_JOBS.name, handlers.list_jobs)
-        ctx.on(STOP_JOB.name, handlers.stop_job)
-        ctx.on(STOP_ALL_JOBS.name, handlers.stop_all)
-        ctx.on(PREPARE_FORK, handlers.prepare_fork)
-        ctx.pre_stop(registry.shutdown)
+    if commands := ctx.get(COMMANDS, strict=False):
+        for command in build_jobs_commands(registry, review):
+            commands.register(command)
+
+    async def select_shell_executor():
+        return await ctx.serial(SELECT_SHELL_EXECUTOR, SelectShellExecutor())
+
+    tools = ctx.require(TOOLS)
+    tools.register(build_job_tool(registry, artifacts, review))
+    tools.register(shell_job_tool(
+        registry, str(ctx.workspace_root), artifacts, select_shell_executor
+    ))
+    handlers = JobHandlers(registry, ctx.require(AGENT_LOOP), ctx)
+    ctx.on(JOB_UPDATED, handlers.publish_update)
+    ctx.on(JOB_COMPLETED, handlers.publish_completion)
+    ctx.on(LIST_JOBS.name, handlers.list_jobs)
+    ctx.on(STOP_JOB.name, handlers.stop_job)
+    ctx.on(STOP_ALL_JOBS.name, handlers.stop_all)
+    ctx.on(PREPARE_FORK, handlers.prepare_fork)
+    ctx.on(DEFER_IDLE_UNLOAD, handlers.defer_idle_unload)
+    ctx.pre_stop(registry.shutdown)
 
 
 class JobHandlers:
@@ -99,26 +137,27 @@ class JobHandlers:
 
     async def publish_completion(self, view: JobView) -> None:
         event = job_completed_event(view)
-        payload = event.model_dump(mode="json")
-        await self._engine.submit_input(
-            InboxItem(
-                target=InboxTarget.NEXT_STEP,
-                input=RuntimeInput(
-                    source=view.id,
-                    event="job/completed",
-                    content=prompt_container(
-                        "runtime_event",
-                        [prompt_element(
-                            "payload",
-                            json.dumps(payload, ensure_ascii=False, sort_keys=True),
-                            attributes={"encoding": "json"},
-                        )],
-                        attributes={"source": "jobs", "event": "completed"},
+        try:
+            await self._engine.submit_input(
+                InboxItem(
+                    id=f"job-completed-{view.id}",
+                    target=InboxTarget.NEXT_STEP,
+                    input=RuntimeInput(
+                        source=view.id,
+                        event="job/completed",
+                        content=prompt_container(
+                            "runtime_event",
+                            [prompt_element(
+                                "payload", event.model_dump_json(), attributes={"encoding": "json"},
+                            )],
+                            attributes={"source": "jobs", "event": "completed"},
+                        ),
                     ),
                 ),
-            ),
-            wake=False,
-        )
+                wake=True,
+            )
+        except OperationError as error:
+            _log.warning("job completion input was not queued job_id=%s code=%s", view.id, error.code)
         await self._events.emit(
             RUNTIME_EVENT,
             RuntimeEvent(event=event),
@@ -145,30 +184,18 @@ class JobHandlers:
                 retryable=True,
             )
 
-    async def close(self, _event: SessionLifecycle) -> None:
-        await self._registry.shutdown()
+    def defer_idle_unload(self, _key) -> str | None:
+        return "background work is still active" if self._registry.is_busy() else None
 
 
-async def mount_thread(ctx, config):
-    registry = ctx.require(JOB_REGISTRY)
-    for field in config.model_fields_set:
-        if getattr(config, field) != getattr(registry, "_" + field):
-            raise ValueError(f"jobs.{field} is process-scoped and cannot be overridden per thread")
-    await ctx.plugin(JobsRuntimeComponent(), config)
-
-mount_thread.inject = (JOB_REGISTRY,)
-mount_thread.provide = (JOBS,)
-mount_thread.Config = JobsConfig
-
-
+@facet(inject=(PERSISTENCE,), provide=(JOB_REGISTRY, _HISTORY), config=JobsConfig)
 def mount_process(ctx, config):
     registry = JobRegistry(
-        completed_limit=config.completed_limit, completed_bytes=config.completed_bytes,
+        completed_limit=config.completed_limit,
+        completed_bytes=config.completed_bytes,
     )
     ctx.provide(JOB_REGISTRY, registry)
+    ctx.provide(_HISTORY, ctx.require(PERSISTENCE).bind("jobs", JobRecord))
+    ctx.on(COPY_SESSION, lambda event: event.completed.add("jobs"))
     ctx.dispose(registry.shutdown)
     ctx.inject(["server", "sessions"], mount_http)
-
-mount_process.inject = ()
-mount_process.provide = (JOB_REGISTRY,)
-mount_process.Config = JobsConfig

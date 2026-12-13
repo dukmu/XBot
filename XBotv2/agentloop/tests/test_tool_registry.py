@@ -129,6 +129,22 @@ class TestFiltering:
         assert tool_registry.restrict([]) == []
         assert tool_registry.get_all() == []
 
+    def test_tools_keep_agent_restrictions_when_their_owner_remounts(self, tool_registry):
+        tool_registry.register(tool_a)
+        tool_registry.register(tool_b)
+        tool_registry.restrict(["tool_a", "tool_b"])
+        tool_registry.exclude(["tool_b"])
+
+        tool_registry.unregister("tool_a")
+        tool_registry.unregister("tool_b")
+        assert tool_registry.schemas() == ()
+
+        tool_registry.register(tool_b)
+        tool_registry.register(tool_a)
+        assert [schema.name for schema in tool_registry.schemas()] == ["tool_a"]
+        assert tool_registry.get("tool_a") is not None
+        assert tool_registry.get("tool_b") is None
+
     def test_restrict_expands_prefix_and_silently_ignores_unmatched(self, tool_registry):
         """Restrict supports group selectors; unmatched selectors are silently ignored."""
         tool_registry.register(filesystem_read)

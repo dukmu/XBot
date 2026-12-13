@@ -1,23 +1,28 @@
 """MCP plugin lifecycle and Tool registration."""
 
 from __future__ import annotations
+import asyncio
 from XBotv2.interactions.api.contracts import INTERACTIONS
 from XBotv2.llm.api.contracts import MODEL
 
 from XBotv2.agentloop.api.contracts import TOOLS
 from XBotv2.agentloop.api.state import LOOP_STATE
+from dataclasses import replace
 import json
 from XBotv2.agentloop.api.events import THREAD_INITIALIZED
 from XBotv2.agentloop.api.events import ThreadInitialized
 from XBotv2.core.api.tools import Tool, ToolOutcome, failed_text, succeeded_text
 from XBotv2.agentloop.api.events import Events, SessionLifecycle
+from XBotv2.session.api.events import COLLECT_STATUS_SLOTS, StatusSlots
 from xcore.api.context import Context
 from pydantic import JsonValue
-from .mcp_client import MCPClient
-from .callbacks import client_callbacks
+from typing import TYPE_CHECKING
 from XBotv2.mcp_plugin.api.models import MCPConfig, MCP_PLUGIN_ID
-from .tool import MCPTool
 import logging
+from XBotv2.loader.api.facets import facet
+
+if TYPE_CHECKING:
+    from .mcp_client import MCPClient
 
 logger = logging.getLogger("xbotv2.mcp")
 
@@ -98,11 +103,11 @@ class MCPCompletionHandler:
 
 
 class MCPPlugin:
-    inject = [TOOLS, MODEL, INTERACTIONS, "thread_info", "usage", LOOP_STATE]
     name = MCP_PLUGIN_ID
-    Config = MCPConfig
 
     def __init__(self) -> None:
+        from .mcp_client import MCPClient
+
         self._client = MCPClient()
         self._config = MCPConfig()
         self._server_status: dict[str, dict[str, JsonValue]] = {}
@@ -113,65 +118,74 @@ class MCPPlugin:
         self._owner = ctx
         self._tools = ctx.require(TOOLS)
         self._model = ctx.require(MODEL)
-        self._interactions = ctx.require(INTERACTIONS)
         self._session = ctx.thread_info
-        self._usage = ctx.usage
         self._loop_state = ctx.require(LOOP_STATE)
         self._config = config
         ctx.pre_stop(self._dispose)
         ctx.on(THREAD_INITIALIZED, self._on_session_init)
         ctx.on(Events.SESSION_CLOSE, self._on_session_close)
+        ctx.on(COLLECT_STATUS_SLOTS, self._report_startup_warning)
 
     async def _on_session_init(self, _event: ThreadInitialized) -> None:
+        from .callbacks import client_callbacks
+
         if self._initialized:
             return
         servers = self._config.servers
-        if not servers:
-            self._initialized = True
-            return
+        concurrency = asyncio.Semaphore(4)
+
+        async def connect(name, config):
+            async with concurrency:
+                return await self._client.connect_and_list(
+                    name,
+                    config.model_dump(mode="python"),
+                    callbacks=client_callbacks(
+                        self._model,
+                        self._owner.get(INTERACTIONS, strict=False),
+                        self._session,
+                        self._owner,
+                        lambda: self._loop_state.metadata.value.runtime_selection.model,
+                    ),
+                )
+
+        enabled = {}
         for server_name, server_cfg in servers.items():
             if not server_name:
                 raise ValueError("MCP server names must be non-empty strings")
             if not server_cfg.enabled:
                 self._server_status[server_name] = {"status": "disabled"}
                 continue
-            transport_config = server_cfg.model_dump(mode="python")
+            enabled[server_name] = server_cfg
+        results = await asyncio.gather(
+            *(connect(name, config) for name, config in enabled.items()),
+            return_exceptions=True,
+        )
+        for (server_name, server_cfg), result in zip(enabled.items(), results, strict=True):
             try:
-                tools = await self._client.connect_and_list(
-                    server_name,
-                    transport_config,
-                    callbacks=client_callbacks(
-                        self._model,
-                        self._interactions,
-                        self._session,
-                        self._usage,
-                        lambda: self._loop_state.metadata.value.runtime_selection.model,
-                    ),
-                )
-                registered_names = self._register_server_tools(
-                    server_name,
-                    tools,
-                )
+                if isinstance(result, BaseException):
+                    raise result
+                registered_names = self._register_server_tools(server_name, result)
             except Exception as exc:
                 await self._rollback_server(server_name)
                 self._server_status[server_name] = {
                     "status": "error",
                     "error": str(exc),
                 }
-                logger.error(
+                log_failure = logger.error if server_cfg.required else logger.warning
+                log_failure(
                     "MCP server %s initialization failed error_type=%s",
                     server_name,
                     type(exc).__name__,
-                    exc_info=exc,
                 )
+                logger.debug("MCP startup failure details server=%s", server_name, exc_info=exc)
                 if server_cfg.required:
                     await self._rollback_all()
                     raise
                 continue
             self._server_status[server_name] = {
                 "status": "ready",
-                "tools": len(tools),
-                "bridges": len(registered_names) - len(tools),
+                "tools": len(result),
+                "bridges": len(registered_names) - len(result),
             }
         self._initialized = True
 
@@ -179,11 +193,20 @@ class MCPPlugin:
         await self._rollback_all()
         self._server_status.clear()
 
+    def _report_startup_warning(self, slots: StatusSlots) -> None:
+        failed = [name for name, status in self._server_status.items() if status["status"] == "error"]
+        if failed:
+            first = " ".join(failed[0].split())[:32] or "(unnamed server)"
+            others = f" +{len(failed) - 1}" if len(failed) > 1 else ""
+            slots.add("warning(mcp)", f"{first}{others} unavailable")
+
     def _register_server_tools(
         self,
         server_name: str,
         tools: list[dict[str, JsonValue]],
     ) -> list[str]:
+        from .tool import MCPTool
+
         self._server_tools.setdefault(server_name, [])
         registered_names: list[str] = []
         for tool_def in tools:
@@ -208,6 +231,7 @@ class MCPPlugin:
 
     def _register_tool(self, tool: Tool, server_name: str) -> str:
         """Register one MCP Tool through the public service."""
+        tool = replace(tool, disclosure_group="mcp")
         name = self._tools.register(
             tool,
             namespace=f"mcp:{server_name}",
@@ -348,10 +372,7 @@ def _protocol_result(data: dict[str, JsonValue]) -> ToolOutcome:
     return succeeded_text(json.dumps(data, ensure_ascii=False))
 
 
+@facet(inject=(TOOLS, MODEL, 'thread_info', LOOP_STATE), config=MCPConfig, supports_subagents=True)
 def mount_thread(ctx, config):
-    MCPPlugin().apply(ctx, config)
-
-
-mount_thread.inject = getattr(MCPPlugin, "inject", ())
-mount_thread.provide = ()
-mount_thread.Config = getattr(MCPPlugin, "Config", None)
+    if any(server.enabled for server in config.servers.values()):
+        MCPPlugin().apply(ctx, config)

@@ -6,11 +6,14 @@ import inspect
 import types
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Callable, Literal, TypeAlias, get_args, get_origin, get_type_hints
+from typing import TYPE_CHECKING, Any, Callable, Literal, TypeAlias, get_args, get_origin, get_type_hints
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 from XBotv2.core.api.artifacts import ArtifactRef
 from XBotv2.core.api.domain import MessageId, StructuredToolOutput, ToolCallId
 from XBotv2.core.api.parts import MediaPart, TextPart
+
+if TYPE_CHECKING:
+    from XBotv2.core.api.messages import ToolMessage
 
 
 @dataclass(frozen=True)
@@ -25,7 +28,6 @@ class GuardDecision:
     action: Literal["deny"] = "deny"
     reason: str = ""
     source: str = "guard"
-    pass
 
 
 @dataclass(frozen=True, slots=True)
@@ -172,6 +174,8 @@ class Tool:
     #: scalar argument", which is the conservative fallback.
     grant_selectors: tuple[str, ...] = ()
     tool_invocation_parameter: str | None = None
+    # Group whose schemas are shown after explicit model discovery.
+    disclosure_group: str | None = None
 
     @classmethod
     def from_function(
@@ -180,6 +184,7 @@ class Tool:
         *,
         name: str | None = None,
         excluded_parameters: frozenset[str] = frozenset(),
+        parameter_schemas: dict[str, dict[str, Any]] | None = None,
     ) -> "Tool":
         signature = inspect.signature(function)
         description = (inspect.getdoc(function) or "").strip()
@@ -208,15 +213,20 @@ class Tool:
             raise TypeError("a Tool may declare only one ToolInvocation parameter")
         if invocation_parameters and signature.parameters[invocation_parameters[0]].kind is not inspect.Parameter.KEYWORD_ONLY:
             raise TypeError("a ToolInvocation parameter must be keyword-only")
+        parameters = _parameters_schema(
+            signature, type_hints,
+            excluded=frozenset(tool_call_parameters) | frozenset(invocation_parameters) | excluded_parameters,
+        )
+        if parameter_schemas:
+            properties = parameters["properties"]
+            if unknown := parameter_schemas.keys() - properties.keys():
+                raise TypeError(f"Unknown tool schema parameters: {sorted(unknown)}")
+            properties.update(parameter_schemas)
         return cls(
             name=name or function.__name__,
             description=description,
             function=function,
-            parameters=_parameters_schema(
-                signature,
-                type_hints,
-                excluded=frozenset(tool_call_parameters) | frozenset(invocation_parameters) | excluded_parameters,
-            ),
+            parameters=parameters,
             tool_call_parameter=(
                 tool_call_parameters[0] if tool_call_parameters else None
             ),
@@ -233,15 +243,6 @@ class Tool:
                 "parameters": self.parameters,
             },
         }
-
-
-def provider_tool_schema(tool: Tool) -> dict[str, Any]:
-    return tool.provider_schema()
-
-
-def tool_parameters_schema(tool: Tool) -> dict[str, Any]:
-    """Return the JSON Schema declared by one registered XBot ``Tool``."""
-    return tool.parameters
 
 
 def _parameters_schema(

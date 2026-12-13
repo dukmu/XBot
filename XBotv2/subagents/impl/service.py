@@ -3,21 +3,19 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import json
 import uuid
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from weakref import WeakValueDictionary
 
-from XBotv2.agentloop.api.contracts import AGENT_LOOP, InboxItem, RuntimeInput
+from XBotv2.agentloop.api.contracts import AGENT_LOOP, InboxItem, RuntimeInput, ToolsPort
 from XBotv2.agentloop.api.outputs import ExecutionEnded
-from XBotv2.agentloop.api.wait import wait_for_targets
-from XBotv2.agents.api.contracts import AgentDefinition, AgentCatalogPort
-from XBotv2.context_builder.api.contracts import BuiltContext, InlinePromptComponent
-from XBotv2.core.api.domain import InboxTarget
-from XBotv2.core.api.messages import AssistantMessage
-from XBotv2.core.api.parts import TextPart
+from XBotv2.agents.api.contracts import AgentDefinition, AgentSelection
+from XBotv2.agentloop.api.context import BuiltContext, InlinePromptComponent
+from XBotv2.core.api.domain import InboxTarget, ModelRoute
 from XBotv2.core.api.prompts import prompt_container, prompt_element
-from XBotv2.core.api.tools import ToolOutcome, failed_text, succeeded_text
+from XBotv2.core.api.runtime_logging import DEFAULT_RUNTIME_LOG
+from XBotv2.llm.api.contracts import ModelSelectionOverride
 from XBotv2.session.api.contracts import (
     OpenThread, THREAD_EVENTS, THREAD_INFO, SessionNotFound, ThreadNotActive,
     SessionEventCursorExpired,
@@ -25,6 +23,8 @@ from XBotv2.session.api.contracts import (
 from XBotv2.core.api.errors import OperationError
 from XBotv2.session.api.events import InputClaimedEvent
 from XBotv2.subagents.api.contracts import SubagentAgentError
+
+_log = DEFAULT_RUNTIME_LOG.bind("subagents")
 
 
 @dataclass(slots=True)
@@ -34,7 +34,6 @@ class _Turn:
     claimed: bool = False
     turn_id: str | None = None
     status: str = "accepted"
-    error: str = ""
 
 
 class SubagentCoordinator:
@@ -54,95 +53,211 @@ class SubagentCoordinator:
 
 
 class SubagentLauncher:
-    def __init__(self, *, catalog, session, sessions, coordinator, provider_name, no_plugins, archive, inbox):
+    def __init__(
+        self, *, catalog, session, sessions, coordinator, current_model: Callable[[], AgentSelection],
+        no_plugins, archive, inbox, allowed_model_routes: tuple[ModelRoute, ...] = (),
+    ):
         self._catalog = catalog
-        self._session = session
-        self._sessions = sessions
-        self._coordinator = coordinator
-        self._provider_name = provider_name
+        self.session = session
+        self.sessions = sessions
+        self.coordinator = coordinator
+        self._current_model = current_model
+        self._allowed_model_routes = allowed_model_routes
         self._no_plugins = no_plugins
         self._archive = archive
-        self._inbox = inbox
+        self.inbox = inbox
 
     @property
     def parent_thread_id(self):
-        return self._session.thread_id
+        return self.session.thread_id
 
-    def _definition(self, agent):
+    def definition(self, agent):
         definition = self._catalog.get(agent)
-        if definition is None or definition.mode == "primary":
+        if definition is None or not definition.supports_thread(subagent=True):
             raise SubagentAgentError(f"Unknown subagent: {agent}")
         return definition
 
+    def visible_roles(self) -> Iterator[AgentDefinition]:
+        return (
+            definition for definition in self._catalog.definitions()
+            if not definition.hidden and definition.supports_thread(subagent=True)
+        )
+
+    def default_child(self, preferred):
+        names = tuple(definition.name for definition in self.visible_roles())
+        if preferred in names:
+            return preferred
+        if names:
+            return names[0]
+        raise SubagentAgentError("No subagent role is available")
+
+    def allowed_model_routes(self) -> tuple[ModelRoute, ...]:
+        if self._allowed_model_routes:
+            return self._allowed_model_routes
+        parent = self._current_model()
+        return (ModelRoute(provider=parent.provider, model=parent.model),)
+
+    def model_selection(
+        self, definition: AgentDefinition, provider: str, model: str, reasoning_effort: str,
+    ) -> ModelSelectionOverride | None:
+        provider, model, reasoning_effort = provider.strip(), model.strip(), reasoning_effort.strip()
+        if not (provider or model or reasoning_effort):
+            return None
+        if bool(provider) != bool(model):
+            raise SubagentAgentError("Specify provider and model together.", "invalid_model_route")
+        route = ModelRoute(provider=provider, model=model) if provider else None
+        role_route = definition.model_policy.route
+        parent = self._current_model()
+        effective = route or (
+            role_route if isinstance(role_route, ModelRoute) else
+            ModelRoute(provider=parent.provider, model=parent.model)
+        )
+        if route is not None and route not in self.allowed_model_routes():
+            raise SubagentAgentError(
+                f"The caller may not select {effective.provider}/{effective.model}. "
+                "Use subagent(action='inspect') to inspect permitted routes.",
+                "model_route_not_allowed",
+            )
+        return ModelSelectionOverride(route=effective, reasoning_effort=reasoning_effort or None)
+
     async def resolve(self, thread_id):
         try:
-            summary = await self._sessions.thread_summary(self._session.session_id, thread_id)
+            summary = await self.sessions.thread_summary(self.session.session_id, thread_id)
         except SessionNotFound as exc:
-            raise SubagentAgentError(f"Unknown child thread: {thread_id}") from exc
-        if summary.kind != "subagent" or summary.parent_thread_id != self.parent_thread_id:
-            raise SubagentAgentError(f"Unknown child thread: {thread_id}")
+            raise SubagentAgentError(
+                f"Unknown child thread: {thread_id}", "thread_not_found", thread_id
+            ) from exc
+        if not self.owns(summary):
+            raise SubagentAgentError(
+                f"Control actions require your direct child thread: {thread_id}",
+                "not_subagent",
+                thread_id,
+            )
         return summary
 
-    async def ensure_open(self, thread_id, agent, *, create=False):
-        definition = self._definition(agent)
+    def owns(self, summary) -> bool:
+        return summary.kind == "subagent" and summary.parent_thread_id == self.parent_thread_id
+
+    async def ensure_open(self, thread_id, agent, *, create=False, selection_override=None):
+        definition = self.definition(agent)
         if not create:
             summary = await self.resolve(thread_id)
             if summary.status == "active":
                 return
-        await self._sessions.open_thread(OpenThread(
-            session_id=self._session.session_id, thread_id=thread_id,
-            parent_thread_id=self.parent_thread_id, workspace_root=self._session.workspace_root,
-            provider_name=self._provider_name, mode="new" if create else "resume",
+        await self.sessions.open_thread(OpenThread(
+            session_id=self.session.session_id, thread_id=thread_id,
+            parent_thread_id=self.parent_thread_id, workspace_root=self.session.workspace_root,
+            provider_name=None, mode="new" if create else "resume",
             no_plugins=self._no_plugins, selected_agent=definition.name,
+            selection_override=selection_override,
         ))
 
     async def submit(self, thread_id, item, *, wake):
-        scope = await self._sessions.locate(self._session.session_id, thread_id)
+        scope = await self.sessions.locate(self.session.session_id, thread_id)
         await scope.require(AGENT_LOOP).submit_input(item, wake=wake)
 
-    async def start(self, thread_id, agent, message, *, create=False):
-        async with self._coordinator.lock(thread_id):
-            await self.ensure_open(thread_id, agent, create=create)
-            scope = await self._sessions.locate(self._session.session_id, thread_id)
+    async def start(
+        self,
+        thread_id,
+        agent,
+        message,
+        *,
+        create=False,
+        reopen=True,
+        timeout_seconds=0,
+        selection_override=None,
+    ):
+        async with self.coordinator.lock(thread_id):
+            if create or reopen:
+                await self.ensure_open(thread_id, agent, create=create, selection_override=selection_override)
+            scope = await self.sessions.locate(self.session.session_id, thread_id)
             loop = scope.require(AGENT_LOOP)
-            current = self._coordinator.turns.get(thread_id)
+            current = self.coordinator.turns.get(thread_id)
             if loop.busy or (current and any(item.id == current.input_id for item in loop.inbox.pending)):
                 raise RuntimeError("Child already has an active task")
             if current and not current.done.is_set():
                 await current.done.wait()
             subscription = scope.require(THREAD_EVENTS).subscribe()
             turn = _Turn(input_id=f"input-{uuid.uuid4().hex}")
-            self._coordinator.turns[thread_id] = turn
+            self.coordinator.turns[thread_id] = turn
             try:
                 await self.submit(thread_id, _message_item(input_id=turn.input_id, sender=self.parent_thread_id, content=message, event="task", target=InboxTarget.NEXT_TURN), wake=True)
             except BaseException:
-                self._coordinator.turns.pop(thread_id, None)
+                self.coordinator.turns.pop(thread_id, None)
                 await subscription.aclose()
                 if create:
                     await self.close_thread(thread_id)
                 raise
-            self._track(thread_id, turn, subscription)
+            self._track(thread_id, turn, subscription, timeout_seconds=timeout_seconds)
             await asyncio.sleep(0)
             return turn
 
-    def _track(self, thread_id, turn, subscription):
+    def _track(self, thread_id, turn, subscription, *, timeout_seconds=0):
         task = asyncio.create_task(self._observe(thread_id, turn, subscription))
-        self._coordinator.observers[thread_id] = task
+        self.coordinator.observers[thread_id] = task
+        deadline = None
+        if timeout_seconds:
+            deadline = asyncio.get_running_loop().call_later(
+                timeout_seconds, lambda: asyncio.create_task(self._expire(thread_id, turn, timeout_seconds))
+            )
+
         def release(completed):
-            if self._coordinator.observers.get(thread_id) is completed:
-                self._coordinator.observers.pop(thread_id, None)
+            if deadline is not None:
+                deadline.cancel()
+            if self.coordinator.observers.get(thread_id) is completed:
+                self.coordinator.observers.pop(thread_id, None)
             if not completed.cancelled() and completed.exception() is not None:
-                logging.getLogger(__name__).error("Child observer failed", exc_info=completed.exception())
+                logging.getLogger("xbotv2.subagents").error("Child observer failed", exc_info=completed.exception())
         task.add_done_callback(release)
 
+    async def _expire(self, thread_id, turn, timeout_seconds):
+        if self.coordinator.turns.get(thread_id) is not turn or turn.done.is_set():
+            return
+        try:
+            _log.info(
+                "subagent.task.deadline_reached", session_id=self.session.session_id, thread_id=thread_id,
+                input_id=turn.input_id, timeout_seconds=timeout_seconds,
+            )
+            await self.interrupt(thread_id, turn)
+        except (SessionNotFound, ThreadNotActive):
+            return
+        except Exception:
+            logging.getLogger("xbotv2.subagents").exception("Child deadline interruption failed")
+
+    async def interrupt(self, thread_id, turn):
+        scope = await self.sessions.locate(self.session.session_id, thread_id)
+        loop = scope.require(AGENT_LOOP)
+        if not turn.claimed:
+            try:
+                await loop.update_pending_input(turn.input_id, "remove")
+            except OperationError as error:
+                if error.code != "queue_item_not_found":
+                    raise
+            else:
+                turn.status = "cancelled"
+                observer = self.coordinator.observers.get(thread_id)
+                if self.coordinator.turns.get(thread_id) is turn and observer is not None:
+                    observer.cancel()
+                    await asyncio.gather(observer, return_exceptions=True)
+                turn.done.set()
+                return
+        execution_id = turn.turn_id
+        if execution_id is None:
+            record = await self._archive.execution_for_input(
+                self.session.session_id, thread_id, turn.input_id
+            )
+            execution_id = record.turn_id if record else None
+        if execution_id is not None:
+            await loop.interrupt(expected_execution_id=execution_id)
+
     async def current_turn(self, thread_id, summary):
-        async with self._coordinator.lock(thread_id):
-            turn = self._coordinator.turns.get(thread_id)
+        async with self.coordinator.lock(thread_id):
+            turn = self.coordinator.turns.get(thread_id)
             if turn is not None:
                 return turn
             subscription = None
             if summary.status == "active":
-                scope = await self._sessions.locate(self._session.session_id, thread_id)
+                scope = await self.sessions.locate(self.session.session_id, thread_id)
                 subscription = scope.require(THREAD_EVENTS).subscribe()
             try:
                 item, record = await self._last_task(thread_id)
@@ -168,7 +283,7 @@ class SubagentLauncher:
                 turn = _Turn(input_id=item.input_id, claimed=record is not None,
                              turn_id=record.turn_id if record else None,
                              status="started" if record else "accepted")
-                self._coordinator.turns[thread_id] = turn
+                self.coordinator.turns[thread_id] = turn
                 self._track(thread_id, turn, subscription)
                 subscription = None
                 return turn
@@ -191,12 +306,12 @@ class SubagentLauncher:
                                 continue
                             turn.status = event.execution.status
                             return
-                    turn.status, turn.error = "interrupted", "Child event stream closed"
+                    turn.status = "interrupted"
                     return
                 except SessionEventCursorExpired:
                     await subscription.aclose()
                     try:
-                        scope = await self._sessions.locate(self._session.session_id, thread_id)
+                        scope = await self.sessions.locate(self.session.session_id, thread_id)
                     except (SessionNotFound, ThreadNotActive):
                         turn.status = "interrupted"
                         return
@@ -204,13 +319,13 @@ class SubagentLauncher:
                     loop = scope.require(AGENT_LOOP)
                     if turn.turn_id is None:
                         record = await self._archive.execution_for_input(
-                            self._session.session_id, thread_id, turn.input_id
+                            self.session.session_id, thread_id, turn.input_id
                         )
                         if record is not None:
                             turn.turn_id = record.turn_id
                     else:
                         record = await self._archive.execution_for_turn(
-                            self._session.session_id, thread_id, turn.turn_id
+                            self.session.session_id, thread_id, turn.turn_id
                         )
                     if record is not None and record.status != "running" and loop.execution_id != record.turn_id:
                         turn.status = record.status
@@ -221,37 +336,44 @@ class SubagentLauncher:
                         continue
                     turn.status = "interrupted"
                     return
-        except Exception as exc:
-            turn.status, turn.error = "failed", str(exc)
-            logging.getLogger(__name__).exception("Child observation failed")
+        except Exception:
+            turn.status = "failed"
+            logging.getLogger("xbotv2.subagents").exception("Child observation failed")
         finally:
             await subscription.aclose()
             try:
-                await self.submit(self.parent_thread_id, InboxItem(
-                    target=InboxTarget.NEXT_STEP,
-                    input=RuntimeInput(source=thread_id, event="subagent/completed", content=f"Subagent {thread_id} {turn.status}"),
-                ), wake=False)
+                if turn.status not in {"accepted", "started"}:
+                    notice = InboxItem(
+                        id=f"subagent-completed-{turn.input_id}",
+                        target=InboxTarget.NEXT_STEP,
+                        input=RuntimeInput(
+                            source=thread_id,
+                            event="subagent/completed",
+                            content=f"Subagent {thread_id} {turn.status}",
+                        ),
+                    )
+                    await self.submit(self.parent_thread_id, notice, wake=True)
             except (SessionNotFound, ThreadNotActive):
-                logging.getLogger(__name__).info("Parent closed before child completion notice", exc_info=True)
+                logging.getLogger("xbotv2.subagents").debug("Parent closed before child completion notice", exc_info=True)
             except OperationError as exc:
                 if exc.code != "session_closing":
                     raise
-                logging.getLogger(__name__).info("Parent closing before child completion notice")
+                logging.getLogger("xbotv2.subagents").debug("Parent closing before child completion notice")
             finally:
                 turn.done.set()
-                if self._coordinator.turns.get(thread_id) is turn:
-                    self._coordinator.turns.pop(thread_id, None)
+                if self.coordinator.turns.get(thread_id) is turn:
+                    self.coordinator.turns.pop(thread_id, None)
 
     async def close_thread(self, thread_id):
-        await self._sessions.close_thread(self._session.session_id, thread_id)
-        observer = self._coordinator.observers.get(thread_id)
+        await self.sessions.close_thread(self.session.session_id, thread_id)
+        observer = self.coordinator.observers.get(thread_id)
         if observer is not None:
             await observer
-        self._coordinator.turns.pop(thread_id, None)
+        self.coordinator.turns.pop(thread_id, None)
 
     async def close(self):
         errors = []
-        scopes = await self._sessions.scopes(self._session.session_id)
+        scopes = await self.sessions.scopes(self.session.session_id)
         children = [scope.require(THREAD_INFO).thread_id for scope in scopes
                     if scope.require(THREAD_INFO).parent_thread_id == self.parent_thread_id]
         for thread_id in children:
@@ -263,7 +385,7 @@ class SubagentLauncher:
             raise ExceptionGroup("Failed to close child threads", errors)
 
     async def _last_task(self, thread_id):
-        session_id = self._session.session_id
+        session_id = self.session.session_id
         item = await self._archive.latest_input(
             session_id, thread_id, source=f"subagent:{self.parent_thread_id}", event="task"
         )
@@ -272,7 +394,7 @@ class SubagentLauncher:
         )
         return item, record
 
-    async def read(self, thread_id):
+    async def read(self, thread_id, *, offset, limit):
         item, record = await self._last_task(thread_id)
         if item is None:
             return None, "unavailable"
@@ -280,7 +402,7 @@ class SubagentLauncher:
             return None, "cancelled"
         if record is None or record.status == "running":
             try:
-                scope = await self._sessions.locate(self._session.session_id, thread_id)
+                scope = await self.sessions.locate(self.session.session_id, thread_id)
             except (SessionNotFound, ThreadNotActive):
                 return None, "interrupted"
             loop = scope.require(AGENT_LOOP)
@@ -291,176 +413,42 @@ class SubagentLauncher:
             return None, "interrupted"
         if record.status != "completed" or record.final_message_id is None:
             return None, record.status
-        message = await self._archive.message(self._session.session_id, thread_id, record.final_message_id)
-        if not isinstance(message, AssistantMessage):
-            raise RuntimeError("Archived final response is missing")
-        return "".join(part.text for part in message.parts if isinstance(part, TextPart)), record.status
-
-
-class SubagentTools:
-    def __init__(self, *, launcher):
-        self._launcher = launcher
-
-    async def spawn_subagent(self, agent: str, prompt: str) -> ToolOutcome:
-        """Start a child task and return its stable thread ID."""
-        if not prompt.strip():
-            return failed_text("invalid_prompt", "Subagent prompt cannot be empty")
-        try:
-            definition = self._launcher._definition(agent)
-            thread_id = await self._launcher._coordinator.allocate(definition.name)
-            turn = await self._launcher.start(thread_id, agent, prompt, create=True)
-        except Exception as exc:
-            return failed_text("subagent_start_failed", str(exc))
-        return succeeded_text(f"Subagent thread {thread_id}: {turn.status}")
-
-    async def send_message(self, target: str, message: str) -> ToolOutcome:
-        """Send a message to a child without waking an idle thread."""
-        if not message.strip():
-            return failed_text("invalid_message", "Message cannot be empty")
-        try:
-            summary = await self._launcher.resolve(target)
-            await self._launcher.ensure_open(target, summary.agent)
-            await self._launcher.submit(target, _message_item(input_id=f"input-{uuid.uuid4().hex}", sender=self._launcher.parent_thread_id, content=message, event="message", target=InboxTarget.NEXT_STEP), wake=False)
-        except Exception as exc:
-            return failed_text("subagent_message_failed", str(exc))
-        return succeeded_text(f"Message delivered to {target}")
-
-    async def followup_task(self, target: str, message: str) -> ToolOutcome:
-        """Start another task on the same child thread."""
-        if not message.strip():
-            return failed_text("invalid_message", "Message cannot be empty")
-        try:
-            summary = await self._launcher.resolve(target)
-            turn = await self._launcher.start(target, summary.agent, message)
-        except Exception as exc:
-            return failed_text("subagent_start_failed", str(exc))
-        return succeeded_text(f"Subagent thread {target}: {turn.status}")
-
-    async def list_subagents(self, limit: int = 100, cursor: str | None = None) -> ToolOutcome:
-        """List one page of direct child threads; pass a returned cursor for another page."""
-        try:
-            page = await self._launcher._sessions.list_threads(
-                self._launcher._session.session_id, limit=limit, cursor=cursor,
-                parent_thread_id=self._launcher.parent_thread_id, kind="subagent",
-            )
-        except ValueError as exc:
-            return failed_text("invalid_page", str(exc))
-        items = []
-        for thread in page.items:
-            turn = self._launcher._coordinator.turns.get(thread.thread_id)
-            status = turn.status if turn else (
-                thread.turn_status if thread.status == "active" else thread.status
-            )
-            items.append({"thread_id": thread.thread_id, "status": status, "agent": thread.agent})
-        return succeeded_text(json.dumps({
-            "items": items, "previous_cursor": page.previous_cursor,
-            "next_cursor": page.next_cursor,
-        }, ensure_ascii=False))
-
-    async def wait_subagent(self, ids: list[str] | None = None, mode: str = "any", timeout_ms: int | None = None) -> ToolOutcome:
-        """Wait for the current task of direct child threads."""
-        if mode not in {"any", "all"} or (timeout_ms is not None and timeout_ms < 0):
-            return failed_text("invalid_wait", "Invalid wait mode or timeout")
-        try:
-            if not ids:
-                scopes = await self._launcher._sessions.scopes(self._launcher._session.session_id)
-                ids = []
-                for scope in scopes:
-                    thread = scope.require(THREAD_INFO)
-                    if thread.parent_thread_id != self._launcher.parent_thread_id:
-                        continue
-                    loop = scope.require(AGENT_LOOP)
-                    turn = self._launcher._coordinator.turns.get(thread.thread_id)
-                    if loop.busy or (turn is not None and not turn.done.is_set()) or any(
-                        isinstance(item.input, RuntimeInput)
-                        and item.input.source == f"subagent:{self._launcher.parent_thread_id}"
-                        and item.input.event == "task"
-                        for item in loop.inbox.pending
-                    ):
-                        ids.append(thread.thread_id)
-            turns = {}
-            for thread_id in ids:
-                summary = await self._launcher.resolve(thread_id)
-                turns[thread_id] = await self._launcher.current_turn(thread_id, summary)
-            targets = {thread_id: (turn.done.is_set, turn.done) for thread_id, turn in turns.items()}
-            reason = await wait_for_targets(targets, mode=mode, timeout=None if timeout_ms is None else timeout_ms / 1000, inbox=self._launcher._inbox, completion_event="subagent/completed")
-        except Exception as exc:
-            return failed_text("subagent_wait_failed", str(exc))
-        states = ", ".join(f"{id}: {turn.status if turn else 'idle'}" for id, turn in turns.items())
-        return succeeded_text(f"{reason}: {states}" if states else reason)
-
-    async def read_subagent(self, id: str, cursor: int | None = None, max_chars: int = 8000) -> ToolOutcome:
-        """Read the latest completed response from the child archive."""
-        if (cursor is not None and cursor < 0) or max_chars < 1:
-            return failed_text("invalid_range", "Invalid cursor or max_chars")
-        try:
-            await self._launcher.resolve(id)
-            response, status = await self._launcher.read(id)
-        except Exception as exc:
-            return failed_text("subagent_read_failed", str(exc))
-        if response is None:
-            if status in {"failed", "cancelled"}:
-                return failed_text("subagent_failed", status)
-            return succeeded_text(f"No response available ({status})")
-        start = cursor or 0
-        end = min(start + max_chars, len(response))
-        return succeeded_text(f"{response[start:end]}\n[next_cursor: {end if end < len(response) else 'end'}]")
-
-    async def cancel_subagent(self, id: str) -> ToolOutcome:
-        """Cancel the current child task, keeping the thread open."""
-        try:
-            await self._launcher.resolve(id)
-            turn = self._launcher._coordinator.turns.get(id)
-            if turn is None or turn.done.is_set():
-                return succeeded_text("No active task")
-            scope = await self._launcher._sessions.locate(self._launcher._session.session_id, id)
-            loop = scope.require(AGENT_LOOP)
-            if not turn.claimed:
-                try:
-                    await loop.update_pending_input(turn.input_id, "remove")
-                    turn.status = "cancelled"
-                    observer = self._launcher._coordinator.observers.get(id)
-                    if observer:
-                        observer.cancel()
-                        await asyncio.gather(observer, return_exceptions=True)
-                    return succeeded_text("cancelled")
-                except Exception as exc:
-                    if getattr(exc, "code", None) != "queue_item_not_found":
-                        raise
-            await loop.interrupt()
-        except Exception as exc:
-            return failed_text("subagent_cancel_failed", str(exc))
-        return succeeded_text("Cancellation requested")
-
-    async def close_subagent(self, id: str) -> ToolOutcome:
-        """Close a child thread and release its live-thread slot."""
-        try:
-            await self._launcher.resolve(id)
-            await self._launcher.close_thread(id)
-        except Exception as exc:
-            return failed_text("subagent_close_failed", str(exc))
-        return succeeded_text(f"Closed {id}")
+        page = await self._archive.display_body(
+            self.session.session_id, thread_id, record.final_message_id,
+            field="content", offset=offset, limit=limit,
+        )
+        return page, record.status
 
 
 class SubagentCatalogPrompt:
-    def __init__(self, catalog: AgentCatalogPort) -> None:
-        self._catalog = catalog
+    def __init__(self, launcher: SubagentLauncher, tools: ToolsPort) -> None:
+        self._launcher = launcher
+        self._tools = tools
 
     def contribute(self, event: BuiltContext) -> None:
-        visible = [
-            definition
-            for definition in self._catalog.definitions()
-            if definition.mode in {"subagent", "all"} and not definition.hidden
-        ]
-        if not visible:
+        launch = self._tools.resolve("subagent")
+        interact = self._tools.resolve("interact")
+        visible = tuple(self._launcher.visible_roles())
+        if not (launch and visible) and interact is None:
             return
-        lines = [
-            "Available subagents for spawn_subagent; use the returned thread id "
-            "with send_message or followup_task:"
-        ]
-        lines.extend(
-            f"- {definition.name}: {definition.description}" for definition in visible
-        )
+        lines = []
+        if self._tools.resolve("discover_tools") is not None:
+            lines.append("Use discover_tools(group='subagents') to load delegation tools.")
+        if launch and visible:
+            lines.append(
+                "Give subagent(action='spawn') a bounded task and keep its returned thread_id. "
+                "Omit provider and model to use the role's default selection. "
+                "Use subagent(action='inspect') before choosing a different route."
+            )
+            lines.append("Available subagents:")
+            lines.extend(f"- {definition.name}: {definition.description}" for definition in visible)
+        if interact:
+            lines.append(
+                "Use interact(action='wait', thread_ids=[...]) until work is ready. "
+                "A completion notice reports status. Use interact(action='read', thread_id=...) to get "
+                "the reply, and interact(action='send', thread_id=..., message=...) for follow-up. "
+                "Review the reply before relying on it."
+            )
         event.components.append(
             InlinePromptComponent(
                 stage="context_suffix",
@@ -477,6 +465,7 @@ def _message_item(
     content: str,
     event: str,
     target: InboxTarget,
+    parent: bool = True,
 ) -> InboxItem:
     guidance = (
         "Temporary input from your parent agent. Incorporate it into the "
@@ -484,6 +473,8 @@ def _message_item(
         if event == "message"
         else "Task from your parent agent."
     )
+    if not parent:
+        guidance = "Message from another agent in this session."
     return InboxItem(
         id=input_id,
         target=target,

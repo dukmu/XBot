@@ -33,19 +33,21 @@ from XBotv2.agentloop.api.outputs import (
     LoopError,
     LoopTurnEnded,
     LoopTurnStarted,
+    ModelStepStarted,
+    UsageObserved,
     ToolCallsStarted as LoopToolCallsStarted,
     TurnCancelled as CancelledOutcome,
 )
 from XBotv2.compact.api.protocol import CompactionCompleted, CompactionFailed, CompactionStarted
+from XBotv2.core.api.domain import UsageDelta
 from XBotv2.usage.api.events import UsageUpdated
 from XBotv2.interactions.api.models import ClientNotice, UserInputRequest, UserInputRecorded
+from XBotv2.interactions.api.protocol import PendingSessionInteractions
 from XBotv2.jobs.api.protocol import JobCompletedEvent, JobUpdatedEvent
-from XBotv2.goal.api.events import GoalChanged
 from XBotv2.todolist.api.events import TaskChanged
 from XBotv2.permissions.api.models import PermissionRequest
-from XBotv2.permissions.api.protocol import PermissionResponseRecorded
+from XBotv2.permissions.api.protocol import PermissionResponseRecorded, PermissionReviewStatus
 from XBotv2.protocol.api.models import ServerEvent
-from XBotv2.interactions.api.contracts import InteractionRequest
 from XBotv2.session.api.events import (
     AgentConfiguredEvent,
     HistoryUpdatedEvent,
@@ -58,6 +60,7 @@ from XBotv2.session.api.records import (
     ToolRecord,
 )
 from XBotv2.tui.impl.events import (
+    DelegatedApprovals,
     InteractionOpened,
     InteractionResolved,
     TurnCancelled,
@@ -90,7 +93,6 @@ IGNORED_FRAMES: Mapping[str, str] = {
     "tool_call_delta": (
         "a tool is shown once tool_calls_started delivers its final arguments"
     ),
-    "usage": "usage_updated carries the authoritative cumulative snapshot",
 }
 
 Payload = Mapping[str, Any]
@@ -125,6 +127,7 @@ def _published_input(payload: InputRecordPayload) -> tuple[UiEvent, ...]:
 
 
 _FRAMES: dict[str, tuple[type[BaseModel], Builder]] = {
+    "model_step_started": (ModelStepStarted, _direct),
     "assistant_text_delta": (AssistantTextDelta, _direct),
     "assistant_reasoning_delta": (
         AssistantReasoningDelta,
@@ -148,9 +151,9 @@ _FRAMES: dict[str, tuple[type[BaseModel], Builder]] = {
     "job_updated": (JobUpdatedEvent, _direct),
     "client_message": (ClientNotice, _direct),
     "job_completed": (JobCompletedEvent, _direct),
-    "goal_changed": (GoalChanged, _direct),
     "task_changed": (TaskChanged, _direct),
     "permission_request": (PermissionRequest, _opens()),
+    "permission_review": (PermissionReviewStatus, _direct),
     "user_input_required": (UserInputRequest, _opens()),
 }
 
@@ -164,10 +167,15 @@ def _turn_ended(payload: LoopTurnEnded) -> tuple[UiEvent, ...]:
     return (TurnFinished(payload=payload),)
 
 
+def _turn_usage(payload: UsageDelta) -> tuple[UiEvent, ...]:
+    return (UsageObserved(usage=payload),)
+
+
 _SPECIAL: Mapping[str, tuple[type[BaseModel], Builder]] = {
     "turn_started": (LoopTurnStarted, _direct),
     "turn_ended": (LoopTurnEnded, _turn_ended),
     "assistant_completed": (AssistantRecord, _direct),
+    "usage": (UsageDelta, _turn_usage),
     "permission_response_recorded": (
         PermissionResponseRecorded,
         _carries(InteractionResolved),
@@ -208,7 +216,7 @@ class FrameTranslator:
 
 
 def replay_pending_interactions(
-    items: Iterable[InteractionRequest],
+    items: Iterable[Payload],
 ) -> tuple[UiEvent, ...]:
     """Rebuild unanswered dialogs from a session snapshot.
 
@@ -218,11 +226,24 @@ def replay_pending_interactions(
     """
     events: list[UiEvent] = []
     for item in items:
-        entry = _INTERACTION_FRAMES.get(item.kind)
+        kind = item.get("kind")
+        entry = _INTERACTION_FRAMES.get(kind) if isinstance(kind, str) else None
         if entry is None:
-            raise UnsupportedFrame(f"unsupported pending interaction: {item.kind!r}")
-        events.append(InteractionOpened(request=item))
+            raise UnsupportedFrame(f"unsupported pending interaction: {kind!r}")
+        events.extend(_apply(entry, item))
     return tuple(events)
+
+
+def translate_delegated_approvals(
+    response: PendingSessionInteractions, thread_id: str,
+) -> DelegatedApprovals:
+    return DelegatedApprovals(tuple(
+        (item.thread_id, event.request)
+        for item in response.items
+        if item.thread_id != thread_id and item.request.get("kind") == "permission_request"
+        for event in replay_pending_interactions((item.request,))
+        if isinstance(event, InteractionOpened) and isinstance(event.request, PermissionRequest)
+    ))
 
 
 def _apply(
@@ -244,4 +265,5 @@ __all__ = [
     "FrameTranslator",
     "UnsupportedFrame",
     "replay_pending_interactions",
+    "translate_delegated_approvals",
 ]

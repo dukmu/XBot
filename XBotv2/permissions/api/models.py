@@ -6,18 +6,19 @@ from dataclasses import dataclass
 from typing import Literal, Protocol
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 from XBotv2.core.api.tools import ToolCall
+from XBotv2.core.api.domain import ModelRoute
+from XBotv2.permissions.api.paths import FilesystemPolicy
 
 
 PermissionDecision = Literal["allow", "deny", "ask"]
+ApprovalKind = Literal["permission", "sandbox_escape"]
 
 
 class PermissionRule(BaseModel):
     tool_pattern: str
     param_patterns: dict[str, str] = Field(default_factory=dict)
-    # Full-match regex over every resolved filesystem path argument supported
-    # by the named Tool operation. Config variables are expanded before load.
-    path_scope: str | None = None
     decision: PermissionDecision
+    approval_kind: ApprovalKind | None = None
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
@@ -25,6 +26,24 @@ class PermissionPolicy(BaseModel):
     rules: tuple[PermissionRule, ...] = ()
     default_decision: PermissionDecision = "ask"
     model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class AgentPermissionConfig(PermissionPolicy):
+    # An omitted role key inherits the corresponding session path policy.
+    paths: FilesystemPolicy | None = None
+
+
+class ApprovalReviewConfig(BaseModel):
+    mode: Literal["human", "auto_review"] = "human"
+    model_route: ModelRoute | None = None
+    timeout_seconds: float = Field(default=30, gt=0, allow_inf_nan=False)
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class PermissionConfig(PermissionPolicy):
+    paths: FilesystemPolicy = Field(default_factory=FilesystemPolicy)
+    agent_policies: dict[str, AgentPermissionConfig] = Field(default_factory=dict)
+    review: ApprovalReviewConfig = Field(default_factory=ApprovalReviewConfig)
 
 
 class ToolPermission(BaseModel):
@@ -43,19 +62,33 @@ class NamedPermission(BaseModel):
 PermissionSubject = ToolPermission | NamedPermission
 
 
+@dataclass(frozen=True, slots=True)
+class ReviewAction:
+    """Owner-prepared evidence for one live approval, never sent to clients."""
+
+    kind: Literal["tool_call", "sandbox_escape", "filesystem_access"]
+    details: dict[str, JsonValue]
+
+
 class PermissionRequest(BaseModel):
     kind: Literal["permission_request"] = "permission_request"
     interaction_id: str = Field(min_length=1)
     source: str = Field(min_length=1)
     subject: PermissionSubject
     reason: str
+    review_reason: str = Field(default="", max_length=400)
+    approval_kind: ApprovalKind = "permission"
     resume_supported: bool = False
+    session_scope_label: str = ""
+    review_action: ReviewAction | None = Field(default=None, exclude=True, repr=False)
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
 class Allowed(BaseModel):
     kind: Literal["allowed"] = "allowed"
     scope: Literal["once", "session"] = "once"
+    reviewer: Literal["human", "auto_review"] = "human"
+    review_revision: int | None = Field(default=None, exclude=True, repr=False)
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
@@ -70,6 +103,8 @@ Approval = Allowed | Denied
 
 class ApprovalPort(Protocol):
     async def request(self, request: PermissionRequest) -> Approval: ...
+    def is_current(self, approval: Allowed) -> bool: ...
+    def take_over_review(self, request_id: str | None) -> bool: ...
 
 
 class PermissionsPort(Protocol):
@@ -77,6 +112,8 @@ class PermissionsPort(Protocol):
         self,
         tool_name: str,
         args: dict[str, JsonValue] | None = None,
+        *,
+        inherited: bool = False,
     ) -> Literal["allow", "deny", "ask"]: ...
     def explicit_allow(
         self,
@@ -84,13 +121,17 @@ class PermissionsPort(Protocol):
         args: dict[str, JsonValue] | None = None,
         *,
         constrain_param: str | None = None,
+        inherited: bool = False,
     ) -> bool: ...
-    def grant_once(self, tool_name: str, param_patterns: dict[str, str]) -> None: ...
+    def grant_once(
+        self, tool_name: str, param_patterns: dict[str, str],
+    ) -> None: ...
     def consume_once(self, tool_name: str, args: dict[str, JsonValue]) -> None: ...
 
 
 __all__ = [
     "Allowed",
+    "ApprovalReviewConfig",
     "ApprovalPort",
     "Approval",
     "Denied",
@@ -98,6 +139,7 @@ __all__ = [
     "PermissionPolicy",
     "PermissionRequest",
     "PermissionRule",
+    "ReviewAction",
     "PermissionSubject",
     "PermissionsPort",
     "NamedPermission",

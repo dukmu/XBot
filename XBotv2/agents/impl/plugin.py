@@ -1,19 +1,17 @@
 """Compose Agent catalog, runtime, and HTTP integration."""
 
 from __future__ import annotations
-from XBotv2.commands.api.contracts import COMMANDS
 from XBotv2.session.api.storage import THREAD_REPOSITORY
-from XBotv2.permissions.api.models import PERMISSIONS
 
 from XBotv2.agentloop.api.contracts import INBOX, TOOLS
 from XBotv2.agentloop.api.state import LOOP_STATE
 from pathlib import Path
-from pydantic import JsonValue
+from pydantic import BaseModel, ConfigDict
+from XBotv2.agentloop.api.context_events import CONTEXT_COMPONENTS_BUILT
 from xcore.api.context import Context
 from xcore.api.services import ServiceKey
 from XBotv2.agents.impl.builtins import BUILTIN_AGENT_DEFINITIONS
 from XBotv2.agents.impl.catalog import AgentCatalog
-from XBotv2.agents.impl.commands import build_agent_commands
 from XBotv2.agents.api.contracts import (
     AGENT_CATALOG,
     AGENT_RUNTIME,
@@ -25,8 +23,8 @@ from XBotv2.agents.api.contracts import (
     SelectAgent,
 )
 from XBotv2.agents.impl.loader import AgentSources, load_definitions
-from XBotv2.agents.impl.router import build_router
 from XBotv2.agents.impl.service import AgentsService
+from XBotv2.agents.impl.instructions import WorkspaceInstructions
 from XBotv2.core.api.operations import EmptyRequest
 from XBotv2.config.api.contracts import SETTINGS
 from XBotv2.config.api.resources import CONFIG_RESOURCES
@@ -40,23 +38,27 @@ from XBotv2.llm.api.contracts import (
     SelectEffort,
     SelectProvider,
 )
-from XBotv2.server.api.contracts import contribute_router
+from XBotv2.loader.api.facets import facet
 
 
 _AGENT_SOURCES: ServiceKey[AgentSources] = ServiceKey("agents.sources")
 
+
+class AgentsConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    workspace_instructions: bool = True
+
 _CATALOG_DEPENDENCIES = [
     _AGENT_SOURCES,
-    "data_root",
+    "runtime_paths",
     "variables",
     "workspace_root",
+    "no_plugins",
+    "core_only",
 ]
 _RUNTIME_DEPENDENCIES = [
     AGENT_CATALOG,
     SETTINGS,
-    # A conversational runtime must not become usable before its tool policy
-    # guard is installed; a failed policy plugin is not an allow-all mode.
-    PERMISSIONS,
     LLM,
     MODEL,
     TOOLS,
@@ -67,7 +69,6 @@ _RUNTIME_DEPENDENCIES = [
     # reliance on plugin-tree order.
     INBOX,
     THREAD_REPOSITORY,
-    COMMANDS,
     "agent_options",
     "thread_info",
     "runtime_log",
@@ -76,6 +77,7 @@ _RUNTIME_DEPENDENCIES = [
 
 def mount_catalog(ctx: Context) -> None:
     sources = ctx.require(_AGENT_SOURCES)
+    paths = ctx.require("runtime_paths")
     catalog = AgentCatalog(sources=sources)
     definitions = {
         definition.name: definition for definition in BUILTIN_AGENT_DEFINITIONS
@@ -84,7 +86,7 @@ def mount_catalog(ctx: Context) -> None:
         {
             definition.name: definition
             for definition in load_definitions(
-                Path(ctx.data_root) / ".agents",
+                (paths.settings_root or paths.data_dir) / ".agents",
                 ctx.variables,
                 sources=sources,
             )
@@ -121,6 +123,9 @@ async def mount_runtime(ctx: Context) -> None:
 
 
 async def mount_http(ctx: Context) -> None:
+    from XBotv2.agents.impl.router import build_router
+    from XBotv2.server.api.contracts import contribute_router
+
     await contribute_router(
         ctx,
         owner="xbot.agents.http",
@@ -155,34 +160,37 @@ class AgentRuntimeOperations:
         return await self._service.select_effort(request.effort)
 
     def register(self, ctx: Context) -> None:
-        for command in build_agent_commands(self._service, self._catalog):
-            ctx.require(COMMANDS).register(command)
         ctx.on(LIST_AGENTS.name, self.list_agents)
         ctx.on(SELECT_AGENT.name, self.select_agent)
         ctx.on(SELECT_PROVIDER.name, self.select_provider)
         ctx.on(SELECT_EFFORT.name, self.select_effort)
 
 
-def mount_thread(ctx, config):
+@facet(
+    inject=tuple(_CATALOG_DEPENDENCIES),
+    provide=(AGENT_CATALOG, AGENT_RUNTIME),
+    config=AgentsConfig,
+    supports_subagents=True,
+)
+def mount_thread(ctx: Context, config: AgentsConfig) -> None:
     mount_catalog(ctx)
+    if config.workspace_instructions and not (ctx.no_plugins or ctx.core_only):
+        instructions = WorkspaceInstructions(Path(ctx.workspace_root) / "AGENTS.md", ctx.variables)
+        ctx.on(CONTEXT_COMPONENTS_BUILT, instructions.contribute)
     ctx.inject(_RUNTIME_DEPENDENCIES, mount_runtime)
 
 
-mount_thread.inject = tuple(_CATALOG_DEPENDENCIES)
-mount_thread.provide = (AGENT_CATALOG, AGENT_RUNTIME)
-
-
 def mount_resources(ctx: Context) -> None:
-    ctx.require(CONFIG_RESOURCES).register("agent", AgentResources(ctx.sessions))
+    resources = AgentResources(ctx.sessions)
+    ctx.require(CONFIG_RESOURCES).register(
+        "agent", resources, resolve=resources.resolve_resource, validate=resources.validate,
+    )
 
 
+@facet(provide=(_AGENT_SOURCES,))
 def mount_process(ctx, config):
     sources = AgentSources()
     ctx.set(_AGENT_SOURCES, sources)
     ctx.dispose(sources.close)
     ctx.inject([CONFIG_RESOURCES, "sessions"], mount_resources)
     ctx.inject(["server", "sessions"], mount_http)
-
-
-mount_process.inject = ()
-mount_process.provide = (_AGENT_SOURCES,)

@@ -18,6 +18,11 @@ Every change must preserve these priorities:
 Do not revive legacy implementations or retain compatibility paths without an
 explicit requirement.
 
+Every stable release has one script in `XBotv2/migrations/` that upgrades the
+previous stable release. Startup runs that sequence before mounting plugins.
+Place all built-in migrations in the release script. Third-party plugins own
+their migrations.
+
 ## Environment
 
 - Use the repository virtual environment at `.venv`.

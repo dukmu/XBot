@@ -12,9 +12,9 @@ import sys
 import time
 import httpx
 from XBotv2.client import XBotClient
-from XBotv2.main import open_runtime
+from XBotv2.runtime import open_runtime
 from XBotv2.core.api.paths import RuntimePaths
-from XBotv2.persistence.api.contracts import PERSISTENCE
+from XBotv2.persistence.api.contracts import PERSISTENCE, SessionScope
 from scripts.stress.provider import NetworkMockLLM
 from scripts.stress.server import _write_config
 
@@ -86,7 +86,7 @@ async def run(root: Path, xbot: Path):
                 paths = RuntimePaths.from_data_dir(root / "data")
                 probe = await open_runtime(paths=paths)
                 try:
-                    claim = probe.require(PERSISTENCE).acquire("active-sse")
+                    claim = probe.require(PERSISTENCE).acquire(SessionScope("active-sse"))
                     claim.release()
                 finally:
                     await probe.close()

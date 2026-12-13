@@ -18,9 +18,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Union
-from XBotv2.core.api.history import HistoryPage
 from XBotv2.session.api.records import (
-    DisplayRecord,
+    DisplayHistoryPage,
     AssistantRecord,
     HumanInputRecord,
     RuntimeNoticeRecord,
@@ -32,17 +31,18 @@ from XBotv2.agentloop.api.outputs import (
     LoopError,
     LoopTurnEnded,
     LoopTurnStarted,
+    ModelStepStarted,
+    UsageObserved,
     ToolCallsStarted as LoopToolCallsStarted,
 )
 from XBotv2.compact.api.protocol import CompactionCompleted, CompactionFailed, CompactionStarted
 from XBotv2.usage.api.events import UsageUpdated
 from XBotv2.interactions.api.models import ClientNotice, UserInputRequest, UserInputRecorded
 from XBotv2.jobs.api.protocol import JobCompletedEvent, JobListResponse, JobUpdatedEvent
-from XBotv2.goal.api.events import GoalChanged
 from XBotv2.todolist.api.events import TaskChanged
 from XBotv2.session.api.contracts import ThreadSummary
 from XBotv2.permissions.api.models import PermissionRequest
-from XBotv2.permissions.api.protocol import PermissionResponseRecorded
+from XBotv2.permissions.api.protocol import PermissionResponseRecorded, PermissionReviewStatus
 from XBotv2.session.api.events import (
     AgentConfiguredEvent,
     HistoryUpdatedEvent,
@@ -50,7 +50,7 @@ from XBotv2.session.api.events import (
     QueueReplacedEvent,
 )
 from XBotv2.session.api.protocol import OpenSessionResponse
-from XBotv2.tui.impl.status import Connection, ServerTurn
+from XBotv2.tui.impl.status import Connection
 
 InteractionRequest = Union[PermissionRequest, UserInputRequest]
 
@@ -62,11 +62,17 @@ InteractionRequest = Union[PermissionRequest, UserInputRequest]
 class ConnectionChanged:
     connection: Connection
     reason: str = ""
+    model_unavailable: bool = False
 
 
 @dataclass(frozen=True)
 class DisplayHistoryLoaded:
-    payload: HistoryPage[DisplayRecord]
+    payload: DisplayHistoryPage
+
+
+@dataclass(frozen=True)
+class ArchivedThreadOpened:
+    summary: ThreadSummary
 
 
 @dataclass(frozen=True)
@@ -97,7 +103,12 @@ class InterruptAsked:
 
 @dataclass(frozen=True)
 class InterruptSettled:
-    cancelled: bool = False
+    pass
+
+
+@dataclass(frozen=True)
+class InterruptFailed:
+    message: str
 
 
 # --- conversation content -------------------------------------------------
@@ -136,6 +147,11 @@ class InteractionOpened:
 
 
 @dataclass(frozen=True)
+class DelegatedApprovals:
+    items: tuple[tuple[str, PermissionRequest], ...] = ()
+
+
+@dataclass(frozen=True)
 class InteractionResolved:
     payload: PermissionResponseRecorded | UserInputRecorded
 
@@ -163,25 +179,28 @@ class UserInputFailed:
 
 UiEvent = Union[
     DisplayHistoryLoaded,
+    ArchivedThreadOpened,
     ConnectionChanged,
     OpenSessionResponse,
     AgentConfiguredEvent,
     ThreadSummary,
     StreamGapDetected,
     LoopTurnStarted,
+    ModelStepStarted,
     TurnFinished,
     TurnCancelled,
     InterruptAsked,
+    InterruptFailed,
     InterruptSettled,
     AssistantTextDelta | AssistantReasoningDelta,
     AssistantRecord,
+    UsageObserved,
     HistoryUpdatedEvent,
     LoopToolCallsStarted,
     ToolRecord,
     LoopError,
     ClientNotice,
     JobCompletedEvent,
-    GoalChanged,
     TaskChanged,
     LocalNotice,
     TranscriptCleared,
@@ -191,6 +210,8 @@ UiEvent = Union[
     CompactionFailed,
     QueueReplacedEvent,
     InteractionOpened,
+    DelegatedApprovals,
+    PermissionReviewStatus,
     InteractionResolved,
     UserInputSubmitted,
     UserInputAccepted,

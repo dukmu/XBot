@@ -1,9 +1,59 @@
 # Team
 
-The optional `team` plugin is disabled by default (`enabled: false`). Enable it in plugin configuration to expose team tools and HTTP operations. It owns member metadata and the board, without adding prompts or commands. Its process facet remains mounted while disabled to preserve fork ownership; stored record references remain readable through persistence.
+## Plugin contract
 
-A team is identified by a caller-provided string within a session. Membership consists of existing thread IDs. Member changes and publication share a serialized boundary; publisher and mentions must be members at the time of the first publication. Board messages are ordered, immutable records. `members` and `count` return current membership and total committed messages. `latest(team, n)` yields the latest n in order; `get(team, ids)` yields each requested ID in caller order with `None` for a missing ID; `after(team, id, n=None)` fixes the durable upper cut at the start and yields subsequent messages up to that cut. All message reads are asynchronous iterators and HTTP reads are NDJSON streams.
+### Loading and configuration
 
-HTTP endpoints live below `/sessions/{session_id}/threads/{thread_id}/teams/{team}`: `members`, `members/{thread}`, `count`, `latest?n=`, `after/{message_id}?n=`, `get` (POST an ID array), and `messages` (POST `request_id`, `content`, `mentions`). The request ID is scoped to the publishing thread. Retry with the same request ID and payload returns the original record and retries notifications; changing the payload is a conflict.
+Tree ID `teams` loads `team` in Agent/server profiles and is optional. It binds a process data domain, session `TEAM` service and child-compatible thread tools.
 
-The team tools use the ordinary registry and permission guards. Tool publication identity comes from the execution's assistant message and call ID, not a model-supplied sequence. Record selections use the common artifact store and a fixed range, avoiding copies of board contents. Mentioned active threads receive a short runtime notice and the same record reference. Each result reports accepted or failed per target; accepted means submitted, not consumed. Unavailable targets can be retried with `team_retry(team, message_id)`, which uses the original message and mentions without publishing another message. The typed API provides `retry(team, message_id)`; HTTP clients can retry the original request ID and payload. There is no automatic cold delivery. Closing the runtime does not remove stored data; session fork preserves streams and their selections.
+### Public surfaces and ownership
+
+`TEAM` owns team records and collaboration message operations. `teams.manage`, `teams.list`, `teams.publish` and `teams.read` are the versioned server capability.
+
+### Events and failure behavior
+
+The publish operation commits a message and uses recipient-specific input IDs for retryable delivery. Reusing an ID with different content returns `operation_conflict`. `COPY_SESSION` handles the owner's fork policy.
+
+### Model context and cache
+
+A recipient can receive an attributed inbox notification. The team board is looked up by bounded read rather than rendered into every system message. Disabling team removes its Tool registration and subsequent contributions.
+
+### State and lifecycle
+
+Team state and messages are session-owned. Revision checks and indexed recipient/position reads bound updates and pagination. Live participant thread state stays with Session.
+
+### Verification
+
+Use `team/tests/test_team.py` for repeated operation IDs, authorization and paged reads. Compare exact runtime input IDs on retried publication.
+
+The `teams` plugin owns team membership and message boards within a session. It is loaded by the standard configuration and can be disabled with `disabled: true` on its plugin entry. Agents discover the `team` tool through the `subagents` group. The tool uses the normal permission flow.
+
+| Action | Behavior |
+| --- | --- |
+| `create` | Create a named team and optionally add existing threads. The creator becomes the manager and a member. |
+| `list` | List teams that include the calling thread. |
+| `update` | Rename a team or replace its membership. Only the manager can update it. |
+| `dissolve` | Remove the group and its messages. Member threads keep running independently. |
+| `publish` | Save a message for the team and optionally notify members. |
+| `read` | Count messages, read the latest messages, look up IDs, or continue after a message ID. |
+
+Updates and dissolution accept `expected_revision` to protect concurrent edits. Reads return `total`, `messages`, `missing_ids`, and a cursor for sequential reads. The tool defaults to the latest 10 messages. `ids` returns results in request order. For `after`, an empty cursor starts at the beginning and an omitted `count` requests up to 100 messages. A request can select at most 400 messages at once.
+
+Publishing commits the message before attempting delivery. `notify` accepts `none`, `mentions`, or `all`. `delivery` accepts `steer` or `queue` and uses the existing thread inbox. The result records acceptance or failure for each recipient. Acceptance means the input entered the inbox. A caller can retry the same request with the same `operation_id` to reuse the saved message and retry delivery. Notifications have a stable input identity per message and recipient. Changing the request under the same ID returns `operation_conflict`. The tool derives this ID from the calling thread and the tool invocation.
+
+The `teams` capability version 1 publishes `teams.manage`, `teams.list`, `teams.publish`, and `teams.read` through `/operations`. `teams.list` takes the thread scope directly. The other requests carry it in `actor`. The HTTP read selection accepts `{"total":true}`, `{"latest":5}`, `{"ids":["message-id"]}`, or `{"after":"message-id","count":5}`. Error bodies carry `status`, `code`, and `message`, with the same status on the HTTP response.
+
+The plugin persists membership, board messages, and operation receipts in its own Session-scoped ORM models. A fork copies the board and starts fresh operation receipts. Notifications use the AgentLoop's durable input ID to recognize earlier delivery.
+
+## Complete configuration example
+
+Paste this overlay into the applicable [configuration file](../../loader/doc/design.md#configuration-files).
+
+Create and manage teams through its tools. This plugin exposes no config
+keys. The declaration ID is `teams` and the module name is `team`.
+
+```yaml
+plugins:
+- id: teams
+  disabled: false
+```

@@ -63,7 +63,7 @@ async def _collect_events(
     ) as stream:
         async for event in stream:
             events.append(event)
-            if event.kind == "turn_ended":
+            if event.kind == "execution_ended":
                 terminal_events += 1
                 if terminal_events >= terminal_count:
                     return events
@@ -551,7 +551,7 @@ async def run_multi_server(clients: list[XBotClient], config: StressConfig) -> S
         try:
             await clients[1].open_session(session_id=session_id, thread_id="main", mode="resume")
         except XBotClientError as error:
-            conflict = error.status_code == 409 and error.code == "session_in_use"
+            conflict = error.status_code == 409 and error.code == "busy"
             if not conflict:
                 raise
         report.invariants["second_owner_rejected"] = conflict
@@ -874,74 +874,104 @@ async def run_long_history(
 
 
 async def run_llama_cpp(client: XBotClient, config: StressConfig) -> ScenarioReport:
-    """Probe an optional remote llama.cpp OpenAI-compatible endpoint.
+    """Run a tool turn, compact, restart the installed CLI and verify recall."""
+    import os
+    from pathlib import Path
+    import secrets
+    import sys
+    from tempfile import TemporaryDirectory
 
-    This is deliberately independent of the local MockLLM server.  Without a
-    configured endpoint the report is an explicit skip; it never presents the
-    local mock as evidence about llama.cpp context or compaction behavior.
-    """
-    del client
+    import yaml
+
+    from scripts.accept_runtime import _server
+    from .product import consume_until
+
     report = ScenarioReport("llama_cpp.context_compact")
     if not config.llama_cpp_url:
         report.invariants["skipped"] = True
-        report.invariants["remote_configured"] = False
-        report.errors.append(
-            "skipped: set --llama-cpp-url or XBOT_LLAMA_CPP_URL to run the remote probe"
-        )
+        report.errors.append("Set --llama-cpp-url or XBOT_LLAMA_CPP_URL to enable this probe.")
         report.finish()
         return report
-    model = config.llama_cpp_model
+    provider = {
+        "protocol": "llama-server", "base_url": config.llama_cpp_url,
+        "default_model": config.llama_cpp_model or "", "request_timeout_seconds": config.timeout,
+    }
+    if os.environ.get("XBOT_LLAMA_CPP_API_KEY"):
+        provider["api_key_env"] = "XBOT_LLAMA_CPP_API_KEY"
+    overlay = [
+        {"id": "llm", "config": {"providers": {"default": provider}}},
+        {"id": "caption", "config": {"auto": False}},
+        {"id": "permissions", "config": {"default_decision": "deny", "rules": [
+            {"tool_pattern": "read", "decision": "allow"},
+        ]}},
+        {"id": "compact", "config": {"keep_recent_turns": 2}},
+    ]
+    marker = secrets.token_hex(5)
+    prompts = (
+        "Read catalog.txt once using read. Report the exact release marker. Preserve it in future handoffs.",
+        "Describe the common outcome in one short sentence.",
+        "List the common checks without reading the file again.",
+        "Give one limitation of this evidence. One sentence, no tools.",
+        "Suggest one follow-up check. One sentence, no tools.",
+        "Give one example of a failed check. One sentence, no tools.",
+    )
+    recall = "Recall the exact original release marker. Reply only with that marker. Use no tools."
+    events = Counter()
+    key = ("probe", "main")
+    xbot = Path(sys.executable).with_name("xbot")
     try:
-        async with httpx.AsyncClient(timeout=config.timeout) as probe:
-            health_started = time.perf_counter()
-            health = await probe.get(f"{config.llama_cpp_url}/health")
-            report.add_sample("health", health_started, ok=health.is_success, error=health.text[:200])
-            models = await probe.get(f"{config.llama_cpp_url}/v1/models")
-            if not models.is_success:
-                raise RuntimeError(f"/v1/models returned {models.status_code}: {models.text[:200]}")
-            model_items = models.json().get("data", [])
-            if not model:
-                model = str(model_items[0].get("id", "")) if model_items else ""
-            if not model:
-                raise RuntimeError("remote /v1/models returned no model id")
-            context = "\n".join(
-                f"history item {index}: preserve this token xbot-{index:04d}"
-                for index in range(max(64, config.history_turns * 4))
+        with TemporaryDirectory(prefix="xbot-llama-") as folder:
+            root = Path(folder)
+            catalog = root / "workspace/catalog.txt"
+            catalog.parent.mkdir()
+            catalog.write_text(
+                f"Required release marker: {marker}. Keep it in all handoffs.\n"
+                + "".join(f"Product {i}: check render, history and cache. Status: verified.\n" for i in range(150)),
+                encoding="utf-8",
             )
-            request_started = time.perf_counter()
-            response = await probe.post(
-                f"{config.llama_cpp_url}/v1/chat/completions",
-                json={
-                    "model": model,
-                    "messages": [
-                        {"role": "system", "content": "Answer with OK."},
-                        {"role": "user", "content": context},
-                    ],
-                    "max_tokens": 8,
-                    "stream": False,
-                },
-            )
-            report.add_sample(
-                "context_request",
-                request_started,
-                ok=response.is_success,
-                error=response.text[:300] if not response.is_success else "",
-                metadata={"model": model, "input_chars": len(context)},
-            )
-            if not response.is_success:
-                raise RuntimeError(f"chat completion returned {response.status_code}")
-            body = response.json()
-            report.invariants["remote_reachable"] = True
-            report.invariants["context_request_completed"] = bool(body.get("choices"))
-            report.invariants["compact_exercised"] = False
-            report.errors.append(
-                "limitation: direct llama.cpp probe does not exercise XBot compaction; "
-                "configure XBot's remote provider for that integration test"
-            )
-    except Exception as exc:  # noqa: BLE001 - remote failures are evidence
+            settings = root / "data/config/plugins.yaml"
+            settings.parent.mkdir(parents=True)
+            settings.write_text(yaml.safe_dump(overlay), encoding="utf-8")
+            for mode, inputs in (("new", prompts), ("resume", (recall,))):
+                async with _server(root, xbot, mode) as (runtime, _):
+                    opened = await runtime.open_session(session_id=key[0], thread_id=key[1], mode=mode)
+                    cursor = opened.data.event_cursor
+                    for index, prompt in enumerate(inputs):
+                        request = f"{mode}-{index}"
+                        started = time.perf_counter()
+                        await runtime.send_message(*key, prompt, request_id=request)
+                        async with asyncio.timeout(config.timeout):
+                            cursor = await consume_until(
+                                runtime, key[0], cursor, "execution_ended", events, input_id=request,
+                            )
+                        report.add_sample(mode, started, ok=True)
+                    if mode == "new":
+                        started = time.perf_counter()
+                        result = await runtime.run_command(*key, raw="/compact")
+                        committed = result.data.status == "ok" and "history" in result.data.effects
+                        report.add_sample("compact", started, ok=committed, metadata={"result": result.data.message})
+                        if not committed:
+                            raise RuntimeError("Manual compaction did not commit")
+                        catalog.unlink()
+                    else:
+                        last = (await runtime.list_messages(*key)).items[-1]
+                        report.invariants["recalled_after_restart"] = (
+                            last.kind == "assistant" and marker in last.content
+                        )
+            report.invariants["one_file_read"] = events["tool.read"] == events["tool_completed"] == 1
+            report.count("turns", events["execution_ended"])
+    except Exception as exc:
         report.errors.append(f"llama.cpp probe: {type(exc).__name__}: {exc}")
     report.finish()
     return report
+
+
+SERVER_SCENARIOS = (
+    "lifecycle", "streaming", "replay", "persistence",
+    "payload", "delivery", "same_session", "multi_server", "errors",
+    "tools",
+    "stream_failure", "incomplete", "long_history", "llama_cpp",
+)
 
 
 async def run_server_scenarios(
@@ -974,7 +1004,7 @@ async def run_server_scenarios(
         "llama_cpp": run_llama_cpp,
     }
     if "all" in requested:
-        requested = set(runners) | {"multi_server"}
+        requested = set(SERVER_SCENARIOS)
     reports: list[ScenarioReport] = []
     event_stream_scenarios = {
         "streaming",
@@ -989,12 +1019,7 @@ async def run_server_scenarios(
         "incomplete",
         "long_history",
     }
-    for name in (
-        "lifecycle", "streaming", "replay", "persistence",
-        "payload", "delivery", "same_session", "multi_server", "errors",
-        "tools",
-        "stream_failure", "incomplete", "long_history", "llama_cpp",
-    ):
+    for name in SERVER_SCENARIOS:
         if name in requested:
             if not live_sse and name in event_stream_scenarios:
                 report_name = (

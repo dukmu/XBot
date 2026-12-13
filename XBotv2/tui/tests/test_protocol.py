@@ -25,7 +25,6 @@ from XBotv2.agentloop.api.outputs import (
 from XBotv2.compact.api.protocol import CompactionStarted, CompactionCompleted, CompactionFailed
 from XBotv2.core.api.domain import SessionScope
 from XBotv2.core.api.tools import ToolCall
-from XBotv2.goal.api.events import GoalChanged
 from XBotv2.interactions.api.models import ClientNotice
 from XBotv2.jobs.api.protocol import JobUpdatedEvent, JobCompletedEvent
 from XBotv2.permissions.api.models import PermissionRequest, ToolPermission
@@ -108,29 +107,14 @@ def test_stream_end_is_not_a_state_event() -> None:
     assert translator().translate(frame("end", {"status": "closed"})) == ()
 
 
-def test_goal_changed_keeps_owner_state_activation_and_usage() -> None:
-    event = only("goal_changed", {
-        "snapshot": {
-            "activation": "disarmed",
-            "state": {
-                "kind": "active",
-                "goal_id": "goal-1",
-                "revision": 2,
-                "objective": "Ship the release",
-                "started_at": 1.0,
-                "stats": {
-                    "rounds_started": 3,
-                    "tool_calls": 7,
-                    "input_tokens": 120,
-                    "output_tokens": 30,
-                },
-            },
-        },
+def test_plugin_notice_preserves_source_and_message() -> None:
+    event = only("client_message", {
+        "source": "goal",
+        "message": "Goal paused · Ship the release",
     })
-
-    assert isinstance(event, GoalChanged)
-    assert event.snapshot.activation == "disarmed"
-    assert event.snapshot.state.stats.total_tokens == 150
+    assert isinstance(event, ClientNotice)
+    assert event.source == "goal"
+    assert event.message == "Goal paused · Ship the release"
 
 
 # --- turn lifecycle -------------------------------------------------------
@@ -502,7 +486,7 @@ def test_pending_interactions_from_a_snapshot_are_replayed() -> None:
                 subject=ToolPermission(
                     tool_call=ToolCall(id="c1", name="bash", args={}),
                 ),
-            ),
+            ).model_dump(mode="json"),
         )
     )
     assert len(events) == 1
@@ -510,26 +494,13 @@ def test_pending_interactions_from_a_snapshot_are_replayed() -> None:
 
 
 def test_an_unreplayable_pending_interaction_is_rejected() -> None:
-    with pytest.raises(ValueError):
-        PermissionRequest(
-            interaction_id="",
-            source="permission_system",
-            reason="needs approval",
-            subject=ToolPermission(tool_call=ToolCall(id="c1", name="bash", args={})),
-        )
+    with pytest.raises(FrameRejected):
+        replay_pending_interactions(({"kind": "permission_request", "interaction_id": ""},))
 
 
 def test_an_unknown_pending_interaction_is_rejected() -> None:
-    from dataclasses import dataclass
-
-    @dataclass(frozen=True)
-    class UnknownRequest:
-        interaction_id: str = "r1"
-        kind: str = "unknown"
-        resume_supported: bool = False
-
     with pytest.raises(UnsupportedFrame):
-        replay_pending_interactions((UnknownRequest(),))
+        replay_pending_interactions(({"kind": "unknown", "interaction_id": "r1"},))
 
 
 def _metrics() -> dict:

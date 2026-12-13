@@ -18,6 +18,7 @@ import pytest
 
 from XBotv2.agentloop.api.outputs import LoopTurnStarted, AssistantTextDelta, LoopError
 from XBotv2.client import XBotClientError
+from XBotv2.compact.api.protocol import COMPACTION_STATUS_SLOT
 from XBotv2.core.api.domain import TokenCounters, UsageSnapshot
 from XBotv2.core.api.tools import ToolCall
 from XBotv2.interactions.api.models import ClientNotice
@@ -29,6 +30,7 @@ from XBotv2.tui.impl.events import (
     ConnectionChanged,
     InteractionOpened,
     InterruptAsked,
+    InterruptFailed,
     InterruptSettled,
     StreamGapDetected,
     TurnFinished,
@@ -110,7 +112,6 @@ def build(
         "session_id": SESSION,
         "thread_id": THREAD,
         "reconnect_delays": (0.0,),
-        "cursor_recoveries": 0,
         "baseline_rebuilds": 0,
         **overrides,
     }
@@ -211,6 +212,27 @@ async def test_connect_failure_is_visible_and_disconnects(backend: ScriptedBacke
     assert derive(state.facts) is Status.DISCONNECTED
 
 
+async def test_late_server_retries_hello_without_replaying_session_creation(backend, monkeypatch):
+    original = backend.hello
+    attempts = 0
+
+    async def late_hello(**kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            raise ConnectionError("listener unavailable")
+        return await original(**kwargs)
+
+    monkeypatch.setattr(backend, "hello", late_hello)
+    recorder = Recorder(SessionState())
+    await build(backend, recorder, sleep=lambda _: asyncio.sleep(0)).connect()
+    assert attempts == 3
+    assert len(backend.opened) == 1
+    assert [event.connection for event in recorder.of(ConnectionChanged)] == [
+        Connection.CONNECTING, Connection.DISCONNECTED, Connection.CONNECTED,
+    ]
+
+
 # --- the read loop --------------------------------------------------------
 
 
@@ -234,28 +256,32 @@ async def test_run_applies_frames_in_order(backend: ScriptedBackend) -> None:
     assert transport.cursor == 3
 
 
-async def test_a_sequence_gap_is_reported_and_the_frame_still_applies(
+async def test_a_sequence_gap_rebuilds_before_applying_more_frames(
     backend: ScriptedBackend,
 ) -> None:
-    """Losing frames is not an excuse to lose the ones that did arrive."""
     backend.streams = [
         stream(
             frame("turn_started", {"turn": 1}, sequence=1),
-            frame("assistant_text_delta", {"text": "after the gap"}, sequence=9),
-        )
+            frame("assistant_text_delta", {"text": "before recovery"}, sequence=9),
+        ),
+        stream(frame("assistant_text_delta", {"text": "after recovery"}, sequence=11)),
     ]
     recorder = Recorder()
-    transport = await connected(backend, recorder)
+    transport = await connected(backend, recorder, baseline_rebuilds=1)
+    backend.session = snapshot(event_cursor=10)
     stop_on(recorder, transport, AssistantTextDelta)
+
     await transport.run()
+
     gap = recorder.only(StreamGapDetected)
     assert (gap.expected, gap.received) == (2, 9)
-    assert recorder.only(AssistantTextDelta).text == "after the gap"
+    assert recorder.only(AssistantTextDelta).text == "after recovery"
+    assert backend.streams[1].after == 10
+    assert backend.opened[-1]["mode"] == "resume"
 
 
 async def test_a_replayed_frame_is_not_applied_twice(backend: ScriptedBackend) -> None:
-    """Recovery rewinds the cursor, so the server replays frames the client
-    already applied; counting them again would inflate usage."""
+    """Applying duplicate frames would inflate usage."""
     backend.streams = [
         stream(
             frame(
@@ -415,49 +441,43 @@ async def test_cancelling_transport_closes_the_active_stream(backend: ScriptedBa
 # --- cursor recovery ------------------------------------------------------
 
 
-async def test_an_evicted_cursor_resubscribes_from_the_oldest_retained_frame(
-    backend: ScriptedBackend,
-) -> None:
-    backend.streams = [
-        StreamScript(fail_with=cursor_expired(oldest=42)),
-        stream(frame("turn_started", {"turn": 2}, sequence=42)),
-    ]
-    recorder = Recorder()
-    transport = await connected(backend, recorder, cursor_recoveries=1)
-    stop_on(recorder, transport, LoopTurnStarted)
-    await transport.run()
-    assert backend.streams[1].after == 41, "resume from the frame before the oldest retained"
-    assert recorder.of(LoopTurnStarted)
-
-
-async def test_the_rewind_budget_is_bounded(backend: ScriptedBackend) -> None:
-    """A cursor that is permanently behind must surface, not loop forever."""
-    backend.streams = [
-        StreamScript(fail_with=cursor_expired()),
-        StreamScript(fail_with=cursor_expired()),
-        StreamScript(fail_with=cursor_expired()),
-    ]
-    recorder = Recorder()
-    transport = await connected(backend, recorder, cursor_recoveries=1, reconnect_delays=())
-    await transport.run()
-    assert recorder.of(LoopError)
-    assert backend.stream_opens == 2
-
-
-async def test_exhausted_rewinds_rebuild_the_baseline(backend: ScriptedBackend) -> None:
+async def test_an_evicted_cursor_rebuilds_the_baseline(backend: ScriptedBackend) -> None:
     backend.session = snapshot(event_cursor=7)
     backend.streams = [
         StreamScript(fail_with=cursor_expired()),
         stream(frame("turn_started", {"turn": 3}, sequence=8)),
     ]
     recorder = Recorder()
-    transport = await connected(backend, recorder, cursor_recoveries=0, baseline_rebuilds=1)
+    transport = await connected(backend, recorder, baseline_rebuilds=1)
     stop_on(recorder, transport, LoopTurnStarted)
     await transport.run()
     assert any(opened.get("mode") == "resume" for opened in backend.opened)
     assert recorder.of(OpenSessionResponse)
     assert backend.streams[1].after == 7
     assert transport.cursor == 8
+
+
+@pytest.mark.parametrize("still_compacting", [False, True])
+async def test_rebuilding_repairs_compaction_status(
+    backend: ScriptedBackend, still_compacting: bool,
+) -> None:
+    running = {COMPACTION_STATUS_SLOT: "running"}
+    backend.session = snapshot(event_cursor=7, status_slots=running)
+    backend.threads = (thread(status_slots=running),)
+    state = SessionState()
+    recorder = Recorder(state)
+    transport = await connected(backend, recorder, baseline_rebuilds=1)
+    assert state.facts.compaction
+
+    backend.session = snapshot(event_cursor=9, status_slots=running if still_compacting else {})
+    backend.streams = [
+        StreamScript(fail_with=cursor_expired()),
+        stream(frame("turn_started", {"turn": 2}, sequence=10)),
+    ]
+    stop_on(recorder, transport, LoopTurnStarted)
+    await transport.run()
+
+    assert state.facts.compaction is still_compacting
 
 
 async def test_a_baseline_rebuild_is_bounded(backend: ScriptedBackend) -> None:
@@ -469,11 +489,35 @@ async def test_a_baseline_rebuild_is_bounded(backend: ScriptedBackend) -> None:
     ]
     recorder = Recorder()
     transport = await connected(
-        backend, recorder, cursor_recoveries=0, baseline_rebuilds=1, reconnect_delays=()
+        backend, recorder, baseline_rebuilds=1, reconnect_delays=()
     )
     await transport.run()
     assert recorder.of(LoopError)
     assert backend.stream_opens == 2, "one rebuild, then give up"
+
+
+async def test_later_cursor_expiry_can_rebuild_after_stream_progress(backend: ScriptedBackend) -> None:
+    backend.session = snapshot(event_cursor=7)
+    backend.streams = [
+        StreamScript(fail_with=cursor_expired()),
+        stream(frame("assistant_text_delta", {"text": "recovered"}, sequence=8)),
+        StreamScript(fail_with=cursor_expired()),
+        stream(frame("turn_started", {"turn": 2}, sequence=10)),
+    ]
+    recorder = Recorder()
+    transport = await connected(backend, recorder, baseline_rebuilds=1)
+
+    def advance_snapshot(event: UiEvent) -> None:
+        if isinstance(event, AssistantTextDelta):
+            backend.session = snapshot(event_cursor=9)
+        if isinstance(event, LoopTurnStarted):
+            transport.stop()
+
+    recorder.on_event = advance_snapshot
+    await transport.run()
+
+    assert [opened["mode"] for opened in backend.opened].count("resume") == 2
+    assert transport.cursor == 10
 
 
 # --- watchdog -------------------------------------------------------------
@@ -612,7 +656,8 @@ async def test_interrupt_reports_the_servers_answer(backend: ScriptedBackend) ->
     transport = await connected(backend, recorder)
     await transport.interrupt()
     assert recorder.only(InterruptAsked)
-    assert recorder.only(InterruptSettled).cancelled is False
+    assert recorder.only(InterruptSettled)
+    assert not recorder.of(InterruptFailed)
 
 
 async def test_interrupt_failure_is_visible_and_not_claimed_as_success(
@@ -622,8 +667,9 @@ async def test_interrupt_failure_is_visible_and_not_claimed_as_success(
     recorder = Recorder()
     transport = await connected(backend, recorder)
     await transport.interrupt()
-    assert recorder.of(LoopError)
-    assert recorder.only(InterruptSettled).cancelled is False
+    assert "no route" in recorder.only(InterruptFailed).message
+    assert not recorder.of(InterruptSettled)
+    assert not recorder.of(LoopError)
 
 
 # --- end to end through the reducer --------------------------------------
@@ -648,7 +694,7 @@ async def test_a_scripted_turn_lands_in_the_transcript(backend: ScriptedBackend)
     transport = await connected(backend, recorder)
     stop_on(recorder, transport, TurnFinished)
     await transport.run()
-    assert [getattr(entry, "content", "") for entry in state.timeline] == [
+    assert [entry.content for entry in state.timeline if hasattr(entry, "content")] == [
         "looking",
         "steer",
         "done",
@@ -804,16 +850,20 @@ async def test_attach_asks_the_server_for_a_bounded_window(
     assert backend.opened[-1]["history_limit"] == 40
 
 
-async def test_switching_threads_asks_for_a_bounded_window_too(
+async def test_switching_threads_uses_the_destination_workspace_and_keeps_the_window_bounded(
     backend: ScriptedBackend,
 ) -> None:
     recorder = Recorder()
-    transport = await connected(backend, recorder, history_window=40)
+    transport = await connected(
+        backend, recorder, history_window=40, workspace_root="/launch-workspace"
+    )
+    assert backend.opened[-1]["workspace_root"] == "/launch-workspace"
     backend.threads = (*backend.threads, thread(thread_id="other"))
 
     await transport.switch(session_id="s2", thread_id="other")
 
     assert backend.opened[-1]["history_limit"] == 40
+    assert backend.opened[-1]["workspace_root"] is None
 
 
 async def test_switching_to_a_subagent_uses_the_typed_thread_endpoint(
@@ -846,6 +896,84 @@ async def test_switching_to_a_subagent_uses_the_typed_thread_endpoint(
     }
 
 
+@pytest.mark.parametrize("direct", [False, True])
+async def test_archived_thread_shows_saved_results_and_follows_a_live_activation(
+    backend: ScriptedBackend,
+    direct: bool,
+) -> None:
+    child = thread(
+        thread_id="archive",
+        kind="subagent",
+        status="inactive",
+        parent_thread_id=THREAD,
+        provider="mock",
+        model="mock",
+        agent="reviewer",
+        message_count=1,
+    )
+    tick = asyncio.Event()
+    polled = asyncio.Event()
+
+    async def wait_for_tick(_seconds: float) -> None:
+        polled.set()
+        await tick.wait()
+        tick.clear()
+
+    backend.threads = (thread(), child)
+    recorder = Recorder(SessionState())
+    archived = snapshot(thread_id="archive", history=(human_record("saved", "saved note"),))
+    if direct:
+        backend.session = archived
+        transport = build(backend, recorder, sleep=wait_for_tick, thread_id="archive", mode="resume")
+        await transport.connect()
+        assert not backend.opened
+    else:
+        transport = await connected(backend, recorder, sleep=wait_for_tick)
+        backend.session = archived
+        await transport.switch(session_id=SESSION, thread_id="archive")
+
+    assert not backend.opened_threads
+    assert recorder.state.read_only
+    assert recorder.state.model == "mock"
+    assert recorder.state.timeline.get("saved").content == "saved note"
+    reader = asyncio.create_task(transport.run())
+    live = asyncio.Event()
+
+    async def on_live() -> None:
+        live.set()
+
+    watcher = asyncio.create_task(transport.watch(lambda: False, on_live))
+    try:
+        async with asyncio.timeout(2):
+            await polled.wait()
+            assert not backend.subscriptions
+            backend.threads = (thread(), child.model_copy(update={"message_count": 2}))
+            backend.session = snapshot(
+                thread_id="archive", history=(human_record("new", "quick run"),)
+            )
+            polled.clear()
+            tick.set()
+            await polled.wait()
+            assert not backend.opened_threads
+            assert recorder.state.timeline.get("new").content == "quick run"
+
+            backend.threads = (thread(), child.model_copy(update={"status": "active"}))
+            backend.session = snapshot(thread_id="archive", event_cursor=12)
+            backend.streams = [StreamScript(hold=True)]
+            tick.set()
+            await live.wait()
+            while not backend.subscriptions:
+                await asyncio.sleep(0)
+        assert recorder.state.read_only
+        assert backend.opened_threads[-1]["thread_id"] == "archive"
+        assert backend.subscriptions[-1].thread_id == "archive"
+        assert backend.subscriptions[-1].after == 12
+    finally:
+        transport.stop()
+        watcher.cancel()
+        await asyncio.gather(reader, watcher, return_exceptions=True)
+
+
 async def test_a_baseline_rebuild_keeps_the_window_bounded(
     backend: ScriptedBackend,
 ) -> None:
@@ -857,7 +985,7 @@ async def test_a_baseline_rebuild_keeps_the_window_bounded(
     ]
     recorder = Recorder()
     transport = await connected(
-        backend, recorder, cursor_recoveries=0, baseline_rebuilds=1, history_window=40,
+        backend, recorder, baseline_rebuilds=1, history_window=40,
     )
     stop_on(recorder, transport, LoopTurnStarted)
 

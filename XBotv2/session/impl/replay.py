@@ -1,6 +1,43 @@
 """One process budget for all event replay windows."""
 
+import asyncio
 from collections import OrderedDict, deque
+
+
+class ReplaySubscription:
+    def __init__(self, frame_after, cursor, detach):
+        self._frame_after, self._cursor, self._detach = frame_after, cursor, detach
+        self._ready = asyncio.Event()
+        self._closed = False
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        try:
+            while not self._closed:
+                frame = self._frame_after(self._cursor)
+                if frame is not None:
+                    self._cursor = frame.sequence
+                    return frame
+                await self._ready.wait()
+                self._ready.clear()
+            raise StopAsyncIteration
+        except BaseException:
+            self.close()
+            raise
+
+    def wake(self):
+        self._ready.set()
+
+    async def aclose(self):
+        self.close()
+
+    def close(self):
+        if not self._closed:
+            self._closed = True
+            self._detach(self)
+            self.wake()
 
 
 class ReplayPool:
@@ -53,12 +90,20 @@ class ReplayWindow:
         self._max_bytes = max_bytes
         self._tokens = deque()
         self._bytes = 0
-        self._wakeups = set()
+        self._subscriptions: set[ReplaySubscription] = set()
         self._closed = False
 
     @property
+    def closed(self):
+        return self._closed
+
+    @property
+    def subscriber_count(self):
+        return len(self._subscriptions)
+
+    @property
     def oldest(self):
-        return self._pool._frames[self._tokens[0]][1] if self._tokens else None
+        return self.get(0)
 
     def get(self, index):
         if index < 0 or index >= len(self._tokens):
@@ -91,23 +136,23 @@ class ReplayWindow:
         self._bytes -= size
         self._wake()
 
-    def watch(self, wakeup):
-        self._wakeups.add(wakeup)
-
-    def unwatch(self, wakeup):
-        self._wakeups.discard(wakeup)
+    def subscribe(self, frame_after, cursor):
+        if self._closed:
+            raise RuntimeError("Replay window is closed")
+        subscription = ReplaySubscription(frame_after, cursor, self._subscriptions.discard)
+        self._subscriptions.add(subscription)
+        return subscription
 
     def _wake(self):
-        for wakeup in tuple(self._wakeups):
-            if wakeup.empty():
-                wakeup.put_nowait(None)
+        for subscription in self._subscriptions:
+            subscription.wake()
 
     def close(self):
         if self._closed:
             return
         self._closed = True
+        for subscription in tuple(self._subscriptions):
+            subscription.close()
         while self._tokens:
             self._pool._remove(self._tokens[0])
-        self._wake()
-        self._wakeups.clear()
         self._pool._windows.discard(self)

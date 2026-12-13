@@ -40,16 +40,19 @@ def test_the_builtins_are_declared_in_their_search_order() -> None:
     assert registry().names() == (
         "help",
         "settings",
+        "status",
+        "statusline",
+        "debug",
         "session",
         "thread",
-        "thinking",
-        "details",
+        "detail",
         "attach",
-        "approve",
-        "deny",
-        "answer",
+        "export",
+        "import",
         "clear-screen",
-        "copy",
+        "pwd",
+        "cd",
+        "recover",
         "exit",
     )
 
@@ -63,24 +66,21 @@ def test_settings_documents_the_overlay_entry_point() -> None:
 
 def test_runtime_commands_come_from_the_server_catalog() -> None:
     reg = registry()
-    for name in ("provider", "model", "effort", "agent", "jobs", "status"):
+    for name in ("provider", "model", "effort", "agent", "jobs"):
         assert reg.get(name) is None
     reg.merge(tuple(server_command(name) for name in ("provider", "model", "effort", "agent", "jobs")))
     assert all(reg.get(name).kind == "server" for name in ("provider", "model", "effort", "agent", "jobs"))
 
 
-def test_thinking_documents_how_it_is_used() -> None:
-    spec = registry().get("thinking")
-    assert spec is not None
-    assert "on|off|toggle" in spec.usage
-    assert "reasoning" in spec.description
+def test_automatic_folding_and_interaction_panels_have_no_slash_commands() -> None:
+    assert set(registry().names()).isdisjoint({"thinking", "approve", "deny", "answer", "setup", "agent-new", "copy"})
 
 
-def test_details_documents_how_it_is_used() -> None:
-    spec = registry().get("details")
+def test_detail_documents_how_it_is_used() -> None:
+    spec = registry().get("detail")
     assert spec is not None
     assert "on|off|toggle" in spec.usage
-    assert "tool" in spec.description
+    assert "streaming thinking" in spec.description
 
 
 def test_thread_documents_how_it_is_used() -> None:
@@ -99,11 +99,11 @@ def test_attach_documents_how_it_is_used() -> None:
 
 
 def test_a_builtin_is_a_normal_catalog_entry() -> None:
-    spec = registry().get("copy")
+    spec = registry().get("statusline")
     assert spec is not None
     assert spec.kind == "client"
     assert spec.description
-    assert spec.slash == "/copy"
+    assert spec.slash == "/statusline"
 
 
 # --- parsing --------------------------------------------------------------
@@ -185,7 +185,7 @@ def test_a_whitespace_query_lists_everything() -> None:
 def test_a_prefix_match_outranks_a_mention() -> None:
     results = registry().search("/c")
     assert results[0].name == "clear-screen", "the name prefix wins"
-    assert "copy" in [spec.name for spec in results], "a mention still matches"
+    assert "help" in [spec.name for spec in results], "a mention still matches"
 
 
 def test_a_server_command_named_like_a_builtin_is_still_searchable() -> None:
@@ -316,9 +316,9 @@ def test_completion_ignores_descriptions() -> None:
 
 def test_completion_matches_a_name_prefix_first() -> None:
     reg = registry()
-    reg.merge((server_command("copy-report"),))
-    results = reg.complete("/copy")
-    assert results[0].name == "copy", "the exact prefix outranks a longer name"
+    reg.merge((server_command("settings-report"),))
+    results = reg.complete("/settings")
+    assert results[0].name == "settings", "the exact prefix outranks a longer name"
 
 
 def test_completion_with_an_empty_query_lists_everything() -> None:

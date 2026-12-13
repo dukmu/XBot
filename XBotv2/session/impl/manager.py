@@ -4,14 +4,16 @@ from __future__ import annotations
 import asyncio
 import time
 import heapq
-import os
 import base64
 import json
-from collections import OrderedDict
-from collections.abc import Mapping
-from contextlib import AsyncExitStack
+import shutil
+from collections import Counter, OrderedDict, deque
+from collections.abc import Mapping, Sequence
+from contextlib import AsyncExitStack, asynccontextmanager
+from itertools import groupby, islice
 from pathlib import Path
-from XBotv2.core.api.paths import RuntimePaths, SessionPaths
+from XBotv2.core.api.paths import RuntimePaths
+from XBotv2.core.api.file_io import run_file_io
 from XBotv2.core.api.runtime_logging import (
     DEFAULT_RUNTIME_LOG,
     RuntimeLog,
@@ -19,28 +21,26 @@ from XBotv2.core.api.runtime_logging import (
     reset_log_context,
 )
 from XBotv2.core.api.errors import OperationError
-from XBotv2.core.api.messages import AssistantMessage
 from XBotv2.agentloop.api.events import Events, StateChanged
 from pydantic import JsonValue
 from XBotv2.session.impl.storage import SessionRepository
-from XBotv2.session.api.storage import ForkState, FORK_COPY_STATE, FORK_COPY_THREAD, FORK_FINALIZE
-from XBotv2.usage.api.service import USAGE_COUNTERS_KEY, USAGE_STATE_NAMESPACE
-from XBotv2.core.api.domain import ReasoningGenerationMode, TokenCounters, UsageSnapshot
+from XBotv2.session.api.events import (COLLECT_USAGE, COLLECT_PENDING_INTERACTIONS, COLLECT_STATUS_SLOTS, DEFER_IDLE_UNLOAD, CollectUsage, CollectPendingInteractions, StatusSlots)
+from XBotv2.core.api.domain import ReasoningGenerationMode
 from XBotv2.core.api.providers import Provider
-from XBotv2.core.api.timing import conversation_stats
 from xcore.api.context import Context
 from XBotv2.agentloop.api.state import LOOP_STATE
 from XBotv2.agentloop.api.contracts import AGENT_LOOP
 from XBotv2.agentloop.api.storage import ARCHIVE
-from XBotv2.usage.api.service import USAGE_ARCHIVE
 from XBotv2.agents.api.contracts import AgentCreateOptions
-from XBotv2.interactions.api.contracts import CLIENT_EVENTS
-from XBotv2.interactions.api.status import status_slots
-from XBotv2.usage.api.service import USAGE
-from XBotv2.persistence.api.contracts import PERSISTENCE
+from XBotv2.persistence.api.contracts import PERSISTENCE, SessionScope
+from XBotv2.session.api.storage import (
+    COPY_SESSION, SESSION_DISCARDING, THREAD_REPOSITORY, CopySession, StagedThread,
+    ThreadFacts, ThreadRepository,
+)
 from XBotv2.loader.api.service import LOADER
 from XBotv2.loader.api.contracts import LoadError
 from XBotv2.config.api.tree import load_plugin_tree
+from XBotv2.llm.api.contracts import ModelSelectionOverride
 from XBotv2.session.api.contracts import (
     SESSION_INFO,
     THREAD_INFO,
@@ -49,6 +49,15 @@ from XBotv2.session.api.contracts import (
     ThreadInfo,
     THREAD_EVENTS,
 )
+
+
+def _check_workspace(key: tuple[str, str], requested: Path | None, actual: Path) -> None:
+    if requested is not None and requested != actual:
+        session_id, thread_id = key
+        raise OperationError(
+            "workspace_conflict",
+            f"Thread {session_id}/{thread_id} belongs to another workspace",
+        )
 
 
 def require_idle(runtime, action):
@@ -63,6 +72,7 @@ from XBotv2.session.api.contracts import (
     PrepareFork,
     SESSION_RESOURCE_CHANGED,
     SESSION_RESOURCE_REMOVED,
+    THREAD_OPENED,
     SessionResourceChanged,
     SessionResourceRemoved,
     SessionsPort,
@@ -78,6 +88,8 @@ from XBotv2.session.api.contracts import (
     new_session_id,
 )
 from XBotv2.core.api.metadata import THREAD_METADATA_CHANGED, ThreadMetadataChanged
+
+_RECENT_SESSION_LIMIT = 256
 
 
 class SessionManager(SessionsPort):
@@ -104,6 +116,7 @@ class SessionManager(SessionsPort):
         self._session_opening: dict[str, asyncio.Task[Context]] = {}
         self._closing = False
         self._thread_numbers: dict[str, int] = {}
+        self._closed_thread_numbers: OrderedDict[str, int] = OrderedDict()
         self._closing_threads: dict[tuple[str, str], asyncio.Task[None]] = {}
         self._closing_sessions: set[str] = set()
         self._session_operations: dict[str, asyncio.Task] = {}
@@ -114,6 +127,7 @@ class SessionManager(SessionsPort):
         self._child_limits: dict[str, int] = {}
         self._lock = asyncio.Lock()
         self._reaper: asyncio.Task[None] | None = None
+        self._discard_cursor = ""
 
     def _thread_repository(self, session_paths, *, thread_id):
         return self._repository.thread(session_paths.session_id, thread_id)
@@ -121,8 +135,29 @@ class SessionManager(SessionsPort):
     def thread_repository(self, session_id, thread_id):
         return self._repository.thread(session_id, thread_id)
 
+    def bind_thread_repository(self, session_id, thread_id):
+        return self._repository.bind_thread(session_id, thread_id)
+
+    @asynccontextmanager
+    async def storage_lease(self, session_id: str):
+        async with self._session_operation(session_id):
+            self._require_session(session_id)
+            lease = self._repository.lease(session_id)
+            if lease is not None:
+                yield lease
+                return
+            lease = self._repository.claim(session_id)
+            try:
+                yield lease
+            finally:
+                self._repository.release(session_id, lease)
+
     async def _session_owner(self, session_id, workspace, tree):
         row = await self._repository.row(session_id)
+        if (row is not None and not row["published"]) or (
+            row is None and await self._repository.needs_discard(session_id)
+        ):
+            raise OperationError("session_unavailable", "Session is being prepared or discarded.")
         if row is not None and Path(row["workspace"]) != workspace:
             raise OperationError(
                 "workspace_conflict",
@@ -140,17 +175,18 @@ class SessionManager(SessionsPort):
         if task is None:
 
             async def build():
-                loader = self._root.require(LOADER)
-                ctx = loader.scope(
-                    self._root,
-                    f"session:{session_id}",
-                    kind="session",
-                    tree=tree,
-                    provides=(SESSION_INFO,),
-                )
-                ctx.provide(SESSION_INFO, SessionInfo(session_id, workspace))
+                ctx = None
                 try:
-                    if not session_has_evidence(self.paths, session_id):
+                    loader = self._root.require(LOADER)
+                    ctx = loader.scope(
+                        self._root,
+                        f"session:{session_id}",
+                        kind="session",
+                        tree=tree,
+                        provides=(SESSION_INFO,),
+                    )
+                    ctx.provide(SESSION_INFO, SessionInfo(session_id, workspace))
+                    if row is None:
                         self._unpublished_sessions.add(session_id)
                         ctx.dispose(lambda: self._unpublished_sessions.discard(session_id))
                     try:
@@ -162,12 +198,13 @@ class SessionManager(SessionsPort):
                     self._owners[session_id] = ctx
                     return ctx
                 except BaseException:
-                    try:
-                        await ctx.close()
-                    except BaseException:
-                        self._owners[session_id] = ctx
-                        self._closing_sessions.add(session_id)
-                        raise
+                    if ctx is not None:
+                        try:
+                            await ctx.close()
+                        except BaseException:
+                            self._owners[session_id] = ctx
+                            self._closing_sessions.add(session_id)
+                            raise
                     self._child_limits.pop(session_id, None)
                     raise
                 finally:
@@ -186,7 +223,12 @@ class SessionManager(SessionsPort):
     async def new_thread_id(self, session_id: str, agent_ref: str) -> str:
         self._require_session(session_id)
         while True:
-            number = self._thread_numbers.get(session_id, 0) + 1
+            if session_id in self._closing_sessions:
+                raise OperationError("session_closing", f"Session {session_id} is closing")
+            previous = self._thread_numbers.get(session_id)
+            if previous is None:
+                previous = self._closed_thread_numbers.pop(session_id, 0)
+            number = previous + 1
             self._thread_numbers[session_id] = number
             thread_id = f"{agent_ref}-{number}"
             self.paths.session(session_id).thread(thread_id)
@@ -198,8 +240,8 @@ class SessionManager(SessionsPort):
                 return thread_id
 
     def set_child_limit(self, session_id: str, limit: int | None) -> None:
-        if limit is not None and limit < 1:
-            raise ValueError("child thread limit must be positive")
+        if limit is not None and limit < 0:
+            raise ValueError("child thread limit must be nonnegative")
         if session_id not in self._owners and session_id not in self._session_opening:
             raise SessionNotFound(session_id)
         if limit is None:
@@ -226,12 +268,19 @@ class SessionManager(SessionsPort):
                 "child_limit_reached", "Session live child thread limit reached"
             )
 
-    async def locate(self, session_id: str, thread_id: str) -> Context:
+    async def _known_thread(self, session_id: str, thread_id: str) -> Context | None:
         scope = self._sessions.get((session_id, thread_id))
-        if scope is None:
-            if await self._repository.has_thread(session_id, thread_id):
-                raise ThreadNotActive(f"{session_id}/{thread_id}")
+        if scope is None and not await self._repository.has_thread(session_id, thread_id):
             raise SessionNotFound(f"{session_id}/{thread_id}")
+        return scope
+
+    async def require_thread(self, session_id: str, thread_id: str) -> None:
+        await self._known_thread(session_id, thread_id)
+
+    async def locate(self, session_id: str, thread_id: str) -> Context:
+        scope = await self._known_thread(session_id, thread_id)
+        if scope is None:
+            raise ThreadNotActive(f"{session_id}/{thread_id}")
         return scope
 
     async def scopes(self, session_id: str) -> tuple[Context, ...]:
@@ -252,6 +301,7 @@ class SessionManager(SessionsPort):
             await asyncio.sleep(self.reap_interval)
             try:
                 await self._reap_idle()
+                await self._reap_unpublished()
             except Exception as exc:
                 self._log.exception(
                     "session.reaper.failed",
@@ -259,19 +309,48 @@ class SessionManager(SessionsPort):
                 )
 
     async def _reap_idle(self) -> None:
-        if self.idle_timeout is None or self.idle_timeout <= 0:
-            return
         now = time.monotonic()
-        for key, scope in list(self._sessions.items()):
-            loop = scope.require(AGENT_LOOP)
-            if (
-                scope.is_active
-                and now - loop.last_activity >= self.idle_timeout
-                and not loop.busy
-                and loop.pending_input_count == 0
-                and scope.require(THREAD_EVENTS).subscriber_count == 0
-            ):
+        threads = tuple(self._sessions.items())
+        parents = {
+            (session_id, parent_id)
+            for (session_id, _), scope in threads
+            if (parent_id := scope.require(THREAD_INFO).parent_thread_id)
+        }
+        parents.update((session_id, parent) for (session_id, _), parent in self._opening_children.items())
+        for key, scope in threads:
+            if key not in parents and key[0] not in self._session_operations and self._idle_since(scope, now):
                 await self.close_thread(*key, expected=scope, reason="idle_timeout")
+
+    def _idle_since(self, scope: Context, now: float) -> bool:
+        if self.idle_timeout is None or self.idle_timeout <= 0 or not scope.is_active:
+            return False
+        loop = scope.require(AGENT_LOOP)
+        return (
+            now - loop.last_activity >= self.idle_timeout
+            and not loop.busy
+            and not loop.wakeup_pending
+            and scope.require(THREAD_EVENTS).subscriber_count == 0
+        )
+
+    async def _reap_unpublished(self) -> None:
+        identities = await self._repository.unpublished(self._discard_cursor)
+        self._discard_cursor = identities[-1] if len(identities) == 32 else ""
+        for session_id in identities:
+            try:
+                lease = self._repository.claim(session_id)
+            except OperationError as error:
+                if error.code == "scope_conflict":
+                    await self._repository.finish_discard(session_id)
+                elif error.code != "busy":
+                    raise
+                continue
+            try:
+                if await self._repository.needs_discard(session_id):
+                    await self._discard_session(session_id, lease)
+            except Exception:
+                self._log.exception("session.discard.failed", session_id=session_id)
+            finally:
+                self._repository.release(session_id, lease)
 
     def _subscribe_metadata_changes(self, runtime: Context) -> None:
         """Translate a runtime's metadata changes into catalog changes.
@@ -292,23 +371,28 @@ class SessionManager(SessionsPort):
         runtime.on(THREAD_METADATA_CHANGED, _on_changed)
 
     def _subscribe_state_changes(self, runtime: Context) -> None:
-        """Refresh the session catalog when durable conversation state lands.
+        """Follow the first durable input and subsequent history rewrites."""
 
-        A transport submission is acknowledged before the engine commits the
-        message, so catalog changes must be published from the state-change
-        boundary where the summary already reflects it.
-        """
+        session_id = runtime.require(THREAD_INFO).session_id
 
         async def _on_changed(_: StateChanged) -> None:
-            await self._publish_session_change(runtime.require(THREAD_INFO).session_id)
+            if not runtime.is_active:
+                return
+            summary = self._published_summaries.get(session_id)
+            if summary is None or summary.blank:
+                await self._publish_session_change(session_id)
+
+        async def _on_rewritten(_event) -> None:
+            if runtime.is_active:
+                await self._publish_session_change(session_id)
 
         runtime.on(Events.STATE_CHANGED, _on_changed)
-        runtime.on(HISTORY_CHANGED, _on_changed)
+        runtime.on(HISTORY_CHANGED, _on_rewritten)
 
     async def _publish_session_change(self, session_id: str) -> None:
         if self._closing or not self._root.is_active:
             return
-        if not session_has_evidence(self.paths, session_id):
+        if not await run_file_io(self._repository.exists, session_id):
             return
         try:
             summary = await self.session_summary(session_id)
@@ -326,14 +410,6 @@ class SessionManager(SessionsPort):
             SessionResourceChanged(summary, added=added),
         )
 
-    async def _close_runtime(self, scope: Context, reason: str) -> None:
-        info = scope.require(THREAD_INFO)
-        await scope.close()
-        key = (info.session_id, info.thread_id)
-        if self._sessions.get(key) is scope:
-            self._sessions.pop(key)
-        await self._close_unused_owner(info.session_id)
-
     async def _cancel_session_opening(self, session_id):
         task = self._session_opening.get(session_id)
         if task is not None:
@@ -350,13 +426,20 @@ class SessionManager(SessionsPort):
         already_closing = session_id in self._closing_sessions
         self._closing_sessions.add(session_id)
         await self._cancel_session_opening(session_id)
+        await self._close_owner(session_id)
+        if not already_closing:
+            self._closing_sessions.discard(session_id)
+
+    async def _close_owner(self, session_id: str) -> None:
         owner = self._owners.get(session_id)
         if owner is not None:
             await owner.close()
             self._owners.pop(session_id, None)
             self._child_limits.pop(session_id, None)
-        if not already_closing:
-            self._closing_sessions.discard(session_id)
+        if (number := self._thread_numbers.pop(session_id, None)) is not None:
+            self._closed_thread_numbers[session_id] = number
+            if len(self._closed_thread_numbers) > _RECENT_SESSION_LIMIT:
+                self._closed_thread_numbers.popitem(last=False)
 
     @property
     def size(self) -> int:
@@ -380,75 +463,63 @@ class SessionManager(SessionsPort):
         llm_override: Provider | None = None,
         parent_thread_id: str = "",
         interactive: bool = True,
+        selection_override: ModelSelectionOverride | None = None,
     ) -> Context:
         if thread_id.startswith("__"):
             raise OperationError("invalid_request", "Thread IDs beginning with '__' are reserved")
-        if self._closing:
-            raise OperationError("session_closing", "Runtime is closing")
         mode = (mode or "new").lower().strip()
         if mode not in {"new", "resume"}:
             raise ValueError("session mode must be new or resume")
         if mode == "resume" and not session_id:
             raise ValueError("resume mode requires session_id")
-        if mode == "new":
-            session_id = session_id or new_session_id()
-        assert session_id is not None
+        session_id = session_id or new_session_id()
         key = (session_id, thread_id)
         requested_workspace = (
             Path(workspace_root).expanduser().resolve()
             if workspace_root is not None
             else None
         )
-        if session_id in self._session_operations:
-            raise OperationError(
-                "session_busy",
-                "A session snapshot or deletion is in progress",
-                retryable=True,
-            )
-        if session_id in self._closing_sessions or key in self._closing_threads:
-            raise OperationError("session_closing", f"Session {session_id} is closing")
-        self._log.info(
-            "session.open.request",
-            session_id=session_id,
-            thread_id=thread_id,
-            mode=mode,
-            provider=provider_name,
-            workspace_root=workspace_root,
-            no_plugins=no_plugins,
-        )
-
         async with self._lock:
+            if self._closing:
+                raise OperationError("session_closing", "Runtime is closing")
             if session_id in self._session_operations:
                 raise OperationError(
-                    "session_busy", "A session operation is in progress", retryable=True
+                    "session_busy",
+                    "A session snapshot or deletion is in progress",
+                    retryable=True,
                 )
-            existing = self._sessions.get(key)
+            if session_id in self._closing_sessions or key in self._closing_threads:
+                raise OperationError("session_closing", f"Session {session_id} is closing")
+            self._log.info(
+                "session.open.request",
+                session_id=session_id,
+                thread_id=thread_id,
+                mode=mode,
+                provider=provider_name,
+                workspace_root=workspace_root,
+                no_plugins=no_plugins,
+            )
+            opening = self._opening.get(key)
+            existing = self._sessions.get(key) if opening is None else None
             if existing is not None:
-                if (
-                    requested_workspace is not None
-                    and requested_workspace
-                    != existing.require(THREAD_INFO).workspace_root
-                ):
-                    raise OperationError(
-                        "workspace_conflict",
-                        f"Thread {session_id}/{thread_id} belongs to another workspace",
+                if requested_workspace is not None:
+                    _check_workspace(
+                        key, requested_workspace, existing.require(THREAD_INFO).workspace_root
                     )
                 if not existing.is_active:
                     raise OperationError(
                         "session_closing", f"Thread {session_id}/{thread_id} is closing"
                     )
-                if mode == "resume":
-                    existing.require(AGENT_LOOP).touch()
-                    self._log.info(
-                        "session.open.reused",
-                        session_id=session_id,
-                        thread_id=thread_id,
-                    )
-                    return existing
-                else:
+                if mode == "new":
                     raise SessionExists(f"{session_id}/{thread_id}")
-            opening = self._opening.get(key)
+                existing.require(AGENT_LOOP).touch()
+                self._log.info(
+                    "session.open.reused", session_id=session_id, thread_id=thread_id,
+                )
+                return existing
             if opening is not None:
+                if mode == "new":
+                    raise SessionExists(f"{session_id}/{thread_id}")
                 task = opening
             else:
                 workspace = requested_workspace or self._root.require("workspace_root")
@@ -476,14 +547,7 @@ class SessionManager(SessionsPort):
                         )
                     parent_thread_id = metadata.parent_thread_id
                     workspace = Path(metadata.workspace_root).expanduser().resolve()
-                    if (
-                        requested_workspace is not None
-                        and requested_workspace != workspace
-                    ):
-                        raise OperationError(
-                            "workspace_conflict",
-                            f"Thread {session_id}/{thread_id} belongs to another workspace",
-                        )
+                    _check_workspace(key, requested_workspace, workspace)
                 if not workspace.is_dir():
                     raise OperationError(
                         "workspace_not_found",
@@ -497,10 +561,8 @@ class SessionManager(SessionsPort):
                 task = asyncio.create_task(
                     self._build_and_register(
                         key=key,
-                        session_id=session_id,
-                        thread_id=thread_id,
                         provider_name=provider_name,
-                        workspace_root=str(workspace),
+                        workspace_root=workspace,
                         selected_agent=selected_agent,
                         mode=mode,
                         no_plugins=no_plugins,
@@ -508,29 +570,22 @@ class SessionManager(SessionsPort):
                         llm_override=llm_override,
                         parent_thread_id=parent_thread_id,
                         interactive=interactive,
+                        selection_override=selection_override,
                     ),
                     name=f"xbotv2-open-{session_id}-{thread_id}",
                 )
                 self._opening[key] = task
         scope = await asyncio.shield(task)
-        if (
-            requested_workspace is not None
-            and requested_workspace != scope.require(THREAD_INFO).workspace_root
-        ):
-            raise OperationError(
-                "workspace_conflict",
-                f"Thread {session_id}/{thread_id} belongs to another workspace",
-            )
+        if requested_workspace is not None:
+            _check_workspace(key, requested_workspace, scope.require(THREAD_INFO).workspace_root)
         return scope
 
     async def _build_and_register(
         self,
         *,
         key: tuple[str, str],
-        session_id: str,
-        thread_id: str,
         provider_name: str | None,
-        workspace_root: str,
+        workspace_root: Path,
         selected_agent: str | None,
         mode: str,
         no_plugins: bool,
@@ -538,124 +593,117 @@ class SessionManager(SessionsPort):
         llm_override: Provider | None,
         parent_thread_id: str,
         interactive: bool,
+        selection_override: ModelSelectionOverride | None,
     ) -> Context:
+        session_id, thread_id = key
         started = time.perf_counter()
         log_token = push_log_context(
             session_id=session_id,
             thread_id=thread_id,
         )
         try:
-            session_paths = self.paths.session(session_id)
-            persisted_thread = await self._repository.has_thread(session_id, thread_id)
-            if mode == "resume" and not persisted_thread:
-                raise SessionNotFound(f"{session_id}/{thread_id}")
-            had_persisted_session = mode == "resume" and persisted_thread
-            if mode == "new" and persisted_thread:
-                raise SessionExists(f"{session_id}/{thread_id}")
             extra_plugins = [
                 {"id": name, "config": config}
                 for name, config in (plugin_configs or {}).items()
             ]
+            loader = self._root.require(LOADER)
+            plugin_dirs = self._root.get("plugin_dirs", strict=False) or ()
             tree = load_plugin_tree(
                 self.paths,
                 workspace_root=workspace_root,
                 thread_id=thread_id,
                 no_plugins=no_plugins,
-                plugin_dirs=self._root.get("plugin_dirs", strict=False) or (),
+                plugin_dirs=plugin_dirs,
                 extra_plugins=extra_plugins,
                 session_id=session_id,
+                runtime_overrides=loader.runtime_overrides,
             )
-            owner = await self._session_owner(session_id, Path(workspace_root), tree)
-            if parent_thread_id:
-                async with self._lock:
-                    self._admit_child(key)
-            loader = self._root.require(LOADER)
-            scope = loader.scope(
-                owner,
-                f"thread:{thread_id}",
-                kind="thread",
-                tree=tree,
-                provides=(
-                    THREAD_INFO,
-                    "agent_options",
-                    "plugin_overrides",
-                    "plugin_dirs",
-                    "no_plugins",
-                    "interactive",
-                ),
-            )
-            scope.provide(
-                THREAD_INFO,
-                ThreadInfo(
-                    session_id, thread_id, Path(workspace_root), parent_thread_id
-                ),
-            )
-            scope.set(
-                "agent_options",
-                AgentCreateOptions(
-                    provider_name=provider_name,
-                    model_override=llm_override,
-                    selected_agent=selected_agent,
-                ),
-            )
-            scope.set("plugin_overrides", extra_plugins)
-            scope.set("plugin_dirs", self._root.get("plugin_dirs", strict=False) or ())
-            scope.set("no_plugins", no_plugins)
-            scope.set("interactive", interactive)
+            owner = await self._session_owner(session_id, workspace_root, tree)
+            scope = None
             try:
-                await loader.mount(scope, tree, kind="thread", required=(AGENT_LOOP,))
-                ctx = scope
-            except BaseException:
-                try:
-                    await scope.close()
-                except BaseException:
-                    self._sessions[key] = scope
-                    self._closing_sessions.add(session_id)
-                    raise
-                siblings = any(sid == session_id for sid, _ in self._sessions)
-                opening_siblings = any(
-                    other[0] == session_id and other != key for other in self._opening
+                persisted = await self._repository.has_thread(session_id, thread_id)
+                if mode == "resume" and not persisted:
+                    raise SessionNotFound(f"{session_id}/{thread_id}")
+                if mode == "new" and persisted:
+                    raise SessionExists(f"{session_id}/{thread_id}")
+                parent_thread = None
+                if parent_thread_id:
+                    parent_thread = await self.locate(session_id, parent_thread_id)
+                    async with self._lock:
+                        self._admit_child(key)
+                scope = loader.scope(
+                    owner,
+                    f"thread:{thread_id}",
+                    kind="thread",
+                    tree=tree,
+                    provides=(
+                        THREAD_INFO,
+                        "agent_options",
+                        "plugin_overrides",
+                        "plugin_dirs",
+                        "no_plugins",
+                        "interactive",
+                    ),
                 )
-                if not siblings and not opening_siblings:
+                scope.provide(
+                    THREAD_INFO,
+                    ThreadInfo(session_id, thread_id, workspace_root, parent_thread_id),
+                )
+                scope.set(
+                    "agent_options",
+                    AgentCreateOptions(
+                        provider_name=provider_name,
+                        model_override=llm_override,
+                        selected_agent=selected_agent,
+                        parent_model=parent_thread.require(LOOP_STATE).metadata.value.runtime_selection.model
+                        if parent_thread is not None and mode == "new" else None,
+                        selection_override=selection_override,
+                    ),
+                )
+                scope.set("plugin_overrides", extra_plugins)
+                scope.set("plugin_dirs", plugin_dirs)
+                scope.set("no_plugins", no_plugins)
+                scope.set("interactive", interactive)
+                await loader.mount(
+                    scope, tree, kind="thread", required=(AGENT_LOOP,),
+                    parent_thread=parent_thread,
+                )
+                await scope.emit(THREAD_OPENED, scope)
+                async with self._lock:
+                    self._sessions[key] = scope
+                self._subscribe_metadata_changes(scope)
+                self._subscribe_state_changes(scope)
+                pending_resumed = (
+                    await scope.require(AGENT_LOOP).resume_pending_inputs()
+                    if mode == "resume"
+                    else False
+                )
+                await self._publish_session_change(session_id)
+            except BaseException:
+                if scope is not None:
                     try:
-                        await owner.close()
+                        await scope.close()
                     except BaseException:
+                        self._sessions[key] = scope
                         self._closing_sessions.add(session_id)
                         raise
-                    self._owners.pop(session_id, None)
-                    self._child_limits.pop(session_id, None)
+                async with self._lock:
+                    if self._sessions.get(key) is scope:
+                        self._sessions.pop(key, None)
+                    self._opening.pop(key, None)
+                    self._opening_children.pop(key, None)
+                await self._close_unused_owner(session_id)
                 raise
-            async with self._lock:
-                self._sessions[key] = scope
-            self._subscribe_metadata_changes(ctx)
-            self._subscribe_state_changes(ctx)
-            pending_resumed = (
-                ctx.require(AGENT_LOOP).resume_pending_inputs()
-                if mode == "resume"
-                else False
-            )
             self._log.info(
                 "session.opened",
                 mode=mode,
-                provider=ctx.require(
+                provider=scope.require(
                     LOOP_STATE
                 ).metadata.value.runtime_selection.model.route.provider,
-                resumed=had_persisted_session,
+                resumed=mode == "resume",
                 pending_resumed=pending_resumed,
                 duration_ms=round((time.perf_counter() - started) * 1000, 3),
             )
-            if mode == "resume" or session_has_evidence(self.paths, session_id):
-                opened_summary = await self.session_summary(session_id)
-                self._remember_summary(session_id, opened_summary)
-                added = session_id in self._unpublished_sessions
-                self._unpublished_sessions.discard(session_id)
-                await self._events.emit(
-                    SESSION_RESOURCE_CHANGED,
-                    SessionResourceChanged(
-                        opened_summary,
-                        added=added,
-                    ),
-                )
             return scope
         except BaseException as exc:
             self._log.error(
@@ -680,71 +728,89 @@ class SessionManager(SessionsPort):
         *,
         expected: Context | None = None,
         reason: str = "session_closed",
+        _cascade: bool = True,
     ) -> None:
-        operation = self._session_operations.get(session_id)
-        if operation is not None and operation is not asyncio.current_task():
-            raise OperationError(
-                "session_busy", "A session operation is in progress", retryable=True
-            )
         key = (session_id, thread_id)
-        task = self._closing_threads.get(key)
-        if task is None:
-
-            async def close():
-                try:
-                    opening = self._opening.get(key)
-                    if opening is not None:
-                        opening.cancel()
-                        await asyncio.gather(opening, return_exceptions=True)
-                        if self._opening.get(key) is opening:
-                            self._opening.pop(key, None)
-                            self._opening_children.pop(key, None)
-                    scope = self._sessions.get(key)
-                    if scope is None:
-                        await self._close_unused_owner(session_id)
-                        return
-                    if expected is not None and scope is not expected:
-                        return
-                    children = {
-                        tid for (sid, tid), child in self._sessions.items()
-                        if sid == session_id
-                        and child.require(THREAD_INFO).parent_thread_id == thread_id
-                    } | {
-                        tid for (sid, tid), parent in self._opening_children.items()
-                        if sid == session_id and parent == thread_id
-                    }
-                    for child_id in children:
-                        await self.close_thread(session_id, child_id, reason=reason)
-                    await self._close_runtime(scope, reason)
-                    self._log.info(
-                        "session.thread.closed",
-                        session_id=session_id,
-                        thread_id=thread_id,
-                        reason=reason,
-                    )
-                    await self._emit_session_changed(session_id)
-                finally:
-                    if self._closing_threads.get(key) is asyncio.current_task():
-                        self._closing_threads.pop(key, None)
-
-            task = asyncio.create_task(
-                close(), name=f"close-thread:{session_id}/{thread_id}"
-            )
-            self._closing_threads[key] = task
+        async with self._lock:
+            operation = self._session_operations.get(session_id)
+            if operation is not None and operation is not asyncio.current_task():
+                raise OperationError(
+                    "session_busy", "A session operation is in progress", retryable=True
+                )
+            task = self._closing_threads.get(key)
+            if task is None:
+                task = asyncio.create_task(
+                    self._drain_thread(key, reason, expected=expected, cascade=_cascade),
+                    name=f"close-thread:{session_id}/{thread_id}",
+                )
+                self._closing_threads[key] = task
         await asyncio.shield(task)
+
+    async def _drain_thread(
+        self, key: tuple[str, str], reason: str, *, expected: Context | None, cascade: bool,
+    ) -> None:
+        session_id, thread_id = key
+        try:
+            if expected is not None and self._sessions.get(key) is not expected:
+                return
+            opening = self._opening.get(key)
+            if opening is not None:
+                opening.cancel()
+                await asyncio.gather(opening, return_exceptions=True)
+                if self._opening.get(key) is opening:
+                    self._opening.pop(key, None)
+                    self._opening_children.pop(key, None)
+            scope = self._sessions.get(key)
+            if scope is None:
+                if cascade:
+                    await self._close_unused_owner(session_id)
+                return
+            if expected is not None and scope is not expected:
+                return
+            if cascade:
+                children = {
+                    tid for (sid, tid), child in self._sessions.items()
+                    if sid == session_id
+                    and child.require(THREAD_INFO).parent_thread_id == thread_id
+                } | {
+                    tid for (sid, tid), parent in self._opening_children.items()
+                    if sid == session_id and parent == thread_id
+                }
+                if reason == "idle_timeout":
+                    if children or not self._idle_since(scope, time.monotonic()):
+                        return
+                    if await scope.bail(DEFER_IDLE_UNLOAD, scope.require(LOOP_STATE).session.key):
+                        return
+                    if not self._idle_since(scope, time.monotonic()):
+                        return
+                for child_id in children:
+                    await self.close_thread(session_id, child_id, reason=reason)
+            await scope.close()
+            if self._sessions.get(key) is scope:
+                self._sessions.pop(key)
+            self._log.info(
+                "session.thread.closed", session_id=session_id, thread_id=thread_id, reason=reason,
+            )
+            if cascade:
+                await self._close_unused_owner(session_id)
+                await self._emit_session_changed(session_id, reason)
+        finally:
+            if self._closing_threads.get(key) is asyncio.current_task():
+                self._closing_threads.pop(key, None)
 
     async def close_session(
         self, session_id: str, *, reason: str = "session_closed"
     ) -> None:
-        operation = self._session_operations.get(session_id)
-        if operation is not None and operation is not asyncio.current_task():
-            raise OperationError(
-                "session_busy", "A session operation is in progress", retryable=True
-            )
-        self._closing_sessions.add(session_id)
-        opening = {
-            key: task for key, task in self._opening.items() if key[0] == session_id
-        }
+        async with self._lock:
+            operation = self._session_operations.get(session_id)
+            if operation is not None and operation is not asyncio.current_task():
+                raise OperationError(
+                    "session_busy", "A session operation is in progress", retryable=True
+                )
+            self._closing_sessions.add(session_id)
+            opening = {
+                key: task for key, task in self._opening.items() if key[0] == session_id
+            }
         for task in opening.values():
             task.cancel()
         if opening:
@@ -755,56 +821,49 @@ class SessionManager(SessionsPort):
                     self._opening_children.pop(key, None)
         await self._cancel_session_opening(session_id)
         errors = []
-        keys = [key for key in self._sessions if key[0] == session_id]
         parents = {
-            tid: self._sessions[(sid, tid)].require(THREAD_INFO).parent_thread_id
-            for sid, tid in keys
+            tid: scope.require(THREAD_INFO).parent_thread_id
+            for (sid, tid), scope in self._sessions.items()
+            if sid == session_id
         }
-
-        def depth(key):
-            parent = parents[key[1]]
-            seen = {key[1]}
-            while parent in parents and parent not in seen:
-                seen.add(parent)
-                parent = parents[parent]
-            return len(seen)
-
-        keys.sort(key=depth, reverse=True)
-        for sid, tid in keys:
-            if any(
-                parent == tid and (sid, child) in self._sessions
-                for child, parent in parents.items()
-            ):
-                continue
+        children = Counter(parent for parent in parents.values() if parent in parents)
+        leaves = deque(tid for tid in parents if not children[tid])
+        closed = 0
+        while leaves:
+            tid = leaves.popleft()
             try:
-                await self.close_thread(sid, tid, reason=reason)
+                await self.close_thread(session_id, tid, reason=reason, _cascade=False)
+            except Exception as error:
+                errors.append(error)
+                continue
+            closed += 1
+            parent = parents[tid]
+            if parent in children:
+                children[parent] -= 1
+                if children[parent] == 0:
+                    leaves.append(parent)
+        if not errors and closed != len(parents):
+            errors.append(RuntimeError("Cycle in live thread ownership"))
+        if not errors:
+            try:
+                await self._close_owner(session_id)
             except Exception as error:
                 errors.append(error)
         if not errors:
-            owner = self._owners.get(session_id)
-            if owner is not None:
-                try:
-                    await owner.close()
-                except Exception as error:
-                    errors.append(error)
-                else:
-                    self._owners.pop(session_id, None)
-                    self._child_limits.pop(session_id, None)
+            self._closing_sessions.discard(session_id)
+        await self._emit_session_changed(session_id, reason)
         if errors:
             raise ExceptionGroup(
                 f"Failed to close session {session_id!r}; resources remain owned",
                 errors,
             )
-        self._closing_sessions.discard(session_id)
-        await self._emit_session_changed(session_id)
         self._log.info(
-            "session.closed", session_id=session_id, threads=len(keys), reason=reason
+            "session.closed", session_id=session_id, threads=closed, reason=reason
         )
 
-    async def _emit_session_changed(self, session_id: str) -> None:
-        if not self.session_exists(session_id):
-            return
-        await self._publish_session_change(session_id)
+    async def _emit_session_changed(self, session_id: str, reason: str) -> None:
+        if reason != "session_deleted":
+            await self._publish_session_change(session_id)
 
     async def close_all(self) -> None:
         self._closing = True
@@ -842,6 +901,17 @@ class SessionManager(SessionsPort):
         async with self._lock:
             return dict(self._sessions)
 
+    async def _active_by_session(
+        self, session_ids: tuple[str, ...],
+    ) -> dict[str, dict[str, Context]]:
+        grouped: dict[str, dict[str, Context]] = {session_id: {} for session_id in session_ids}
+        if grouped:
+            async with self._lock:
+                for (session_id, thread_id), scope in self._sessions.items():
+                    if (threads := grouped.get(session_id)) is not None:
+                        threads[thread_id] = scope
+        return grouped
+
     async def _runtime(
         self,
         session_id: str,
@@ -856,7 +926,7 @@ class SessionManager(SessionsPort):
         self,
         session_id: str,
         thread_id: str,
-    ) -> object:
+    ) -> ThreadRepository:
         """The on-disk reader for one thread, or a clear not-found error."""
         session = self.paths.session(session_id)
         if not await self._repository.has_thread(session_id, thread_id):
@@ -864,7 +934,7 @@ class SessionManager(SessionsPort):
         return self._thread_repository(session, thread_id=thread_id)
 
     def session_exists(self, session_id: str) -> bool:
-        return self.paths.session(session_id).root.is_dir() or any(
+        return self._repository.exists(session_id) or any(
             active_session_id == session_id
             for active_session_id, _thread_id in self._sessions
         )
@@ -892,7 +962,7 @@ class SessionManager(SessionsPort):
     def _remember_summary(self, session_id: str, summary: SessionSummary) -> None:
         self._published_summaries[session_id] = summary
         self._published_summaries.move_to_end(session_id)
-        if len(self._published_summaries) > 256:
+        if len(self._published_summaries) > _RECENT_SESSION_LIMIT:
             self._published_summaries.popitem(last=False)
 
     async def list_sessions(
@@ -901,92 +971,34 @@ class SessionManager(SessionsPort):
     ) -> SessionPage:
         if not 1 <= limit <= 100:
             raise ValueError("limit must be between 1 and 100")
-        root = self.paths.sessions_dir
-        active = await self.active_threads()
-        try:
-            boundary, direction = (
-                json.loads(base64.urlsafe_b64decode(cursor.encode()))
-                if cursor else ("", "next")
-            )
-            if not isinstance(boundary, str) or direction not in (
-                "next", "previous", "next_inclusive", "previous_inclusive",
-            ):
-                raise ValueError
-        except (ValueError, TypeError, UnicodeError) as exc:
-            raise ValueError("Invalid page cursor") from exc
+        boundary, direction = _decode_catalog_cursor(cursor)
         backwards = direction.startswith("previous")
-        inclusive = direction.endswith("_inclusive")
+        rows = await self._repository.catalog(
+            boundary, limit + 1, backwards, direction.endswith("_inclusive"), workspace_root
+        )
+        more = len(rows) > limit
+        rows = rows[:limit]
+        archive = self._root.require(ARCHIVE)
+        session_ids = tuple(row["id"] for row in rows)
+        active = await self._active_by_session(session_ids)
+        has_messages = await archive.sessions_with_messages(session_ids)
         summaries = []
-        after = boundary
-        while root.is_dir():
-            def eligible(entry):
-                if entry.name.startswith(".") or not entry.is_dir():
-                    return False
-                if entry.name == after:
-                    return inclusive
-                return entry.name < after if backwards else entry.name > after
-
-            with os.scandir(root) as entries:
-                names = (entry.name for entry in entries if eligible(entry))
-                candidates = (
-                    heapq.nlargest(100, names) if backwards
-                    else heapq.nsmallest(100, names)
-                )
-            if not candidates:
-                break
-            inclusive = False
-            for session_id in candidates:
-                after = session_id
-                if not session_has_evidence(self.paths, session_id):
-                    continue
-                if workspace_root is not None:
-                    try:
-                        row = await self._repository.row(session_id)
-                        if row is not None and row["workspace"] != workspace_root:
-                            continue
-                    except Exception as exc:
-                        self._log.warning(
-                            "session.catalog.unreadable", session_id=session_id,
-                            error_type=type(exc).__name__, error=str(exc) or type(exc).__name__,
-                        )
-                        continue
-                try:
-                    summary = await _build_session_summary(self, session_id, active)
-                except Exception as exc:
-                    self._log.warning(
-                        "session.catalog.unreadable", session_id=session_id,
-                        error_type=type(exc).__name__, error=str(exc) or type(exc).__name__,
-                    )
-                    summary = await _unreadable_summary(self, session_id)
-                if workspace_root is not None and summary.workspace_root != workspace_root:
-                    continue
-                summaries.append(summary)
-                if len(summaries) > limit:
-                    break
-            if len(summaries) > limit or len(candidates) < 100:
-                break
-        more = len(summaries) > limit
-        summaries = summaries[:limit]
+        for row in rows:
+            session_id = row["id"]
+            try:
+                summaries.append(await _build_session_summary(
+                    self, session_id, active[session_id], row=row,
+                    blank=False if session_id in has_messages else None,
+                ))
+            except Exception as exc:
+                self._log.warning("session.catalog.unreadable", session_id=session_id, error_type=type(exc).__name__, error=str(exc) or type(exc).__name__)
+                summaries.append(await _unreadable_summary(self, session_id))
         if backwards:
             summaries.reverse()
 
-        def encode(identity, direction):
-            return base64.urlsafe_b64encode(
-                json.dumps([identity, direction]).encode()
-            ).decode()
-
-        previous = None
-        next_cursor = None
-        if summaries:
-            if more if backwards else cursor is not None:
-                previous = encode(summaries[0].session_id, "previous")
-            if cursor is not None if backwards else more:
-                next_cursor = encode(summaries[-1].session_id, "next")
-        elif cursor:
-            if backwards:
-                next_cursor = encode(boundary, "next_inclusive")
-            else:
-                previous = encode(boundary, "previous_inclusive")
+        previous, next_cursor = _catalog_cursors(
+            [item.session_id for item in summaries], cursor, boundary, backwards, more,
+        )
         return SessionPage(
             items=tuple(summaries), next_cursor=next_cursor, previous_cursor=previous,
         )
@@ -1003,12 +1015,67 @@ class SessionManager(SessionsPort):
             )
             return await _unreadable_summary(self, session_id)
 
+    async def catalog_changes(self, after: int, *, limit: int = 100):
+        if after < 0 or not 1 <= limit <= 100:
+            raise ValueError("Invalid session catalog cursor or page size")
+        return await self._repository.catalog_changes(after, limit)
+
     async def session_summary(self, session_id: str) -> SessionSummary:
-        return await _build_session_summary(
-            self,
-            session_id,
-            await self.active_threads(),
-        )
+        active = await self._active_by_session((session_id,))
+        return await _build_session_summary(self, session_id, active[session_id])
+
+    async def change_workspace(
+        self, session_id: str, directory: str, *, expected_workspace: str,
+    ) -> SessionSummary:
+        async with self._session_operation(session_id):
+            repository = self._repository
+            live = await self.scopes(session_id)
+            row = await repository.row(session_id)
+            if row is not None and row["published"]:
+                previous = row["workspace"]
+            elif live:
+                previous = str(live[0].require(THREAD_INFO).workspace_root)
+            else:
+                raise SessionNotFound(session_id)
+            if previous != expected_workspace:
+                raise OperationError("workspace_conflict", "The session workspace changed. Reopen the session.")
+            try:
+                target = (Path(previous) / Path(directory).expanduser()).resolve()
+                exists = target.is_dir()
+            except (OSError, RuntimeError, ValueError) as error:
+                raise OperationError("invalid_workspace", str(error)) from error
+            if not exists:
+                raise OperationError("workspace_not_found", f"Workspace does not exist: {target}")
+            if target == Path(previous):
+                return await self.session_summary(session_id)
+
+            async with AsyncExitStack() as locks:
+                for scope in live:
+                    loop = scope.require(AGENT_LOOP)
+                    await locks.enter_async_context(loop.idle("change the session workspace"))
+                    if loop.pending_inputs() or await scope.bail(
+                        DEFER_IDLE_UNLOAD, scope.require(LOOP_STATE).session.key,
+                    ):
+                        raise OperationError(
+                            "session_busy", "Finish queued input and background work before changing the workspace.",
+                            retryable=True,
+                        )
+                if row is None or not row["published"]:
+                    main = next(scope for scope in live if not scope.require(THREAD_INFO).is_subagent)
+                    await main.require(THREAD_REPOSITORY).ensure()
+                for scope in live:
+                    scope.require(AGENT_LOOP).stop_accepting_input()
+
+            # Draining acquires the input lock, so release the idle guards first.
+            await self.close_session(session_id, reason="workspace_changed")
+
+            lease = repository.claim(session_id)
+            try:
+                await repository.change_workspace(session_id, previous, target)
+            finally:
+                repository.release(session_id, lease)
+        await self._publish_session_change(session_id)
+        return await self.session_summary(session_id)
 
     async def rename_session(
         self,
@@ -1020,16 +1087,15 @@ class SessionManager(SessionsPort):
             raise ValueError("Session title must be non-empty")
         if len(value) > 200:
             raise ValueError("Session title must not exceed 200 characters")
-        active_threads = await self.active_threads()
-        summary = await _build_session_summary(self, session_id, active_threads)
+        active = (await self._active_by_session((session_id,)))[session_id]
+        if not active:
+            row = await self._repository.row(session_id)
+            if row is None or not row["published"]:
+                raise SessionNotFound(session_id)
         await self._repository.rename(session_id, value)
-        for (sid, _), scope in active_threads.items():
-            if sid == session_id:
-                await scope.require(LOOP_STATE).metadata.replace(
-                    scope.require(LOOP_STATE).metadata.value.model_copy(
-                        update={"title": value}
-                    )
-                )
+        for scope in active.values():
+            metadata = scope.require(LOOP_STATE).metadata
+            await metadata.replace(metadata.value.model_copy(update={"title": value}))
         self._log.info("session.renamed", session_id=session_id)
         renamed = await self.session_summary(session_id)
         await self._events.emit(
@@ -1038,143 +1104,147 @@ class SessionManager(SessionsPort):
         )
         return renamed
 
-    async def fork_session(self, session_id: str) -> str:
+    @asynccontextmanager
+    async def _session_operation(self, session_id: str):
         task = asyncio.current_task()
         async with self._lock:
             if (
-                session_id in self._session_operations
+                self._closing
+                or session_id in self._session_operations
                 or session_id in self._closing_sessions
                 or session_id in self._session_opening
                 or any(sid == session_id for sid, _ in self._opening)
+                or any(sid == session_id for sid, _ in self._closing_threads)
             ):
                 raise OperationError(
                     "session_busy", "Session ownership is changing", retryable=True
                 )
             self._session_operations[session_id] = task
         try:
-            return await self._fork_session(session_id)
+            yield
         finally:
             self._session_operations.pop(session_id, None)
+
+    @asynccontextmanager
+    async def hold_session_writer(self, session_id: str, thread_id: str):
+        """Keep Session ownership while a core owner changes a session file."""
+        async with self._session_operation(session_id):
+            repository = self._repository
+            temporary = repository.lease(session_id) is None
+            lease = repository.claim(session_id) if temporary else None
+            try:
+                scope = self._sessions.get((session_id, thread_id))
+                if scope is not None:
+                    yield scope.require(THREAD_REPOSITORY)
+                else:
+                    yield await self._persisted_thread(session_id, thread_id)
+            finally:
+                if lease is not None:
+                    repository.release(session_id, lease)
+
+    async def fork_session(self, session_id: str) -> str:
+        async with self._session_operation(session_id):
+            return await self._fork_session(session_id)
 
     async def _fork_session(self, session_id: str) -> str:
         self._require_session(session_id)
-        active = await self.active_threads()
-        runtimes = _session_runtimes(active, session_id)
-        if any(runtime.require(AGENT_LOOP).busy for runtime in runtimes):
-            raise OperationError(
-                "thread_busy",
-                "Cannot fork while a session thread has an active turn.",
-                retryable=True,
-            )
-        async with AsyncExitStack() as idle:
+        backend = self._root.require(PERSISTENCE)
+        repository = self._repository
+        target_id = new_session_id()
+        async with AsyncExitStack() as locks:
+            runtimes = await self.scopes(session_id)
             for scope in runtimes:
-                await idle.enter_async_context(
-                    scope.require(AGENT_LOOP).idle("fork session")
+                await locks.enter_async_context(scope.require(AGENT_LOOP).idle("fork the session"))
+            for scope in runtimes:
+                await scope.emit(PREPARE_FORK, PrepareFork(session_id, scope.require(THREAD_INFO).thread_id))
+            source_lease = repository.lease(session_id)
+            if source_lease is None:
+                source_lease = repository.claim(session_id)
+                locks.callback(repository.release, session_id, source_lease)
+            async with self._staged_session(target_id) as target_lease:
+                await repository.stage_fork(session_id, target_id)
+                thread_ids = []
+                after = ""
+                while rows := await repository.thread_page(session_id, after):
+                    thread_ids.extend(thread_id for (thread_id,) in rows)
+                    after = rows[-1][0]
+                owners = await run_file_io(backend.owners, SessionScope(session_id))
+                request = CopySession(
+                    session_id, target_id, tuple(thread_ids), target_lease, source_lease,
+                    owners - {"session"},
                 )
-            for runtime in runtimes:
-                log_token = push_log_context(
-                    session_id=session_id,
-                    thread_id=runtime.require(THREAD_INFO).thread_id,
-                )
-                try:
-                    await runtime.emit(
-                        PREPARE_FORK,
-                        PrepareFork(session_id, runtime.require(THREAD_INFO).thread_id),
-                    )
-                finally:
-                    reset_log_context(log_token)
-            backend = self._root.require(PERSISTENCE)
-            after = ""
-            while True:
-                page = await self._repository.thread_page(session_id, after)
-                if not page:
-                    break
-                for (thread_id,) in page:
-                    await self._root.require(ARCHIVE).flush(session_id, thread_id)
-                after = page[-1][0]
-            required = await backend.owners(session_id)
-            forked_id = new_session_id()
-            async with backend.copy_session(session_id, forked_id) as prepared:
-                from datetime import datetime, timezone
-
-                now = datetime.now(timezone.utc).isoformat()
-                await self._repository.domain(forked_id).transaction(
-                    lambda sql: sql.execute(
-                        "UPDATE session SET id=?,created_at=?,updated_at=?",
-                        (forked_id, now, now),
-                    )
-                )
-                event = ForkState(session_id, forked_id, handled={"session"})
-                await self._root.emit(FORK_COPY_STATE, event)
-                missing = required - event.handled
-                if missing:
+                await self._events.emit(COPY_SESSION, request)
+                if missing := request.owners - request.completed:
                     raise OperationError(
                         "fork_owner_unavailable",
-                        f"Cannot safely copy unhandled storage owners: {sorted(missing)}",
+                        f"Cannot fork without these data owners: {', '.join(sorted(missing))}.",
                     )
-                after = ""
-                while True:
-                    page = await self._repository.thread_page(forked_id, after)
-                    if not page:
-                        break
-                    for (thread_id,) in page:
-                        thread_event = ForkState(
-                            session_id, forked_id, thread_id,
-                            await prepared.cut(thread_id),
-                        )
-                        await self._root.emit(FORK_COPY_THREAD, thread_event)
-                        await self._root.emit(FORK_FINALIZE, thread_event)
-                    after = page[-1][0]
-                await prepared.publish()
-        self._log.info(
-            "session.forked",
-            session_id=session_id,
-            forked_session_id=forked_id,
-            threads=len(runtimes),
-        )
-        forked_summary = await self.session_summary(forked_id)
-        self._remember_summary(forked_id, forked_summary)
-        await self._events.emit(
-            SESSION_RESOURCE_CHANGED,
-            SessionResourceChanged(forked_summary, added=True),
-        )
-        return forked_id
+        return target_id
+
+    @asynccontextmanager
+    async def _staged_session(self, session_id: str):
+        repository = self._repository
+        lease = repository.claim(session_id)
+        try:
+            yield lease
+            await repository.publish(session_id)
+        except BaseException:
+            if not await run_file_io(repository.exists, session_id):
+                try:
+                    await self._discard_session(session_id, lease)
+                except Exception:
+                    self._log.exception("session.discard.failed", session_id=session_id)
+            raise
+        finally:
+            repository.release(session_id, lease)
+        self._unpublished_sessions.add(session_id)
+        await self._publish_session_change(session_id)
+
+    async def _discard_session(self, session_id, lease) -> None:
+        await self._events.emit(SESSION_DISCARDING, session_id)
+        path = self.paths.session(session_id).root
+        try:
+            await run_file_io(shutil.rmtree, path)
+        except FileNotFoundError:
+            if path.exists():
+                raise
+        backend = self._root.require(PERSISTENCE)
+        await run_file_io(backend.remove_scope, SessionScope(session_id), lease)
+        await self._repository.finish_discard(session_id)
+
+    @asynccontextmanager
+    async def stage_import(self, facts: ThreadFacts):
+        workspace = Path(facts.workspace_root).expanduser().resolve()
+        if not workspace.is_dir():
+            raise OperationError("workspace_not_found", f"Workspace does not exist: {workspace}")
+        session_id = new_session_id()
+        facts = facts.model_copy(update={"workspace_root": str(workspace), "parent_thread_id": ""})
+        async with self._staged_session(session_id) as lease:
+            await self._repository.stage_import(session_id, "main", facts)
+            yield StagedThread(session_id, "main", lease)
 
     async def delete_session(self, session_id: str) -> None:
-        task = asyncio.current_task()
-        async with self._lock:
-            if (
-                session_id in self._session_operations
-                or session_id in self._closing_sessions
-                or session_id in self._session_opening
-                or any(sid == session_id for sid, _ in self._opening)
-            ):
-                raise OperationError(
-                    "session_busy", "Session ownership is changing", retryable=True
-                )
-            self._session_operations[session_id] = task
-        try:
-            return await self._delete_session(session_id)
-        finally:
-            self._session_operations.pop(session_id, None)
+        async with self._session_operation(session_id):
+            await self._delete_session(session_id)
 
     async def _delete_session(self, session_id: str) -> None:
         self._require_session(session_id)
-        active = await self.active_threads()
-        runtimes = _session_runtimes(active, session_id)
-        if any(runtime.require(AGENT_LOOP).busy for runtime in runtimes):
+        active = (await self._active_by_session((session_id,)))[session_id]
+        if any(runtime.require(AGENT_LOOP).busy for runtime in active.values()):
             raise OperationError(
                 "thread_busy",
                 "Cannot delete while a session thread has an active turn.",
                 retryable=True,
             )
         await self.close_session(session_id, reason="session_deleted")
-        ownership = self._root.require(PERSISTENCE).acquire(session_id)
-        root = self.paths.session(session_id).root
-        if root.exists() or root.is_symlink():
-            await self._root.require(PERSISTENCE).delete_session(session_id)
-        ownership.release()
+        ownership = self._repository.claim(session_id)
+        try:
+            await self._repository.unpublish(session_id)
+            await self._discard_session(session_id, ownership)
+        finally:
+            self._repository.release(session_id, ownership)
         self._published_summaries.pop(session_id, None)
+        self._closed_thread_numbers.pop(session_id, None)
         self._log.info("session.deleted", session_id=session_id)
         await self._events.emit(
             SESSION_RESOURCE_REMOVED,
@@ -1190,77 +1260,37 @@ class SessionManager(SessionsPort):
             raise ValueError("limit must be between 1 and 100")
         if kind not in (None, "main", "subagent"):
             raise ValueError("Invalid thread kind")
-        try:
-            boundary, direction = (
-                json.loads(base64.urlsafe_b64decode(cursor.encode()))
-                if cursor else ("", "next")
-            )
-            if not isinstance(boundary, str) or direction not in (
-                "next", "previous", "next_inclusive", "previous_inclusive",
-            ):
-                raise ValueError
-        except (ValueError, TypeError, UnicodeError) as exc:
-            raise ValueError("Invalid page cursor") from exc
+        boundary, direction = _decode_catalog_cursor(cursor)
         backwards = direction.startswith("previous")
         inclusive = direction.endswith("_inclusive")
         persisted = await self._repository.thread_page(
             session_id, boundary, limit=limit + 1, backwards=backwards,
             inclusive=inclusive, parent_thread_id=parent_thread_id, kind=kind,
         )
-        active = await self.active_threads()
+        active = (await self._active_by_session((session_id,)))[session_id]
         live = []
-        for (sid, identity), scope in active.items():
-            if sid != session_id:
-                continue
+        for identity, scope in active.items():
             parent = scope.require(THREAD_INFO).parent_thread_id
             if parent_thread_id is not None and parent != parent_thread_id:
                 continue
             if (kind == "main" and parent) or (kind == "subagent" and not parent):
                 continue
-            if identity == boundary:
-                if not inclusive:
-                    continue
-            elif backwards and identity > boundary:
+            if identity == boundary and not inclusive:
                 continue
-            elif not backwards and identity < boundary:
+            if (backwards and identity > boundary) or (not backwards and identity < boundary):
                 continue
             live.append(identity)
         live.sort(reverse=backwards)
-        ids = []
-        for identity in heapq.merge(
-            (row[0] for row in persisted), live, reverse=backwards,
-        ):
-            if ids and identity == ids[-1]:
-                continue
-            ids.append(identity)
-            if len(ids) > limit:
-                break
+        merged = heapq.merge((row[0] for row in persisted), live, reverse=backwards)
+        ids = list(islice((identity for identity, _ in groupby(merged)), limit + 1))
         more = len(ids) > limit
         ids = ids[:limit]
         if backwards:
             ids.reverse()
 
-        def encode(identity, direction):
-            return base64.urlsafe_b64encode(
-                json.dumps([identity, direction]).encode()
-            ).decode()
-
-        previous = None
-        next_cursor = None
-        if ids:
-            if more if backwards else cursor is not None:
-                previous = encode(ids[0], "previous")
-            if cursor is not None if backwards else more:
-                next_cursor = encode(ids[-1], "next")
-        elif cursor:
-            if backwards:
-                next_cursor = encode(boundary, "next_inclusive")
-            else:
-                previous = encode(boundary, "previous_inclusive")
+        previous, next_cursor = _catalog_cursors(ids, cursor, boundary, backwards, more)
         summaries = tuple([
-            await _thread_summary(
-                self, session_id, identity, active.get((session_id, identity)),
-            )
+            await _thread_summary(self, session_id, identity, active.get(identity))
             for identity in ids
         ])
         return ThreadPage(
@@ -1314,6 +1344,8 @@ class SessionManager(SessionsPort):
             no_plugins=request.no_plugins,
             llm_override=request.model_override,
             parent_thread_id=parent_thread_id,
+            interactive=parent.require("interactive"),
+            selection_override=request.selection_override,
         )
         return runtime
 
@@ -1330,20 +1362,36 @@ class SessionManager(SessionsPort):
         )
 
 
-def session_has_evidence(paths: RuntimePaths, session_id: str) -> bool:
-    session = paths.session(session_id)
-    return session.database_file.is_file() or session.config_file.is_file()
+def _decode_catalog_cursor(cursor: str | None) -> tuple[str, str]:
+    if not cursor:
+        return "", "next"
+    try:
+        boundary, direction = json.loads(base64.urlsafe_b64decode(cursor.encode()))
+        if isinstance(boundary, str) and direction in (
+            "next", "previous", "next_inclusive", "previous_inclusive",
+        ):
+            return boundary, direction
+    except (TypeError, ValueError):
+        pass
+    raise ValueError("Invalid page cursor")
 
 
-def _session_runtimes(
-    active: Mapping[tuple[str, str], Context],
-    session_id: str,
-) -> list[Context]:
-    return [
-        runtime
-        for (active_session_id, _), runtime in active.items()
-        if active_session_id == session_id
-    ]
+def _catalog_cursors(
+    ids: Sequence[str], cursor: str | None, boundary: str, backwards: bool, more: bool,
+) -> tuple[str | None, str | None]:
+    def encode(identity, direction):
+        return base64.urlsafe_b64encode(json.dumps([identity, direction]).encode()).decode()
+
+    if ids:
+        anchored = cursor is not None
+        previous = encode(ids[0], "previous") if (more if backwards else anchored) else None
+        following = encode(ids[-1], "next") if (anchored if backwards else more) else None
+        return previous, following
+    if cursor:
+        if backwards:
+            return None, encode(boundary, "next_inclusive")
+        return encode(boundary, "previous_inclusive"), None
+    return None, None
 
 
 async def _thread_summary(
@@ -1352,33 +1400,39 @@ async def _thread_summary(
     thread_id: str,
     active: Context | None,
 ) -> ThreadSummary:
+    usage = CollectUsage(session_id, thread_id, live=active is not None)
+    await (active if active is not None else manager._root).emit(COLLECT_USAGE, usage)
     if active is not None:
-        snapshot = await _snapshot(active)
-        metadata = snapshot.metadata
+        pending = CollectPendingInteractions()
+        slots = StatusSlots()
+        await active.emit(COLLECT_PENDING_INTERACTIONS, pending)
+        await active.emit(COLLECT_STATUS_SLOTS, slots)
+        state = active.require(LOOP_STATE)
+        metadata = state.metadata.value
         parent_thread_id = metadata.parent_thread_id
-        mode = metadata.runtime_selection.model.generation.mode
-        stats = conversation_stats(snapshot.messages).model_copy(
-            update={"turns": active.require(LOOP_STATE).turn_count}
-        )
+        model = metadata.runtime_selection.model
+        mode = model.generation.mode
+        count, stats = await manager._root.require(ARCHIVE).surface_stats(session_id, thread_id)
+        stats = stats.model_copy(update={"turns": state.turn_count})
+        loop = active.require(AGENT_LOOP)
         return ThreadSummary(
             session_id=session_id,
             thread_id=thread_id,
             status="active",
             kind="subagent" if parent_thread_id else "main",
-            turn_status="running" if active.require(AGENT_LOOP).busy else "idle",
+            turn_status="running" if loop.busy else "idle",
             parent_thread_id=parent_thread_id,
             agent=metadata.runtime_selection.agent_name,
-            provider=active.require(
-                LOOP_STATE
-            ).metadata.value.runtime_selection.model.route.provider,
-            model=metadata.runtime_selection.model.route.model,
+            provider=model.route.provider,
+            model=model.route.model,
             model_mode=mode.effort if isinstance(mode, ReasoningGenerationMode) else "",
-            context_window=metadata.runtime_selection.model.context_window,
-            message_count=len(snapshot.messages),
-            usage=snapshot.usage,
+            context_window=model.context_window,
+            message_count=count,
+            usage=usage.value,
             session_stats=stats,
-            pending_interactions=pending_interactions(active),
-            status_slots=snapshot.status_slots,
+            latest_context=loop.latest_context,
+            pending_interactions=[item["interaction_id"] for item in pending.values],
+            status_slots=slots.values,
             workspace_root=str(active.require(THREAD_INFO).workspace_root),
             title=metadata.title,
         )
@@ -1388,14 +1442,7 @@ async def _thread_summary(
     if metadata is None:
         raise SessionNotFound(f"{session_id}/{thread_id}")
     parent_thread_id = metadata.parent_thread_id
-    messages = await manager._root.require(ARCHIVE).surface(session_id, thread_id)
-    stats = conversation_stats(messages).model_copy(
-        update={
-            "turns": await manager._root.require(ARCHIVE).turn_count(
-                session_id, thread_id
-            )
-        }
-    )
+    count, stats = await manager._root.require(ARCHIVE).surface_stats(session_id, thread_id)
     return ThreadSummary(
         session_id=session_id,
         thread_id=thread_id,
@@ -1406,8 +1453,8 @@ async def _thread_summary(
         provider=metadata.provider_override or "",
         model=metadata.model_override or "",
         model_mode=metadata.effort_override or "",
-        message_count=len(messages),
-        usage=await manager._root.require(USAGE_ARCHIVE).read(session_id, thread_id),
+        message_count=count,
+        usage=usage.value,
         session_stats=stats,
         workspace_root=metadata.workspace_root,
         title=metadata.title,
@@ -1417,38 +1464,25 @@ async def _thread_summary(
 async def _build_session_summary(
     manager: SessionManager,
     session_id: str,
-    active: Mapping[tuple[str, str], Context],
+    active_by_thread: Mapping[str, Context],
+    *,
+    row=None,
+    blank: bool | None = None,
 ) -> SessionSummary:
-    session = manager.paths.session(session_id)
-    active_by_thread = {
-        thread_id: runtime
-        for (active_session_id, thread_id), runtime in active.items()
-        if active_session_id == session_id
-    }
-    if not session.root.is_dir() and not active_by_thread:
+    if row is None:
+        row = await manager._repository.row(session_id)
+    if (row is None or not row["published"]) and not active_by_thread:
         raise SessionNotFound(session_id)
-    thread_count = await manager._repository.thread_count(session_id)
-    for tid in active_by_thread:
-        if not await manager._repository.has_thread(session_id, tid):
-            thread_count += 1
-    blank = True
-    after = ""
-    archive = manager._root.require(ARCHIVE)
-    while blank:
-        page = await manager._repository.thread_page(session_id, after)
-        if not page:
-            break
-        for (tid,) in page:
-            if await archive.message_count(session_id, tid):
-                blank = False
-                break
-        after = page[-1][0]
-    if blank:
-        for tid in active_by_thread:
-            if await archive.message_count(session_id, tid):
-                blank = False
-                break
-    row = await manager._repository.row(session_id)
+    thread_count = row["thread_count"] if row is not None else 0
+    if active_by_thread:
+        thread_count += (
+            await manager._repository.count_unstored_threads(session_id, active_by_thread)
+            if row is not None and row["published"] else len(active_by_thread)
+        )
+    if blank is None:
+        blank = not await manager._root.require(ARCHIVE).session_has_messages(
+            session_id, recover=not active_by_thread,
+        )
     main = active_by_thread.get("main")
     metadata = main.require(LOOP_STATE).metadata.value if main is not None else None
     return SessionSummary(
@@ -1481,30 +1515,4 @@ async def _unreadable_summary(
         title=session_id,
         blank=False,
         unreadable=True,
-    )
-
-
-def pending_interactions(ctx: Context) -> list[str]:
-    """List pending requests through the application client-event router."""
-    return ctx.require(CLIENT_EVENTS).pending_request_ids()
-
-
-from dataclasses import dataclass
-
-
-@dataclass(frozen=True, slots=True)
-class _Snapshot:
-    metadata: object
-    messages: tuple
-    usage: UsageSnapshot
-    status_slots: dict[str, str]
-
-
-async def _snapshot(scope):
-    state = scope.require(LOOP_STATE)
-    return _Snapshot(
-        state.metadata.value,
-        state.history.snapshot(),
-        scope.require(USAGE).snapshot(),
-        await status_slots(scope),
     )

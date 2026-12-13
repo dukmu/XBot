@@ -1,26 +1,125 @@
-"""Session owns authoritative session/thread rows and lazy materialization."""
+"""Session-owned identity, directory and thread relationship records."""
 
 from __future__ import annotations
-import json
-import weakref
-from datetime import datetime, timezone
-from XBotv2.session.api.storage import ThreadFacts
-from XBotv2.persistence.api.models import StreamCorrupt
 
-TABLES = ("session", "threads")
-SCHEMA = (
-    "CREATE TABLE IF NOT EXISTS session(id TEXT PRIMARY KEY,title TEXT NOT NULL,workspace TEXT NOT NULL,created_at TEXT NOT NULL,updated_at TEXT NOT NULL)",
-    "CREATE TABLE IF NOT EXISTS threads(thread_id TEXT PRIMARY KEY,parent_thread_id TEXT NOT NULL,agent_ref TEXT NOT NULL,selection TEXT NOT NULL,created_at TEXT NOT NULL)",
-)
+import weakref
+from collections.abc import Collection
+from datetime import datetime, timezone
+from pathlib import Path
+
+from peewee import CompositeKey, IntegerField, JOIN, TextField, fn
+
+from XBotv2.core.api.errors import OperationError
+from XBotv2.persistence.api.contracts import Global, PageRequest, SessionScope, Store
+from XBotv2.persistence.api.copy import copy_models
+from XBotv2.persistence.api.orm import Record
+from XBotv2.core.api.file_io import run_file_io
+from XBotv2.session.api.contracts import SessionCatalogChange
+from XBotv2.session.api.storage import ThreadFacts
+
+
+class SessionRecord(Record):
+    title = TextField()
+    workspace = TextField()
+    created_at = TextField()
+    updated_at = TextField()
+    thread_count = IntegerField()
+
+    class Meta:
+        table_name = "data:session:sessions"
+        scope_level = "session"
+        without_rowid = True
+        primary_key = CompositeKey("scope")
+        indexes = ((("workspace",), False),)
+
+
+class ThreadRecord(Record):
+    thread_id = TextField()
+    parent_thread_id = TextField()
+    agent_ref = TextField()
+    provider_override = TextField(null=True)
+    model_override = TextField(null=True)
+    effort_override = TextField(null=True)
+    created_at = TextField()
+
+    class Meta:
+        table_name = "data:session:threads"
+        scope_level = "session"
+        without_rowid = True
+        primary_key = CompositeKey("scope", "thread_id")
+        indexes = ((("scope", "parent_thread_id", "thread_id"), False),)
+
+
+class CatalogRecord(Record):
+    id = TextField()
+    phase = TextField()
+    revision = IntegerField()
+
+    class Meta:
+        table_name = "data:session:catalog_state"
+        scope_level = "global"
+        without_rowid = True
+        primary_key = CompositeKey("scope", "id")
+        indexes = ((("scope", "phase", "id"), False), (("scope", "revision"), False))
+
+
+def _bind(store: Store):
+    return store.bind("session", SessionRecord, ThreadRecord, CatalogRecord, catalog=(SessionRecord,))
+
+
+def _catalog_view(tx):
+    sessions, catalog = tx.catalog(SessionRecord), tx.relation(CatalogRecord)
+    query = sessions.select_from(
+        sessions.c._session.alias("id"), sessions.c.title, sessions.c.workspace, sessions.c.created_at, sessions.c.updated_at,
+        sessions.c.thread_count, (catalog.c.phase == "published").alias("published"),
+    ).join(catalog, on=(catalog.c.id == sessions.c._session))
+    return sessions, catalog, query
+
+
+def _catalog_row(tx, identity):
+    sessions, _, query = _catalog_view(tx)
+    return tx.one(query.where(sessions.c._session == identity))
+
+
+def _bound(column, boundary, backwards, inclusive):
+    if backwards:
+        return column <= boundary if inclusive else column < boundary
+    return column >= boundary if inclusive else column > boundary
+
+
+def read_saved_workspace(store: Store, session_id: str) -> Path | None:
+    """Read a published session's workspace before local CLI boot."""
+    row = _bind(store).at(Global()).read(lambda tx: _catalog_row(tx, session_id))
+    return Path(row["workspace"]) if row and row["published"] and row["workspace"] else None
 
 
 class SessionRepository:
     def __init__(self, backend):
         self.backend = backend
+        self._domain = _bind(backend)
+        self._catalog = self._domain.at(Global())
         self._bindings = weakref.WeakValueDictionary()
+        self._leases = {}
+
+    def claim(self, session_id):
+        lease = self.backend.acquire(SessionScope(session_id))
+        self._leases[session_id] = lease
+        return lease
+
+    def release(self, session_id, lease):
+        if self._leases.get(session_id) is lease:
+            del self._leases[session_id]
+        lease.release()
+
+    def lease(self, session_id):
+        return self._leases.get(session_id)
 
     def domain(self, session_id):
-        return self.backend.database(session_id, owner="session", tables=TABLES)
+        return self._domain.at(SessionScope(session_id), self.lease(session_id))
+
+    def exists(self, session_id):
+        state = self._catalog.read(lambda tx: tx.get(CatalogRecord, (session_id,)))
+        return state is not None and state["phase"] == "published"
 
     def thread(self, session_id, thread_id):
         key = (session_id, thread_id)
@@ -36,81 +135,234 @@ class SessionRepository:
         return value
 
     async def row(self, session_id):
-        if not await self.backend.database_exists(session_id):
-            return None
-        domain = self.domain(session_id)
-        if not await domain.exists():
-            raise StreamCorrupt("Authoritative session tables are missing")
-        rows = await domain.transaction(
-            lambda sql: sql.execute(
-                "SELECT id,title,workspace,created_at,updated_at FROM session"
-            ),
-            write=False,
-        )
-        if not rows:
-            raise StreamCorrupt("Authoritative session row is missing")
-        return dict(
-            zip(("id", "title", "workspace", "created_at", "updated_at"), rows[0])
+        return await run_file_io(
+            self._catalog.read, lambda tx: _catalog_row(tx, session_id)
         )
 
-    async def thread_count(self, session_id):
-        if not await self.backend.database_exists(session_id):
-            return 0
-        domain = self.domain(session_id)
-        if not await domain.exists():
-            raise StreamCorrupt("Authoritative thread table is missing")
-        rows = await domain.transaction(lambda sql: sql.execute("SELECT count(*) FROM threads"), write=False)
-        return rows[0][0]
+    async def catalog(self, boundary, limit, backwards=False, inclusive=False, workspace=None):
+        def read(tx):
+            sessions, catalog, query = _catalog_view(tx)
+            query = query.where((catalog.c.phase == "published") & _bound(sessions.c._session, boundary, backwards, inclusive))
+            if workspace is not None:
+                query = query.where(sessions.c.workspace == workspace)
+            return tx.page(query, PageRequest(limit, 1024 * 1024), order=("id",), descending=backwards).rows
+
+        return await run_file_io(self._catalog.read, read)
+
+    async def unpublished(self, after: str) -> tuple[str, ...]:
+        def read(tx):
+            catalog = tx.relation(CatalogRecord)
+            eligible = catalog.select_from(catalog.c.id).where(catalog.c.id > after)
+            ids = (
+                row["id"]
+                for phase in ("staged", "discarding")
+                for row in tx.page(
+                    eligible.where(catalog.c.phase == phase), PageRequest(32, 8192), order=("id",),
+                ).rows
+            )
+            return tuple(sorted(ids)[:32])
+
+        return await run_file_io(self._catalog.read, read)
+
+    async def catalog_changes(self, after: int, limit: int) -> tuple[SessionCatalogChange, ...]:
+        def read(tx):
+            catalog, sessions = tx.relation(CatalogRecord), tx.catalog(SessionRecord)
+            condition = (catalog.c.phase == "published") & (sessions.c._session == catalog.c.id)
+            query = catalog.select_from(catalog.c.id, catalog.c.revision, sessions.c.workspace)
+            query = query.join(sessions, JOIN.LEFT_OUTER, on=condition).where(catalog.c.revision > after)
+            return tx.page(query, PageRequest(limit, 1024 * 1024), order=("revision",)).rows
+
+        rows = await run_file_io(self._catalog.read, read)
+        return tuple(SessionCatalogChange(row["revision"], row["id"], row["workspace"]) for row in rows)
 
     async def thread_page(
-        self, session_id, after="", *, limit=100, backwards=False,
-        inclusive=False, parent_thread_id=None, kind=None,
+        self,
+        session_id,
+        after="",
+        *,
+        limit=100,
+        backwards=False,
+        inclusive=False,
+        parent_thread_id=None,
+        kind=None,
     ):
-        if not await self.backend.database_exists(session_id):
-            return ()
-        domain = self.domain(session_id)
-        if not await domain.exists():
-            raise StreamCorrupt("Authoritative thread table is missing")
-        op = "<" if backwards else ">"
-        if inclusive:
-            op += "="
-        where = [f"thread_id{op}?"]
-        args = [after]
-        if parent_thread_id is not None:
-            where.append("parent_thread_id=?")
-            args.append(parent_thread_id)
         if kind == "main":
-            where.append("parent_thread_id=''")
-        elif kind == "subagent":
-            where.append("parent_thread_id!=''")
-        order = "DESC" if backwards else "ASC"
-        return await domain.transaction(
-            lambda sql: sql.execute(
-                f"SELECT thread_id FROM threads WHERE {' AND '.join(where)} "
-                f"ORDER BY thread_id {order} LIMIT ?", (*args, limit),
-            ),
-            write=False,
-        )
+            if parent_thread_id:
+                return ()
+            parent_thread_id = ""
+        elif kind == "subagent" and parent_thread_id == "":
+            return ()
+        def read(tx):
+            threads = tx.relation(ThreadRecord)
+            query = threads.select_from(threads.c.thread_id).where(_bound(threads.c.thread_id, after, backwards, inclusive))
+            if parent_thread_id is not None:
+                query = query.where(threads.c.parent_thread_id == parent_thread_id)
+            elif kind == "subagent":
+                query = query.where(threads.c.parent_thread_id != "")
+            page = tx.page(query, PageRequest(limit, 1024 * 1024), order=("thread_id",), descending=backwards)
+            return tuple((row["thread_id"],) for row in page.rows)
+
+        return await run_file_io(self.domain(session_id).read, read)
 
     async def has_thread(self, session_id, thread_id):
-        if not await self.backend.database_exists(session_id):
-            return False
-        domain = self.domain(session_id)
-        if not await domain.exists():
-            raise StreamCorrupt("Authoritative thread table is missing")
-        return bool(await domain.transaction(
-            lambda sql: sql.execute("SELECT 1 FROM threads WHERE thread_id=?", (thread_id,)),
-            write=False,
-        ))
+        def read():
+            if not self.exists(session_id):
+                return False
+            try:
+                return (
+                    self.domain(session_id).read(lambda tx: tx.get(ThreadRecord, (thread_id,)))
+                    is not None
+                )
+            except OperationError as error:
+                if error.code != "scope_conflict":
+                    raise
+                return False
+
+        return await run_file_io(read)
+
+    async def count_unstored_threads(self, session_id: str, thread_ids: Collection[str]) -> int:
+        def read():
+            try:
+                return self.domain(session_id).read(
+                    lambda tx: sum(tx.get(ThreadRecord, (identity,)) is None for identity in thread_ids)
+                )
+            except OperationError as error:
+                if error.code != "scope_conflict":
+                    raise
+                return len(thread_ids)
+
+        return await run_file_io(read)
+
+    async def stage_fork(self, source_id: str, target_id: str) -> None:
+        source = self.domain(source_id)
+        target = self.domain(target_id)
+        row = await run_file_io(source.read, lambda tx: tx.get(SessionRecord, ()))
+        if row is None or not await run_file_io(self.exists, source_id):
+            raise LookupError(source_id)
+        await self.stage(target_id)
+        now = datetime.now(timezone.utc).isoformat()
+        await run_file_io(
+            target.write,
+            lambda tx: tx.insert(
+                SessionRecord,
+                {
+                    **row,
+                    "created_at": now,
+                    "updated_at": now,
+                },
+            ),
+        )
+        await copy_models(source, target, (ThreadRecord,))
+
+    async def stage(self, session_id: str) -> None:
+        self._require_catalog_lease(session_id)
+
+        def write(tx):
+            state = tx.get(CatalogRecord, (session_id,))
+            if state is None:
+                tx.insert(CatalogRecord, {"id": session_id, "phase": "staged", "revision": 0})
+            elif state["phase"] not in {"staged", "published"}:
+                raise OperationError("session_unavailable", "The session is being discarded.")
+
+        await run_file_io(self._catalog.write, write)
+
+    def _require_catalog_lease(self, session_id: str) -> None:
+        if self.lease(session_id) is None:
+            raise RuntimeError("Session catalog changes require a session write lease")
+
+    async def _transition(self, session_id, source, target, *, visible=False) -> None:
+        def write(tx):
+            key = (session_id,)
+            state = tx.get(CatalogRecord, key)
+            if state is None or state["phase"] != source:
+                return
+            if target == "published" and _catalog_row(tx, session_id) is None:
+                raise RuntimeError("Session metadata must be saved before publication")
+            values = {"phase": target}
+            if visible:
+                catalog = tx.relation(CatalogRecord)
+                head = catalog.select_from(fn.MAX(catalog.c.revision).alias("revision"))
+                values["revision"] = (tx.one(head)["revision"] or 0) + 1
+            tx.update(CatalogRecord, key, values)
+
+        await run_file_io(self._catalog.write, write)
+
+    async def publish(self, session_id: str) -> None:
+        self._require_catalog_lease(session_id)
+        await self._transition(session_id, "staged", "published", visible=True)
+
+    async def unpublish(self, session_id: str) -> None:
+        self._require_catalog_lease(session_id)
+        await self._transition(session_id, "published", "discarding", visible=True)
+
+    async def finish_discard(self, session_id: str) -> None:
+        def write(tx):
+            key = (session_id,)
+            state = tx.get(CatalogRecord, key)
+            if state is None:
+                return
+            if state["phase"] == "staged":
+                tx.delete(CatalogRecord, key)
+            elif state["phase"] == "discarding":
+                tx.update(CatalogRecord, key, {"phase": "removed"})
+
+        await run_file_io(self._catalog.write, write)
+
+    async def needs_discard(self, session_id: str) -> bool:
+        state = await run_file_io(
+            self._catalog.read, lambda tx: tx.get(CatalogRecord, (session_id,))
+        )
+        return state is not None and state["phase"] in {"staged", "discarding"}
+
+    async def stage_import(self, session_id: str, thread_id: str, facts: ThreadFacts) -> None:
+        await self.stage(session_id)
+        data = self.domain(session_id)
+        now = datetime.now(timezone.utc).isoformat()
+
+        def write(tx):
+            tx.insert(
+                SessionRecord,
+                {
+                    "title": facts.title or session_id,
+                    "workspace": facts.workspace_root,
+                    "created_at": now,
+                    "updated_at": now,
+                    "thread_count": 1,
+                },
+            )
+            tx.insert(
+                ThreadRecord,
+                {
+                    "thread_id": thread_id,
+                    "created_at": now,
+                    **_thread_attributes(facts),
+                },
+            )
+
+        await run_file_io(data.write, write)
+
+    async def change_workspace(self, session_id: str, previous: str, target: Path) -> None:
+        self._require_catalog_lease(session_id)
+        data = self.domain(session_id)
+
+        def write(tx):
+            row = tx.get(SessionRecord, ())
+            if row is None or row["workspace"] != previous:
+                raise OperationError("workspace_conflict", "The session workspace changed. Reopen the session.")
+            tx.update(SessionRecord, (), {
+                "workspace": str(target), "updated_at": datetime.now(timezone.utc).isoformat(),
+            })
+
+        await run_file_io(data.write, write)
 
     async def rename(self, session_id, title):
-        claim = (
-            self.backend.acquire(session_id)
-            if not self.backend.owns(session_id)
-            else None
-        )
+        lease = self.lease(session_id)
+        temporary = lease is None
+        if temporary:
+            lease = self.claim(session_id)
         try:
-            if not await self.backend.database_exists(session_id):
+            domain = self.domain(session_id)
+            if not await run_file_io(self.exists, session_id):
                 bound = [
                     v
                     for (sid, _), v in self._bindings.items()
@@ -119,48 +371,51 @@ class SessionRepository:
                 if not bound:
                     raise ValueError("Unknown session")
                 await bound[0].ensure()
-            await self.domain(session_id).transaction(
-                lambda sql: sql.execute(
-                    "UPDATE session SET title=?,updated_at=?",
-                    (title, datetime.now(timezone.utc).isoformat()),
-                )
+            await run_file_io(
+                domain.write,
+                lambda tx: tx.update(
+                    SessionRecord,
+                    (),
+                    {"title": title, "updated_at": datetime.now(timezone.utc).isoformat()},
+                ),
             )
         finally:
-            if claim is not None:
-                claim.release()
+            if temporary:
+                self.release(session_id, lease)
+
+
+def _thread_attributes(facts: ThreadFacts) -> dict:
+    return {
+        "parent_thread_id": facts.parent_thread_id,
+        "agent_ref": facts.agent_ref,
+        "provider_override": facts.provider_override,
+        "model_override": facts.model_override,
+        "effort_override": facts.effort_override,
+    }
 
 
 class ThreadRepository:
     def __init__(self, session, session_id, thread_id):
-        self.session = session
-        self.session_id = session_id
-        self.thread_id = thread_id
+        self.session, self.session_id, self.thread_id = session, session_id, thread_id
         self.pending = None
         self._ensured = False
-        self._domain = session.domain(session_id)
 
     async def load(self):
-        if not await self.session.backend.database_exists(self.session_id):
-            return self.pending
         domain = self.session.domain(self.session_id)
-        if not await domain.exists():
-            raise StreamCorrupt("Authoritative session metadata is missing")
-        rows = await domain.transaction(
-            lambda sql: sql.execute(
-                "SELECT t.parent_thread_id,t.agent_ref,t.selection,s.workspace,s.title FROM threads t CROSS JOIN session s WHERE t.thread_id=?",
-                (self.thread_id,),
-            ),
-            write=False,
+        thread, session = await run_file_io(
+            domain.read,
+            lambda tx: (tx.get(ThreadRecord, (self.thread_id,)), tx.get(SessionRecord, ())),
         )
-        if not rows:
+        if thread is None or session is None:
             return self.pending
-        parent, agent, selection, workspace, title = rows[0]
         return ThreadFacts(
-            agent_ref=agent,
-            parent_thread_id=parent,
-            workspace_root=workspace,
-            title=title,
-            **json.loads(selection),
+            agent_ref=thread["agent_ref"],
+            parent_thread_id=thread["parent_thread_id"],
+            workspace_root=session["workspace"],
+            title=session["title"],
+            provider_override=thread["provider_override"],
+            model_override=thread["model_override"],
+            effort_override=thread["effort_override"],
         )
 
     async def persisted(self):
@@ -173,68 +428,77 @@ class ThreadRepository:
     async def remember(self, facts):
         self._ensured = False
         self.pending = facts
-        if await self.session.backend.database_exists(self.session_id):
-            if await self.session.has_thread(self.session_id, self.thread_id):
-                await self._save(facts)
-                self._ensured = True
-
-    async def _save(self, facts):
-        data = json.dumps(
-            {
-                key: getattr(facts, key)
-                for key in ("provider_override", "model_override", "effort_override")
-            },
-            separators=(",", ":"),
-        )
-        now = datetime.now(timezone.utc).isoformat()
-        await self._domain.transaction(
-            lambda sql: sql.execute(
-                "INSERT INTO threads VALUES(?,?,?,?,?) ON CONFLICT(thread_id) DO UPDATE SET parent_thread_id=excluded.parent_thread_id,agent_ref=excluded.agent_ref,selection=excluded.selection WHERE threads.parent_thread_id!=excluded.parent_thread_id OR threads.agent_ref!=excluded.agent_ref OR threads.selection!=excluded.selection",
-                (self.thread_id, facts.parent_thread_id, facts.agent_ref, data, now),
+        if await self.persisted():
+            data = self.session.domain(self.session_id)
+            changes = _thread_attributes(facts)
+            await run_file_io(
+                data.write, lambda tx: tx.update(ThreadRecord, (self.thread_id,), changes)
             )
-        )
+            self._ensured = True
 
     async def ensure(self):
         if self._ensured:
             return
-        facts = self.pending or await self.load()
+        if self.session.lease(self.session_id) is None:
+            raise RuntimeError("Session identity modification requires its actual owner")
+        facts = self.pending
         if facts is None:
-            raise RuntimeError(
-                "Thread selection must be resolved before its first durable modification"
-            )
-        if not self.session.backend.owns(self.session_id):
-            raise RuntimeError(
-                "Session identity modification requires its actual owner"
-            )
+            if await self.load() is None:
+                raise RuntimeError(
+                    "Thread selection must be resolved before its first durable modification"
+                )
+            self._ensured = True
+            return
         domain = self.session.domain(self.session_id)
-
-        def create(sql):
-            for statement in SCHEMA:
-                sql.execute(statement)
-            now = datetime.now(timezone.utc).isoformat()
-            sql.execute(
-                "INSERT OR IGNORE INTO session VALUES(?,?,?,?,?)",
-                (
-                    self.session_id,
-                    facts.title or self.session_id,
-                    facts.workspace_root,
-                    now,
-                    now,
-                ),
-            )
-
-        await domain.transaction(create)
-        ancestors = set()
+        lineage = [(self.thread_id, facts)]
+        seen = {self.thread_id}
         parent = facts.parent_thread_id
         while parent:
-            if parent in ancestors or parent == self.thread_id:
+            if parent in seen:
                 raise ValueError("Cyclic thread parents")
-            ancestors.add(parent)
-            store = self.session.thread(self.session_id, parent)
-            saved = store.pending or await store.load()
+            parent_key = (parent,)
+            if await run_file_io(domain.read, lambda tx: tx.get(ThreadRecord, parent_key)):
+                break
+            saved = self.session.thread(self.session_id, parent).pending
             if saved is None:
-                raise StreamCorrupt("Thread parent metadata is missing")
-            await store._save(saved)
+                raise ValueError("Thread parent metadata is missing")
+            seen.add(parent)
+            lineage.append((parent, saved))
             parent = saved.parent_thread_id
-        await self._save(facts)
+
+        publish = not await run_file_io(self.session.exists, self.session_id)
+        if publish:
+            await self.session.stage(self.session_id)
+        now = datetime.now(timezone.utc).isoformat()
+
+        def create(tx):
+            session = tx.get(SessionRecord, ())
+            if session is None:
+                tx.insert(
+                    SessionRecord,
+                    {
+                        "title": facts.title or self.session_id,
+                        "workspace": facts.workspace_root,
+                        "created_at": now,
+                        "updated_at": now,
+                        "thread_count": 0,
+                    },
+                )
+            added = 0
+            for thread_id, thread_facts in reversed(lineage):
+                if tx.get(ThreadRecord, (thread_id,)) is not None:
+                    continue
+                tx.insert(ThreadRecord, {
+                    "thread_id": thread_id,
+                    "created_at": now,
+                    **_thread_attributes(thread_facts),
+                })
+                added += 1
+            if added:
+                count = session["thread_count"] if session is not None else 0
+                tx.update(SessionRecord, (), {"thread_count": count + added})
+
+        await run_file_io(domain.write, create)
+        if publish:
+            await self.session.publish(self.session_id)
         self._ensured = True

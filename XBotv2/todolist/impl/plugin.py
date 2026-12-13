@@ -1,47 +1,56 @@
-"""Thread-scoped task list and the four fine-grained task tools."""
+"""Thread-scoped task board, tools, and reminders."""
 
 from __future__ import annotations
 from XBotv2.agentloop.api.contracts import AGENT_LOOP
 
 from XBotv2.agentloop.api.contracts import TOOLS, AgentLoopPort, InboxItem, RuntimeInput
 from XBotv2.agentloop.api.state import LOOP_STATE
-import copy
 import asyncio
-from functools import wraps
-from collections.abc import Mapping
+import json
 from dataclasses import replace
+from typing import Literal
 from xml.sax.saxutils import escape
 from xcore.api.context import Context
-from XBotv2.persistence.api.contracts import StatePort
-from XBotv2.session.api.storage import THREAD_REPOSITORY
-from XBotv2.todolist.impl.storage import TaskStorage
+from xcore.api.services import ServiceKey
+from XBotv2.commands.api.contracts import COMMANDS, Command, CommandResult, command_usage
+from XBotv2.persistence.api.contracts import PERSISTENCE, ThreadScope
+from XBotv2.persistence.api.orm import Models
+from XBotv2.persistence.api.copy import copy_models
+from XBotv2.session.api.storage import COPY_SESSION, SESSION_LEASE, THREAD_REPOSITORY, CopySession
+from XBotv2.todolist.impl.storage import MODELS, OWNER, TaskStorage
 from XBotv2.agentloop.api.events import Events, TurnStarted
 from XBotv2.agentloop.api.events import RUNTIME_EVENT
 from XBotv2.agentloop.api.events import RuntimeEvent
 from XBotv2.core.api.tools import Tool, ToolOutcome, failed_text, succeeded_text
 from XBotv2.core.api.domain import InboxTarget
 from XBotv2.core.api.operations import EmptyRequest
-from XBotv2.server.api.contracts import contribute_router
+from XBotv2.server.api.contracts import contribute_operations, contribute_router
 from XBotv2.session.api.contracts import HISTORY_CHANGED, HistoryChanged
 from XBotv2.todolist.api.models import (
     DependencyEdge,
     Task,
     TaskConfig,
     TaskList,
-    TaskStatusInput,
+    TaskStatus,
     TaskValidationError,
 )
 from XBotv2.todolist.api.events import TaskChanged
-from XBotv2.todolist.api.service import (GET_TODOS, GET_COMPLETED_TODOS, CompletedTasksRequest, CompletedTasksPage)
+from XBotv2.todolist.api.service import (
+    GET_TODOS,
+    GET_COMPLETED_TODOS,
+    CompletedTasksRequest,
+    CompletedTasksPage,
+)
 from XBotv2.todolist.impl.parsing import (
     parse_task_id,
     parse_task_ids,
     parse_task_status,
     parse_task_text,
 )
-from XBotv2.todolist.impl.http import build_router
+from XBotv2.todolist.impl.http import board_operation, build_router
+from XBotv2.loader.api.facets import facet
 
-_STALE_TURNS_KEY = "stale_turns"
+_TASK_DATA = ServiceKey[Models]("todolist.data")
 _COMPACT_OPERATION = "compact:"
 #: Nudge injected as a persisted turn when the list has not moved for a while.
 _STALE_NAG = (
@@ -55,6 +64,7 @@ _VERIFICATION_NUDGE = (
 
 
 async def mount_http(ctx: Context) -> None:
+    await contribute_operations(ctx, board_operation(ctx.sessions))
     await contribute_router(
         ctx,
         owner="xbot.todolist.http",
@@ -62,31 +72,19 @@ async def mount_http(ctx: Context) -> None:
     )
 
 
-def _serialized(method):
-    @wraps(method)
-    async def run(self, *args, **kwargs):
-        async with self._mutation_lock:
-            return await method(self, *args, **kwargs)
-
-    return run
-
-
 class TaskService:
     """Own the typed task list for one thread."""
 
     def __init__(
         self,
-        store: StatePort,
+        storage: TaskStorage,
         *,
         agent_name: str,
-        thread_id: str,
-        thread_repository,
         engine: AgentLoopPort,
         events: Context,
         config: TaskConfig,
     ) -> None:
-        self._store = store
-        self._storage = TaskStorage(store, thread_id, thread_repository)
+        self._storage = storage
         self._agent_name = agent_name
         self._engine = engine
         self._events = events
@@ -96,89 +94,156 @@ class TaskService:
     async def snapshot(self) -> TaskList:
         return await self._storage.load()
 
-    @_serialized
-    async def task_create(
+    async def tasks_command(self, raw_args: str) -> CommandResult:
+        if raw_args.strip():
+            return command_usage("/tasks")
+        current = await self.snapshot()
+        return CommandResult(_format_task_list(current) if current.tasks else "No active tasks.")
+
+    async def todo(
+        self,
+        action: Literal["add", "get", "update", "list", "remove", "depends", "stats"],
+        id: str | None = None,
+        subject: str | None = None,
+        description: str | None = None,
+        activeForm: str | None = None,
+        owner: str | None = None,
+        status: TaskStatus | None = None,
+        prerequisite: str = "",
+        dependent: str = "",
+        add_blocks: list[str | int] | None = None,
+        add_blocked_by: list[str | int] | None = None,
+        remove_blocks: list[str | int] | None = None,
+        remove_blocked_by: list[str | int] | None = None,
+        completed: bool = False,
+        after: int = 0,
+        limit: int = 100,
+    ) -> ToolOutcome:
+        """Manage the current thread's task board for multi-step work.
+
+        Add takes a subject and returns an id. Get reads a task and its
+        dependencies by id. Update edits fields or adds/removes dependency IDs.
+        Use depends with prerequisite and dependent to link two active tasks.
+        List shows active work, or use completed=true and next_after to page
+        through completed tasks. Remove deletes one task and its dependencies.
+        Start and complete tasks only after prerequisites finish.
+        """
+        if action == "list":
+            if not completed:
+                return _json_outcome((await self.snapshot()).active_board().model_dump(by_alias=True))
+            try:
+                page = await self.completed_page(CompletedTasksRequest(after=after, limit=limit))
+            except ValueError as error:
+                return failed_text("invalid_task_page", str(error))
+            return _json_outcome(page.model_dump(by_alias=True))
+
+        if action == "stats":
+            current = await self.snapshot()
+            pending = sum(task.status == "pending" for task in current.tasks)
+            return _json_outcome({
+                "total": len(current.tasks) + current.completed_count,
+                "pending": pending,
+                "in_progress": len(current.tasks) - pending,
+                "completed": current.completed_count,
+                "edges": len(current.active_board().edges),
+            })
+
+        if action in {"get", "update", "remove"} and not id:
+            return failed_text("task_id_required", f"todo {action} requires the task's top-level id field.")
+        if action == "get":
+            return await self._get(id)
+
+        async with self._mutation_lock:
+            if action == "add":
+                return await self._create(subject or "", description, activeForm, id, owner)
+            if action == "depends":
+                return await self._link(prerequisite, dependent)
+            if action == "remove":
+                return await self._delete(id)
+            if all(value is None for value in (
+                status, subject, description, activeForm, owner, add_blocks,
+                add_blocked_by, remove_blocks, remove_blocked_by,
+            )):
+                return await self._get(id)
+            return await self._update(
+                id, status=status, subject=subject, description=description,
+                active_form=activeForm, owner=owner, add_blocks=add_blocks,
+                add_blocked_by=add_blocked_by, remove_blocks=remove_blocks,
+                remove_blocked_by=remove_blocked_by,
+            )
+
+    async def _link(self, prerequisite: str, dependent: str) -> ToolOutcome:
+        current = await self.snapshot()
+        for identity in (prerequisite, dependent):
+            if current.find(identity) is None:
+                return _unknown_task(identity)
+        result = await self._update(dependent, add_blocked_by=[prerequisite])
+        if result.kind != "succeeded":
+            return result
+        edges = current.active_board().edges
+        edge = DependencyEdge(prerequisite=prerequisite, dependent=dependent)
+        return _json_outcome({"edges": len(edges) + (edge not in edges)})
+
+    def _text_fields(self, **fields: str | None) -> dict[str, str]:
+        limits = {
+            "subject": self._config.max_subject_chars,
+            "description": self._config.max_description_chars,
+            "active_form": self._config.max_active_form_chars,
+            "owner": self._config.max_subject_chars,
+        }
+        return {
+            name: parse_task_text(value, field=name, limit=limits[name], required=name == "subject")
+            for name, value in fields.items() if value is not None
+        }
+
+    async def _create(
         self,
         subject: str,
-        description: str = "",
-        active_form: str = "",
+        description: str | None,
+        active_form: str | None,
+        identity: str | None,
+        owner: str | None,
     ) -> ToolOutcome:
-        """Create one task and return its id.
-
-        Use the task tools for multi-step work that needs a visible plan, and
-        for a list the human gave you. Do not use them for a single
-        straightforward action, and never add a task for the final reply.
-
-        Args:
-            subject: Imperative one-line title, for example "Fix the auth bug".
-            description: What the task must accomplish and how it is verified.
-            active_form: Present-continuous label shown while it runs, for
-                example "Fixing the auth bug".
-        """
         try:
-            parsed_subject = parse_task_text(
-                subject,
-                field="subject",
-                limit=self._config.max_subject_chars,
-                required=True,
+            fields = self._text_fields(
+                subject=subject, description=description, active_form=active_form, owner=owner,
             )
-            parsed_description = parse_task_text(
-                description,
-                field="description",
-                limit=self._config.max_description_chars,
-                required=False,
-            )
-            parsed_active_form = parse_task_text(
-                active_form,
-                field="active_form",
-                limit=self._config.max_active_form_chars,
-                required=False,
-            )
+            task_id = parse_task_id(identity) if identity is not None else None
         except TaskValidationError as exc:
             return failed_text(exc.code, str(exc))
 
-        current = await self.snapshot()
-        if len(current.tasks) >= self._config.max_tasks:
-            return failed_text(
-                "task_limit",
-                f"A task list must not exceed {self._config.max_tasks} tasks",
-            )
-        task = Task(
-            id=current.allocate_id(),
-            subject=parsed_subject,
-            description=parsed_description,
-            active_form=parsed_active_form,
-        )
+        task_id, version = await self._storage.creation_target(task_id)
+        task = Task(id=task_id, **fields)
         try:
-            await self._storage.change(task=task, max_tasks=self._config.max_tasks)
+            await self._storage.change(
+                expected_version=version,
+                task=task,
+                create=True,
+                max_tasks=self._config.max_tasks,
+            )
         except TaskValidationError as exc:
             return failed_text(exc.code, str(exc))
         await self._changed()
-        return await self._result(
-            f"Created task #{task.id}: {task.subject}",
-        )
+        return _json_outcome(task.model_dump(by_alias=True))
 
-    async def task_get(self, taskId: str) -> ToolOutcome:
-        """Read one task's full details by id.
-
-        Args:
-            taskId: Id returned by ``task_create`` or listed by ``task_list``.
-        """
+    async def _get(self, identity: str) -> ToolOutcome:
         try:
-            parsed_id = parse_task_id(taskId)
-        except TaskValidationError as exc:
-            return failed_text(exc.code, str(exc))
-        found = await self._storage.get(parsed_id)
+            identity = parse_task_id(identity)
+        except TaskValidationError as error:
+            return failed_text(error.code, str(error))
+        found = await self._storage.get(identity)
         if found is None:
-            return _unknown_task(parsed_id)
-        task, edges = found
-        return succeeded_text(_format_task_detail(task, edges))
+            return _unknown_task(identity)
+        task, edges, _ = found
+        return _json_outcome({
+            **task.model_dump(by_alias=True),
+            "edges": [edge.model_dump() for edge in edges],
+        })
 
-    @_serialized
-    async def task_update(
+    async def _update(
         self,
-        taskId: str,
-        status: TaskStatusInput | None = None,
+        identity: str,
+        status: TaskStatus | None = None,
         subject: str | None = None,
         description: str | None = None,
         active_form: str | None = None,
@@ -188,73 +253,21 @@ class TaskService:
         remove_blocks: list[str | int] | None = None,
         remove_blocked_by: list[str | int] | None = None,
     ) -> ToolOutcome:
-        """Update one task: status, text, owner, or dependency edges.
-
-        ``status`` accepts pending, in_progress, or completed. Set a
-        task in_progress when you start it and completed only from observed
-        results — never because it was started, intended, or summarized. A task
-        whose prerequisites are not all completed cannot start.
-
-        Args:
-            taskId: Id of the task to change.
-            status: New status.
-            subject: Replacement imperative title.
-            description: Replacement description.
-            active_form: Replacement present-continuous label.
-            owner: Agent that claimed the task.
-            add_blocks: Ids of tasks this task must be completed before.
-                Each id may be a string (e.g. ``"2"``) or an integer; values
-                are normalized to strings. Do not prefix ids with ``"#"``.
-            add_blocked_by: Ids of tasks that must be completed before this
-                one. Same string-or-integer format as ``add_blocks``.
-            remove_blocks: Ids from which to remove this task as a
-                prerequisite.
-            remove_blocked_by: Ids of prerequisites to remove.
-        """
         try:
-            parsed_id = parse_task_id(taskId)
+            parsed_id = parse_task_id(identity)
         except TaskValidationError as exc:
             return failed_text(exc.code, str(exc))
 
-        current = await self.snapshot()
         found = await self._storage.get(parsed_id)
         if found is None:
             return _unknown_task(parsed_id)
-        task, existing_edges = found
+        task, existing_edges, version = found
 
         try:
-            changes: dict[str, object] = {}
-            new_status = None
-            if status is not None:
-                new_status = parse_task_status(status)
-            if subject is not None:
-                changes["subject"] = parse_task_text(
-                    subject,
-                    field="subject",
-                    limit=self._config.max_subject_chars,
-                    required=True,
-                )
-            if description is not None:
-                changes["description"] = parse_task_text(
-                    description,
-                    field="description",
-                    limit=self._config.max_description_chars,
-                    required=False,
-                )
-            if active_form is not None:
-                changes["active_form"] = parse_task_text(
-                    active_form,
-                    field="active_form",
-                    limit=self._config.max_active_form_chars,
-                    required=False,
-                )
-            if owner is not None:
-                changes["owner"] = parse_task_text(
-                    owner,
-                    field="owner",
-                    limit=self._config.max_subject_chars,
-                    required=False,
-                )
+            new_status = parse_task_status(status) if status is not None else None
+            changes: dict[str, object] = self._text_fields(
+                subject=subject, description=description, active_form=active_form, owner=owner,
+            )
             blocks = parse_task_ids(add_blocks, field="add_blocks")
             blocked_by = parse_task_ids(
                 add_blocked_by,
@@ -269,10 +282,12 @@ class TaskService:
             return failed_text(exc.code, str(exc))
 
         if new_status is not None:
-            if new_status == "in_progress":
-                if not changes.get("owner") and not task.owner and self._agent_name:
-                    changes["owner"] = self._agent_name
             changes["status"] = new_status
+        if (
+            new_status == "in_progress" and self._agent_name
+            and not (changes.get("owner") or task.owner)
+        ):
+            changes["owner"] = self._agent_name
 
         if not (changes or blocks or blocked_by or unblocks or unblocked_by):
             return failed_text(
@@ -281,24 +296,12 @@ class TaskService:
             )
 
         additions = (
-            *(
-                DependencyEdge(prerequisite=task.id, dependent=value)
-                for value in blocks
-            ),
-            *(
-                DependencyEdge(prerequisite=value, dependent=task.id)
-                for value in blocked_by
-            ),
+            *(DependencyEdge(prerequisite=task.id, dependent=value) for value in blocks),
+            *(DependencyEdge(prerequisite=value, dependent=task.id) for value in blocked_by),
         )
         removals = (
-            *(
-                DependencyEdge(prerequisite=task.id, dependent=value)
-                for value in unblocks
-            ),
-            *(
-                DependencyEdge(prerequisite=value, dependent=task.id)
-                for value in unblocked_by
-            ),
+            *(DependencyEdge(prerequisite=task.id, dependent=value) for value in unblocks),
+            *(DependencyEdge(prerequisite=value, dependent=task.id) for value in unblocked_by),
         )
         if set(additions).intersection(removals):
             return failed_text(
@@ -314,9 +317,10 @@ class TaskService:
             and all(edge in existing_edges for edge in additions)
             and all(edge not in existing_edges for edge in removals)
         ):
-            return succeeded_text(f"Task #{task.id} is unchanged.")
+            return _json_outcome(task.model_dump(by_alias=True))
         try:
             await self._storage.change(
+                expected_version=version,
                 task=updated_task,
                 additions=additions,
                 removals=removals,
@@ -325,89 +329,40 @@ class TaskService:
         except TaskValidationError as exc:
             return failed_text(exc.code, str(exc))
         updated = await self._changed()
-        content = f"Updated task #{task.id}: {_describe_update(updated_task)}"
+        result = updated_task.model_dump(by_alias=True)
         if (
             self._config.verification_nudge
-            and _has_unfinished(current)
-            and not _has_unfinished(updated)
+            and task.status != "completed" and updated_task.status == "completed"
+            and not updated.tasks
         ):
-            content = f"{content}\n{_VERIFICATION_NUDGE}"
-        return await self._result(content)
+            result["notice"] = _VERIFICATION_NUDGE
+        return _json_outcome(result)
 
-    @_serialized
-    async def task_delete(self, task_id: str) -> ToolOutcome:
-        """Delete one task and all dependency edges connected to it."""
+    async def _delete(self, task_id: str) -> ToolOutcome:
         try:
             parsed_id = parse_task_id(task_id)
         except TaskValidationError as exc:
             return failed_text(exc.code, str(exc))
-        if await self._storage.get(parsed_id) is None:
-            return _unknown_task(parsed_id)
-        await self._storage.change(delete=parsed_id, max_tasks=self._config.max_tasks)
-        await self._changed()
-        return await self._result(
-            f"Deleted task #{parsed_id}.",
-        )
-
-    async def task_list(
-        self, after: int = 0, limit: int = 100, completed: bool = False
-    ) -> ToolOutcome:
-        """List active tasks, or a page of completed tasks by numeric id.
-
-        Args:
-            after: Return completed tasks after this numeric id.
-            limit: Maximum completed tasks to return (1 to 400).
-            completed: Read completed history instead of active tasks.
-
-        Call this when the current plan is unknown, or before choosing the next
-        task after completing one.
-        """
-        if completed:
-            try:
-                page = await self._storage.completed_page(after, limit)
-            except ValueError as exc:
-                return failed_text("invalid_task_page", str(exc))
-            if not page:
-                return succeeded_text("No completed tasks in this page.")
-            lines = [f"Completed tasks (continue after {page[-1].id}):"]
-            lines.extend(f"- #{task.id} [x] {task.subject}" for task in page)
-            return succeeded_text("\n".join(lines))
-        current = await self.snapshot()
-        if not current.tasks:
-            return succeeded_text(
-                f"No active tasks. {current.completed_count} completed."
+        version = await self._storage.version()
+        try:
+            await self._storage.change(
+                expected_version=version, delete=parsed_id, max_tasks=self._config.max_tasks
             )
-        return succeeded_text(_format_task_list(current))
+        except TaskValidationError as exc:
+            return failed_text(exc.code, str(exc))
+        await self._changed()
+        return _json_outcome({"removed": parsed_id})
 
-    async def completed_page(
-        self, request: CompletedTasksRequest
-    ) -> CompletedTasksPage:
-        tasks = await self._storage.completed_page(request.after, request.limit)
-        return CompletedTasksPage(
-            tasks=tasks,
-            next_after=int(tasks[-1].id) if len(tasks) == request.limit else None,
-        )
+    async def completed_page(self, request: CompletedTasksRequest) -> CompletedTasksPage:
+        tasks, cursor = await self._storage.completed_page(request.after, request.limit)
+        return CompletedTasksPage(tasks=tasks, next_after=cursor)
 
     async def get_snapshot(self, _request: EmptyRequest) -> TaskList:
         return await self.snapshot()
 
     async def on_turn_start(self, _event: TurnStarted) -> None:
-        """Count turns since the last task change and nudge once past the bound.
-
-        The nudge is a persisted turn-reminder, not a per-request projection:
-        the task list itself already travels in the tool calls, so the reminder
-        only says that the tools have gone unused. The counter resets after
-        each nudge, so the reminder recurs every ``reminder_after_turns`` turns
-        instead of on every request.
-        """
-        current = await self.snapshot()
-        if not _has_unfinished(current):
-            return
-        turns = await self._stale_turns() + 1
-        if turns >= self._config.reminder_after_turns:
+        if await self._storage.tick_reminder(self._config.reminder_after_turns):
             await self._inject(_render_stale_reminder(), event="reminder")
-            turns = 0
-        await self._store.set(_STALE_TURNS_KEY, turns)
 
     async def on_compaction(self, event: HistoryChanged) -> None:
         """Re-state the unfinished tasks once, after history is summarized.
@@ -449,22 +404,14 @@ class TaskService:
         )
         return tasks
 
-    async def _stale_turns(self) -> int:
-        stored = await self._store.get(_STALE_TURNS_KEY)
-        return stored if isinstance(stored, int) and stored > 0 else 0
-
-    async def _result(self, content: str) -> ToolOutcome:
-        # Any mutation of the list resets the "tools not used recently" nudge.
-        await self._store.set(_STALE_TURNS_KEY, 0)
-        return succeeded_text(content)
-
 
 def _blocking_tasks(tasks: TaskList, task: Task) -> list[str]:
     """Prerequisite ids that are not completed."""
     return [
         value
         for value in tasks.prerequisites(task.id)
-        if value not in tasks.completed_prerequisites and ((blocker := tasks.find(value)) is None or blocker.status != "completed")
+        if value not in tasks.completed_prerequisites
+        and ((blocker := tasks.find(value)) is None or blocker.status != "completed")
     ]
 
 
@@ -472,13 +419,8 @@ def _unknown_task(task_id: str) -> ToolOutcome:
     return failed_text("task_not_found", f"Unknown task: #{task_id}")
 
 
-def _describe_update(task: Task | None) -> str:
-    if task is None:
-        return "removed"
-    detail = task.status
-    if task.owner:
-        detail += f", owner {task.owner}"
-    return detail
+def _json_outcome(value: dict) -> ToolOutcome:
+    return succeeded_text(json.dumps(value, ensure_ascii=False))
 
 
 def _format_task_list(tasks: TaskList) -> str:
@@ -513,25 +455,6 @@ def _format_task_line(task: Task, tasks: TaskList, *, xml: bool = False) -> str:
     return line
 
 
-def _format_task_detail(task: Task, edges: tuple[DependencyEdge, ...]) -> str:
-    lines = [
-        f"#{task.id} [{task.status}] {task.subject}",
-    ]
-    if task.description:
-        lines.append(f"Description: {task.description}")
-    if task.active_form:
-        lines.append(f"Active form: {task.active_form}")
-    if task.owner:
-        lines.append(f"Owner: {task.owner}")
-    dependents = tuple(edge.dependent for edge in edges if edge.prerequisite == task.id)
-    prerequisites = tuple(edge.prerequisite for edge in edges if edge.dependent == task.id)
-    if dependents:
-        lines.append("Blocks: " + ", ".join(f"#{value}" for value in dependents))
-    if prerequisites:
-        lines.append("Blocked by: " + ", ".join(f"#{value}" for value in prerequisites))
-    return "\n".join(lines)
-
-
 def _task_tool(function, config: TaskConfig) -> Tool:
     """Register one task tool with the configured bounds advertised.
 
@@ -539,18 +462,17 @@ def _task_tool(function, config: TaskConfig) -> Tool:
     derived schema carries ``maxLength`` per text field instead of the bounds
     living only in the validator.
     """
-    tool = replace(Tool.from_function(function), kind="think")
-    schema = copy.deepcopy(tool.parameters)
-    properties = schema.get("properties", {})
+    tool = replace(Tool.from_function(function), kind="think", disclosure_group="planning")
+    properties = tool.parameters.get("properties", {})
     bounds = {
         "subject": config.max_subject_chars,
         "description": config.max_description_chars,
-        "active_form": config.max_active_form_chars,
+        "activeForm": config.max_active_form_chars,
         "owner": config.max_subject_chars,
     }
     for name, limit in bounds.items():
         _bound_text(properties.get(name), limit)
-    return replace(tool, parameters=schema)
+    return tool
 
 
 def _bound_text(schema: object, limit: int) -> None:
@@ -565,20 +487,14 @@ def _bound_text(schema: object, limit: int) -> None:
             branch["maxLength"] = limit
 
 
-def _has_unfinished(tasks: TaskList) -> bool:
-    return any(task.status != "completed" for task in tasks.tasks)
-
-
 def _render_stale_reminder() -> str:
     return (
-        '<system_reminder source="todo" event="reminder">\n'
-        + _STALE_NAG
-        + "\n</system_reminder>"
+        '<system_reminder source="todo" event="reminder">\n' + _STALE_NAG + "\n</system_reminder>"
     )
 
 
 def _render_compaction_reminder(tasks: TaskList, unfinished: list[Task]) -> str:
-    lines = ["Unfinished tasks (owned by task_update):"]
+    lines = ["Unfinished tasks (use todo to update):"]
     lines.extend(_format_task_line(task, tasks, xml=True) for task in unfinished)
     return (
         '<system_reminder source="todo" event="compaction">\n'
@@ -587,55 +503,61 @@ def _render_compaction_reminder(tasks: TaskList, unfinished: list[Task]) -> str:
     )
 
 
-class TodolistRuntimeComponent:
-    inject = {"required": [TOOLS, "state", "agent_loop", LOOP_STATE, THREAD_REPOSITORY]}
-    name = "todolist"
-    Config = TaskConfig
-
-    def apply(self, ctx: Context, config: TaskConfig | None = None) -> None:
-        engine: AgentLoopPort = ctx.require(AGENT_LOOP)
-        resolved = config or TaskConfig()
-        service = TaskService(
-            ctx.state.namespace(self.name),
-            agent_name=ctx.require(
-                LOOP_STATE
-            ).metadata.value.runtime_selection.agent_name,
-            thread_id=ctx.require(LOOP_STATE).session.thread_id,
-            thread_repository=ctx.require(THREAD_REPOSITORY),
-            engine=engine,
-            events=ctx,
-            config=resolved,
+@facet(
+    inject=(TOOLS, AGENT_LOOP, LOOP_STATE, THREAD_REPOSITORY, SESSION_LEASE, _TASK_DATA),
+    optional=(COMMANDS,),
+    provide=("todolist",),
+    config=TaskConfig,
+    supports_subagents=True,
+)
+def mount_thread(ctx: Context, config: TaskConfig) -> None:
+    engine: AgentLoopPort = ctx.require(AGENT_LOOP)
+    state = ctx.require(LOOP_STATE)
+    storage = TaskStorage(
+        ctx.require(_TASK_DATA).at(
+            ThreadScope(state.session.session_id, state.session.thread_id),
+            ctx.require(SESSION_LEASE),
+        ),
+        ctx.require(THREAD_REPOSITORY),
+    )
+    service = TaskService(
+        storage,
+        agent_name=state.metadata.value.runtime_selection.agent_name,
+        engine=engine,
+        events=ctx,
+        config=config,
+    )
+    ctx.set("todolist", service)
+    ctx.on(GET_TODOS.name, service.get_snapshot)
+    ctx.on(GET_COMPLETED_TODOS.name, service.completed_page)
+    ctx.on(Events.TURN_START, service.on_turn_start)
+    ctx.on(HISTORY_CHANGED, service.on_compaction)
+    if commands := ctx.get(COMMANDS, strict=False):
+        commands.register(
+            Command(
+                name="tasks",
+                description="Show active tasks and blockers",
+                handler=service.tasks_command,
+                usage="/tasks",
+                exclusive=False,
+            )
         )
-        ctx.set("todolist", service)
-        ctx.on(GET_TODOS.name, service.get_snapshot)
-        ctx.on(GET_COMPLETED_TODOS.name, service.completed_page)
-        ctx.on(Events.TURN_START, service.on_turn_start)
-        ctx.on(HISTORY_CHANGED, service.on_compaction)
-        for function in (
-            service.task_create,
-            service.task_get,
-            service.task_update,
-            service.task_delete,
-            service.task_list,
-        ):
-            ctx.require(TOOLS).register(_task_tool(function, resolved))
+    ctx.require(TOOLS).register(_task_tool(service.todo, config))
 
 
-async def mount_thread(ctx, config):
-    await ctx.plugin(TodolistRuntimeComponent(), config)
-
-
-mount_thread.inject = ()
-mount_thread.provide = ("todolist",)
-mount_thread.Config = TaskConfig
-
-
+@facet(inject=(PERSISTENCE,), provide=(_TASK_DATA,))
 def mount_process(ctx, config):
-    from XBotv2.session.api.storage import FORK_COPY_STATE
+    domain = ctx.require(PERSISTENCE).bind(OWNER, *MODELS)
+    ctx.provide(_TASK_DATA, domain)
 
-    ctx.on(FORK_COPY_STATE, lambda event: event.handled.add("todolist"))
+    async def copy_session(event: CopySession) -> None:
+        if OWNER not in event.owners:
+            return
+        for thread in event.thread_ids:
+            source = domain.at(ThreadScope(event.source_session_id, thread))
+            target = domain.at(ThreadScope(event.target_session_id, thread), event.target_lease)
+            await copy_models(source, target, MODELS)
+        event.completed.add(OWNER)
+
+    ctx.on(COPY_SESSION, copy_session)
     ctx.inject(["server", "sessions"], mount_http)
-
-
-mount_process.inject = ()
-mount_process.provide = ()

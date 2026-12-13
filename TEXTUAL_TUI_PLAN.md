@@ -1,9 +1,6 @@
-# Textual TUI 当前计划
+# Textual TUI 历史实施记录
 
-> 本文件是 `TODO.md` 第 5 阶段的执行清单，不是历史日志或 UI 设计 gold
-> truth。TUI 只消费公开 API、typed protocol/event 和 producer-owned models；
-> 不为补 UI 修改 Core/session/plugin 业务语义。设计文档和当前实现都需要审查；
-> 判断依据是用户约束、明确的 owner 和生产路径的可观察行为证据。
+> 历史资料。本文保留当时的方案、测量或审查结论。当前行为见[使用手册](XBotv2/docs/README.md)，待办与验收范围见[路线图](TODO.md)。
 
 ## 已确定边界与当前装配证据
 

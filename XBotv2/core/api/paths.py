@@ -21,6 +21,7 @@ class RuntimePaths:
     """Filesystem roots shared by one XBot server process."""
 
     data_dir: Path
+    settings_root: Path | None = None
 
     @classmethod
     def from_data_dir(cls, data_dir: Path | str) -> "RuntimePaths":
@@ -28,7 +29,7 @@ class RuntimePaths:
 
     @property
     def config_dir(self) -> Path:
-        return self.data_dir / "config"
+        return (self.settings_root or self.data_dir) / "config"
 
     @property
     def sessions_dir(self) -> Path:
@@ -37,10 +38,6 @@ class RuntimePaths:
     @property
     def memory_dir(self) -> Path:
         return self.data_dir / "memory"
-
-    @property
-    def logs_dir(self) -> Path:
-        return self.data_dir / "logs"
 
     @property
     def memory_file(self) -> Path:
@@ -62,12 +59,9 @@ class SessionPaths:
         return self.runtime.sessions_dir / self.session_id
 
     @property
-    def database_file(self) -> Path:
-        return self.root / "state.sqlite3"
-
-    @property
     def config_file(self) -> Path:
-        return self.root / "config.yaml"
+        settings = self.runtime.settings_root
+        return (settings / "sessions" / self.session_id if settings else self.root) / "config.yaml"
 
     @property
     def threads_dir(self) -> Path:
@@ -75,10 +69,6 @@ class SessionPaths:
 
     def thread(self, thread_id: str) -> ThreadPaths:
         return ThreadPaths(self, _identifier("thread_id", thread_id))
-
-    def has_thread(self, thread_id: str) -> bool:
-        thread = self.thread(thread_id)
-        return thread.root.exists()
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,9 +98,6 @@ class ThreadPaths:
     def artifacts_dir(self) -> Path:
         return self.session.root / "objects"
 
-    def artifact_dir(self, kind: ArtifactKind) -> Path:
-        return self.artifacts_dir
-
     def artifact_file(self, artifact_id: str) -> Path:
         """Resolve one validated logical artifact id to its physical file."""
         parts = artifact_id.split("/")
@@ -118,7 +105,7 @@ class ThreadPaths:
             raise ValueError(f"Invalid artifact id: {artifact_id!r}")
         category, filename = parts
         try:
-            kind = ArtifactKind(category)
+            ArtifactKind(category)
         except ValueError as exc:
             raise ValueError(f"Unknown artifact kind: {category!r}") from exc
         if not filename or filename in {".", ".."} or Path(filename).name != filename:

@@ -19,7 +19,6 @@ from XBotv2.agentloop.api.outputs import (
     AssistantReasoningDelta,
     AssistantTextDelta,
     LoopError,
-    LoopEvent,
     LoopTurnEnded,
     LoopTurnStarted,
     ToolCallsStarted,

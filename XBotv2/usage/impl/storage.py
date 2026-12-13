@@ -1,33 +1,58 @@
-"""Usage owns the interpretation of its durable fixed-size counters."""
+"""Persist the Usage plugin's bounded snapshot at thread scope."""
 
-from XBotv2.core.api.domain import TokenCounters, UsageSnapshot
-from XBotv2.core.api.messages import AssistantMessage
-from XBotv2.usage.api.service import USAGE_STATE_NAMESPACE, USAGE_COUNTERS_KEY
+from __future__ import annotations
+
+from peewee import CompositeKey
+
+from XBotv2.core.api.domain import RequestObservation, UsageDelta, UsageSnapshot
+from XBotv2.core.api.file_io import run_file_io
+from XBotv2.persistence.api.contracts import ThreadScope, WriteLease
+from XBotv2.persistence.api.orm import DocumentField, Models, Read, Record, Repository
+from XBotv2.session.api.storage import ThreadRepository
+
+OWNER = "usage"
+
+
+class UsageRecord(Record):
+    body = DocumentField(UsageSnapshot)
+
+    class Meta:
+        table_name = "data:usage:snapshot"
+        without_rowid = True
+        primary_key = CompositeKey("scope")
+
+
+def _read(tx: Read) -> UsageSnapshot:
+    row = tx.get(UsageRecord, ())
+    return row["body"] if row is not None else UsageSnapshot()
+
+
+class UsageRepository:
+    def __init__(self, store: Repository, thread: ThreadRepository) -> None:
+        self._store, self._thread = store, thread
+
+    async def read(self) -> UsageSnapshot:
+        return await run_file_io(self._store.read, _read)
+
+    async def add(self, observation: RequestObservation, usage: UsageDelta) -> UsageSnapshot:
+        def write(tx):
+            snapshot = _read(tx).add(observation, usage)
+            tx.put(UsageRecord, {"body": snapshot})
+            return snapshot
+
+        await self._thread.ensure()
+        return await run_file_io(self._store.write, write)
 
 
 class UsageArchive:
-    def __init__(self, backend, archive):
-        self.backend = backend
-        self.archive = archive
+    def __init__(self, domain: Models) -> None:
+        self._domain = domain
 
-    async def read(self, session_id, thread_id):
-        stored = (
-            await self.backend.state(session_id, thread_id)
-            .namespace(USAGE_STATE_NAMESPACE)
-            .get(USAGE_COUNTERS_KEY)
-        )
-        if stored is None:
-            return UsageSnapshot()
-        if not isinstance(stored, dict) or set(stored) != {"total_counters"}:
-            raise ValueError("Persisted usage must contain only total_counters")
-        counters = TokenCounters.model_validate(stored["total_counters"])
-        latest = next(
-            (
-                m.exchange.observation
-                for m in reversed(await self.archive.surface(session_id, thread_id))
-                if isinstance(m, AssistantMessage)
-                and m.exchange.observation.purpose.kind == "turn"
-            ),
-            None,
-        )
-        return UsageSnapshot(total_counters=counters, latest_turn_observation=latest)
+    async def read(self, session_id: str, thread_id: str) -> UsageSnapshot:
+        store = self._domain.at(ThreadScope(session_id, thread_id))
+        return await run_file_io(store.read, _read)
+
+    def repository(
+        self, scope: ThreadScope, lease: WriteLease, thread: ThreadRepository
+    ) -> UsageRepository:
+        return UsageRepository(self._domain.at(scope, lease), thread)

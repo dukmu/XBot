@@ -17,14 +17,16 @@ contracts. Application composition resolves all feature-plugin dependencies.
 from __future__ import annotations
 
 import asyncio
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, aclosing
 import time
 import uuid
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextvars import ContextVar
-from dataclasses import dataclass
-from typing import Any
-from XBotv2.agentloop.impl.inbox import AgentInbox
+from dataclasses import dataclass, replace
+from io import StringIO
+from XBotv2.agentloop.impl.inbox import AgentInbox, message_from_input
+from XBotv2.agentloop.api.rollout import ModelRequestFailed
+from XBotv2.agentloop.impl.request_trace import RequestTrace, describe_request, trace_request
 from XBotv2.agentloop.api.outputs import (
     AssistantCompleted,
     AssistantReasoningDelta,
@@ -33,6 +35,7 @@ from XBotv2.agentloop.api.outputs import (
     LoopEvent,
     LoopTurnEnded,
     LoopTurnStarted,
+    ModelStepStarted,
     StartedToolCall,
     ToolCallArgumentsDelta,
     ToolCallsStarted,
@@ -42,7 +45,7 @@ from XBotv2.agentloop.api.outputs import (
     UsageObserved,
     is_loop_event,
 )
-from xcore.api.events import EventDispatch, EventKey
+from xcore.api.events import EventDispatch
 from XBotv2.agentloop.api.events import (
     Events,
     AcceptInput,
@@ -74,36 +77,39 @@ from XBotv2.agentloop.api.events import (
     ToolMessageObserved,
     TurnEnded,
     TurnStarted,
-    SHORT_CIRCUIT_EVENTS,
 )
 from XBotv2.agentloop.api.contracts import (
-    HumanInput,
     InboxItem,
-    RuntimeInput,
     ToolsPort,
 )
 from XBotv2.agentloop.api.state import LoopState, ThreadExecution
 from XBotv2.core.api.domain import (
     InboxTarget,
+    InterruptedStop,
+    MeasurementUnavailable,
     MessageId,
     ModelExchange,
     ModelTiming,
+    ProviderExtensions,
     RequestObservation,
     TurnRequest,
     ToolTiming,
+    TokenCounters,
+    UsageDelta,
 )
 from XBotv2.agentloop.impl.history import ConversationHistory
+from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.messages import (
     AssistantMessage,
-    HumanInputMessage,
-    RuntimeNoticeMessage,
+    ConversationMessage,
     ToolMessage,
 )
-from XBotv2.core.api.parts import MediaPart, ReasoningPart, TextPart
+from XBotv2.core.api.parts import ReasoningPart, TextPart
 from XBotv2.core.api.provider import (
     ModelRequest,
     ProviderMessage,
     ProviderSystem,
+    ToolSchema,
 )
 from XBotv2.core.api.providers import ProviderFailure
 from XBotv2.core.api.stream import (
@@ -122,22 +128,21 @@ from XBotv2.core.api.runtime_logging import (
     push_log_context,
     reset_log_context,
 )
-from XBotv2.context_builder.api.events import (
+from XBotv2.agentloop.api.context_events import (
     BUILD_CONTEXT,
     CONTEXT_BUILD_INPUTS_READY,
     ContextBuildRequest,
 )
+from XBotv2.agentloop.api.context import CompiledContext, RequestContext
 from XBotv2.core.api.tokens import estimate_request_tokens
 from XBotv2.llm.api.contracts import ModelPort
 from XBotv2.core.api.tools import (
-    Tool,
     ToolCall,
     ToolCallRef,
     CompleteTurn as CompleteTurnDirective,
     ToolCancelled,
     ToolExecution,
     ContinueTurn,
-    TurnDirective,
     ToolError,
     ToolFailed,
     ToolOutput,
@@ -151,50 +156,21 @@ class _Unchanged:
 
 
 _UNCHANGED = _Unchanged()
-
-
-@dataclass(slots=True)
-class _TurnStartResult:
-    user_input: str
-    events: list[LoopEvent]
-    proceed: bool
+_STEER_MODEL = object()
 
 
 @dataclass(frozen=True, slots=True)
 class _ContextReady:
     messages: tuple[ProviderMessage, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class _ContextCompleted:
-    event: LoopEvent
-
-
-_ContextBuildResult = _ContextReady | _ContextCompleted
+    provenance: CompiledContext
+    history_revision: str
 
 
 @dataclass(frozen=True, slots=True)
 class _ModelRequestReady:
     request: ModelRequest
     estimated_input_tokens: int
-
-
-@dataclass(frozen=True, slots=True)
-class _ModelRequestRebuild:
-    pass
-
-
-@dataclass(frozen=True, slots=True)
-class _ModelRequestCompleted:
-    event: LoopEvent
-
-
-_ModelRequestResult = _ModelRequestReady | _ModelRequestRebuild | _ModelRequestCompleted
-
-
-@dataclass(frozen=True, slots=True)
-class _ToolBatchResult:
-    directive: TurnDirective
+    message_costs: list[int]
 
 
 @dataclass(slots=True)
@@ -230,9 +206,10 @@ class Engine:
         user_identity: UserContext,
         memory: str,
         max_iterations: int | None = None,
+        max_tool_calls: int | None = None,
         runtime_log: RuntimeLog = DEFAULT_RUNTIME_LOG,
         inbox: AgentInbox,
-        artifacts=None,
+        record_step: Callable[[RequestTrace | ModelRequestFailed], Awaitable[object]] | None = None,
     ) -> None:
         self.model_client = model_client
         self.tools = tools
@@ -241,9 +218,13 @@ class Engine:
         self.user_identity = user_identity
         self.memory = memory
         self.max_iterations = max_iterations
+        self.max_tool_calls = max_tool_calls
         self._log = runtime_log.bind("agent_loop")
         self.inbox = inbox
-        self.artifacts = artifacts
+        self._model_reader: asyncio.Task | None = None
+        self._record_step = record_step
+        self.latest_context: RequestContext | None = None
+        self._request_token_costs: dict[int, tuple[object, int]] = {}
         self._request_id: ContextVar[str] = ContextVar(
             f"xbotv2_request_id_{id(self)}",
             default="",
@@ -265,40 +246,13 @@ class Engine:
     def session(self) -> ThreadExecution:
         return self.state.session
 
-    async def _dispatch(
-        self,
-        event: EventKey,
-        payload: object,
-        *,
-        short_circuit: bool | None = None,
-    ) -> Any:
-        """Dispatch one runtime event on the plugin context.
-
-        Short-circuit events use ``ctx.serial``: listeners run in registration
-        order and the first non-``None`` typed hook result wins, so later listeners
-        do not run. Independent observers of a short-circuit event must
-        therefore register with ``prepend=True`` (they never answer) — that
-        is the explicit priority contract for these events; observers of
-        non-short-circuit events use ``ctx.emit`` and all run.
-        """
-        if short_circuit is None:
-            short_circuit = event in SHORT_CIRCUIT_EVENTS
-        if short_circuit:
-            return await self._events.serial(event, payload)
-        await self._events.emit(event, payload)
-        return None
-
-    # ------------------------------------------------------------------
-    # Session lifecycle
-    # ------------------------------------------------------------------
-
     async def start_session(self) -> None:
         """Dispatch lifecycle for the already-prepared loop state."""
         if self.state.resumed:
             await self._resume_loaded_state()
             return
-        await self._dispatch(
-            Events.SESSION_START, SessionLifecycle(), short_circuit=False
+        await self._events.emit(
+            Events.SESSION_START, SessionLifecycle()
         )
 
     async def _resume_loaded_state(self) -> None:
@@ -315,31 +269,17 @@ class Engine:
                 ),
             )
         )
-        await self._dispatch(
-            Events.SESSION_RESUME, SessionLifecycle(), short_circuit=False
+        await self._events.emit(
+            Events.SESSION_RESUME, SessionLifecycle()
         )
         await self._publish_state_change()
 
     async def close_session(self) -> None:
         """Dispatch the loop lifecycle close boundary."""
-        await self._dispatch(
-            Events.SESSION_CLOSE, SessionLifecycle(), short_circuit=False
+        await self._events.emit(
+            Events.SESSION_CLOSE, SessionLifecycle()
         )
         await self._publish_state_change()
-
-    async def _prepare_tool_calls(
-        self,
-        tool_calls: list[ToolCall],
-        *,
-        agent_response: ModelResponse | None = None,
-    ) -> bool:
-        del agent_response
-        await self._dispatch(
-            Events.TOOL_CALLS_OBSERVED,
-            ToolCallsObserved(tuple(tool_calls)),
-            short_circuit=False,
-        )
-        return True
 
     def _tool_kind(self, name: str) -> str:
         """Read the tool owner's declared model-facing category."""
@@ -353,41 +293,20 @@ class Engine:
             raise OperationError("session_closing", "Thread is closing")
         return await self.inbox.submit(item, wake=wake, resources=resources)
 
-    @property
-    def pending_input_count(self) -> int:
-        return len(self.inbox)
-
-    @property
-    def pending_inputs(self) -> tuple[InboxItem, ...]:
-        return tuple(self.inbox.pending)
-
-    async def edit_input(self, message_id: str, content: str) -> InboxItem:
-        return await self.inbox.edit(message_id, content)
-
-    async def remove_input(self, message_id: str) -> InboxItem:
-        return await self.inbox.remove(message_id)
-
-    async def retarget_input(
-        self,
-        message_id: str,
-        target: InboxTarget,
-    ) -> InboxItem:
-        return await self.inbox.retarget(message_id, target)
-
-    async def discard_inputs(self) -> None:
-        await self.inbox.discard()
-
     def configure(
         self,
         *,
         model_client: ModelPort | _Unchanged = _UNCHANGED,
         max_iterations: int | None | _Unchanged = _UNCHANGED,
+        max_tool_calls: int | None | _Unchanged = _UNCHANGED,
     ) -> None:
         """Replace loop-owned runtime ports without copying effective config."""
         if model_client is not _UNCHANGED:
             self.model_client = model_client
         if max_iterations is not _UNCHANGED:
             self.max_iterations = max_iterations
+        if max_tool_calls is not _UNCHANGED:
+            self.max_tool_calls = max_tool_calls
 
     # ------------------------------------------------------------------
     # Turn execution
@@ -399,22 +318,34 @@ class Engine:
         *,
         request_id: str = "",
         on_claimed=None,
+        interactive: bool = True,
     ) -> AsyncIterator[LoopEvent]:
         if item.target is not InboxTarget.NEXT_TURN:
             raise ValueError("A direct turn input must target the next turn")
         if not await self.inbox.submit(item, wake=False):
             return
-        async for event in self.run_pending(request_id=request_id, on_claimed=on_claimed):
-            yield event
+        async with aclosing(self.run_pending(
+            request_id=request_id, on_claimed=on_claimed, interactive=interactive,
+        )) as events:
+            async for event in events:
+                yield event
 
     async def run_pending(
         self,
         *,
         request_id: str = "",
         on_claimed=None,
+        interactive: bool = True,
     ) -> AsyncIterator[LoopEvent]:
         """Run one turn claimed from the agent-owned inbox."""
-        claimed = await self.inbox.claim_turn()
+        for retry_delay in (0.02, 0.05, None):
+            try:
+                claimed = await self.inbox.claim_turn()
+                break
+            except OperationError as error:
+                if error.code != "busy" or retry_delay is None:
+                    raise
+                await asyncio.sleep(retry_delay)
         if not claimed:
             return
         request_token = self._request_id.set(request_id)
@@ -426,6 +357,8 @@ class Engine:
         turn_started = False
         turn_ended = False
         turn_started_at = time.perf_counter()
+        turn_usage: UsageDelta | None = None
+        model_requests = 0
         outcome = "completed"
         self._log.info(
             "turn.start",
@@ -435,21 +368,35 @@ class Engine:
         try:
             if on_claimed is not None:
                 await on_claimed(claimed)
-            async for event in self._run_turn_impl(
-                claimed,
+            async with (
+                AsyncExitStack() as resources,
+                aclosing(self._run_react(claimed, resources, interactive)) as events,
             ):
-                if event.kind == "turn_started":
-                    turn_started = True
-                elif event.kind == "turn_ended":
-                    turn_ended = True
-                yield event
+                async for event in events:
+                    if event.kind == "turn_started":
+                        turn_started = True
+                    elif isinstance(event, AssistantCompleted):
+                        model_requests += 1
+                    elif isinstance(event, UsageObserved):
+                        counters = event.usage.counters
+                        if turn_usage is not None:
+                            counters = turn_usage.counters.add(counters)
+                        turn_usage = UsageDelta(counters=counters)
+                    elif event.kind == "turn_ended":
+                        turn_ended = True
+                        event = event.model_copy(update={
+                            "duration_ms": round((time.perf_counter() - turn_started_at) * 1000, 3),
+                            "usage": turn_usage,
+                            "model_requests": model_requests,
+                        })
+                    yield event
         except asyncio.CancelledError:
             outcome = "cancelled"
             self._log.info("turn.interrupted", turn=self.turn_count)
             interrupted = await self._close_interrupted_tool_calls(
                 ToolCancelled(reason="client_interrupt")
             )
-            for message, name in interrupted:
+            for message in interrupted:
                 yield ToolCompleted(
                     execution=ToolExecution(
                         message=message,
@@ -457,17 +404,19 @@ class Engine:
                     )
                 )
             if turn_started and not turn_ended:
-                await self._dispatch(
+                await self._events.emit(
                     Events.TURN_END,
-                    TurnEnded(tuple(self.messages), "client_interrupt"),
-                    short_circuit=False,
+                    TurnEnded(tuple(self.messages), "client_interrupt")
                 )
                 yield LoopTurnEnded(
                     turn=self.turn_count,
                     outcome=TurnCancelled(reason="client_interrupt"),
+                    duration_ms=round((time.perf_counter() - turn_started_at) * 1000, 3),
+                    usage=turn_usage,
+                    model_requests=model_requests,
                 )
             raise
-        except BaseException as exc:
+        except Exception as exc:
             outcome = "error"
             self._log.exception(
                 "turn.failed",
@@ -475,10 +424,10 @@ class Engine:
                 error_type=type(exc).__name__,
             )
             failure_ctx = LoopFailure(tuple(self.messages), exc)
-            await self._dispatch(
-                Events.ON_STOP_FAILURE, failure_ctx, short_circuit=False
+            await self._events.emit(
+                Events.ON_STOP_FAILURE, failure_ctx
             )
-            await self._dispatch(Events.ON_ERROR, failure_ctx, short_circuit=False)
+            await self._events.emit(Events.ON_ERROR, failure_ctx)
             yield LoopError(
                 code="engine_error",
                 message=str(exc) or type(exc).__name__,
@@ -488,24 +437,23 @@ class Engine:
                 yield LoopTurnEnded(
                     turn=self.turn_count,
                     outcome=TurnFinished(stop_reason="error"),
+                    duration_ms=round((time.perf_counter() - turn_started_at) * 1000, 3),
+                    usage=turn_usage,
+                    model_requests=model_requests,
                 )
         finally:
             try:
-                await self.inbox.reconcile(
-                    {
-                        message.id
-                        for message in self.messages
-                        if isinstance(
-                            message, (HumanInputMessage, RuntimeNoticeMessage)
-                        )
-                    },
-                )
+                await self.inbox.reconcile(self.messages.get)
                 await self._publish_state_change()
             except Exception:
                 outcome = "state_error"
                 raise
             finally:
                 self._request_id.reset(request_token)
+                self._request_token_costs = {
+                    identity: entry for identity, entry in self._request_token_costs.items()
+                    if isinstance(entry[0], ToolSchema)
+                }
                 self._log.info(
                     "turn.finish",
                     turn=self.turn_count,
@@ -517,224 +465,204 @@ class Engine:
                 )
                 reset_log_context(log_token)
 
-    async def _run_turn_impl(self, claimed):
-        async with AsyncExitStack() as resources:
-            async for event in self._run_turn_with_resources(claimed, resources):
-                yield event
-
-    async def _run_turn_with_resources(
-        self,
-        claimed: list[InboxItem],
-        resources: AsyncExitStack,
+    async def _run_react(
+        self, claimed: list[InboxItem], resources: AsyncExitStack, interactive: bool,
     ) -> AsyncIterator[LoopEvent]:
-        """Execute one user turn through the ReAct loop.
-
-        Yields event dicts: {"type": str, "data": {...}}
-        """
-        turn_start = await self._start_claimed_turn(claimed)
-        for event in turn_start.events:
-            yield event
-        if not turn_start.proceed:
+        stopped = await self._start_claimed_turn(claimed, interactive)
+        if stopped is not None:
+            yield stopped
             return
-        # 4. ReAct loop
+        yield LoopTurnStarted(turn=self.turn_count)
+
         iteration = 0
+        step = 0
         turn_complete = False
-        iteration_limit_reached = False
+        finishing_for: str | None = None
+        remaining_calls = self.max_tool_calls
         retrying_iteration = False
         retry_request: ModelRequest | None = None
+        prepared: _ModelRequestReady | None = None
+        context: _ContextReady | None = None
 
         while not turn_complete:
-            if retrying_iteration:
-                retrying_iteration = False
-            else:
-                finalizing = (
-                    self.max_iterations is not None and iteration >= self.max_iterations
-                )
-                if finalizing:
-                    if iteration_limit_reached:
-                        break
-                    iteration_limit_reached = True
+            same_step, retrying_iteration = retrying_iteration, False
+            if not same_step:
+                if remaining_calls == 0:
+                    finishing_for = "max_tool_calls"
+                elif self.max_iterations is not None and iteration >= self.max_iterations:
+                    finishing_for = "max_iterations"
                 else:
                     iteration += 1
+            finalizing = finishing_for is not None
 
             if retry_request is not None:
-                if finalizing and retry_request.tools:
-                    retry_request = retry_request.model_copy(update={"tools": ()})
-                if retry_request is not model_request:
-                    model_preparation = await self._observe_model_request(retry_request)
-                    if isinstance(model_preparation, _ModelRequestRebuild):
-                        retry_request = None
+                request, retry_request = retry_request, None
+                if finalizing and request.tools:
+                    request = request.model_copy(update={"tools": ()})
+                if prepared is None or request is not prepared.request:
+                    candidate = await self._observe_model_request(request)
+                    if candidate is None:
                         retrying_iteration = True
                         continue
-                    model_request = model_preparation.request
-                    estimated_input_tokens = model_preparation.estimated_input_tokens
-                retry_request = None
+                    prepared = candidate
             else:
                 while True:
                     await resources.aclose()
-                    if self.artifacts is not None:
-                        await resources.enter_async_context(self.artifacts.using())
-                    context_build = await self._build_turn_context(resources)
-                    if isinstance(context_build, _ContextCompleted):
-                        yield context_build.event
-                        turn_complete = True
+                    built = await self._build_turn_context(resources)
+                    if not isinstance(built, _ContextReady):
+                        candidate = built
                         break
-                    context_messages = context_build.messages
-                    if finalizing:
-                        notice_at = (
-                            1
-                            if context_messages and context_messages[0].role == "system"
-                            else 0
-                        )
+                    context = built
+                    context_messages = context.messages
+                    if finishing_for is not None:
+                        notice_at = int(bool(context_messages) and context_messages[0].role == "system")
                         notice = ProviderSystem(
-                            parts=(TextPart(text=self._iteration_limit_notice()),)
+                            parts=(TextPart(text=self._limit_notice(finishing_for)),)
                         )
                         context_messages = (
                             *context_messages[:notice_at], notice,
                             *context_messages[notice_at:],
                         )
-                    model_preparation = await self._prepare_model_request(
+                    candidate = await self._prepare_model_request(
                         context_messages, finalizing=finalizing
                     )
-                    if isinstance(model_preparation, _ModelRequestCompleted):
-                        yield model_preparation.event
-                        turn_complete = True
+                    if candidate is not None:
                         break
-                    if isinstance(model_preparation, _ModelRequestRebuild):
-                        continue
-                    model_request = model_preparation.request
-                    estimated_input_tokens = model_preparation.estimated_input_tokens
+                if not isinstance(candidate, _ModelRequestReady):
+                    yield candidate
                     break
-            if turn_complete:
-                break
-            try:
-                response = None
-                response_timing = ModelTiming(total_ms=0.0)
-                async for model_event in self._stream_model_response(
-                    model_request,
-                ):
-                    if isinstance(model_event, _ModelResponseEvent):
-                        response = model_event.response
-                        response_timing = model_event.timing
-                    else:
-                        yield model_event
-                if response is None:
-                    raise RuntimeError("LLM stream completed without a response")
-            except asyncio.TimeoutError as exc:
-                self._log.error("llm.request.timeout", turn=self.turn_count)
-                failure_revision = self.state.history.surface_revision
-                recovery = await self._dispatch(
-                    Events.MODEL_REQUEST_ERROR,
-                    OnModelFailure(model_request, exc, estimated_input_tokens),
-                    short_circuit=True,
+                prepared = candidate
+            model_request = prepared.request
+            estimated_input_tokens = prepared.estimated_input_tokens
+            provenance = context.provenance
+            request_provenance = None
+            if (
+                not finalizing and context.messages is provenance.messages
+                and len(model_request.messages) == len(provenance.messages)
+                and all(
+                    actual is expected
+                    for actual, expected in zip(model_request.messages, provenance.messages)
                 )
-                if isinstance(recovery, RetryRequest):
-                    retry_request = (
-                        recovery.request
-                        if self.state.history.surface_revision == failure_revision
-                        else None
-                    )
-                    retrying_iteration = True
-                    continue
-                if isinstance(recovery, HookCompleteTurn):
-                    if not is_loop_event(recovery.result):
-                        raise TypeError("CompleteTurn result must be a LoopEvent")
-                    yield recovery.result
-                    turn_complete = True
-                    break
-                if recovery is not None and not isinstance(recovery, PropagateFailure):
-                    raise TypeError(
-                        "OnModelFailure must return PropagateFailure, "
-                        "RetryRequest, CompleteTurn, or None"
-                    )
-                raise asyncio.TimeoutError("LLM call timed out") from None
-            except Exception as exc:
-                self._log.exception(
-                    "llm.request.error",
-                    provider=model_request.selection.route.provider,
-                    model=model_request.selection.route.model,
-                    error_type=type(exc).__name__,
-                )
-                failure_revision = self.state.history.surface_revision
-                recovery = await self._dispatch(
-                    Events.MODEL_REQUEST_ERROR,
-                    OnModelFailure(model_request, exc, estimated_input_tokens),
-                    short_circuit=True,
-                )
-                if isinstance(recovery, RetryRequest):
-                    retry_request = (
-                        recovery.request
-                        if self.state.history.surface_revision == failure_revision
-                        else None
-                    )
-                    retrying_iteration = True
-                    continue
-                if isinstance(recovery, HookCompleteTurn):
-                    if not is_loop_event(recovery.result):
-                        raise TypeError("CompleteTurn result must be a LoopEvent")
-                    yield recovery.result
-                    turn_complete = True
-                    break
-                if recovery is not None and not isinstance(recovery, PropagateFailure):
-                    raise TypeError(
-                        "OnModelFailure must return PropagateFailure, "
-                        "RetryRequest, CompleteTurn, or None"
-                    )
-                raise
-            response_result = await self._dispatch(
-                Events.AFTER_MODEL_RESPONSE,
-                AfterModelResponse(model_request, response),
-                short_circuit=True,
-            )
-            if isinstance(response_result, ReplaceResponse):
-                response = response_result.response
-            elif isinstance(response_result, HookCompleteTurn):
-                if not is_loop_event(response_result.result):
-                    raise TypeError("CompleteTurn result must be a LoopEvent")
-                yield response_result.result
-                turn_complete = True
-                break
-            elif response_result is not None and not isinstance(
-                response_result, KeepResponse
             ):
-                raise TypeError(
-                    "AfterModelResponse must return KeepResponse, "
-                    "ReplaceResponse, CompleteTurn, or None"
+                request_provenance = provenance
+            if not same_step:
+                step += 1
+            self.latest_context = describe_request(
+                model_request, request_provenance, prepared.message_costs,
+                estimated_input_tokens, turn=self.turn_count, step=step,
+            )
+            response_id = MessageId(f"assistant-{self.turn_count}-{step}-{uuid.uuid4().hex}")
+            if self._record_step is not None:
+                await self._record_step(trace_request(
+                    model_request, provenance, self.messages, self.messages.committed_version,
+                    canonical=bool(
+                        request_provenance and request_provenance.canonical_history_count
+                        and context.history_revision == self.messages.surface_revision
+                    ),
+                    turn=self.turn_count,
+                    step=step,
+                    response_id=response_id,
+                    turn_id=self._request_id.get(),
+                    estimated_input_tokens=estimated_input_tokens,
+                ))
+            yield ModelStepStarted(context=self.latest_context)
+            output_started = False
+            try:
+                completed = None
+                async with aclosing(self._stream_model_response(model_request, response_id)) as stream:
+                    async for model_event in stream:
+                        if isinstance(model_event, _ModelResponseEvent):
+                            completed = model_event
+                        else:
+                            output_started = True
+                            yield model_event
+                if completed is None:
+                    raise RuntimeError("LLM stream completed without a response")
+                response = completed.response
+            except Exception as exc:
+                if self._record_step is not None:
+                    await self._record_step(ModelRequestFailed(
+                        response_id=response_id, error_type=type(exc).__name__,
+                    ))
+                timed_out = isinstance(exc, asyncio.TimeoutError)
+                if timed_out:
+                    self._log.error("llm.request.timeout", turn=self.turn_count)
+                else:
+                    self._log.exception(
+                        "llm.request.error",
+                        provider=model_request.selection.route.provider,
+                        model=model_request.selection.route.model,
+                        error_type=type(exc).__name__,
+                    )
+                failure_revision = self.state.history.surface_revision
+                recovery = await self._events.serial(
+                    Events.MODEL_REQUEST_ERROR,
+                    OnModelFailure(model_request, exc, estimated_input_tokens, output_started)
                 )
-            text_parts = tuple(
-                part for part in response.parts if isinstance(part, TextPart)
-            )
-            reasoning_parts = tuple(
-                part for part in response.parts if isinstance(part, ReasoningPart)
-            )
-            tool_calls = tuple(
-                part for part in response.parts if isinstance(part, ToolCall)
-            )
-            content = "".join(part.text for part in text_parts)
+                if isinstance(recovery, RetryRequest):
+                    retry_request = (
+                        recovery.request
+                        if self.state.history.surface_revision == failure_revision
+                        else None
+                    )
+                    retrying_iteration = True
+                    continue
+                if isinstance(recovery, HookCompleteTurn):
+                    if not is_loop_event(recovery.result):
+                        raise TypeError("CompleteTurn result must be a LoopEvent")
+                    yield recovery.result
+                    break
+                if recovery is not None and not isinstance(recovery, PropagateFailure):
+                    raise TypeError(
+                        "OnModelFailure must return PropagateFailure, "
+                        "RetryRequest, CompleteTurn, or None"
+                    )
+                if timed_out:
+                    raise asyncio.TimeoutError("LLM call timed out") from None
+                raise
+            interrupted = isinstance(response.stop, InterruptedStop)
+            if not interrupted:
+                response_result = await self._events.serial(
+                    Events.AFTER_MODEL_RESPONSE,
+                    AfterModelResponse(model_request, response)
+                )
+                if isinstance(response_result, ReplaceResponse):
+                    response = response_result.response
+                elif isinstance(response_result, HookCompleteTurn):
+                    if not is_loop_event(response_result.result):
+                        raise TypeError("CompleteTurn result must be a LoopEvent")
+                    yield response_result.result
+                    break
+                elif response_result is not None and not isinstance(response_result, KeepResponse):
+                    raise TypeError(
+                        "AfterModelResponse must return KeepResponse, "
+                        "ReplaceResponse, CompleteTurn, or None"
+                    )
+            tool_calls = [part for part in response.parts if isinstance(part, ToolCall)]
             if finalizing and tool_calls:
                 names = ", ".join(call.name for call in tool_calls)
                 raise RuntimeError(
-                    "LLM requested tools after the iteration budget was "
-                    f"exhausted: {names}"
+                    f"LLM requested tools after the execution budget was exhausted: {names}"
                 )
-            if not content.strip() and not tool_calls:
-                reasoning = "".join(part.text for part in reasoning_parts)
+            if not interrupted and not tool_calls and not any(
+                isinstance(part, TextPart) and part.text.strip() for part in response.parts
+            ):
+                reasoning_chars = sum(len(part.text) for part in response.parts if isinstance(part, ReasoningPart))
                 after_tool = bool(
                     self.messages and isinstance(self.messages[-1], ToolMessage)
                 )
                 stop_reason = response.stop.kind
-                context = " after ToolResult" if after_tool else ""
+                suffix = " after ToolResult" if after_tool else ""
                 self._log.debug(
                     "llm.response.invalid",
                     after_tool=after_tool,
                     stop_reason=stop_reason,
-                    reasoning_chars=len(reasoning),
+                    reasoning_chars=reasoning_chars,
                 )
                 raise RuntimeError(
-                    f"LLM returned no assistant content or ToolUse{context} "
-                    f"(stop_reason={stop_reason}, reasoning_chars={len(reasoning)})"
+                    f"LLM returned no assistant content or ToolUse{suffix} "
+                    f"(stop_reason={stop_reason}, reasoning_chars={reasoning_chars})"
                 )
-            response_id = f"assistant-{self.turn_count}-{iteration}-{uuid.uuid4().hex}"
             observation = RequestObservation(
                 selection=model_request.selection,
                 purpose=TurnRequest(turn_id=self._request_id.get()),
@@ -744,7 +672,7 @@ class Engine:
             exchange = ModelExchange(
                 observation=observation,
                 usage=response.usage,
-                timing=response_timing,
+                timing=completed.timing,
                 stop=response.stop,
                 provider_extensions=response.provider_extensions,
             )
@@ -753,64 +681,62 @@ class Engine:
                 parts=response.parts,
                 exchange=exchange,
             )
-            await self._dispatch(
+            await self._events.emit(
                 Events.MODEL_RESPONSE_OBSERVED,
-                ModelResponseObserved(exchange),
-                short_circuit=False,
+                ModelResponseObserved(exchange)
             )
             await self.messages.append(response_msg)
             yield AssistantCompleted(message=response_msg)
-            if response.usage.counters.output or response.usage.counters.input:
+            counters = response.usage.counters
+            if any((counters.input, counters.output, counters.cache_read, counters.cache_create, counters.prompt_cache_write)):
                 yield UsageObserved(usage=response.usage)
 
             if tool_calls:
-                batch_result: _ToolBatchResult | None = None
-                async for tool_event in self._run_tool_batch(response, response_msg.id):
-                    if isinstance(tool_event, _ToolBatchResult):
-                        batch_result = tool_event
-                    else:
-                        yield tool_event
-                if batch_result is None:
-                    raise RuntimeError("Tool batch completed without an outcome")
-                if isinstance(batch_result.directive, CompleteTurnDirective):
-                    turn_complete = True
+                async with aclosing(self._run_tool_batch(
+                    tool_calls, response_msg.id, remaining_calls,
+                )) as batch:
+                    async for tool_event in batch:
+                        if isinstance(tool_event, CompleteTurnDirective):
+                            turn_complete = True
+                        else:
+                            yield tool_event
+                if turn_complete:
                     break
+                if remaining_calls is not None:
+                    remaining_calls = max(0, remaining_calls - len(tool_calls))
 
             await resources.aclose()
+            if finalizing and not (interrupted or self.inbox.has_steer):
+                break
 
             # Both response paths share the same input boundary. A hook may
             # end the turn; only the processed prefix may then be consumed.
             items = await self.inbox.claim_step()
             for index, item in enumerate(items):
-                accepted = await self._accept_user_message(item)
-                if not accepted.proceed:
+                stopped = await self._accept_user_message(item)
+                if stopped is not None:
                     await self.inbox.commit([item.id for item in items[: index + 1]])
+                    yield stopped
                     turn_complete = True
-                for event in accepted.events:
-                    yield event
-                if turn_complete:
                     break
             else:
                 if items:
                     await self.inbox.commit([item.id for item in items])
+                    retrying_iteration = interrupted or finalizing
+                elif interrupted:
+                    retrying_iteration = True
                 elif not tool_calls:
                     turn_complete = True
 
-        stop_reason = "max_iterations" if iteration_limit_reached else "completed"
-        yield await self._finish_turn(stop_reason)
+        yield await self._finish_turn(finishing_for or "completed")
 
     async def _run_tool_batch(
         self,
-        response: ModelResponse,
+        tool_calls: list[ToolCall],
         assistant_message_id: MessageId,
-    ) -> AsyncIterator[LoopEvent | _ToolBatchResult]:
-        tool_calls = [part for part in response.parts if isinstance(part, ToolCall)]
-        if not await self._prepare_tool_calls(
-            tool_calls,
-            agent_response=response,
-        ):
-            yield _ToolBatchResult(directive=CompleteTurnDirective())
-            return
+        max_calls: int | None,
+    ) -> AsyncIterator[LoopEvent | CompleteTurnDirective]:
+        await self._events.emit(Events.TOOL_CALLS_OBSERVED, ToolCallsObserved(tuple(tool_calls)))
 
         self._log.info(
             "tool.batch.started",
@@ -830,23 +756,24 @@ class Engine:
         tool_names_by_id = {call.id: call.name or "tool" for call in tool_calls}
 
         tool_messages: list[ToolMessage] = []
-        directives: list[TurnDirective] = []
+        completion = None
 
-        # The serial stream yields one completed result at a time; the
-        # AFTER_TOOLS boundary below remains before the next model request.
-        async for execution in self.tools.execute_each(
-            tool_calls, assistant_message_id=assistant_message_id,
-        ):
-            message = execution.message
-            directives.append(execution.directive)
-            tool_messages.append(message)
-            call_id = str(message.call.id)
-            name = tool_names_by_id.get(call_id, "tool")
-            await self.messages.append(message)
-            await self._publish_state_change()
-            for client_event in execution.events:
-                yield client_event
-            yield ToolCompleted(execution=execution)
+        async with aclosing(self.tools.execute_each(
+            tool_calls,
+            assistant_message_id=assistant_message_id,
+            max_calls=max_calls,
+        )) as executions:
+            async for execution in executions:
+                message = execution.message
+                if isinstance(execution.directive, CompleteTurnDirective):
+                    completion = execution.directive
+                tool_messages.append(message)
+                await self.messages.append(message)
+                await self._publish_state_change()
+                await self._events.emit(Events.TOOL_MESSAGE_OBSERVED, ToolMessageObserved(message))
+                for client_event in execution.events:
+                    yield client_event
+                yield ToolCompleted(execution=execution)
 
         self._log.info(
             "tool.batch.finished",
@@ -858,112 +785,58 @@ class Engine:
             ],
             statuses=[message.outcome.kind for message in tool_messages],
             result_chars=sum(
-                len(
-                    "".join(
-                        part.text
-                        for part in message.outcome.output.parts
-                        if isinstance(part, TextPart)
-                    )
-                )
+                sum(len(part.text) for part in message.outcome.output.parts if isinstance(part, TextPart))
                 if isinstance(message.outcome, (ToolSucceeded, ToolFailed))
                 else 0
                 for message in tool_messages
             ),
         )
-        for message in tool_messages:
-            await self._dispatch(
-                Events.TOOL_MESSAGE_OBSERVED,
-                ToolMessageObserved(message),
-                short_circuit=False,
-            )
+        if completion is not None:
+            yield completion
 
-        if any(
-            isinstance(directive, CompleteTurnDirective) for directive in directives
-        ):
-            yield _ToolBatchResult(directive=CompleteTurnDirective())
-            return
-
-        yield _ToolBatchResult(directive=ContinueTurn())
-
-    async def _start_turn(
-        self,
-        item: InboxItem,
-    ) -> _TurnStartResult:
-        accepted = await self._accept_user_message(
-            item,
-            new_turn=True,
-        )
-        if not accepted.proceed:
-            return accepted
-        user_input = accepted.user_input
-        await self._dispatch(
-            Events.TURN_START,
-            TurnStarted(tuple(self.messages)),
-            short_circuit=False,
-        )
-        accepted.events.append(LoopTurnStarted(turn=self.turn_count))
-        return accepted
-
-    async def _start_claimed_turn(
-        self,
-        claimed: list[InboxItem],
-    ) -> _TurnStartResult:
-        """Start a turn from one atomic DSH-style boundary claim."""
+    async def _start_claimed_turn(self, claimed: list[InboxItem], interactive: bool) -> LoopEvent | None:
+        """Start a turn from one atomic inbox claim."""
+        first = len(self.messages)
         primary_index = next(
-            (
-                index
-                for index, item in enumerate(claimed)
-                if item.target is InboxTarget.NEXT_TURN
-            ),
+            (index for index, item in enumerate(claimed) if item.target is InboxTarget.NEXT_TURN),
             len(claimed) - 1,
         )
-        events: list[LoopEvent] = []
         for index, item in enumerate(claimed[:primary_index]):
-            accepted = await self._accept_user_message(
-                item,
-            )
-            events.extend(accepted.events)
-            if not accepted.proceed:
-                await self.inbox.commit(
-                    [claimed_item.id for claimed_item in claimed[: index + 1]]
-                )
-                return _TurnStartResult(item.input.content, events, False)
-        primary = claimed[primary_index]
-        started = await self._start_turn(primary)
+            stopped = await self._accept_user_message(item)
+            if stopped is not None:
+                await self.inbox.commit([item.id for item in claimed[: index + 1]])
+                return stopped
+
+        stopped = await self._accept_user_message(claimed[primary_index], new_turn=True)
+        if stopped is None:
+            self.messages.start_turn_at(first)
+            await self._events.emit(Events.TURN_START, TurnStarted(tuple(self.messages), interactive=interactive))
         await self.inbox.commit([item.id for item in claimed])
-        started.events = [*events, *started.events]
-        return started
+        return stopped
 
-    @staticmethod
-    def _user_message_rejected_event() -> LoopEvent:
-        return LoopError(
-            code="user_message_rejected",
-            message="User message was rejected before entering history.",
-        )
-
-    async def _build_turn_context(self, resources) -> _ContextBuildResult:
+    async def _build_turn_context(self, resources) -> _ContextReady | LoopEvent:
         await self.messages.synchronize()
+        revision = self.messages.surface_revision
+        history = self.messages.snapshot()
         build_request = ContextBuildRequest(
-            history=tuple(self.messages),
+            history=history,
             runtime_selection=self.state.metadata.value.runtime_selection,
             user_identity=self.user_identity,
             memory=self.memory,
             runtime_paths=self.state.variables,
             turn=self.turn_count,
-            sandbox_summary="",
             resources=resources,
         )
-        before_context_result = await self._dispatch(
+        before_context_result = await self._events.serial(
             Events.BEFORE_CONTEXT_BUILD,
-            BeforeContextBuild(build_request),
-            short_circuit=True,
+            BeforeContextBuild(build_request)
         )
         if isinstance(before_context_result, ReplaceContextRequest):
             build_request = before_context_result.request
         elif isinstance(before_context_result, HookCompleteTurn):
             if not is_loop_event(before_context_result.result):
                 raise TypeError("CompleteTurn result must be a LoopEvent")
-            return _ContextCompleted(event=before_context_result.result)
+            return before_context_result.result
         elif before_context_result is not None and not isinstance(
             before_context_result, KeepContextRequest
         ):
@@ -975,84 +848,84 @@ class Engine:
         if build_request.resources is not resources:
             raise ValueError("Context preparation cannot replace its resource scope")
         await self._events.emit(CONTEXT_BUILD_INPUTS_READY, build_request)
-        context_messages = await self._events.serial(BUILD_CONTEXT, build_request)
-        if context_messages is None:
+        compiled = await self._events.serial(BUILD_CONTEXT, build_request)
+        if compiled is None:
             raise RuntimeError(f"No context builder handled {BUILD_CONTEXT}")
-        if not isinstance(context_messages, tuple):
-            raise TypeError(
-                f"{BUILD_CONTEXT} must return a tuple of ProviderMessage values"
-            )
+        if not isinstance(compiled, CompiledContext):
+            raise TypeError(f"{BUILD_CONTEXT} must return CompiledContext")
+        if build_request.history is not history:
+            compiled = replace(compiled, canonical_history_count=0)
+        context_messages = compiled.messages
 
-        after_result = await self._dispatch(
+        after_result = await self._events.serial(
             Events.AFTER_CONTEXT_BUILD,
-            AfterContextBuild(context_messages),
-            short_circuit=True,
+            AfterContextBuild(context_messages)
         )
         if isinstance(after_result, ReplaceContext):
             context_messages = after_result.context
         elif isinstance(after_result, HookCompleteTurn):
             if not is_loop_event(after_result.result):
                 raise TypeError("CompleteTurn result must be a LoopEvent")
-            return _ContextCompleted(event=after_result.result)
+            return after_result.result
         elif after_result is not None and not isinstance(after_result, KeepContext):
             raise TypeError(
                 "AfterContextBuild must return KeepContext, ReplaceContext, "
                 "CompleteTurn, or None"
             )
 
-        return _ContextReady(messages=context_messages)
+        return _ContextReady(context_messages, compiled, revision)
 
     async def _prepare_model_request(
         self,
         context_messages: Sequence[ProviderMessage],
         *,
         finalizing: bool,
-    ) -> _ModelRequestResult:
+    ) -> _ModelRequestReady | LoopEvent | None:
         model_request = ModelRequest(
             messages=tuple(context_messages),
             tools=self.tools.schemas(),
             selection=self.state.metadata.value.runtime_selection.model,
         )
         history_revision = self.state.history.surface_revision
-        request_result = await self._dispatch(
+        request_result = await self._events.serial(
             Events.BEFORE_MODEL_REQUEST,
-            BeforeModelRequest(model_request),
-            short_circuit=True,
+            BeforeModelRequest(model_request)
         )
         if isinstance(request_result, ReplaceRequest):
             model_request = request_result.request
         elif isinstance(request_result, HookCompleteTurn):
             if not is_loop_event(request_result.result):
                 raise TypeError("CompleteTurn result must be a LoopEvent")
-            return _ModelRequestCompleted(event=request_result.result)
+            return request_result.result
         elif request_result is not None and not isinstance(request_result, KeepRequest):
             raise TypeError(
                 "BeforeModelRequest must return KeepRequest, ReplaceRequest, "
                 "CompleteTurn, or None"
             )
         if self.state.history.surface_revision != history_revision:
-            return _ModelRequestRebuild()
+            return None
         if finalizing:
             model_request = model_request.model_copy(update={"tools": ()})
         return await self._observe_model_request(model_request)
 
     async def _observe_model_request(
         self, model_request: ModelRequest,
-    ) -> _ModelRequestReady | _ModelRequestRebuild:
+    ) -> _ModelRequestReady | None:
         history_revision = self.state.history.surface_revision
+        message_costs: list[int] = []
         estimated_input_tokens = estimate_request_tokens(
             model_request.messages, model_request.tools,
+            message_costs=message_costs, cost_cache=self._request_token_costs,
         )
-        await self._dispatch(
+        await self._events.emit(
             Events.MODEL_REQUEST_READY,
-            ModelRequestReady(model_request, self.session, estimated_input_tokens),
-            short_circuit=False,
+            ModelRequestReady(model_request, self.session, estimated_input_tokens)
         )
         # MODEL_REQUEST_READY observers inspect the fully transformed request.
         # An observer may compact durable history; if so, this candidate is no
         # longer valid and the outer loop must rebuild it before invocation.
         if self.state.history.surface_revision != history_revision:
-            return _ModelRequestRebuild()
+            return None
         self._log.debug(
             "llm.tools.bound",
             names=[schema.name for schema in model_request.tools],
@@ -1067,7 +940,7 @@ class Engine:
             context_window=model_request.selection.context_window,
             max_output_tokens=model_request.selection.generation.max_output_tokens,
         )
-        return _ModelRequestReady(model_request, estimated_input_tokens)
+        return _ModelRequestReady(model_request, estimated_input_tokens, message_costs)
 
     async def _finish_turn(self, stop_reason: str) -> LoopEvent:
         self._log.info(
@@ -1076,23 +949,20 @@ class Engine:
             reason=stop_reason,
         )
         turn_event = TurnEnded(tuple(self.messages), stop_reason)
-        await self._dispatch(
+        await self._events.emit(
             Events.TURN_END,
-            turn_event,
-            short_circuit=False,
+            turn_event
         )
         try:
-            await self._dispatch(
+            await self._events.emit(
                 Events.ON_STOP,
-                turn_event,
-                short_circuit=False,
+                turn_event
             )
         except BaseException as exc:
             failure_ctx = LoopFailure(tuple(self.messages), exc)
-            await self._dispatch(
+            await self._events.emit(
                 Events.ON_STOP_FAILURE,
-                failure_ctx,
-                short_circuit=False,
+                failure_ctx
             )
             raise
         return LoopTurnEnded(
@@ -1100,17 +970,46 @@ class Engine:
             outcome=TurnFinished(stop_reason=stop_reason),
         )
 
-    def _iteration_limit_notice(self) -> str:
-        return (
-            f"Iteration limit: the tool iteration budget of "
-            f"{self.max_iterations} has been exhausted. Do not call more "
-            "tools. Give the human a concise status, clearly identify "
-            "unfinished work, and state the next required action."
+    def _limit_notice(self, reason: str) -> str:
+        name, limit = (
+            ("Tool call", self.max_tool_calls)
+            if reason == "max_tool_calls"
+            else ("Iteration", self.max_iterations)
         )
+        return (
+            f"{name} limit reached ({limit}). Do not call more tools. Give the human a concise "
+            "status, clearly identify unfinished work, and state the next required action."
+        )
+
+    def interrupt_model_step(self) -> None:
+        reader = self._model_reader
+        if reader is not None and not reader.cancelling():
+            reader.cancel(_STEER_MODEL)
+
+    async def _model_chunks(self, request: ModelRequest):
+        async with aclosing(self.model_client.astream(request)) as chunks:
+            while not self.inbox.has_steer:
+                reader = asyncio.current_task()
+                self._model_reader = reader
+                try:
+                    chunk = await anext(chunks)
+                except StopAsyncIteration:
+                    return
+                except asyncio.CancelledError as error:
+                    # Esc and shutdown must retain ownership of turn cancellation.
+                    if error.args != (_STEER_MODEL,) or reader.cancelling() != 1:
+                        raise
+                    reader.uncancel()
+                    break
+                finally:
+                    self._model_reader = None
+                yield chunk
+        yield _STEER_MODEL
 
     async def _stream_model_response(
         self,
         request: ModelRequest,
+        message_id: MessageId,
     ) -> AsyncIterator[LoopEvent | _ModelResponseEvent]:
         """Stream canonical provider events and return the completed response."""
         aggregate: ModelResponse | None = None
@@ -1118,42 +1017,82 @@ class Engine:
         first_delta_at: float | None = None
         chunk_count = 0
         terminal_seen = False
-        async for chunk in self.model_client.astream(request):
-            chunk_count += 1
-            if terminal_seen:
-                raise RuntimeError(
-                    "Model stream produced an event after its terminal event"
+        interrupted = False
+        text_offset = reasoning_offset = 0
+        text, reasoning = StringIO(), StringIO()
+        async with aclosing(self._model_chunks(request)) as chunks:
+            async for chunk in chunks:
+                if chunk is _STEER_MODEL:
+                    interrupted = True
+                    break
+                chunk_count += 1
+                if terminal_seen:
+                    raise RuntimeError("Model stream produced an event after its terminal event")
+                if isinstance(chunk, (TextDelta, ReasoningDelta, ToolCallDelta)):
+                    if first_delta_at is None:
+                        first_delta_at = time.perf_counter()
+                    if isinstance(chunk, TextDelta):
+                        text.write(chunk.text)
+                        yield AssistantTextDelta(
+                            text=chunk.text, message_id=message_id, offset=text_offset
+                        )
+                        text_offset += len(chunk.text.encode())
+                    elif isinstance(chunk, ReasoningDelta):
+                        reasoning.write(chunk.text)
+                        yield AssistantReasoningDelta(
+                            text=chunk.text, message_id=message_id, offset=reasoning_offset
+                        )
+                        reasoning_offset += len(chunk.text.encode())
+                    else:
+                        yield ToolCallArgumentsDelta(
+                            call_id=chunk.call_id,
+                            name_delta=chunk.name_delta or "",
+                            arguments_delta=chunk.arguments_delta,
+                        )
+                    continue
+                if isinstance(chunk, ModelCompleted):
+                    aggregate = chunk.response
+                    terminal_seen = True
+                    continue
+                if isinstance(chunk, ModelFailed):
+                    raise ProviderFailure(chunk.error)
+                if isinstance(chunk, ModelCancelled):
+                    raise asyncio.CancelledError(chunk.reason)
+                raise TypeError(f"Unsupported model stream event: {type(chunk).__name__}")
+        if interrupted:
+            parts = tuple(
+                part for part in (ReasoningPart(text=reasoning.getvalue()), TextPart(text=text.getvalue()))
+                if part.text
+            )
+            if aggregate is not None:
+                aggregate = aggregate.model_copy(update={"parts": parts, "stop": InterruptedStop()})
+            else:
+                aggregate = ModelResponse(
+                    parts=parts,
+                    stop=InterruptedStop(),
+                    usage=UsageDelta(counters=TokenCounters()),
+                    observed_context=MeasurementUnavailable(reason="interrupted"),
+                    provider_extensions=ProviderExtensions(provider=request.selection.route.provider),
                 )
-            if isinstance(chunk, (TextDelta, ReasoningDelta, ToolCallDelta)):
-                if first_delta_at is None:
-                    first_delta_at = time.perf_counter()
-                if isinstance(chunk, TextDelta):
-                    yield AssistantTextDelta(text=chunk.text)
-                elif isinstance(chunk, ReasoningDelta):
-                    yield AssistantReasoningDelta(text=chunk.text)
-                else:
-                    yield ToolCallArgumentsDelta(
-                        call_id=chunk.call_id,
-                        name_delta=chunk.name_delta or "",
-                        arguments_delta=chunk.arguments_delta,
-                    )
-                continue
-            if isinstance(chunk, ModelCompleted):
-                aggregate = chunk.response
-                terminal_seen = True
-                continue
-            if isinstance(chunk, ModelFailed):
-                raise ProviderFailure(chunk.error)
-            if isinstance(chunk, ModelCancelled):
-                raise asyncio.CancelledError(chunk.reason)
-            raise TypeError(f"Unsupported model stream event: {type(chunk).__name__}")
         if aggregate is None:
             raise RuntimeError("Model stream ended without a terminal event")
         finished = time.perf_counter()
+        if text_offset == 0:
+            for part in aggregate.parts:
+                if isinstance(part, TextPart) and part.text:
+                    yield AssistantTextDelta(
+                        text=part.text, message_id=message_id, offset=text_offset
+                    )
+                    text_offset += len(part.text.encode())
+        if reasoning_offset == 0:
+            for part in aggregate.parts:
+                if isinstance(part, ReasoningPart) and part.text:
+                    yield AssistantReasoningDelta(
+                        text=part.text, message_id=message_id, offset=reasoning_offset
+                    )
+                    reasoning_offset += len(part.text.encode())
         llm_ms = (finished - started) * 1000
-        ttft_ms = (
-            (first_delta_at - started) * 1000 if first_delta_at is not None else None
-        )
+        ttft_ms = (first_delta_at - started) * 1000 if first_delta_at is not None else None
         timing = ModelTiming(
             total_ms=round(llm_ms, 3),
             first_delta_ms=round(ttft_ms, 3) if ttft_ms is not None else None,
@@ -1186,48 +1125,31 @@ class Engine:
 
     async def _publish_state_change(self) -> None:
         """Announce a mutation of the loop-owned state projection."""
-        await self._dispatch(Events.STATE_CHANGED, StateChanged(), short_circuit=False)
+        await self._events.emit(Events.STATE_CHANGED, StateChanged())
 
-    async def _close_interrupted_tool_calls(
-        self,
-        outcome: ToolOutcome,
-    ) -> list[tuple[ToolMessage, str]]:
-        """Close unanswered calls with the terminal outcome of their turn."""
+    async def _close_interrupted_tool_calls(self, outcome: ToolOutcome) -> list[ToolMessage]:
+        """Close unanswered calls in the last assistant batch."""
         await self.messages.synchronize()
-        assistant_index = next(
-            (
-                index
-                for index in range(len(self.messages) - 1, -1, -1)
-                if isinstance(self.messages[index], AssistantMessage)
-                and any(
-                    isinstance(part, ToolCall) for part in self.messages[index].parts
-                )
-            ),
-            None,
-        )
-        if assistant_index is None:
+        answered = set()
+        for message in reversed(self.messages):
+            if not isinstance(message, ToolMessage):
+                break
+            answered.add(message.call.id)
+        else:
             return []
-
-        tail = self.messages[assistant_index + 1 :]
-        if any(not isinstance(message, ToolMessage) for message in tail):
+        if not isinstance(message, AssistantMessage):
             return []
-        answered = {str(message.call.id) for message in tail}
-        calls = tuple(
-            part
-            for part in self.messages[assistant_index].parts
-            if isinstance(part, ToolCall)
-        )
-        missing = [call for call in calls if str(call.id) not in answered]
-        closed: list[tuple[ToolMessage, str]] = []
-        for call in missing:
-            message = ToolMessage(
+        closed = [
+            ToolMessage(
                 id=f"tool-{uuid.uuid4().hex}",
-                call=ToolCallRef(id=call.id, name=call.name),
+                call=ToolCallRef(id=part.id, name=part.name),
                 outcome=outcome,
                 timing=ToolTiming(duration_ms=0),
             )
-            await self.messages.append(message)
-            closed.append((message, call.name))
+            for part in message.parts
+            if isinstance(part, ToolCall) and part.id not in answered
+        ]
+        await self.messages.extend(closed)
         return closed
 
     async def _accept_user_message(
@@ -1235,14 +1157,11 @@ class Engine:
         item: InboxItem,
         *,
         new_turn: bool = False,
-    ) -> _TurnStartResult:
-        user_input = item.input.content
-        accept_result = await self._dispatch(
+    ) -> LoopEvent | None:
+        accept_result = await self._events.serial(
             Events.ON_TURN_INPUT,
-            OnTurnInput(item, tuple(self.messages)),
-            short_circuit=True,
+            OnTurnInput(item, tuple(self.messages))
         )
-        events: list[LoopEvent] = []
         if isinstance(accept_result, AcceptInput):
             accepted_input = accept_result.input
             if accepted_input.model_copy(update={"input": item.input}) != item:
@@ -1250,18 +1169,11 @@ class Engine:
             if type(accepted_input.input) is not type(item.input):
                 raise ValueError("ON_TURN_INPUT cannot change input kind")
         elif isinstance(accept_result, RejectInput):
-            events.append(
-                LoopError(
-                    code="user_message_rejected",
-                    message=accept_result.error,
-                )
-            )
-            return _TurnStartResult(user_input, events, False)
+            return LoopError(code="user_message_rejected", message=accept_result.error)
         elif isinstance(accept_result, HookCompleteTurn):
             if not is_loop_event(accept_result.result):
                 raise TypeError("CompleteTurn result must be a LoopEvent")
-            events.append(accept_result.result)
-            return _TurnStartResult(user_input, events, False)
+            return accept_result.result
         elif accept_result is not None:
             raise TypeError(
                 "OnTurnInput must return AcceptInput, RejectInput, "
@@ -1270,36 +1182,12 @@ class Engine:
         else:
             accepted_input = item
 
-        payload = accepted_input.input
-        user_input = payload.content
-
-        parts = (
-            TextPart(text=user_input),
-            *tuple(MediaPart(artifact=ref) for ref in payload.media),
-        )
-        if isinstance(payload, HumanInput):
-            message = HumanInputMessage(
-                id=accepted_input.id,
-                parts=parts,
-                artifacts=payload.artifacts,
-                steering=accepted_input.target is InboxTarget.NEXT_STEP,
-            )
-        elif isinstance(payload, RuntimeInput):
-            message = RuntimeNoticeMessage(
-                id=accepted_input.id,
-                source=payload.source,
-                event=payload.event,
-                parts=parts,
-                artifacts=payload.artifacts,
-            )
-        else:  # pragma: no cover - InputPayload is a closed discriminated union
-            raise TypeError(f"Unsupported inbox payload: {payload!r}")
+        message: ConversationMessage = message_from_input(accepted_input)
 
         accepted_event = InputAccepted(accepted_input, message, item)
-        accepted_result = await self._dispatch(
+        accepted_result = await self._events.serial(
             Events.INPUT_ACCEPTED,
-            accepted_event,
-            short_circuit=True,
+            accepted_event
         )
         if accepted_result is not None:
             if not isinstance(accepted_result, InputAccepted):
@@ -1324,10 +1212,8 @@ class Engine:
                 )
             message = replacement
 
-        await self.messages.append(message)
+        durable_count = await self.messages.append(message, starts_turn=new_turn)
         if new_turn:
-            durable_count = await self.messages.begin_turn(message.id)
             self.turn_count = (
                 durable_count if durable_count is not None else self.turn_count + 1
             )
-        return _TurnStartResult(user_input, events, True)

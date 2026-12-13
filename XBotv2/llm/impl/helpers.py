@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import base64
 from pathlib import Path
-from collections.abc import Mapping
-from xml.etree import ElementTree
+from threading import Lock
 from XBotv2.core.api.parts import TextPart
 from XBotv2.core.api.provider import ProviderMessage, ProviderTool, ResolvedMediaPart
 from XBotv2.core.api.prompts import prompt_container, prompt_element
+from XBotv2.core.api.cache import SizedLRU
 from XBotv2.core.api.domain import (
     MeasurementUnavailable,
     ObservedContext,
@@ -16,6 +16,9 @@ from XBotv2.core.api.domain import (
     TokenCounters,
     UsageDelta,
 )
+
+_image_cache: SizedLRU[tuple, str] = SizedLRU(max_items=128, max_weight=32 * 1024 * 1024)
+_image_cache_lock = Lock()
 
 
 def tool_content(message: ProviderTool) -> str:
@@ -25,7 +28,18 @@ def tool_content(message: ProviderTool) -> str:
 
 def resolved_image_data(image: ResolvedMediaPart) -> str:
     """Encode bytes from the path already resolved by the context compiler."""
-    return base64.b64encode(Path(image.absolute_path).read_bytes()).decode("ascii")
+    path = Path(image.absolute_path)
+    stat = path.stat()
+    key = (path, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+    with _image_cache_lock:
+        encoded = _image_cache.get(key)
+        if encoded is not None:
+            return encoded
+
+    encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+    with _image_cache_lock:
+        _image_cache.put(key, encoded, len(encoded))
+    return encoded
 
 
 def attachment_prompt(message: ProviderMessage) -> str:
@@ -33,16 +47,16 @@ def attachment_prompt(message: ProviderMessage) -> str:
     children = []
     images = [part for part in message.parts if isinstance(part, ResolvedMediaPart)]
     for image in images:
-        item = image.artifact.model_dump(mode="json")
+        item = image.artifact
         path = image.absolute_path
         children.append(prompt_element(
             "attachment",
             "Use filesystem or shell tools to inspect this file when needed.",
             attributes={
-                "name": item.get("name") or Path(path).name,
-                "media_type": item.get("media_type") or "application/octet-stream",
+                "name": item.name or Path(path).name,
+                "media_type": item.media_type or "application/octet-stream",
                 "path": path,
-                "size": item.get("size"),
+                "size": item.size,
             },
         ))
     return prompt_container("attachments", children) if children else ""

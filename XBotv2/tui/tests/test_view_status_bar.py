@@ -25,7 +25,6 @@ def line(**overrides) -> StatusLine:
         "usage": UsageSnapshot(),
         "context_input_tokens": 0,
         "queue_depth": 0,
-        "activity": "",
         "workspace": "",
         "thread_id": "",
         "thread_kind": "main",
@@ -41,7 +40,6 @@ def plain(model: StatusLine, width: int = 200) -> str:
 def test_status_line_shows_context_without_repeating_turn_activity() -> None:
     model = line(
         facts=StatusFacts(connection=Connection.CONNECTED, server_turn=ServerTurn.RUNNING),
-        activity="turn:3 1.2s",
         context_window=4096,
         context_input_tokens=350,
         model_mode="high",
@@ -49,7 +47,7 @@ def test_status_line_shows_context_without_repeating_turn_activity() -> None:
     shown = plain(model)
     assert "deepseek/v4" in shown
     assert "high" in shown
-    assert "ctx:350/4.1k" in shown
+    assert "ctx 91% left" in shown
     assert "Running" not in shown
     assert "turn:3" not in shown
 
@@ -68,7 +66,25 @@ def test_status_line_preserves_urgent_state_and_thread() -> None:
 def test_context_overflow_is_explicit() -> None:
     shown = plain(line(context_window=4096, context_input_tokens=5700,
                        context_input_estimated=True))
-    assert "ctx:~5.7k/4.1k!" in shown
+    assert "ctx ~over limit" in shown
+
+
+def test_narrow_status_line_keeps_context_percentage() -> None:
+    model = line(context_window=4096, context_input_tokens=1024, context_input_estimated=True)
+    assert plain(model, width=30) == "deepseek/v4 · ctx ~75% left"
+
+
+def test_status_line_uses_the_configured_order_and_preserves_urgent_state() -> None:
+    model = line(
+        facts=StatusFacts(connection=Connection.CONNECTED, interaction=Interaction.PERMISSION),
+        workspace="/home/dev/project",
+        context_window=1000,
+        context_input_tokens=250,
+    )
+    shown = render_status_line(model, width=100, items=("workspace", "context", "model")).plain
+    assert shown.startswith("Approval required")
+    assert shown.index("project") < shown.index("75% left") < shown.index("deepseek/v4")
+    assert render_status_line(model, width=100, items=()).plain == "Approval required"
 
 
 @pytest.mark.parametrize("width", range(1, 120))
@@ -78,7 +94,7 @@ def test_status_line_fits_terminal_cells(width: int) -> None:
         provider="供应商", model="模型-🧠", thread_kind="subagent", thread_id="线程-🙂",
     )
     shown = plain(model, width)
-    assert cell_len(shown) <= width
+    assert all(cell_len(row) <= width for row in shown.splitlines())
     assert not shown.endswith("\u200d")
 
 

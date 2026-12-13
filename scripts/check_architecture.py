@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import ast
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Iterable
 
@@ -20,30 +21,12 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / "XBotv2"
 ENGINE = PACKAGE / "agentloop" / "impl" / "engine.py"
-TOOL_RUNTIME = PACKAGE / "agentloop" / "impl" / "tool_runtime.py"
+TOOL_RUNTIME = PACKAGE / "agentloop" / "impl" / "tools.py"
 AGENTLOOP_EVENTS = PACKAGE / "agentloop" / "api" / "events.py"
 SESSION = PACKAGE / "agentloop" / "impl" / "execution.py"
-BOOTSTRAP = PACKAGE / "bootstrap.py"
-APPLICATION_PLUGIN = PACKAGE / "application" / "plugin.py"
-APPLICATION_CONFIG = PACKAGE / "application_config"
-SESSION_PLUGIN = PACKAGE / "session" / "impl" / "plugin.py"
-SESSION_ENTITY = PACKAGE / "session" / "impl" / "session.py"
-PERSISTENCE_PLUGIN = PACKAGE / "persistence" / "impl" / "plugin.py"
-USAGE_PLUGIN = PACKAGE / "usage" / "impl" / "plugin.py"
-APPLICATION_APP = PACKAGE / "application" / "app.py"
-APPLICATION_BOOT = PACKAGE / "application" / "boot.py"
-AGENT_OPERATIONS = PACKAGE / "agents" / "impl" / "plugin.py"
-APPLICATION_AGENTS = PACKAGE / "application" / "agents.py"
-APPLICATION_MODEL = PACKAGE / "application" / "model.py"
-AGENTS_SERVICE = PACKAGE / "agents" / "impl" / "service.py"
-APPLICATION_CONFIG_SEED = PACKAGE / "application" / "config_seed.py"
-APPLICATION_TREE = PACKAGE / "application" / "tree.py"
-SERVER_APP = PACKAGE / "application" / "server.py"
-HTTP_SERVER = PACKAGE / "server" / "impl" / "http.py"
 ACP_AGENT = PACKAGE / "acp_plugin" / "impl" / "xbot_agent.py"
 XCORE_TREE = PACKAGE / "xcore.yaml"
 TOOLS = (
-    PACKAGE / "agentloop" / "impl" / "tool_service.py",
     TOOL_RUNTIME,
     PACKAGE / "agentloop" / "impl" / "tool_registry.py",
 )
@@ -192,6 +175,7 @@ class Violation:
         return f"{relative}:{self.line}: {self.rule}: {self.detail}"
 
 
+@lru_cache(maxsize=96)
 def _tree(path: Path) -> ast.Module:
     return ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
 
@@ -208,27 +192,22 @@ def _literal_string(node: ast.AST | None, path: Path | None = None) -> str | Non
         return node.value
     if not isinstance(node, ast.Name) or path is None:
         return None
-    # Follow the actual imported declaration, including local import aliases.
-    for statement in _tree(path).body:
-        if not isinstance(statement, ast.ImportFrom) or not statement.module:
-            continue
-        for alias in statement.names:
-            if (alias.asname or alias.name) != node.id:
+    tree = _tree(path)
+    value = _assignment_value(tree.body, node.id)
+    if value is None:
+        for statement in tree.body:
+            if not isinstance(statement, ast.ImportFrom) or not statement.module:
                 continue
-            declaration_path = _module_path(statement.module)
-            if declaration_path is None:
-                return None
-            value = _assignment_value(_tree(declaration_path).body, alias.name)
-            constructor = value.func if isinstance(value, ast.Call) else None
-            if isinstance(constructor, ast.Subscript):
-                constructor = constructor.value
-            if (
-                isinstance(value, ast.Call)
-                and isinstance(constructor, ast.Name)
-                and constructor.id == "ServiceKey"
-                and value.args
-            ):
-                return _literal_string(value.args[0])
+            alias = next((item for item in statement.names if (item.asname or item.name) == node.id), None)
+            if alias is not None:
+                source = _module_path(statement.module)
+                if source is not None:
+                    value = _assignment_value(_tree(source).body, alias.name)
+                break
+    if isinstance(value, ast.Call) and value.args:
+        constructor = value.func.value if isinstance(value.func, ast.Subscript) else value.func
+        if isinstance(constructor, ast.Name) and constructor.id == "ServiceKey":
+            return _literal_string(value.args[0])
     return None
 
 
@@ -290,30 +269,6 @@ def _plugin_source(module: str) -> Path | None:
     return path if path.is_file() else _module_path(module)
 
 
-def _plugin_class(path: Path) -> ast.ClassDef | None:
-    tree = _tree(path)
-    class_name: str | None = None
-    for node in tree.body:
-        if not isinstance(node, ast.Assign) or not any(
-            isinstance(target, ast.Name) and target.id == "plugin"
-            for target in node.targets
-        ):
-            continue
-        if isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name):
-            class_name = node.value.func.id
-            break
-    if class_name is None:
-        return None
-    return next(
-        (
-            node
-            for node in tree.body
-            if isinstance(node, ast.ClassDef) and node.name == class_name
-        ),
-        None,
-    )
-
-
 @dataclass(frozen=True)
 class PluginSpec:
     entry_id: str
@@ -326,25 +281,11 @@ class PluginSpec:
     provided: frozenset[str]
 
 
-def _provided_services(node: ast.AST, path: Path) -> set[str]:
-    services: set[str] = set()
-    for item in ast.walk(node):
-        if not isinstance(item, ast.Call) or not isinstance(item.func, ast.Attribute):
-            continue
-        if item.func.attr not in {"set", "provide"} or not item.args:
-            continue
-        service = _literal_string(item.args[0], path)
-        if service:
-            services.add(service)
-    return services
-
-
-def _facet_declaration(tree, facet, field):
-    for node in tree.body:
-        if isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and target.value.id == facet and target.attr == field:
-                    return node.value
+def _facet_declaration(function):
+    for decorator in function.decorator_list:
+        if (isinstance(decorator, ast.Call) and isinstance(decorator.func, ast.Name)
+                and decorator.func.id == "facet"):
+            return {item.arg: item.value for item in decorator.keywords}
     return None
 
 
@@ -379,9 +320,18 @@ def _plugin_specs() -> list[PluginSpec]:
             if not isinstance(facet, (ast.FunctionDef, ast.AsyncFunctionDef)) or facet.name not in {"mount_process", "mount_session", "mount_thread"}:
                 continue
             kind = facet.name.removeprefix("mount_")
-            required, optional = _inject_values(_resolved_declaration(_facet_declaration(tree, facet.name, "inject"), tree), path)
-            provided = _string_values(_resolved_declaration(_facet_declaration(tree, facet.name, "provide"), tree), path)
-            specs.append(PluginSpec(str(entry.get("id") or module)+":"+facet.name, module+":"+facet.name, frozenset({kind}), path, facet.lineno, frozenset(required), frozenset(optional), frozenset(provided)))
+            declaration = _facet_declaration(facet)
+            if declaration is None:
+                continue
+            def services(field):
+                value = _resolved_declaration(declaration.get(field), tree)
+                return frozenset(_string_values(value, path))
+
+            specs.append(PluginSpec(
+                f"{entry.get('id') or module}:{facet.name}", f"{module}:{facet.name}",
+                frozenset({kind}), path, facet.lineno,
+                services("inject"), services("optional"), services("provide"),
+            ))
     return specs
 
 
@@ -597,9 +547,11 @@ def check_runtime_ownership() -> list[Violation]:
         if not facets:
             violations.append(Violation(path, 1, "scope-facets", "plugin must declare at least one scope facet"))
         for facet in facets:
-            for field in ("inject", "provide"):
-                if _facet_declaration(tree, facet.name, field) is None:
-                    violations.append(Violation(path, facet.lineno, "scope-facet-declaration", f"{facet.name} must declare {field}"))
+            if _facet_declaration(facet) is None:
+                violations.append(Violation(
+                    path, facet.lineno, "scope-facet-declaration",
+                    f"{facet.name} must use @facet",
+                ))
     return violations
 
 
@@ -723,6 +675,11 @@ def _plugin_roots() -> set[str]:
     return roots
 
 
+def _core_plugin_roots() -> set[str]:
+    declaration = _assignment_value(_tree(PACKAGE / "runtime.py").body, "CORE_PLUGINS")
+    return set(ast.literal_eval(declaration).values())
+
+
 def _public_import_violation(
     *,
     path: Path,
@@ -796,6 +753,12 @@ def _public_import_violation(
 def check_plugin_imports() -> list[Violation]:
     violations: list[Violation] = []
     plugin_roots = _plugin_roots()
+    core_plugins = _core_plugin_roots()
+    optional_plugins = {
+        owner
+        for owner in plugin_roots - core_plugins
+        if any((PACKAGE / owner / name).is_file() for name in ("plugin.py", "impl/plugin.py"))
+    }
     for owner in sorted(plugin_roots):
         root = PACKAGE / owner
         if not root.is_dir():
@@ -875,6 +838,12 @@ def check_plugin_imports() -> list[Violation]:
                 else:
                     modules = []
                 for module in modules:
+                    if owner in core_plugins and _module_root(module) in optional_plugins:
+                        violations.append(Violation(
+                            path, node.lineno, "core-optional-plugin-import",
+                            f"core plugin imports optional plugin {module}",
+                        ))
+                        continue
                     violation = _public_import_violation(
                         path=path,
                         owner=owner,
@@ -1117,6 +1086,16 @@ def _required_cycles(specs: list[PluginSpec], profile: str) -> list[list[PluginS
 def check_plugin_dependencies() -> list[Violation]:
     violations: list[Violation] = []
     specs = _plugin_specs()
+    core_plugins = _core_plugin_roots()
+    core_specs = [spec for spec in specs if spec.path.relative_to(PACKAGE).parts[0] in core_plugins]
+    core_services = {service for spec in core_specs for service in spec.provided}
+    optional_services = {service for spec in specs for service in spec.provided} - core_services
+    for spec in core_specs:
+        if dependencies := (spec.required | spec.optional) & optional_services:
+            violations.append(Violation(
+                spec.path, spec.line, "core-optional-plugin-service",
+                f"core plugin injects optional plugin services: {', '.join(sorted(dependencies))}",
+            ))
     seen_modules: set[str] = set()
     for spec in specs:
         if spec.module in seen_modules:

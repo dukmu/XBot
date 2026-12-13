@@ -3,7 +3,9 @@
 import asyncio
 import json
 from contextlib import asynccontextmanager
+from pathlib import Path
 import pytest
+from XBotv2.core.api.artifacts import ArtifactRef
 from XBotv2.core.api.domain import (
     CompletedStop,
     GenerationSettings,
@@ -16,10 +18,34 @@ from XBotv2.core.api.domain import (
     UsageDelta,
 )
 from XBotv2.core.api.parts import TextPart
-from XBotv2.core.api.provider import ModelRequest, ProviderUser
+from XBotv2.core.api.provider import ModelRequest, ProviderUser, ResolvedMediaPart
 from XBotv2.llm.impl.base import BaseProvider
+from XBotv2.llm.impl.helpers import resolved_image_data
 from XBotv2.llm.impl.provider_errors import normalize_sdk_provider_error
 from XBotv2.core.api.stream import ModelCompleted, ModelFailed, ModelResponse, TextDelta
+
+
+def test_media_encoding_reuses_a_file_and_detects_replacement(tmp_path, monkeypatch):
+    path = tmp_path / "image"
+    path.write_bytes(b"abc")
+    image = ResolvedMediaPart(
+        artifact=ArtifactRef(id="image"), absolute_path=str(path),
+    )
+    reads = []
+    read = Path.read_bytes
+
+    def count(path):
+        reads.append(path)
+        return read(path)
+
+    monkeypatch.setattr(Path, "read_bytes", count)
+    assert resolved_image_data(image) == resolved_image_data(image) == "YWJj"
+    assert reads == [path]
+    replacement = tmp_path / "replacement"
+    replacement.write_bytes(b"def")
+    replacement.replace(path)
+    assert resolved_image_data(image) == "ZGVm"
+    assert reads == [path, path]
 
 
 def request() -> ModelRequest:
@@ -123,6 +149,26 @@ async def test_retry_exhaustion_is_reported_as_non_retryable_failure():
     assert events[0].error.code == "retry_exhausted"
     assert events[0].error.retryable is False
     assert events[0].error.provider_details["retries"] == 1
+
+
+async def test_retry_budget_covers_wait_for_first_output_on_retry(monkeypatch):
+    monkeypatch.setattr("XBotv2.llm.impl.base._RETRY_WINDOW", 0.025)
+
+    class NoOutputOnRetry(TransientFailureThenSuccess):
+        async def _astream_once(self, _request):
+            self.calls += 1
+            if self.calls == 1:
+                raise ConnectionError("temporary disconnect")
+            await asyncio.Future()
+            yield completed()
+
+    provider = NoOutputOnRetry()
+    async with asyncio.timeout(1):
+        events = [event async for event in provider.astream(request())]
+    assert provider.calls == 2
+    assert len(events) == 1
+    assert isinstance(events[0], ModelFailed)
+    assert events[0].error.code == "retry_exhausted"
 
 
 @pytest.mark.asyncio

@@ -2,31 +2,32 @@
 
 from __future__ import annotations
 from XBotv2.agentloop.api.models import PendingInputData
+from XBotv2.agentloop.api.context import RequestContext
 
-import re
 import secrets
 from dataclasses import dataclass
-from collections.abc import AsyncIterator, Iterable
+from contextlib import AbstractAsyncContextManager
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol, TypeVar
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 from XBotv2.core.api.history import HistoryPage
-from XBotv2.core.api.messages import CompactionSummaryMessage, ConversationMessage
 from XBotv2.core.api.metadata import ThreadMetadata
 from XBotv2.core.api.timing import SessionStats
-from XBotv2.core.api.domain import EventScope, InboxTarget, UsageSnapshot
+from XBotv2.core.api.messages import ConversationMessage
+from XBotv2.core.api.domain import EventScope, UsageSnapshot
 from XBotv2.session.api.records import ConversationRecord
-from XBotv2.interactions.api.contracts import InteractionReceipt
-from XBotv2.interactions.api.models import UserInputRequest
-from XBotv2.permissions.api.models import PermissionRequest
+from XBotv2.session.api.replay import ReplaySubscriptionPort
 
 if TYPE_CHECKING:
     from XBotv2.core.api.providers import Provider
+    from XBotv2.llm.api.contracts import ModelSelectionOverride
+    from XBotv2.persistence.api.contracts import WriteLease
+    from XBotv2.session.api.storage import StagedThread, ThreadFacts, ThreadRepository
 
 
 SessionMode = Literal["new", "resume"]
-PendingInteraction = UserInputRequest | PermissionRequest
+PendingInteraction = dict[str, JsonValue]
 
 
 def new_session_id() -> str:
@@ -72,30 +73,7 @@ class SessionEventFrame:
     event: SessionEvent
 
 
-class SessionEventSubscription(AsyncIterator[SessionEventFrame], Protocol):
-    """A live cursor over one session's event stream."""
-
-    async def aclose(self) -> None: ...
-
-
-def compaction_summary_text(messages: Iterable[ConversationMessage]) -> str:
-    """Read the summary text out of a compaction replacement.
-
-    The replacement message carries the summary inside a
-    ``conversation_summary`` prompt container; clients render that text as
-    the expandable compaction entry.
-    """
-    for message in messages:
-        content = (
-            message.summary if isinstance(message, CompactionSummaryMessage) else ""
-        )
-        match = re.search(
-            r"<conversation_summary[^>]*>([\s\S]*?)</conversation_summary>",
-            content,
-        )
-        if match:
-            return match.group(1).strip()
-    return ""
+SessionEventSubscription = ReplaySubscriptionPort[SessionEventFrame]
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,6 +101,7 @@ class OpenThread:
     no_plugins: bool
     selected_agent: str | None = None
     model_override: Provider | None = None
+    selection_override: ModelSelectionOverride | None = None
 
 
 class OpenedThread(BaseModel):
@@ -176,6 +155,7 @@ class ThreadSummary(BaseModel):
     message_count: int = 0
     usage: UsageSnapshot = Field(default_factory=UsageSnapshot)
     session_stats: SessionStats = Field(default_factory=SessionStats)
+    latest_context: RequestContext | None = None
     pending_interactions: tuple[str, ...] = ()
     status_slots: dict[str, str] = Field(default_factory=dict)
     workspace_root: str = ""
@@ -211,6 +191,7 @@ class HistoryChanged:
     messages: tuple[ConversationMessage, ...]
     operation: str
     turns: int = 0
+    transcript_changed: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -222,6 +203,13 @@ class SessionResourceChanged:
 @dataclass(frozen=True, slots=True)
 class SessionResourceRemoved:
     session_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class SessionCatalogChange:
+    revision: int
+    session_id: str
+    workspace_root: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -243,19 +231,36 @@ class ThreadInfo:
 
 
 class SessionsPort(Protocol):
+    def stage_import(self, facts: ThreadFacts) -> AbstractAsyncContextManager[StagedThread]: ...
     def thread_repository(self, session_id: str, thread_id: str): ...
+    def storage_lease(self, session_id: str) -> AbstractAsyncContextManager[WriteLease]: ...
+    def bind_thread_repository(self, session_id: str, thread_id: str):
+        """Bind a new repository to the current storage lease."""
+        ...
 
     """Transport-neutral process API for persistent sessions and threads."""
 
     async def new_thread_id(self, session_id: str, agent_ref: str) -> str: ...
+    async def require_thread(self, session_id: str, thread_id: str) -> None:
+        """Require a live or published thread without loading its summary."""
+        ...
     async def locate(self, session_id: str, thread_id: str) -> Context: ...
     async def scopes(self, session_id: str) -> tuple[Context, ...]: ...
+    def hold_session_writer(
+        self, session_id: str, thread_id: str,
+    ) -> AbstractAsyncContextManager[ThreadRepository]: ...
     def session_exists(self, session_id: str) -> bool: ...
     async def open(self, request: OpenSession) -> Context: ...
     async def catalog_summary(self, session_id: str) -> SessionSummary: ...
 
     async def list_sessions(self, *, limit: int = 100, cursor: str | None = None, workspace_root: str | None = None) -> SessionPage: ...
+    async def catalog_changes(
+        self, after: int, *, limit: int = 100
+    ) -> tuple[SessionCatalogChange, ...]: ...
     async def session_summary(self, session_id: str) -> SessionSummary: ...
+    async def change_workspace(
+        self, session_id: str, directory: str, *, expected_workspace: str,
+    ) -> SessionSummary: ...
     async def rename_session(self, session_id: str, title: str) -> SessionSummary: ...
     async def fork_session(self, session_id: str) -> str: ...
     async def delete_session(self, session_id: str) -> None: ...
@@ -275,15 +280,19 @@ class SessionsPort(Protocol):
 
 
 from xcore.api.context import Context
+from xcore.api.events import EventKey
 from xcore.api.services import ServiceKey
 
 SESSION_INFO: ServiceKey[SessionInfo] = ServiceKey("session_info")
 THREAD_INFO: ServiceKey[ThreadInfo] = ServiceKey("thread_info")
 SESSIONS: ServiceKey[SessionsPort] = ServiceKey("sessions")
 
+THREAD_OPENED: EventKey[Context] = EventKey("session/thread-opened")
+
 
 class ThreadEvents(Protocol):
     sequence: int
+    oldest_sequence: int
     subscriber_count: int
 
     def publish(self, event: SessionEvent, *, scope: EventScope = ...) -> None: ...

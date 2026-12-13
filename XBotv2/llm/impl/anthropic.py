@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from typing import AsyncIterator
+from anthropic import Omit
 from anthropic.types import MessageDeltaUsage, Usage
 from pydantic import JsonValue
 from XBotv2.core.api.provider import (
@@ -31,6 +32,7 @@ from XBotv2.core.api.stream import (
 )
 from XBotv2.core.api.domain import (
     CompletedStop,
+    GenerationSettings,
     LengthLimitedStop,
     ModelStop,
     ProviderExtensions,
@@ -41,10 +43,9 @@ from XBotv2.core.api.domain import (
 )
 from XBotv2.core.api.tools import ToolCall
 from XBotv2.llm.impl.base import BaseProvider
-from XBotv2.llm.impl.helpers import attachment_prompt, provider_usage, resolved_image_data, tool_content
-from XBotv2.llm.impl.config import merge_request_extras
+from XBotv2.llm.impl.helpers import resolved_image_data
+from XBotv2.core.api.domain import merge_json_objects
 from XBotv2.llm.impl.client import _parse_tool_args, _provider_arguments
-from XBotv2.llm.impl.provider_errors import normalize_sdk_provider_error, provider_context_overflow
 
 
 @dataclass(slots=True)
@@ -113,7 +114,7 @@ class AnthropicProvider(BaseProvider):
         api_key: str,
         base_url: str | None,
         extra_body: dict[str, JsonValue] | None = None,
-        extra_headers: dict[str, str] | None = None,
+        extra_headers: dict[str, str | Omit] | None = None,
         max_retries: int | None = None,
         retry_backoff_factor: float = 0.5,
         request_timeout_seconds: float | None = 60.0,
@@ -127,21 +128,18 @@ class AnthropicProvider(BaseProvider):
             request_timeout_seconds=request_timeout_seconds,
             input_modalities=input_modalities,
         )
-        kwargs: dict[str, JsonValue] = {
+        kwargs = {
             "api_key": api_key, "max_retries": 0,
             "timeout": request_timeout_seconds,
         }
         if base_url:
             kwargs["base_url"] = base_url
         self._extra_body = {} if extra_body is None else dict(extra_body)
-        if extra_headers:
-            kwargs["default_headers"] = dict(extra_headers)
+        self._extra_headers = dict(extra_headers) if extra_headers else None
         self.client = AsyncAnthropic(**kwargs)
 
-    # Anthropic reports an oversized prompt as a 400 invalid_request_error
-    # whose message names the limit, and as a 413 request_too_large body.
-    _OVERFLOW_TYPES = frozenset({"request_too_large"})
-    _OVERFLOW_STATUSES = frozenset({413})
+    # A token limit is reported in the validation message. HTTP 413 concerns bytes.
+    _OVERFLOW_TYPES: frozenset[str] = frozenset()
     _OVERFLOW_MESSAGE_PREFIXES = (
         "prompt is too long",
         "input tokens exceed",
@@ -151,13 +149,22 @@ class AnthropicProvider(BaseProvider):
         await self.client.close()
 
     def normalize_provider_error(self, error: Exception):
+        from XBotv2.llm.impl.provider_errors import (
+            normalize_sdk_provider_error,
+            provider_context_overflow,
+        )
+
         overflow = provider_context_overflow(
             error,
             types=self._OVERFLOW_TYPES,
-            statuses=self._OVERFLOW_STATUSES,
             message_prefixes=self._OVERFLOW_MESSAGE_PREFIXES,
         )
         return overflow if overflow is not None else normalize_sdk_provider_error(error)
+
+    def _generation_options(self, settings: GenerationSettings) -> dict[str, JsonValue]:
+        if settings.mode.kind == "reasoning":
+            return {"output_config": {"effort": settings.mode.effort}}
+        return {}
 
     async def _astream_once(
         self,
@@ -180,11 +187,8 @@ class AnthropicProvider(BaseProvider):
             api_kwargs["tools"] = [
                 anthropic_tool_schema(tool) for tool in request.tools
             ]
-        derived_extra_body: dict[str, JsonValue] = {}
-        if selection.generation.mode.kind == "reasoning":
-            derived_extra_body["reasoning_effort"] = selection.generation.mode.effort
-        extra_body = merge_request_extras(
-            derived_extra_body,
+        extra_body = merge_json_objects(
+            self._generation_options(selection.generation),
             self._extra_body,
         )
         if extra_body:
@@ -195,7 +199,9 @@ class AnthropicProvider(BaseProvider):
         response_model = selection.route.model
         stop_reason = ""
 
-        stream = await self.client.messages.create(stream=True, **api_kwargs)
+        stream = await self.client.messages.create(
+            stream=True, extra_headers=self._extra_headers, **api_kwargs,
+        )
         try:
             async for event in stream:
                 event_type = event.type
@@ -478,26 +484,6 @@ def anthropic_tool_schema(tool: ToolSchema) -> dict[str, JsonValue]:
         "description": tool.description,
         "input_schema": tool.parameters,
     }
-
-
-def normalize_anthropic_usage(
-    *,
-    input_tokens: int,
-    output_tokens: int,
-    cache_read_input_tokens: int,
-    cache_creation_input_tokens: int,
-):
-    return provider_usage(
-        input_tokens=input_tokens,
-        output_tokens=output_tokens,
-        context_tokens=(
-            input_tokens
-            + cache_read_input_tokens
-            + cache_creation_input_tokens
-        ),
-        cache_read_input_tokens=cache_read_input_tokens,
-        cache_creation_input_tokens=cache_creation_input_tokens,
-    )
 
 
 def _merge_anthropic_usage(

@@ -2,15 +2,13 @@
 
 **A readable, plugin-extensible client/server agent runtime.**
 
-XBotv2 is a from-scratch AI agent runtime built around one rule: the agent
-loop only does three things — **call the model, run the returned tools,
-repeat**. Everything else lives in plugins that communicate through events
-and injected services, never by reaching into the loop.
+XBotv2 is a Python agent runtime. AgentLoop calls the model, runs its Tools,
+and manages each thread's turns. Capabilities attach through the XCore
+plugin tree, typed events, and injected services.
 
 ![Python](https://img.shields.io/badge/python-3.11%2B-blue)
-![Protocol](https://img.shields.io/badge/protocol-v3-1f6feb)
+![Protocol](https://img.shields.io/badge/protocol-v3%20%2B%20v4-1f6feb)
 ![Plugin runtime](https://img.shields.io/badge/plugins-XCore-7C3AED)
-![Tests](https://img.shields.io/badge/tests-700%2B-brightgreen)
 
 ## Highlights
 
@@ -29,19 +27,23 @@ and injected services, never by reaching into the loop.
 - **Unified filesystem tools.** `read`, `edit`, `path`, and `search` cover
   UTF-8, binary, media, diffs, path operations, and search — one permission
   path per concrete operation.
-- **One job lifecycle for background work.** Background shell commands and
-  subagents share a single `JobRegistry` with `wait` / `read` / `cancel`.
-- **Workspace-native.** `AGENTS.md` is read for every model request,
-  `<workspace>/.agents/*.md` define workspace Agents, and
-  `<workspace>/.xbot/plugins.yaml` overlays the plugin tree — all owned by
-  the `workspace_instructions` plugin.
+- **Delegation and background Shell.** Jobs manages background Shell
+  processes. Subagents manages independent child threads and their
+  lifecycles. TUI shows child approval requests and returns decisions
+  to the requesting thread.
+- **Workspace-native.** Agents contributes `AGENTS.md` and resolves roles
+  from `<workspace>/.agents/*.md`.
+  Config applies `<workspace>/.xbot/plugins.yaml`.
 - **Multiple clients, one protocol.** Textual TUI, Web workbench, terminal,
   and an Agent Client Protocol (ACP v1) adapter over the same HTTP/SSE
   (protocol v3) transport.
 - **Provider-neutral adapters.** MiniMax, OpenAI, Anthropic, LM Studio, and
   Mock behind one normalized `Message` / `ModelResponse` contract.
-- **Evaluation-driven.** A HarnessBench (104 tasks) + Inspect harness with
-  per-commit result archives drives iteration instead of "tests are green".
+- **Bounded conversation recovery.** The SQLite backend indexes history pages.
+  Compact replaces the model working set and preserves the full transcript.
+- **Built-in handbook.** Open `/xbot-plugin-development` in TUI, or ask the
+  Agent about XBot. The same guide covers user workflows, runtime design,
+  and plugin development.
 
 ## Quick start
 
@@ -49,11 +51,11 @@ and injected services, never by reaching into the loop.
 # install the workspace (Python 3.11+, uv)
 uv sync
 
-# interactive TUI client
+# interactive TUI client, with OPENCODEGO_API_KEY set in the environment
 uv run xbot tui --workspace ./output
 
-# one-shot: run one prompt through the full loop and exit
-uv run xbot once --provider minimax "Hello"
+# try a local session without an API key
+uv run xbot once --provider mock "Hello"
 
 # HTTP/SSE API server
 uv run xbot serve
@@ -67,20 +69,69 @@ uv run xbot acp
 
 `xbot once` is non-interactive: `ask_user` and `request_permission` are
 hidden, and permission rules that require confirmation fail closed instead of
-waiting forever. Run `uv run xbot --help` for every mode and option.
+waiting forever. Use `--session <id>` to continue a saved session with a new
+prompt. The exit status is 0 for a completed input, 1 for an execution failure,
+2 for incorrect arguments or startup configuration, and 130 for cancellation.
+The completed answer goes to stdout and execution notices go to stderr.
+Run `uv run xbot --help` for every mode and option.
+
+The wheel also installs `xbot-web-tools`, a stdio MCP worker that exposes
+`web_search` and `web_fetch` for clients such as xbot_cpp. It starts without a
+model or session store. The worker shares the Python browser plugin's public URL
+policy, search and text extraction. For proxied page fetches, set `SOCKS_PROXY`
+to a SOCKS5 proxy to preserve both the checked destination IP and HTTPS hostname.
+
+Interactive browser tools use the optional `browser` extra. Install it in the
+XBot environment, then install Chromium for that environment.
+
+```bash
+python -m pip install 'xbotv2[browser]'
+python -m playwright install chromium
+```
+
+### Sessions
+
+Python starts in a fresh data directory on first use. List sessions and use an
+ID to continue in the CLI or terminal client.
+
+```sh
+xbot once --data-dir ./xbot-data --provider mock "Start the release notes"
+xbot session list --data-dir ./xbot-data
+xbot tui --data-dir ./xbot-data --session "$SESSION_ID"
+```
+
+Use a ZIP package to export the current thread's workset and its referenced
+attachments. Import creates a new session and prints its ID. Use `--provider`
+on import to select a provider available on the destination.
+
+```sh
+xbot session export workset.zip --session "$SESSION_ID" --data-dir ./xbot-data
+xbot session import workset.zip --workspace ./target-workspace --data-dir ./target-data
+```
+
+A thread restores its saved working set and reads older conversation records by
+page. In Textual, `/recover` recalls text from a turn interrupted by service exit.
+`/jobs history` shows background jobs saved in that thread and can read captured
+shell output after a restart.
+
+Read the [storage guide](XBotv2/docs/persistence.md), [compatibility policy](XBotv2/docs/compatibility.md) and [upgrade instructions](XBotv2/docs/releases.md) before changing versions.
 
 ## Configuration
 
 Runtime data defaults to `~/.xbot` (`XBOT_DATA_DIR` / `XBOT_HOME` /
 `--data-dir` override it); the workspace defaults to the startup directory;
-the provider defaults to `minimax`. On first run XBotv2 seeds the global user
+the provider defaults to `opencode-go`. On first run XBotv2 seeds the global user
 tree into `<data-dir>/config/plugins.yaml`, which overlays the bundled
-`xcore.yaml` tree.
+`xcore.yaml` tree. The installed tree lists built-in settings and the complete
+provider and model presets. Put your overrides in the global, workspace, or
+session file.
 
 ```text
 ~/.xbot/                         # default runtime data
 ├── config/plugins.yaml          # global user tree overlay (seeded on first run)
-└── sessions/<session-id>/threads/<thread>/...
+├── .agents/skills/xbot-plugin-development/
+├── storage/state.sqlite3
+└── sessions/<session-id>/       # session configuration and artifact bodies
 
 <workspace>/
 ├── AGENTS.md                    # workspace instructions, read per request
@@ -88,21 +139,37 @@ tree into `<data-dir>/config/plugins.yaml`, which overlays the bundled
 └── .xbot/plugins.yaml           # workspace plugin overlay
 ```
 
-Provider credentials use the same YAML expansion boundary as other settings:
+To read a provider credential from the environment when the provider is used,
+set `api_key_env` to the name of its variable:
 
 ```yaml
 - id: llm
   config:
     providers:
       minimax:
-        api_key: "$${env:MINIMAX_API_TOKEN}"
+        api_key_env: MINIMAX_API_TOKEN
         request_timeout_seconds: 60
 ```
 
-`$${env:NAME}` is expanded before YAML entries are validated; an unset
-variable is a configuration error. `request_timeout_seconds` bounds the whole
-provider operation, including adapter retries, and reports `provider_timeout`
-through the normal turn error stream.
+The bundled remote providers use this form. An explicit, nonempty
+`api_key` takes precedence. Use `api_key_env` for optional provider entries.
+The general `$${env:NAME}` syntax still requires the variable at configuration
+load. The provider reports transport timeouts through the normal turn error
+stream.
+
+Set `OPENCODEGO_API_KEY` to use the default DeepSeek V4.1 Flash model through
+OpenCode Go. It accepts text and images and defaults to `high` reasoning
+effort. In the TUI, `/attach <path>` attaches an image to the next message,
+and `/effort` shows the available levels for the current model. The generic
+`$${session_id}` variable expands into the `x-opencode-session` request
+header for each thread in the session, including after reopening it.
+
+Open `/settings` or click it beneath the composer. Choose a plugin to see the
+inherited values for the selected scope. Select Override to edit a value and
+Reset to inherit it again. Runtime variables lists the current thread's
+read-only `$${name}` values. Plugin overlay opens the YAML source. Ctrl+F
+searches source, Ctrl+G reviews changes, and Ctrl+S saves. Close keeps unsaved
+edits for the next `/settings`. Use `/reload` to apply saved local settings.
 
 Provider definitions live in the `llm` plugin's tree config; sessions,
 rollout history, usage, and artifacts are stored per
@@ -132,7 +199,7 @@ flowchart LR
         CORE["core data contracts"]
     end
     subgraph Plugins
-        P["permissions · sandbox · persistence · usage · skills · MCP ·<br/>agents · workspace_instructions · goal · todo · compact · browser …"]
+        P["permissions · sandbox · persistence · usage · skills · MCP ·<br/>agents · goal · todo · compact · browser …"]
     end
     TUI --> UDS
     WEB --> HTTP
@@ -153,12 +220,11 @@ build Agent internals.
 
 ## Plugins
 
-Everything beyond the loop is a plugin: `permissions`, `sandbox`,
-`permission_request` (approval), `persistence`, `usage`, `compact`,
+The runtime mounts owners including `permissions`, `sandbox`,
+`persistence`, `usage`, `compact`,
 `interactions`, `skills`, `mcp`, `agents`, `goal`, `todolist`, `browser`,
-`token_manager`, `content_cache`, and `workspace_instructions` — wired by the
-plugin tree in `xcore.yaml`. Workspace extensions and Agent definitions are
-discovered by `workspace_instructions`, so a same-named workspace Agent
+and `content_cache` through the plugin tree in `xcore.yaml`. Agents owns
+workspace instructions and role definitions. Config owns plugin overrides. A same-named workspace Agent
 overrides built-ins and data-root definitions.
 
 ## Tool system
@@ -166,27 +232,31 @@ overrides built-ins and data-root definitions.
 The `agentloop` tool service registers, guards, validates, and dispatches
 tools. Tool owners capture their own invocation dependencies; the executor
 never looks up permissions, sandbox, approval, or job services. Built-in
-tools include the merged filesystem quartet (`read` / `edit` / `path` /
-`search`), shell with background jobs, `ask_user`, `send_message`,
-`request_permission`, and the subagent suite (`spawn_subagent` /
-`wait_subagent` / `read_subagent` / `cancel_subagent`). Skills (SKILL.md) and
-MCP servers register tools through the same registry.
+tools include `read`, `edit`, `path`, `search`, `shell`, `job`,
+`ask_user`, `request_permission`, `request_sandbox_access`,
+`subagent`, and `interact`. Skills and MCP register through the same
+registry. Available tools depend on the active plugin tree and Agent role.
+Grouped tools can be found with `discover_tools`.
 
 ## Development
 
 ```bash
-uv run pytest                # XBotv2 suite (700+ tests)
+uv run pytest               # XBotv2 suite
 uv run pytest XCore/tests -q # plugin runtime suite
 PYTHONPATH=.:XCore uv run python scripts/check_architecture.py
 ```
+
+Use Ruff to format changed Python files. Run `ruff format <files>` to apply the
+style in `pyproject.toml` and `ruff format --check <files>` to check it.
 
 The architecture check fails when loop/tool code crosses plugin ownership
 boundaries — run it before committing refactors. Documentation starts at
 [`XBotv2/docs/README.md`](XBotv2/docs/README.md), with the
 [plugin system](XBotv2/docs/plugins.md), [security](XBotv2/docs/security.md),
 [persistence](XBotv2/docs/persistence.md), and [HTTP API](XBotv2/docs/http-api.md)
-as the short entry points. Detailed contracts and router references live in
-the bundled `xbot-plugin-development` skill.
+as entry points. The bundled [product and development handbook](XBotv2/.agents/skills/xbot-plugin-development/SKILL.md)
+is available from an installed runtime. Start with [Using XBot](XBotv2/.agents/skills/xbot-plugin-development/references/using-xbot.md)
+or [First plugin](XBotv2/.agents/skills/xbot-plugin-development/references/first-plugin.md).
 
 ## License
 

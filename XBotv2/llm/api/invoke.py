@@ -1,17 +1,42 @@
 """Execute a complete auxiliary model request."""
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+from XBotv2.core.api.domain import ModelRoute, ResolvedModelSelection
 from XBotv2.core.api.provider import ModelRequest
 from XBotv2.core.api.providers import ProviderFailure
 from XBotv2.core.api.stream import (
     ModelCancelled, ModelCompleted, ModelFailed, ModelResponse,
     ReasoningDelta, TextDelta, ToolCallDelta,
 )
-from XBotv2.llm.api.contracts import ModelPort
+from XBotv2.llm.api.contracts import LlmServicePort, ModelPort, ProviderUse
+
+
+@asynccontextmanager
+async def auxiliary_model(
+    providers: LlmServicePort,
+    current: ModelPort,
+    selection: ResolvedModelSelection,
+    route: ModelRoute | None,
+) -> AsyncIterator[tuple[ModelPort | ProviderUse, ResolvedModelSelection]]:
+    """Borrow a fixed provider for one auxiliary call without rebinding the thread."""
+    if route is None:
+        yield current, selection
+        return
+    provider = providers.provider_config(route.provider)
+    model = provider.resolve(route.model)
+    resolved = model.selection(route.provider)
+    lease = providers.acquire(provider, model)
+    try:
+        yield lease, resolved
+    finally:
+        await lease.close()
 
 
 async def invoke_llm(
-    llm: ModelPort,
+    llm: ModelPort | ProviderUse,
     request: ModelRequest,
 ) -> ModelResponse:
     """Run one unbound auxiliary model call and return the merged response.

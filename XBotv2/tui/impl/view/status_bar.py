@@ -3,14 +3,20 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Iterator, Mapping
-import regex
-from rich.text import Text
+from pathlib import PurePath
+from typing import Mapping
 from rich.cells import cell_len
+from rich.console import Console
+from rich.style import Style
+from rich.text import Text
+from textual.events import Resize
 from textual.widgets import Static
 from XBotv2.core.api.domain import ProviderMeasured, UsageSnapshot
+from XBotv2.tui.impl.config import DEFAULT_STATUS_LINE, StatusLineItem
 from XBotv2.tui.impl.state import SUBAGENT_THREAD_KIND, SessionState
-from XBotv2.tui.impl.status import Status, StatusFacts, derive, status_label
+from XBotv2.tui.impl.status import ServerTurn, Status, StatusFacts, derive, status_label
+from XBotv2.tui.impl.turn_metrics import TurnMetrics, cache_hit_rate, elapsed_label, input_total
+from XBotv2.tui.impl.view.display import terminal_label
 
 _BADGE_STYLE: dict[Status, str] = {
     Status.CONNECTING: "dim",
@@ -23,22 +29,23 @@ _BADGE_STYLE: dict[Status, str] = {
     Status.INTERRUPTING: "dim",
     Status.ERROR: "red",
 }
+_PENDING_STATUSES = {Status.APPROVAL_REQUIRED, Status.WAITING_USER}
 
 STATUS_BAR_CSS = """
 StatusBar {
-    height: 1;
+    height: auto;
+    min-height: 1;
     width: 1fr;
-    padding: 0 1;
+    background: ansi_default;
+    color: ansi_default;
+    text-style: dim;
 }
 """
 
 
 @dataclass(frozen=True)
 class StatusLine:
-    """Everything the status line may show.
-
-    Urgent state comes from ``facts``; context is dropped as the terminal narrows.
-    """
+    """Facts shared by the footer, preview, and status report."""
 
     facts: StatusFacts
     session_label: str = ""
@@ -52,10 +59,13 @@ class StatusLine:
     context_input_tokens: int = 0
     context_input_estimated: bool = False
     queue_depth: int = 0
-    activity: str = ""
     workspace: str = ""
     thread_id: str = ""
     thread_kind: str = ""
+    session_id: str = ""
+    thread_name: str = ""
+    last_turn: TurnMetrics | None = None
+    git_branch: str = ""
 
 
 def status_line_for(
@@ -63,7 +73,6 @@ def status_line_for(
     *,
     session_label: str = "",
     workspace: str = "",
-    activity: str = "",
 ) -> StatusLine:
     """Build the model from the session state; the view adds no facts of its own."""
     context_input_tokens, context_input_estimated = _context_usage(state.usage)
@@ -79,64 +88,280 @@ def status_line_for(
         usage=state.usage,
         context_input_tokens=context_input_tokens,
         context_input_estimated=context_input_estimated,
-        queue_depth=len(state.queue),
-        activity=activity,
-        workspace=state.thread.workspace_root if state.thread and state.thread.workspace_root else workspace,
+        queue_depth=len(state.human_queue),
+        workspace=state.thread.workspace_root
+        if state.thread and state.thread.workspace_root
+        else workspace,
         thread_id=state.thread_id,
         thread_kind=state.thread_kind,
+        session_id=state.session_id,
+        thread_name=state.title,
+        last_turn=state.last_turn_metrics,
     )
 
 
-def render_status_line(model: StatusLine, *, width: int) -> Text:
-    """Render one row of at most ``width`` columns."""
+def render_status_line(
+    model: StatusLine, *, width: int, items: tuple[StatusLineItem, ...] = DEFAULT_STATUS_LINE
+) -> Text:
+    """Wrap between selected items and preserve every value."""
     width = max(1, width)
     status = derive(model.facts)
-    label = status_label(status, model.facts)
-    segments: list[tuple[str, str]] = []
-    if status not in {Status.READY, Status.RUNNING} or model.facts.jobs_running:
-        segments.append((label, _BADGE_STYLE[status]))
-    segments.extend(_optional_segments(model))
+    segments: list[tuple[str, str | Style]] = []
+    if status not in {Status.READY, Status.RUNNING}:
+        style = Style.parse(_BADGE_STYLE[status])
+        if status in _PENDING_STATUSES:
+            style += Style(meta={"@click": "app.pending_interaction"})
+        segments.append((status_label(status, model.facts, include_jobs=False), style))
+    if model.thread_kind == SUBAGENT_THREAD_KIND:
+        segments.append((f"subagent:{model.thread_id}", "bold"))
+    if model.queue_depth and "queue" not in items:
+        segments.append((f"queued:{model.queue_depth}", "dim"))
+    segments.extend(
+        (f"{name} {value}", "yellow")
+        for name, value in model.status_slots.items()
+        if name.startswith("warning(")
+    )
+    values = _item_values(model)
+    for item in dict.fromkeys(items):
+        if item == "run-state" and status not in {Status.READY, Status.RUNNING}:
+            continue
+        if value := values.get(item):
+            segments.append((value, "dim"))
+
     rendered = Text()
-    for text, style in segments:
-        remaining = width - cell_len(rendered.plain)
-        separator = 2 if rendered.plain else 0
-        if cell_len(text) + separator > remaining:
-            if not rendered.plain:
-                rendered.append(_clip(text, remaining), style=style)
-            break
-        if separator:
-            rendered.append("  ", style="dim")
-        rendered.append(text, style=style)
+    column = 0
+    for value, style in segments:
+        piece = Text(terminal_label(value), style=style)
+        count = cell_len(piece.plain)
+        if column and column + 3 + count <= width:
+            rendered.append(" · ", style="dim")
+            column += 3
+        elif column:
+            rendered.append("\n")
+            column = 0
+        if count > width:
+            lines = piece.wrap(_CONSOLE, width, overflow="fold")
+            rendered.append(Text("\n").join(lines))
+            column = cell_len(lines[-1].plain)
+        else:
+            rendered.append(piece)
+            column += count
     return rendered
 
 
-def _optional_segments(model: StatusLine) -> Iterator[tuple[str, str]]:
-    if model.thread_kind == SUBAGENT_THREAD_KIND:
-        yield f"subagent:{model.thread_id}", "bold"
-    if model.queue_depth:
-        yield f"queued:{model.queue_depth}", "dim"
-    if model.provider or model.model:
-        yield "/".join(x for x in (model.provider, model.model) if x), ""
-    if model.model_mode:
-        yield model.model_mode, "dim"
-    context = _context_segment(model)
-    if context is not None:
-        yield context
-    for name, value in model.status_slots.items():
-        yield f"{name}:{value}", "dim"
+_CONSOLE = Console()
 
 
-def _context_segment(model: StatusLine) -> tuple[str, str] | None:
-    if model.context_window > 0 and model.context_input_tokens > 0:
-        marker = "~" if model.context_input_estimated else ""
-        overflow = model.context_input_tokens > model.context_window
-        return (
-            f"ctx:{marker}{_compact_count(model.context_input_tokens)}"
-            f"/{_compact_count(model.context_window)}"
-            f"{'!' if overflow else ''}",
-            "red" if overflow else "",
+def _item_values(model: StatusLine) -> dict[str, str]:
+    tokens = model.usage.total_counters
+    total_input = input_total(tokens)
+    hit = cache_hit_rate(tokens)
+    window, used = model.context_window, model.context_input_tokens
+    remaining = max(0, window - used)
+    marker = "~" if model.context_input_estimated else ""
+    context = f"ctx {marker}{remaining * 100 // window}% left" if window else ""
+    if window and used > window:
+        context = f"ctx {marker}over limit"
+    name = "/".join(part for part in (model.provider, model.model) if part)
+    model_and_reasoning = f"{name} ({model.model_mode})" if name and model.model_mode else name
+    turn = model.last_turn
+    return {
+        "model": name,
+        "model-with-reasoning": model_and_reasoning,
+        "reasoning": model.model_mode,
+        "provider": model.provider,
+        "agent": f"agent {model.agent_name}" if model.agent_name else "",
+        "workspace": PurePath(model.workspace).name or model.workspace,
+        "current-dir": model.workspace,
+        "project-name": PurePath(model.workspace).name,
+        "git-branch": model.git_branch,
+        "permissions": model.status_slots.get("sandbox", "")
+        or model.status_slots.get("permissions", ""),
+        "context": context,
+        "context-remaining": context,
+        "context-used": f"ctx {marker}{used * 100 // window}% used" if window else "",
+        "context-window-size": f"{_compact_count(window)} ctx" if window else "",
+        "tokens": f"{_compact_count(total_input)} in / {_compact_count(tokens.output)} out",
+        "used-tokens": f"{marker}{_compact_count(used)} ctx tokens" if window else "",
+        "total-input-tokens": f"{_compact_count(total_input)} in",
+        "total-output-tokens": f"{_compact_count(tokens.output)} out",
+        "cache-hit-rate": f"{hit:.0%} cache hit" if hit is not None else "",
+        "input-rate": f"{turn.input_rate:,.1f} in t/s"
+        if turn and turn.input_rate is not None
+        else "",
+        "output-rate": f"{turn.output_rate:,.1f} out t/s"
+        if turn and turn.output_rate is not None
+        else "",
+        "session": f"session:{model.session_label}" if model.session_label else "",
+        "session-id": model.session_id,
+        "thread-id": model.thread_id,
+        "thread-name": model.thread_name,
+        "run-state": status_label(derive(model.facts), model.facts),
+        "queue": f"{model.queue_depth} queued",
+        "plugin": " · ".join(
+            f"{name} {value}"
+            for name, value in model.status_slots.items()
+            if not name.startswith("warning(")
+        ),
+    }
+
+
+def status_report(model: StatusLine, state: SessionState) -> str:
+    """Describe the attached thread and label the measurement boundaries."""
+    sections: list[str] = []
+    values = _item_values(model)
+    counters = model.usage.total_counters
+    turn = model.last_turn
+    stats = state.thread.session_stats if state.thread else None
+    request = state.latest_context
+    snapshot = state.thread.latest_context if state.thread else None
+    if snapshot is not None and (
+        request is None or (snapshot.turn, snapshot.step) > (request.turn, request.step)
+    ):
+        request = snapshot
+    running = state.facts.server_turn is ServerTurn.RUNNING or state.facts.turn_open
+    current_step = request.step if request is not None and request.turn == state.turn else None
+
+    def group(title: str, rows: tuple[tuple[str, str], ...]) -> None:
+        if sections:
+            sections.append("")
+        sections.append(title)
+        sections.extend(f"  {name}: {terminal_label(value)}" for name, value in rows if value)
+
+    group(
+        "Runtime",
+        (
+            ("Model", values["model-with-reasoning"] or "Unavailable"),
+            ("Agent", model.agent_name),
+            ("Workspace", model.workspace),
+            ("Branch", model.git_branch),
+            ("Permissions", values["permissions"]),
+            (
+                "Session",
+                " · ".join(
+                    dict.fromkeys(part for part in (model.session_label, model.session_id) if part)
+                ),
+            ),
+            ("Thread", " · ".join(part for part in (model.thread_id, model.thread_kind) if part)),
+            ("State", values["run-state"]),
+            ("Turn", f"{state.turn} · {'running' if running else 'latest'}" if state.turn else "—"),
+            ("Step", str(current_step) if current_step is not None else "—"),
+            (
+                "Pending",
+                " · ".join(
+                    f"{count} {label}"
+                    for count, label in (
+                        (model.queue_depth, "queued"),
+                        (len(state.pending_interactions), "interactions"),
+                        (len(state.delegated_approvals), "delegated approvals"),
+                    )
+                    if count
+                ),
+            ),
+        ),
+    )
+    total = input_total(counters)
+    hit = cache_hit_rate(counters)
+    context = "Unavailable"
+    if model.context_window:
+        used = model.context_input_tokens
+        basis = "estimate" if model.context_input_estimated else "provider"
+        context = f"{used:,} / {model.context_window:,} tokens · {max(0, model.context_window - used):,} remaining"
+        if model.usage.latest_turn_observation is not None:
+            context += f" · {basis}"
+    group(
+        "Context and thread usage",
+        (
+            ("Context", context),
+            (
+                "Input",
+                f"{total:,} tokens · {counters.input:,} uncached · {counters.cache_read:,} cache read · {counters.cache_create:,} cache creation",
+            ),
+            ("Output", f"{counters.output:,} tokens"),
+            ("Cache hit rate", f"{hit:.1%} of input tokens" if hit is not None else "Unavailable"),
+            (
+                "Cache writes",
+                f"{counters.prompt_cache_write:,} provider-reported tokens"
+                if counters.prompt_cache_write
+                else "",
+            ),
+        ),
+    )
+    if request is not None:
+        labels = (
+            ("instructions", "Instructions"), ("injections", "Context injections"),
+            ("conversation", "Conversation"), ("tool_results", "Tool results"),
+            ("compaction", "Compaction summary"), ("tool_schemas", "Tool schemas"),
         )
-    return None
+        group("Latest model request", (
+            ("Request", f"Turn {request.turn} · Step {request.step} · {request.provider}/{request.model}"),
+            ("Estimated input", f"~{request.estimated_tokens:,} tokens"),
+            *((label, f"~{count:,} tokens") for key, label in labels
+              if (count := request.token_breakdown.get(key))),
+            ("Output budget", f"{request.output_reservation:,} tokens"),
+            ("Prompt sources", ", ".join(request.prompt_sources or ())),
+            ("Tools in request", str(len(request.tools))),
+        ))
+    group(
+        "Last turn",
+        (
+            (
+                "Elapsed",
+                elapsed_label(turn.elapsed) if turn and turn.elapsed is not None else "Unavailable",
+            ),
+            (
+                "Tokens",
+                f"{input_total(turn.tokens):,} input · {turn.tokens.output:,} output"
+                if turn and turn.usage_observed
+                else "Unavailable",
+            ),
+            ("Model requests", str(turn.model_requests) if turn and turn.model_requests else ""),
+            (
+                "Uncached input",
+                f"{turn.tokens.input:,} tokens" if turn and turn.usage_observed else "",
+            ),
+            (
+                "Cache hit rate",
+                f"{rate:.1%} of input tokens"
+                if turn and (rate := cache_hit_rate(turn.tokens)) is not None
+                else "Unavailable",
+            ),
+            (
+                "Input rate",
+                f"{values['input-rate']} · time to first delta"
+                if values["input-rate"]
+                else "Unavailable",
+            ),
+            (
+                "Output rate",
+                f"{values['output-rate']} · decode time"
+                if values["output-rate"]
+                else "Unavailable",
+            ),
+        ),
+    )
+    if stats and stats.steps:
+        group(
+            "Thread timing",
+            (
+                ("Model steps", f"{stats.steps:,}"),
+                (
+                    "Model / tool time",
+                    f"{stats.llm_ms / 1000:,.2f}s model · {stats.tool_ms / 1000:,.2f}s tools",
+                ),
+                (
+                    "Mean first delta",
+                    f"{stats.ttft_ms / stats.ttft_steps:,.0f} ms" if stats.ttft_steps else "",
+                ),
+                (
+                    "Output rate",
+                    f"{1000 * stats.decode_tokens / stats.decode_ms:,.1f} out t/s"
+                    if stats.decode_ms
+                    else "",
+                ),
+            ),
+        )
+    return "\n".join(sections)
 
 
 def _compact_count(value: int) -> str:
@@ -156,36 +381,48 @@ def _context_usage(snapshot: UsageSnapshot) -> tuple[int, bool]:
     return observation.estimated_input_tokens, True
 
 
-def _clip(label: str, width: int) -> str:
-    """Shorten to ``width`` columns, marking that something was cut."""
-    if width <= 0:
-        return ""
-    if cell_len(label) <= width:
-        return label
-    marker = "…"
-    available = max(0, width - cell_len(marker))
-    result: list[str] = []
-    used = 0
-    for cluster in regex.findall(r"\X", label):
-        cluster_width = cell_len(cluster)
-        if used + cluster_width > available:
-            break
-        result.append(cluster)
-        used += cluster_width
-    return "".join(result) + marker
-
-
 class StatusBar(Static):
-    """One row showing the derived status and the detail that fits."""
+    """Ordered status items in the available terminal width."""
 
     DEFAULT_CSS = STATUS_BAR_CSS
 
-    def show(self, model: StatusLine, *, width: int | None = None) -> None:
-        content = render_status_line(model, width=width or self.size.width or 80)
+    def __init__(
+        self, *, items: tuple[StatusLineItem, ...] = DEFAULT_STATUS_LINE, id: str | None = None
+    ):
+        super().__init__(id=id)
+        self.items = items
+        self._model: StatusLine | None = None
+
+    def show(self, model: StatusLine) -> None:
+        if self._model == model:
+            return
+        self._model = model
+        self._show_at_width(self.size.width)
+
+    def set_items(self, items: tuple[StatusLineItem, ...]) -> None:
+        self.items = items
+        self._show_at_width(self.size.width)
+
+    def on_resize(self, event: Resize) -> None:
+        self._show_at_width(event.size.width)
+
+    def _show_at_width(self, width: int) -> None:
+        if self._model is None or width <= 0:
+            return
+        content = render_status_line(self._model, width=width, items=self.items)
         if self.content != content:
             self.update(content)
 
 
+def shortcut_hint() -> Text:
+    return Text("? Shortcuts", style=Style(dim=True, meta={"@click": "app.shortcuts"}))
+
+
 __all__ = [
-    "STATUS_BAR_CSS", "StatusBar", "StatusLine",
-    "render_status_line", "status_line_for"]
+    "STATUS_BAR_CSS",
+    "StatusBar",
+    "StatusLine",
+    "shortcut_hint",
+    "render_status_line",
+    "status_line_for",
+]

@@ -16,7 +16,6 @@ from XBotv2.core.api.artifacts import ArtifactKind
 from XBotv2.core.api.domain import InboxTarget, MessageId, ToolCallId, ToolTiming
 from XBotv2.core.api.messages import HumanInputMessage, ToolMessage
 from XBotv2.core.api.parts import TextPart
-from xcore.api.context import Context
 from XBotv2.core.api.tools import (
     ContinueTurn,
     ToolCallRef,
@@ -47,7 +46,6 @@ async def test_externalized_content_keeps_the_complete_utf8_original(artifact_st
 
     assert result is not None
     assert result.original.kind is ArtifactKind.CONTEXT
-    assert result.original_chars == len(source)
     assert (await artifact_store.read(result.original)) == source.encode("utf-8")
     assert (await artifact_store.exists(result.original))
     assert result.preview.startswith("start")

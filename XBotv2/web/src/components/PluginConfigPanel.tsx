@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type Dispatch, type SetStateAction } from "react";
+import { XBotApiError } from "../api/client";
 import type { JsonObject, PluginConfigCatalog, PluginConfigDescriptor, PluginConfigScope } from "../api/types";
 import { SchemaForm } from "./SchemaForm";
 import { type JsonSchema, isRecord, schemaErrors } from "./schemaForm";
@@ -6,18 +7,31 @@ import { type JsonSchema, isRecord, schemaErrors } from "./schemaForm";
 export interface PluginConfigPanelProps {
   sessionId?: string;
   threadId?: string;
-  scope?: PluginConfigScope;
+  scope: PluginConfigScope;
+  edits: PluginConfigEdits;
+  setEdits: Dispatch<SetStateAction<PluginConfigEdits>>;
   load: (sessionId: string, threadId: string, scope: PluginConfigScope) => Promise<PluginConfigCatalog>;
   update: (sessionId: string, threadId: string, pluginId: string, scope: PluginConfigScope, revision: string, config: JsonObject) => Promise<PluginConfigCatalog>;
 }
 
-/** In-progress edits for one plugin layer, valid only for its `key`. */
 interface ConfigDraft {
-  key: string;
+  revision: string;
   config: JsonObject;
   text: string;
   error: string;
 }
+
+interface SaveFailure {
+  message: string;
+  saved?: { revision: string; config: JsonObject };
+}
+
+interface PluginConfigEdit {
+  draft?: ConfigDraft;
+  failure?: SaveFailure;
+}
+
+export type PluginConfigEdits = Record<string, PluginConfigEdit>;
 
 /** Recursive layer merge, matching how the server resolves a configuration. */
 function mergeLayers(base: JsonObject, overlay: JsonObject): JsonObject {
@@ -36,15 +50,14 @@ function scopeTitle(scope: PluginConfigScope): string {
 export function PluginConfigPanel({
   sessionId,
   threadId,
-  scope: fixedScope,
+  scope,
+  edits,
+  setEdits,
   load,
   update,
 }: PluginConfigPanelProps) {
-  const [selectedScope, setSelectedScope] = useState<PluginConfigScope>(fixedScope || "workspace");
-  const scope = fixedScope || selectedScope;
   const [catalog, setCatalog] = useState<PluginConfigCatalog | null>(null);
   const [selectedId, setSelectedId] = useState("");
-  const [draft, setDraft] = useState<ConfigDraft | null>(null);
   const [status, setStatus] = useState("idle");
 
   useEffect(() => {
@@ -77,17 +90,35 @@ export function PluginConfigPanel({
     [plugins, selectedId],
   );
 
-  // The draft is keyed by layer+plugin: a selection change simply falls back to
-  // the stored layer instead of needing a synchronizing effect.
-  const draftKey = `${scope}:${selected?.plugin_id ?? ""}`;
-  const active = draft?.key === draftKey ? draft : null;
-  const stored = selected?.scope_config ?? null;
+  const layerOwner = scope === "session" ? sessionId : scope === "workspace" ? catalog?.workspace_root : undefined;
+  const editKey = (pluginId = "") => JSON.stringify([scope, layerOwner, pluginId]);
+  const key = editKey(selected?.plugin_id);
+  const active = edits[key]?.draft;
+  const failure = edits[key]?.failure;
+  const stored = failure?.saved?.config ?? selected?.scope_config ?? null;
   const config = active?.config ?? stored;
   const jsonDraft = active?.text ?? JSON.stringify(stored, null, 2);
   const jsonError = active?.error ?? "";
 
+  const changeEdit = (change: (entry: PluginConfigEdit) => PluginConfigEdit) => {
+    setEdits((current) => {
+      const entry = change(current[key] ?? {});
+      const next = { ...current };
+      if (entry.draft || entry.failure) next[key] = entry;
+      else delete next[key];
+      return next;
+    });
+  };
+
+  const revision = failure?.saved?.revision ?? active?.revision ?? catalog?.revision;
+  const setDraft = (value: Omit<ConfigDraft, "revision">) => {
+    if (revision !== undefined) {
+      changeEdit((entry) => ({ ...entry, draft: { ...value, revision } }));
+    }
+  };
+
   const applyConfig = (next: JsonObject) => {
-    setDraft({ key: draftKey, config: next, text: JSON.stringify(next, null, 2), error: "" });
+    setDraft({ config: next, text: JSON.stringify(next, null, 2), error: "" });
   };
 
   const editJson = (text: string) => {
@@ -96,10 +127,9 @@ export function PluginConfigPanel({
       if (!value || typeof value !== "object" || Array.isArray(value)) {
         throw new Error("Configuration must be a JSON object.");
       }
-      setDraft({ key: draftKey, config: value as JsonObject, text, error: "" });
+      setDraft({ config: value as JsonObject, text, error: "" });
     } catch (error) {
       setDraft({
-        key: draftKey,
         config: config ?? {},
         text,
         error: error instanceof Error ? error.message : String(error),
@@ -108,14 +138,26 @@ export function PluginConfigPanel({
   };
 
   const save = async () => {
-    if (!sessionId || !threadId || !catalog || !selected || !selected.editable || !config) return;
+    if (!sessionId || !threadId || revision === undefined || !selected?.editable || !config) return;
     setStatus("Saving…");
     try {
-      const updated = await update(sessionId, threadId, selected.plugin_id, scope, catalog.revision, config);
+      const updated = await update(sessionId, threadId, selected.plugin_id, scope, revision, config);
       setCatalog(updated);
+      changeEdit((entry) => entry.draft === active || !entry.draft
+        ? {}
+        : { draft: { ...entry.draft, revision: updated.revision } });
       setStatus("Saved");
     } catch (error) {
-      setStatus(error instanceof Error ? error.message : String(error));
+      const writtenRevision = error instanceof XBotApiError && error.code === "configuration_refresh_failed"
+        ? error.details.revision : undefined;
+      changeEdit((entry) => ({
+        ...entry,
+        failure: {
+          message: error instanceof Error ? error.message : String(error),
+          saved: typeof writtenRevision === "string" ? { revision: writtenRevision, config } : failure?.saved,
+        },
+      }));
+      setStatus("ready");
     }
   };
 
@@ -134,14 +176,15 @@ export function PluginConfigPanel({
   const errorCount = Object.keys(errors).length;
   const dirty = JSON.stringify(config) !== JSON.stringify(stored) || Boolean(jsonError);
   const saving = status === "Saving…";
-  const canSave = Boolean(selected?.editable) && dirty && errorCount === 0 && !jsonError && !saving;
-  const statusLine = dirty
+  const retryRefresh = !dirty && Boolean(failure?.saved);
+  const canSave = Boolean(selected?.editable) && (dirty || retryRefresh) && errorCount === 0 && !jsonError && !saving;
+  const statusLine = saving ? status : dirty
     ? errorCount === 1
       ? "1 field needs attention"
       : errorCount > 1
         ? `${errorCount} fields need attention`
         : "Unsaved changes"
-    : status === "ready" || status === "idle" ? "" : status;
+    : retryRefresh ? "Saved to disk" : status === "ready" || status === "idle" ? "" : status;
 
   const renderItem = (plugin: PluginConfigDescriptor) => (
     <button
@@ -153,7 +196,7 @@ export function PluginConfigPanel({
       onClick={() => setSelectedId(plugin.plugin_id)}
     >
       <span>{plugin.plugin_id}</span>
-      {draft?.key === `${scope}:${plugin.plugin_id}` && <span className="plugin-config-dot" aria-hidden="true" />}
+      {edits[editKey(plugin.plugin_id)]?.draft && <span className="plugin-config-dot" aria-hidden="true" />}
     </button>
   );
 
@@ -172,16 +215,6 @@ export function PluginConfigPanel({
       {catalog && (
         <div className="plugin-config-layout">
           <aside className="plugin-config-browser">
-            {!fixedScope && (
-              <label className="plugin-config-scope">
-                <span>Scope</span>
-                <select aria-label="Scope" value={scope} onChange={(event) => setSelectedScope(event.target.value as PluginConfigScope)}>
-                  <option value="workspace">Workspace</option>
-                  <option value="global">Global</option>
-                  <option value="session">Session</option>
-                </select>
-              </label>
-            )}
             <nav className="plugin-config-list" aria-label="Plugin configurations">
               {configurable.map(renderItem)}
             </nav>
@@ -206,15 +239,18 @@ export function PluginConfigPanel({
               <span className="plugin-config-actions">
                 <small className={`plugin-config-status${dirty ? " dirty" : ""}`} aria-live="polite">{statusLine}</small>
                 {selected?.editable && dirty && (
-                  <button type="button" className="secondary-button" onClick={() => setDraft(null)}>Discard</button>
+                  <button type="button" className="secondary-button" onClick={() => {
+                    changeEdit(() => ({ failure: failure?.saved ? failure : undefined }));
+                  }}>Discard</button>
                 )}
                 {selected?.editable && (
                   <button type="button" className="primary-button" disabled={!canSave} onClick={() => void save()}>
-                    Save plugin configuration
+                    {retryRefresh ? "Retry refresh" : "Save plugin configuration"}
                   </button>
                 )}
               </span>
             </div>
+            {failure && !saving && <p className="schema-field-error" role="alert">{failure.message}</p>}
 
             {selected && (
               <>

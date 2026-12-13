@@ -79,6 +79,7 @@ class StatusFacts:
     interrupt: Interrupt = Interrupt.NONE
     jobs_running: int = 0
     last_error: str | None = None
+    model_unavailable: bool = False
 
 
 _LABELS: dict[Status, str] = {
@@ -117,14 +118,16 @@ def derive(facts: StatusFacts) -> Status:
     return Status.READY
 
 
-def status_label(status: Status, facts: StatusFacts) -> str:
+def status_label(status: Status, facts: StatusFacts, *, include_jobs: bool = True) -> str:
     """Human-readable status, including background work.
 
     Background jobs are part of "is it busy", so they are surfaced here rather
     than only in a separate Tasks panel that can contradict this line.
     """
     label = _LABELS[status]
-    if facts.jobs_running <= 0:
+    if status is Status.DISCONNECTED and facts.model_unavailable:
+        label = "Model unavailable"
+    if not include_jobs or facts.jobs_running <= 0:
         return label
     noun = "task" if facts.jobs_running == 1 else "tasks"
     return f"{label} · {facts.jobs_running} {noun} running"

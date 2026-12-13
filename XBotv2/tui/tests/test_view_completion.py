@@ -113,8 +113,8 @@ def test_the_index_is_clamped_when_the_matches_shrink() -> None:
     wide = move(completion_for(registry(), "/"), 3)
     assert wide.index == 3
     narrow = completion_for(registry(), "/statu", index=wide.index)
-    assert [spec.name for spec in narrow.matches] == ["status"]
-    assert narrow.index == 0
+    assert [spec.name for spec in narrow.matches] == ["status", "statusline"]
+    assert narrow.index == 1
 
 
 # --- accepting ------------------------------------------------------------

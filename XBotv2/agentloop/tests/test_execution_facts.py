@@ -2,22 +2,53 @@ import asyncio
 
 import pytest
 
-from XBotv2.agentloop.api.contracts import AGENT_LOOP
+from XBotv2.agentloop.api.contracts import AGENT_LOOP, HumanInput, InboxItem
 from XBotv2.agentloop.api.events import Events
-from XBotv2.agentloop.api.outputs import ExecutionEnded, LoopTurnStarted
+from XBotv2.agentloop.api.outputs import ExecutionEnded, LoopTurnEnded, LoopTurnStarted
 from XBotv2.agentloop.api.storage import ARCHIVE, ExecutionRecord
+from XBotv2.core.api.domain import InboxTarget
 from XBotv2.core.api.paths import RuntimePaths
 from XBotv2.core.api.stream import ModelCompleted
 from XBotv2.llm.impl.mock import MockLLM
 from XBotv2.session.api.contracts import THREAD_EVENTS
+from XBotv2.session.api.events import InputConsumedEvent, QueueReplacedEvent
 from XBotv2.tests.runtime import thread_scope
-from XBotv2.main import open_runtime
+from XBotv2.runtime import open_runtime
 
 
 async def wait_idle(loop):
     async with asyncio.timeout(10):
         while loop.busy:
             await asyncio.sleep(.005)
+
+
+async def test_inbox_stream_republishes_released_input_without_replaying_consumption(tmp_path):
+    scope = await thread_scope(
+        paths=RuntimePaths.from_data_dir(tmp_path / "data"), llm_override=MockLLM(),
+    )
+    inbox = scope.require(AGENT_LOOP).inbox
+    stream = scope.require(THREAD_EVENTS).subscribe()
+    try:
+        await inbox.submit(InboxItem(
+            id="retry", target=InboxTarget.NEXT_TURN, input=HumanInput(content="retry me"),
+        ), wake=False)
+        await inbox.claim_turn()
+        await inbox.reconcile(lambda _: None)
+        await inbox.claim_turn()
+        await inbox.commit(["retry"])
+        async with asyncio.timeout(5):
+            payloads = []
+            async for frame in stream:
+                payloads.append(frame.event)
+                if isinstance(frame.event, InputConsumedEvent):
+                    break
+        assert [
+            tuple(item.message_id for item in event.items)
+            for event in payloads if isinstance(event, QueueReplacedEvent)
+        ] == [("retry",), (), ("retry",), ()]
+    finally:
+        await stream.aclose()
+        await scope.root.close()
 
 
 async def test_execution_events_and_cold_archive(tmp_path):
@@ -46,8 +77,13 @@ async def test_execution_events_and_cold_archive(tmp_path):
         assert failure.final_message_id is None
         observed = []
         async with asyncio.timeout(5):
-            while not any(isinstance(frame.event, ExecutionEnded) and frame.event.execution.turn_id == failure.turn_id for frame in observed):
-                observed.append(await anext(events))
+            while True:
+                frame = await anext(events)
+                observed.append(frame)
+                if isinstance(frame.event, ExecutionEnded) and frame.event.execution.turn_id == failure.turn_id:
+                    break
+        ended = next(frame.event for frame in observed if isinstance(frame.event, LoopTurnEnded))
+        assert ended.duration_ms is not None and ended.model_requests == 1
         failed_frames = [frame for frame in observed if getattr(frame.scope, "turn_id", None) == failure.turn_id]
         assert not any(isinstance(frame.event, LoopTurnStarted) for frame in failed_frames)
         assert failed_frames[-1].event.execution == failure
@@ -60,18 +96,24 @@ async def test_execution_events_and_cold_archive(tmp_path):
         archive = root.require(ARCHIVE)
         assert await archive.latest_execution("s", "main") == failure
         assert (await archive.message("s", "main", result.final_message_id)).kind == "assistant"
+        page = await archive.display_page("s", "main")
+        assert [(item.id, item.turn_end) for item in page.items if item.turn_end] == [
+            (result.final_message_id, ended),
+        ]
     finally:
         await root.close()
     root = await open_runtime(paths=paths)
     try:
-        from XBotv2.persistence.api.contracts import PERSISTENCE
+        from XBotv2.session.api.contracts import SESSIONS
+
+        sessions = root.require(SESSIONS)._repository
         running = ExecutionRecord(turn_id="crashed", input_ids=("three",), status="running")
-        claim = root.require(PERSISTENCE).acquire("s")
+        claim = sessions.claim("s")
         try:
             archive = root.require(ARCHIVE)
-            await archive._execution_start("s", "main", running)
+            await archive._store("s", "main", lease=claim).executions.start(running.turn_id, running.input_ids)
         finally:
-            claim.release()
+            sessions.release("s", claim)
     finally:
         await root.close()
     root = await open_runtime(paths=paths)
@@ -99,6 +141,51 @@ async def test_cancelled_execution_has_no_final_reply(tmp_path):
         assert result.status == "cancelled" and result.input_ids == ("cancel-input",)
         assert result.final_message_id is None and not loop.busy
     finally:
+        await scope.root.close()
+
+
+async def test_failed_turn_does_not_park_a_later_queued_input(tmp_path, monkeypatch):
+    from XBotv2.core.api.errors import OperationError
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class FailsFirst(MockLLM):
+        async def _astream_once(self, request):
+            self._state.call_count += 1
+            if self.call_count == 1:
+                started.set()
+                await release.wait()
+                raise RuntimeError("first turn failed")
+            yield ModelCompleted(response=self.to_response({"content": "The second turn ran."}))
+
+    scope = await thread_scope(
+        paths=RuntimePaths.from_data_dir(tmp_path / "data"), session_id="s",
+        llm_override=FailsFirst([]), extra_plugins=[{"id": "caption", "config": {"auto": False}}],
+    )
+    try:
+        loop = scope.require(AGENT_LOOP)
+        archive = scope.root.require(ARCHIVE)
+        claim_turn = loop.inbox.claim_turn
+
+        async def briefly_busy():
+            monkeypatch.setattr(loop.inbox, "claim_turn", claim_turn)
+            raise OperationError("busy", "Transient storage contention", retryable=True)
+
+        monkeypatch.setattr(loop.inbox, "claim_turn", briefly_busy)
+        await loop.send_message("first", "first-input")
+        await asyncio.wait_for(started.wait(), timeout=5)
+        await loop.send_message("second", "later-input", delivery="queue")
+        release.set()
+        async with asyncio.timeout(5):
+            while True:
+                record = await archive.execution_for_input("s", "main", "later-input")
+                if record is not None and record.status == "completed":
+                    break
+                await asyncio.sleep(0.01)
+        assert (await archive.execution_for_input("s", "main", "first-input")).status == "failed"
+    finally:
+        release.set()
         await scope.root.close()
 
 

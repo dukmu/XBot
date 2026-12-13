@@ -1,13 +1,48 @@
-
-from XBotv2.agentloop.api.contracts import AGENT_LOOP
 """Command HTTP routes."""
 
+import re
+
 from fastapi import APIRouter
+from xcore.api.context import Context
+from XBotv2.agentloop.api.contracts import AGENT_LOOP
+from XBotv2.commands.api.contracts import (
+    CommandExecution,
+    EXECUTE_COMMAND,
+    ExecuteCommand,
+    LIST_COMMANDS,
+)
+from XBotv2.commands.api.protocol import (
+    CommandListResponse,
+    CommandRequest,
+    CommandResponse,
+    RemoteCommandExecution,
+    ScopedCommandRequest,
+)
 from XBotv2.protocol.api.http_util import HttpServerError
-from XBotv2.commands.api.contracts import EXECUTE_COMMAND, ExecuteCommand, LIST_COMMANDS
-from XBotv2.commands.api.protocol import CommandListResponse, CommandRequest, CommandResponse
 from XBotv2.core.api.operations import EmptyRequest
+from XBotv2.server.api.contracts import contribute_operations, contribute_router, operation
 from XBotv2.session.api.contracts import SessionsPort
+
+
+async def _execute_raw(
+    sessions: SessionsPort, session_id: str, thread_id: str, raw: str
+) -> CommandExecution:
+    command, *arguments = re.split(r"[ \t\r\n]", raw.strip(" \t\r\n").removeprefix("/"), maxsplit=1)
+    command = command.lower()
+    if not command:
+        raise HttpServerError("invalid_request", "Command must be non-empty")
+    loop = (await sessions.locate(session_id, thread_id)).require(AGENT_LOOP)
+    catalog = await loop.invoke(LIST_COMMANDS, EmptyRequest())
+    declared = next((item for item in catalog.commands if item.name == command), None)
+    return await loop.invoke(
+        EXECUTE_COMMAND,
+        ExecuteCommand(
+            command=command,
+            kind="prompt" if declared is not None and declared.kind == "prompt" else "server",
+            raw_args=arguments[0] if arguments else "",
+            exclusive=declared is None or declared.exclusive,
+        ),
+    )
 
 
 def build_commands_router(*, sessions: SessionsPort) -> APIRouter:
@@ -23,7 +58,8 @@ def build_commands_router(*, sessions: SessionsPort) -> APIRouter:
         session_id: str,
         thread_id: str,
     ) -> CommandListResponse:
-        catalog = await (await sessions.locate(session_id, thread_id)).require(AGENT_LOOP).invoke(LIST_COMMANDS, EmptyRequest())
+        loop = (await sessions.locate(session_id, thread_id)).require(AGENT_LOOP)
+        catalog = await loop.invoke(LIST_COMMANDS, EmptyRequest())
         return CommandListResponse(commands=list(catalog.commands))
 
     @router.post(
@@ -35,18 +71,24 @@ def build_commands_router(*, sessions: SessionsPort) -> APIRouter:
         thread_id: str,
         payload: CommandRequest,
     ) -> CommandResponse:
-        command = payload.raw.strip().removeprefix("/").split(" ", 1)[0].lower()
-        if not command:
-            raise HttpServerError("invalid_request", "command must be non-empty", status=400)
-        raw_args = payload.raw.strip()
-        if raw_args.startswith("/"):
-            _, _, raw_args = raw_args.partition(" ")
-        catalog = await (await sessions.locate(session_id, thread_id)).require(AGENT_LOOP).invoke(LIST_COMMANDS, EmptyRequest())
-        declared = next(
-            (item for item in catalog.commands if item.name == command),
-            None,
+        return CommandResponse(
+            data=await _execute_raw(sessions, session_id, thread_id, payload.raw)
         )
-        result = await (await sessions.locate(session_id, thread_id)).require(AGENT_LOOP).invoke(EXECUTE_COMMAND, ExecuteCommand(command=command, kind=declared.kind if declared is not None else 'server', raw_args=raw_args, exclusive=declared.exclusive if declared is not None else True))
-        return CommandResponse(data=result)
 
     return router
+
+
+async def mount_http(ctx: Context) -> None:
+    sessions = ctx.sessions
+
+    async def execute(payload: ScopedCommandRequest) -> RemoteCommandExecution:
+        result = await _execute_raw(sessions, payload.session_id, payload.thread_id, payload.raw)
+        return RemoteCommandExecution.model_validate(result.model_dump())
+
+    await contribute_router(
+        ctx, owner="xbot.commands.http", router=build_commands_router(sessions=sessions)
+    )
+    await contribute_operations(
+        ctx,
+        operation("commands", "command.execute_raw", "commands", 5, ScopedCommandRequest, execute),
+    )

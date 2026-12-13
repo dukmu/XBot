@@ -13,7 +13,7 @@ from XBotv2.core.api.domain import SessionScope
 from XBotv2.core.api.paths import RuntimePaths
 from XBotv2.llm.impl.mock import MockLLM
 from XBotv2.loader.api.contracts import PluginOverlay
-from XBotv2.main import open_runtime
+from XBotv2.runtime import open_runtime
 from XBotv2.session.api.contracts import (
     OpenSession, OpenThread, SESSIONS, THREAD_EVENTS, SessionEventCursorExpired,
     SessionEventFrame, SessionResourceRemoved,
@@ -92,6 +92,22 @@ async def test_close_releases_frames_even_when_subscriber_is_retained():
     pool.close()
 
 
+async def test_pool_close_ends_idle_subscriptions_for_both_streams():
+    pool = ReplayPool(4096)
+    thread = SessionEventStream(SimpleNamespace(event_cursor=0), pool=pool)
+    workspace = WorkspaceEventStream(pool=pool)
+    reads = [asyncio.create_task(anext(stream.subscribe(0))) for stream in (thread, workspace)]
+    await asyncio.sleep(0)
+    pool.close()
+    try:
+        for read in reads:
+            with pytest.raises(StopAsyncIteration):
+                await asyncio.wait_for(read, 1)
+    finally:
+        await asyncio.gather(*reads, return_exceptions=True)
+    assert thread.subscriber_count == 0
+
+
 async def test_oversized_frame_expires_own_window_without_discarding_other_stream():
     pool = ReplayPool(500)
     first = SessionEventStream(SimpleNamespace(event_cursor=0), pool=pool)
@@ -156,10 +172,13 @@ async def test_loader_shares_pool_and_scope_close_releases_windows(tmp_path):
 async def test_process_budget_rejects_thread_override(tmp_path):
     from XBotv2.loader.api.contracts import LoadError
 
-    root = await open_runtime(
-        paths=RuntimePaths.from_data_dir(tmp_path / "data"),
-        overrides=PluginOverlay.parse([{"id": "session", "config": {"replay_process_bytes": 4096}}]),
+    paths = RuntimePaths.from_data_dir(tmp_path / "data")
+    paths.config_dir.mkdir(parents=True)
+    (paths.config_dir / "plugins.yaml").write_text(
+        "plugins:\n  - id: session\n    config: {replay_process_bytes: 4096}\n",
+        encoding="utf-8",
     )
+    root = await open_runtime(paths=paths)
     try:
         assert root.require(REPLAY_POOL).stats["budget_bytes"] == 4096
         sessions = root.require(SESSIONS)

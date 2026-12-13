@@ -1,6 +1,7 @@
 """HTTP listener and connection drain owned by the server carrier."""
 from __future__ import annotations
 import asyncio
+from time import perf_counter
 import uvicorn
 
 
@@ -18,7 +19,18 @@ class HttpListener:
         context = self._context
         owner = self
         self._stopping = False
+
         class Server(uvicorn.Server):
+            async def startup(self, sockets=None):
+                started = perf_counter()
+                await super().startup(sockets)
+                if self.started:
+                    context.runtime_log.bind("boot").info(
+                        "http.listener.ready",
+                        transport="unix" if uds else "tcp",
+                        duration_ms=round((perf_counter() - started) * 1000, 1),
+                    )
+
             async def shutdown(self, sockets=None):
                 # Stop admissions before draining accepted work. Uvicorn's
                 # default graceful wait otherwise waits forever for SSE bodies.

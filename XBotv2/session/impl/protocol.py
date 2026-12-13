@@ -6,14 +6,13 @@ this module owns only HTTP request/response and SSE mapping.
 """
 
 from __future__ import annotations
-from XBotv2.session.api.records import conversation_replay
 from XBotv2.session.api.contracts import THREAD_EVENTS
 
+import asyncio
 import logging
-from pathlib import Path
 from traceback import format_exception_only
 from typing import AsyncIterator, Literal
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, Header, Query, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, JsonValue
 from XBotv2.protocol.api.http_util import (
@@ -23,14 +22,24 @@ from XBotv2.protocol.api.http_util import (
     HttpServerError,
 )
 from XBotv2.protocol.api.models import ServerEvent
-from XBotv2.protocol.api.sse import encode_server_event
+from XBotv2.session.impl.http import open_error_status
+from XBotv2.protocol.api.sse import SSE_KEEPALIVE_SECONDS, encode_server_event
+from XBotv2.protocol.api.version import PROTOCOL_VERSION, SHARED_HTTP_VERSION
+from XBotv2.agentloop.api.outputs import (
+    AssistantReasoningDelta,
+    AssistantTextDelta,
+    LoopTurnEnded,
+    LoopTurnStarted,
+    TurnCancelled,
+)
+from XBotv2.core.api.domain import SessionScope
 from XBotv2.core.api.errors import OperationError
-from XBotv2.core.api.history import HistoryPage
+from XBotv2.llm.api.contracts import model_selection_failure
+from XBotv2.loader.api.tree import OverlayYamlError
 from XBotv2.session.impl.config import SessionConfig
-from XBotv2.session.api.events import MessagePublishedEvent
+from XBotv2.session.api.events import MessagePublishedEvent, COLLECT_CATALOG_CURSOR, CollectCatalogCursor
 from XBotv2.session.api.contracts import (
     SessionsPort,
-    OpenedThread,
     OpenSession,
     OpenThread,
     SessionExists,
@@ -38,61 +47,30 @@ from XBotv2.session.api.contracts import (
     SessionEventFrame,
     SessionEventCursorExpired,
     SessionNotFound,
-    SessionMode,
     SessionSummary,
     ThreadNotActive,
     ThreadSummary,
 )
-from XBotv2.session.api.records import ConversationRecord
 from XBotv2.session.api.snapshot import thread_snapshot
 
 logger = logging.getLogger("xbotv2.api")
 
 
 from XBotv2.session.api.protocol import (
+    SessionWorkspaceRequest,
     OpenSessionRequest,
     ThreadListResponse,
     SessionListResponse,
-    WorkspaceEventCursor,
     SessionUpdateRequest,
     OpenThreadRequest,
-    UndoRequest,
     ForkResponse,
     DeleteSessionResponse,
-    MessageRequest,
-    InterruptResponse,
     CloseResponse,
     OpenSessionResponse,
 )
 
 
-def _open_session_response(
-    value: OpenedThread,
-    history: HistoryPage[ConversationRecord],
-) -> OpenSessionResponse:
-    value = value.model_copy(update={"history": history})
-    return OpenSessionResponse(data=value)
-
-
-async def _requested_history_page(
-    archive,
-    session_id: str,
-    thread_id: str,
-    limit: int | None,
-) -> HistoryPage[ConversationRecord]:
-    page = await archive.message_page(
-        session_id,
-        thread_id,
-        cursor=None,
-        limit=limit,
-    )
-    return HistoryPage(
-        items=conversation_replay(page.items),
-        older_cursor=page.older_cursor,
-    )
-
-
-def _session_event_payload(event: object) -> dict[str, JsonValue]:
+def _session_event_payload(event: object, *, turn_usage: bool) -> dict[str, JsonValue]:
     """Encode a typed internal event at the sole SSE boundary."""
     from XBotv2.agentloop.api.outputs import (
         AssistantCompleted,
@@ -110,6 +88,8 @@ def _session_event_payload(event: object) -> dict[str, JsonValue]:
         return project_message(event.execution.message).model_dump(mode="json")
     if isinstance(event, UsageObserved):
         return event.usage.model_dump(mode="json")
+    if isinstance(event, LoopTurnEnded) and not turn_usage:
+        return event.model_dump(mode="json", exclude={"kind", "usage", "model_requests"})
     if is_loop_event(event):
         return event.model_dump(mode="json", exclude={"kind"})
     if isinstance(event, BaseModel):
@@ -121,11 +101,43 @@ async def _session_sse(
     events: SessionEventSubscription,
     session_id: str,
     thread_id: str,
+    *,
+    protocol_version: str = PROTOCOL_VERSION,
+    turn_usage: bool = False,
+    after: int | None = None,
+    through: int | None = None,
 ) -> AsyncIterator[bytes]:
+    pending = None
     try:
-        async for frame in events:
-            yield _format_sse(frame, session_id=session_id, thread_id=thread_id)
+        if through is not None and after is not None and after >= through:
+            return
+        iterator = aiter(events)
+        while True:
+            if pending is None:
+                pending = asyncio.ensure_future(anext(iterator))
+            if through is None:
+                done, _ = await asyncio.wait((pending,), timeout=SSE_KEEPALIVE_SECONDS)
+                if not done:
+                    yield b": keepalive\n\n"
+                    continue
+            try:
+                frame = await pending
+            except StopAsyncIteration:
+                return
+            pending = None
+            yield _format_sse(
+                frame,
+                session_id=session_id,
+                thread_id=thread_id,
+                protocol_version=protocol_version,
+                turn_usage=turn_usage,
+            )
+            if through is not None and frame.sequence >= through:
+                return
     finally:
+        if pending is not None:
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
         await events.aclose()
 
 
@@ -134,16 +146,50 @@ def _format_sse(
     *,
     session_id: str,
     thread_id: str,
+    protocol_version: str = PROTOCOL_VERSION,
+    turn_usage: bool = False,
 ) -> bytes:
     """Encode a complete typed session frame at the HTTP boundary."""
+    event = frame.event
+    kind, scope = event.kind, frame.scope
+    if protocol_version == SHARED_HTTP_VERSION and isinstance(
+        event, (LoopTurnStarted, LoopTurnEnded)
+    ):
+        scope = SessionScope()
+        if isinstance(event, LoopTurnStarted):
+            kind, lifecycle = "turn/start", {"turn": event.turn}
+        else:
+            kind = "turn/end"
+            stage = (
+                "cancelled"
+                if isinstance(event.outcome, TurnCancelled)
+                else ("idle" if event.outcome.stop_reason == "completed" else "error")
+            )
+            lifecycle = {"status": stage}
+        payload = {"session_id": session_id, "thread_id": thread_id, "event": lifecycle}
+    elif (
+        protocol_version == SHARED_HTTP_VERSION
+        and isinstance(event, (AssistantTextDelta, AssistantReasoningDelta))
+        and event.message_id is not None
+    ):
+        kind = "assistant.delta" if isinstance(event, AssistantTextDelta) else "assistant.reasoning"
+        scope = SessionScope()
+        payload = {
+            "session_id": session_id,
+            "thread_id": thread_id,
+            "event": {"text": event.text, "message_id": event.message_id, "offset": event.offset},
+        }
+    else:
+        payload = _session_event_payload(event, turn_usage=turn_usage)
     return encode_server_event(
         ServerEvent(
+            protocol_version=protocol_version,
             session_id=session_id,
             thread_id=thread_id,
             sequence=frame.sequence,
-            scope=frame.scope,
-            kind=frame.event.kind,
-            payload=_session_event_payload(frame.event),
+            scope=scope,
+            kind=kind,
+            payload=payload,
         )
     )
 
@@ -166,10 +212,9 @@ def build_session_router(
     *,
     sessions: SessionsPort,
     options: SessionConfig,
-    workspace_events: WorkspaceEventCursor,
-    archive,
+    events,
 ) -> APIRouter:
-    """Session, thread, message, history, fork, event, and policy routes."""
+    """Session and thread routes with history, events, and fork operations."""
 
     router = APIRouter()
 
@@ -204,39 +249,39 @@ def build_session_router(
                     no_plugins=options.no_plugins,
                 )
             )
-            opened = await thread_snapshot(opened_scope, include_history=False)
+            opened = await thread_snapshot(
+                opened_scope, include_history=payload.include_history, history_limit=payload.history_limit,
+            )
         except SessionNotFound as exc:
             raise HttpServerError("session_not_found", str(exc), status=404) from exc
         except SessionExists as exc:
             raise HttpServerError("session_exists", str(exc), status=409) from exc
+        except OverlayYamlError as exc:
+            logger.warning("Session configuration invalid: %s", exc)
+            raise HttpServerError("invalid_overlay_yaml", str(exc)) from exc
         except OperationError as exc:
             raise HttpServerError(
                 exc.code,
                 exc.message,
-                status=409
-                if exc.code in {"session_in_use", "session_closing"}
-                else 404
-                if exc.code.endswith("_not_found")
-                else 400,
+                status=open_error_status(exc.code),
                 retryable=exc.retryable,
             ) from exc
         except Exception as exc:  # noqa: BLE001
+            if failure := model_selection_failure(exc):
+                logger.warning("Session model unavailable: %s", failure)
+                raise HttpServerError(failure.code, str(failure), status=400) from exc
             logger.exception("Session open failed for %s", raw_session_id or "<new>")
             raise HttpServerError(
                 "session_open_failed",
                 "".join(format_exception_only(exc)).strip(),
                 status=500,
             ) from exc
-        page = (
-            await _requested_history_page(
-                archive, opened.key.session_id, opened.key.thread_id, payload.history_limit,
-            ) if payload.include_history else HistoryPage((), None)
-        )
-        return _open_session_response(opened, page)
+        return OpenSessionResponse(data=opened)
 
     @router.get("/sessions", operation_id="list_sessions")
     async def list_sessions_endpoint(limit: int = Query(default=100, ge=1, le=100), cursor: str | None = None, workspace_root: str | None = None) -> SessionListResponse:
-        event_cursor = workspace_events.sequence
+        catalog_cursor = CollectCatalogCursor()
+        await events.emit(COLLECT_CATALOG_CURSOR, catalog_cursor)
         try:
             page = await sessions.list_sessions(limit=limit, cursor=cursor, workspace_root=workspace_root)
         except ValueError as exc:
@@ -245,7 +290,7 @@ def build_session_router(
             sessions=list(page.items),
             next_cursor=page.next_cursor,
             previous_cursor=page.previous_cursor,
-            event_cursor=event_cursor,
+            event_cursor=catalog_cursor.value,
         )
 
     @router.get("/sessions/{session_id}", operation_id="get_session")
@@ -263,6 +308,14 @@ def build_session_router(
             raise HttpServerError(
                 "invalid_session_title", str(exc), status=400
             ) from exc
+
+    @router.patch("/sessions/{session_id}/workspace", operation_id="change_session_workspace")
+    async def change_workspace_endpoint(
+        session_id: str, payload: SessionWorkspaceRequest,
+    ) -> SessionSummary:
+        return await sessions.change_workspace(
+            session_id, payload.directory, expected_workspace=payload.expected_workspace,
+        )
 
     @router.post(
         "/sessions/{session_id}/fork",
@@ -325,17 +378,14 @@ def build_session_router(
                     no_plugins=options.no_plugins,
                 )
             )
-            opened = await thread_snapshot(opened_scope, include_history=False)
+            opened = await thread_snapshot(
+                opened_scope, include_history=payload.include_history, history_limit=payload.history_limit,
+            )
         except SessionNotFound as exc:
             raise HttpServerError("session_not_found", str(exc), status=404) from exc
         except SessionExists as exc:
             raise HttpServerError("session_exists", str(exc), status=409) from exc
-        page = (
-            await _requested_history_page(
-                archive, opened.key.session_id, opened.key.thread_id, payload.history_limit,
-            ) if payload.include_history else HistoryPage((), None)
-        )
-        return _open_session_response(opened, page)
+        return OpenSessionResponse(data=opened)
 
     @router.get(
         "/sessions/{session_id}/threads/{thread_id}",
@@ -356,15 +406,49 @@ def build_session_router(
     async def session_events(
         session_id: str,
         thread_id: str,
-        after: int | None = Query(default=None, ge=0),
+        after: str | None = Query(default=None),
+        protocol_version: str = Query(default=PROTOCOL_VERSION),
+        turn_usage: bool = Query(default=False),
+        snapshot: str | None = Query(default=None),
+        last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
     ) -> Response:
-        try:
-            events = (
-                (await sessions.locate(session_id, thread_id))
-                .require(THREAD_EVENTS)
-                .subscribe(after)
+        version = protocol_version or PROTOCOL_VERSION
+        if version not in (PROTOCOL_VERSION, SHARED_HTTP_VERSION):
+            raise HttpServerError(
+                "unsupported_protocol",
+                f"Supported protocol versions are {PROTOCOL_VERSION} and {SHARED_HTTP_VERSION}",
+                status=426,
             )
+        common = version == SHARED_HTTP_VERSION
+        requested = after if after is not None else last_event_id if common else None
+        cursor = None
+        if requested is not None and (requested or not common):
+            if not requested.isascii() or not requested.isdecimal() or len(requested) > 19:
+                code = "invalid_stream_cursor" if common else "invalid_request"
+                raise HttpServerError(code, "Cursor must be a nonnegative integer", status=400)
+            cursor = int(requested)
+            if common and cursor >= 1 << 63:
+                raise HttpServerError(
+                    "invalid_stream_cursor", "Cursor must be a nonnegative integer", status=400
+                )
+        source = (await sessions.locate(session_id, thread_id)).require(THREAD_EVENTS)
+        through = source.sequence if common and snapshot == "1" else None
+        oldest = source.oldest_sequence
+        expired = HttpServerError(
+            "stream_cursor_expired",
+            "Reload the thread snapshot before subscribing again",
+            status=409,
+            retryable=True,
+        )
+        if cursor is None and through is not None:
+            cursor = oldest - 1
+        if common and cursor is not None and cursor > source.sequence:
+            raise expired
+        try:
+            events = source.subscribe(after=cursor)
         except SessionEventCursorExpired as exc:
+            if common:
+                raise expired from exc
             raise HttpServerError(
                 "session_event_cursor_expired",
                 str(exc),
@@ -374,13 +458,21 @@ def build_session_router(
             ) from exc
         except ValueError as exc:
             raise HttpServerError(
-                "invalid_session_event_cursor",
+                "invalid_stream_cursor" if common else "invalid_session_event_cursor",
                 str(exc),
                 status=400,
             ) from exc
 
         return _sse_response(
-            _session_sse(events, session_id, thread_id),
+            _session_sse(
+                events,
+                session_id,
+                thread_id,
+                protocol_version=version,
+                turn_usage=turn_usage,
+                after=cursor,
+                through=through,
+            ),
         )
 
     @router.post(

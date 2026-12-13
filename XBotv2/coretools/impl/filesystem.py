@@ -18,9 +18,9 @@ from __future__ import annotations
 
 import base64
 import json
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from contextlib import nullcontext
-from functools import partial
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
@@ -29,21 +29,28 @@ import httpx
 from pydantic import JsonValue
 from XBotv2.core.api.artifacts import ArtifactKind, ArtifactStorePort
 from XBotv2.core.api.parts import MediaPart, TextPart
-from XBotv2.core.api.tools import Tool, ToolError, ToolFailed, ToolOutput, ToolSucceeded
-from XBotv2.core.api.filesystem import PATH_ACCESS, execute
-from XBotv2.sandbox.api.models import SandboxPort
+from XBotv2.core.api.tools import (
+    Tool,
+    failed_text,
+    ToolFailed,
+    ToolOutput,
+    ToolSucceeded,
+)
+from XBotv2.core.api.filesystem import resolve_operation_paths
+from XBotv2.core.api.filesystem_worker import ABSENT_FILE_VERSION, execute
+from XBotv2.coretools.api.execution import FilesystemExecutor as SandboxPort
+from XBotv2.coretools.api.filesystem import EditMode, infer_edit_mode
 
 _FILE_VERSIONS: WeakKeyDictionary[SandboxPort, dict[str, str]] = WeakKeyDictionary()
+_TEXT_MUTATIONS = {"write", "edit", "patch"}
+_VERSIONED_OPERATIONS = _TEXT_MUTATIONS | {"read", "stat"}
+_AuthorizeURL = Callable[[str], Awaitable[str | None]]
 
 
 def _success(text: str, *, artifacts=(), media=()) -> ToolSucceeded:
     parts = [TextPart(text=text)]
     parts.extend(MediaPart(artifact=ref) for ref in media)
     return ToolSucceeded(output=ToolOutput(parts=tuple(parts), artifacts=tuple(artifacts)))
-
-
-def _failure_result(code: str, message: str) -> ToolFailed:
-    return ToolFailed(error=ToolError(code=code, message=message), output=ToolOutput())
 
 
 # ----------------------------------------------------------------------
@@ -53,7 +60,7 @@ def _failure_result(code: str, message: str) -> ToolFailed:
 
 async def read(
     path: str,
-    mode: Literal["utf8", "binary", "stat", "media", "list"] = "utf8",
+    mode: Literal["auto", "utf8", "binary", "stat", "media", "list"] = "auto",
     offset: int = 0,
     limit: int = 2000,
     char_offset: int = 0,
@@ -68,17 +75,20 @@ async def read(
     *,
     sandbox: SandboxPort | None = None,
     artifacts: ArtifactStorePort | None = None,
+    authorize_media_url: _AuthorizeURL | None = None,
 ) -> ToolSucceeded | ToolFailed:
     """Read file content, bytes, metadata, an image, or a directory listing.
 
     ``mode`` selects the operation:
 
-    - ``utf8`` (default): bounded UTF-8 text read with line/character limits.
-      Non-UTF-8 files return metadata (MIME, size, SHA-256, image dimensions)
+    - ``auto`` (default): use a bounded listing for a directory and a text
+      read for a file.
+    - ``utf8``: bounded UTF-8 text read with line/character limits.
+      Non-UTF-8 files return metadata (MIME, size, image dimensions)
       instead of binary content. Continue truncated reads from the returned
       next offsets. Runtime artifact paths are absolute and read-only.
-    - ``binary``: return raw bytes as base64 with metadata; the model sees the
-      encoding sidecar, not the payload.
+    - ``binary``: report the size of a binary file and include its artifact
+      reference when the file is already managed.
     - ``stat``: return metadata for a file, directory, or symlink without
       reading content.
     - ``media``: open one media item by its type (``path``, ``url``, or
@@ -90,43 +100,44 @@ async def read(
     Args:
         path: Workspace-relative or absolute path allowed by sandbox policy.
         mode: Operation to perform.
-        offset: Zero-based first line (utf8).
-        limit: Maximum lines (utf8).
-        char_offset: Character offset within the first selected line (utf8).
-        max_chars: Maximum raw characters returned (utf8).
-        line_numbers: Prefix displayed text with one-based line numbers (utf8).
-        url: Media URL (media).
+        offset: Zero-based first line for text reads.
+        limit: Maximum lines for text reads.
+        char_offset: Character offset within the first selected line.
+        max_chars: Maximum raw characters returned for text reads.
+        line_numbers: Prefix displayed text with one-based line numbers.
+        url: Media URL (media). The thread must allow outbound media requests.
         data: Base64 media bytes or ``data:*;base64,`` URL (media).
         media_type: Required when ``data`` cannot be inferred (media).
-        recursive: Include descendants (list).
-        max_entries: Maximum returned entries (list).
-        include_hidden: Include names beginning with a dot (list).
+        recursive: Include descendants in directory listings.
+        max_entries: Maximum returned directory entries.
+        include_hidden: Include names beginning with a dot in directory listings.
     """
     managed = await artifacts.reference_path(path) if artifacts is not None else None
     references = (managed,) if managed is not None else ()
     immutable_roots = artifacts.managed_roots() if artifacts is not None else ()
+    directory_options: dict[str, JsonValue] = {
+        "recursive": recursive,
+        "max_entries": max_entries,
+        "include_hidden": include_hidden,
+    }
     use = artifacts.resolve_path(path) if artifacts is not None else nullcontext(path)
     async with use as path:
-        if mode == "utf8":
-            result = await _operation(
-                "read",
-                {
-                    "path": path,
-                    "offset": offset,
-                    "limit": limit,
-                    "char_offset": char_offset,
-                    "max_chars": max_chars,
-                },
-                sandbox, immutable_roots=immutable_roots,
-            )
+        if mode in {"auto", "utf8"}:
+            args: dict[str, JsonValue] = {
+                "path": path,
+                "offset": offset,
+                "limit": limit,
+                "char_offset": char_offset,
+                "max_chars": max_chars,
+            }
+            if mode == "auto":
+                args["directory_options"] = directory_options
+            result = await _operation("read", args, sandbox, immutable_roots=immutable_roots)
             if not result.get("ok"):
                 return _failure(result)
+            if result.get("kind") == "directory":
+                return _success(json.dumps(result, ensure_ascii=False, sort_keys=True))
             content = str(result.pop("content", ""))
-            if result.get("changed_since_last_observation"):
-                content = (
-                    "File changed since the previous read. The content and metadata "
-                    f"below are current.\n{content}"
-                )
             if not result.get("is_text", True):
                 image = result.get("image") or {}
                 dimensions = (
@@ -135,20 +146,27 @@ async def read(
                 )
                 return _success(
                     f"Non-text file: {path} ({result.get('media_type')}, "
-                    f"{result.get('size_bytes')} bytes{dimensions}, "
-                    f"sha256={result.get('sha256')})", artifacts=references,
+                    f"{result.get('size_bytes')} bytes{dimensions})", artifacts=references,
                 )
-            return _success(
-                _with_line_numbers(content, offset + 1) if line_numbers else content,
-                artifacts=references,
-            )
+            if line_numbers:
+                content = _with_line_numbers(content, offset + 1)
+            if result.get("changed_since_last_observation"):
+                content = (
+                    "File changed since the previous read. The content below is current.\n"
+                    f"{content}"
+                )
+            if result.get("truncated_after"):
+                content += (
+                    f"\n[read truncated; continue with offset={result['next_offset']} "
+                    f"and char_offset={result['next_char_offset']}]"
+                )
+            return _success(content, artifacts=references)
         if mode == "binary":
-            result = await _operation("read_bytes", {"path": path}, sandbox, immutable_roots=immutable_roots)
+            result = await _operation("read_bytes", {"path": path, "include_content": False}, sandbox)
             if not result.get("ok"):
                 return _failure(result)
             return _success(
-                f"Binary file: {path} ({result.get('size_bytes')} bytes, "
-                f"sha256={result.get('sha256')}, base64 in data)", artifacts=references,
+                f"Binary file: {path} ({result.get('size_bytes')} bytes)", artifacts=references,
             )
         if mode == "stat":
             return await _structured_operation("stat", {"path": path}, sandbox, immutable_roots=immutable_roots, artifacts=references)
@@ -160,19 +178,15 @@ async def read(
                 media_type=media_type,
                 sandbox=sandbox,
                 artifacts=artifacts,
+                authorize_media_url=authorize_media_url,
             )
         if mode == "list":
             return await _structured_operation(
                 "list",
-                {
-                    "path": path,
-                    "recursive": recursive,
-                    "max_entries": max_entries,
-                    "include_hidden": include_hidden,
-                },
+                {"path": path, **directory_options},
                 sandbox,
             )
-        return _failure_result("invalid_mode", f"Unknown read mode: {mode}")
+        return failed_text("invalid_mode", f"Unknown read mode: {mode}")
 
 
 MAX_CONTENT_BYTES = 25 * 1024 * 1024
@@ -198,6 +212,7 @@ async def _read_media(
     media_type: str | None,
     sandbox: SandboxPort | None,
     artifacts: ArtifactStorePort | None,
+    authorize_media_url: _AuthorizeURL | None,
 ) -> ToolSucceeded | ToolFailed:
     """Open one media item by type and make it visible to the model.
 
@@ -208,15 +223,13 @@ async def _read_media(
     """
     sources = [value for value in (path, url, data) if value]
     if len(sources) != 1:
-        return _failure_result(
+        return failed_text(
             "invalid_content_source",
             "read media mode requires exactly one of path, url, or data",
         )
     try:
         if url is not None:
-            payload, media_type = await _read_image_url(
-                url, media_type, sandbox
-            )
+            payload, media_type = await _read_image_url(url, media_type, authorize_media_url)
         elif path:
             payload, media_type = await _read_image_path(
                 path, media_type, sandbox
@@ -226,7 +239,7 @@ async def _read_media(
                 str(data or ""), media_type
             )
         if len(payload) > MAX_CONTENT_BYTES:
-            return _failure_result(
+            return failed_text(
                 "content_too_large",
                 f"Content exceeds {MAX_CONTENT_BYTES} bytes",
             )
@@ -242,7 +255,7 @@ async def _read_media(
             media_type=selected,
         )
     except _ImageError as exc:
-        return _failure_result(exc.code, exc.message)
+        return failed_text(exc.code, exc.message)
 
     return _success(
         f"Image content loaded: {selected} ({len(payload)} bytes)",
@@ -283,36 +296,29 @@ async def _read_image_path(
 async def _read_image_url(
     url: str,
     media_type: str | None,
-    sandbox: SandboxPort | None,
+    authorize_url: _AuthorizeURL | None,
 ) -> tuple[bytes, str | None]:
-    if sandbox is None:
-        # Fail closed: with no policy to consult, URL media reads cannot be
-        # assumed open.
+    if authorize_url is None:
         raise _ImageError(
-            "sandbox_unavailable",
-            "Network access requires an active sandbox policy",
+            "network_disabled", "Network media access is disabled for this thread"
         )
-    if not sandbox.network:
-        raise _ImageError(
-            "network_disabled",
-            "Sandbox network access is disabled",
-        )
-    parsed = urlsplit(url.strip())
-    if (
-        parsed.scheme not in {"http", "https"}
-        or not parsed.hostname
-        or parsed.username
-        or parsed.password
-    ):
-        raise _ImageError(
-            "invalid_url",
-            "URL must be an http or https image URL",
-        )
-    async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
+
+    async def check_request(request: httpx.Request) -> None:
+        destination = str(request.url)
+        _validate_media_url(destination)
+        reason = await authorize_url(destination)
+        if reason is not None:
+            raise _ImageError("network_disabled", reason or "Network media access was denied")
+
+    url = url.strip()
+    _validate_media_url(url)
+    async with httpx.AsyncClient(
+        timeout=30.0, follow_redirects=True, event_hooks={"request": [check_request]}
+    ) as client:
         try:
             async with client.stream(
                 "GET",
-                url.strip(),
+                url,
                 headers={
                     "User-Agent": "XBotv2/0.2 read tool",
                     "Accept": "image/*",
@@ -342,6 +348,21 @@ async def _read_image_url(
         except Exception as exc:
             raise _ImageError("url_error", f"URL fetch failed: {exc}") from exc
     return b"".join(chunks), media_type or content_type
+
+
+def _validate_media_url(url: str) -> None:
+    try:
+        parsed = urlsplit(url)
+        if (
+            parsed.scheme in {"http", "https"}
+            and parsed.hostname
+            and parsed.username is None
+            and parsed.password is None
+        ):
+            return
+    except ValueError:
+        pass
+    raise _ImageError("invalid_url", "URL must be an http or https image URL")
 
 
 def _decode_image_data(
@@ -415,7 +436,7 @@ def _infer_image_type(payload: bytes) -> str | None:
 
 async def edit(
     path: str,
-    mode: Literal["write", "replace", "patch"] = "replace",
+    mode: EditMode | None = None,
     content: str | None = None,
     old_text: str | None = None,
     new_text: str | None = None,
@@ -426,36 +447,48 @@ async def edit(
 ) -> ToolSucceeded | ToolFailed:
     """Edit one UTF-8 file: write whole content, replace text, or apply a diff.
 
-    ``mode`` selects the operation:
+    If mode is omitted, content selects write, patch selects patch, and
+    old_text and new_text select replace. Supply one operation's fields.
 
     - ``write``: atomically create or completely replace the file with
       ``content``. Parent directories are created; existing non-UTF-8 files
       are rejected.
-    - ``replace`` (default): atomically replace exact ``old_text`` with
+    - ``replace``: atomically replace exact ``old_text`` with
       ``new_text``; fails when the match is absent or ambiguous unless
       ``replace_all`` is set.
     - ``patch``: apply a validated single-file unified diff in ``patch``.
 
-    A file observed earlier by ``read`` in utf8 or stat mode is protected
-    against external changes by its last content hash. External modification
-    returns ``content_changed``; either read mode refreshes the hash. Replace
-    always matches ``old_text`` against the file's current content, not against
-    a stored copy.
+    A whole-file write returns ``content_changed`` if the file changed after
+    its last read. Read the current file before retrying. Replace and patch
+    match their expected text against the current file.
 
     Args:
         path: Existing text file to edit.
-        mode: Operation to perform.
+        mode: Optional explicit operation.
         content: Complete UTF-8 file content (write).
         old_text: Exact non-empty text expected in the file (replace).
         new_text: Replacement text (replace).
         replace_all: Replace every occurrence instead of requiring one match
             (replace).
         patch: Complete unified diff with file headers and at least one hunk
-            (patch).
+            (patch). Both headers must name the target file; a bare name, a
+            ``a/``/``b/`` prefix, or a longer path prefix is accepted and only
+            the final segment is compared. ``/dev/null`` marks a create or
+            delete.
     """
+    mode = mode if mode is not None else infer_edit_mode(content=content, patch=patch)
+    if (
+        (content is not None and mode != "write")
+        or (patch is not None and mode != "patch")
+        or ((old_text is not None or new_text is not None or replace_all) and mode != "replace")
+    ):
+        return failed_text(
+            "invalid_arguments",
+            "Use content for write, old_text and new_text for replace, or patch for patch.",
+        )
     if mode == "write":
         if content is None:
-            return _failure_result(
+            return failed_text(
                 "invalid_arguments", "write mode requires content"
             )
         return await _structured_operation(
@@ -463,8 +496,9 @@ async def edit(
         )
     if mode == "replace":
         if old_text is None or new_text is None:
-            return _failure_result(
-                "invalid_arguments", "replace mode requires old_text and new_text"
+            return failed_text(
+                "invalid_arguments",
+                "replace mode requires old_text and new_text. Pass content to write a whole file.",
             )
         return await _structured_operation(
             "edit",
@@ -478,13 +512,13 @@ async def edit(
         )
     if mode == "patch":
         if patch is None:
-            return _failure_result(
+            return failed_text(
                 "invalid_arguments", "patch mode requires a patch"
             )
         return await _structured_operation(
             "patch", {"path": path, "patch": patch}, sandbox
         )
-    return _failure_result("invalid_mode", f"Unknown edit mode: {mode}")
+    return failed_text("invalid_mode", f"Unknown edit mode: {mode}")
 
 
 # ----------------------------------------------------------------------
@@ -524,7 +558,7 @@ async def path(
     """
     if operation in ("move", "copy"):
         if source is None or destination is None:
-            return _failure_result(
+            return failed_text(
                 "invalid_arguments", f"{operation} requires source and destination"
             )
         return await _structured_operation(
@@ -534,17 +568,17 @@ async def path(
         )
     if operation == "delete":
         if not path:
-            return _failure_result("invalid_arguments", "delete requires path")
+            return failed_text("invalid_arguments", "delete requires path")
         return await _structured_operation(
             "delete", {"path": path, "recursive": recursive}, sandbox
         )
     if operation == "mkdir":
         if not path:
-            return _failure_result("invalid_arguments", "mkdir requires path")
+            return failed_text("invalid_arguments", "mkdir requires path")
         return await _structured_operation(
             "mkdir", {"path": path, "parents": parents}, sandbox
         )
-    return _failure_result("invalid_operation", f"Unknown path operation: {operation}")
+    return failed_text("invalid_operation", f"Unknown path operation: {operation}")
 
 
 # ----------------------------------------------------------------------
@@ -557,7 +591,7 @@ async def search(
     path: str = ".",
     mode: Literal["content", "name"] = "content",
     glob: str | None = None,
-    max_results: int = 200,
+    max_results: int = 40,
     case_sensitive: bool = True,
     literal: bool = False,
     include_hidden: bool = False,
@@ -576,7 +610,9 @@ async def search(
     - ``name``: find paths recursively by glob pattern.
 
     Traversal stops at ``max_results``, skips symlinks and common dependency
-    directories by default, and ignores non-UTF-8 files (content mode).
+    directories by default, and ignores non-UTF-8 files (content mode). Use
+    a path or glob to narrow broad searches. A truncated result is a sample
+    of the matches.
 
     Args:
         pattern: Regular expression (content) or glob (name).
@@ -620,7 +656,7 @@ async def search(
             },
             sandbox,
         )
-    return _failure_result("invalid_mode", f"Unknown search mode: {mode}")
+    return failed_text("invalid_mode", f"Unknown search mode: {mode}")
 
 
 # ----------------------------------------------------------------------
@@ -628,9 +664,23 @@ async def search(
 # ----------------------------------------------------------------------
 
 
+class _WorkspacePaths:
+    async def filesystem(self, operation, args):
+        return execute(operation, args)
+
+    def __init__(self, workspace: Path):
+        self.workspace = workspace.resolve()
+
+    def resolve_filesystem_args(self, operation, args):
+        return resolve_operation_paths(operation, args, self.workspace)
+
+
 def filesystem_tools(
-    sandbox: SandboxPort | None,
-    artifacts: ArtifactStorePort | None = None,
+    artifacts: ArtifactStorePort,
+    *,
+    workspace: Path,
+    select_executor: Callable[[], Awaitable[SandboxPort | None]],
+    authorize_media_url: _AuthorizeURL | None = None,
 ) -> tuple[Tool, ...]:
     """Build the merged filesystem Tools for one session sandbox."""
     kinds = {
@@ -641,29 +691,37 @@ def filesystem_tools(
     }
     # Selector arguments: what a session grant minted from one call covers.
     selectors = {
-        "read": ("path", "mode"),
+        "read": ("path", "mode", "url"),
         "edit": ("path", "mode", "overwrite", "recursive", "parents"),
         "path": (
             "operation", "source", "destination",
             "overwrite", "recursive", "parents", "mode",
         ),
-        "search": ("query", "path", "mode"),
+        "search": ("pattern", "path", "mode"),
     }
+    tools = (
+        ("read", read, {"artifacts": artifacts, "authorize_media_url": authorize_media_url}),
+        ("edit", edit, {}),
+        ("path", path, {}),
+        ("search", search, {}),
+    )
+    def bind(function, options):
+        async def invoke(**kwargs):
+            selected = await select_executor()
+            return await function(
+                sandbox=base_executor if selected is None else selected, **options, **kwargs
+            )
+        return invoke
+
+    base_executor = _WorkspacePaths(workspace)
     return tuple(
         replace(
             Tool.from_function(function, name=name),
-            function=partial(function, sandbox=sandbox, artifacts=artifacts)
-            if function is read
-            else partial(function, sandbox=sandbox),
+            function=bind(function, options),
             kind=kinds[name],
             grant_selectors=selectors[name],
         )
-        for name, function in (
-            ("read", read),
-            ("edit", edit),
-            ("path", path),
-            ("search", search),
-        )
+        for name, function, options in tools
     )
 
 
@@ -690,51 +748,56 @@ async def _operation(
 ) -> dict[str, JsonValue]:
     resolved = _resolved_args(operation, args, sandbox)
     path = resolved.get("path")
-    versions = (
-        _FILE_VERSIONS.setdefault(sandbox, {})
-        if sandbox is not None and not (
-            isinstance(path, str)
-            and any(Path(path).is_relative_to(root) for root in immutable_roots)
-        )
-        else None
-    )
-
-    effective_args = dict(resolved)
+    versions = None
+    previous = None
     if (
-        versions is not None
+        sandbox is not None
+        and operation in _VERSIONED_OPERATIONS
         and isinstance(path, str)
-        and operation in {"write", "edit", "patch"}
-        and path in versions
+        and not any(Path(path).is_relative_to(root) for root in immutable_roots)
     ):
-        effective_args["expected_sha256"] = versions[path]
+        versions = _FILE_VERSIONS.setdefault(sandbox, {})
+        previous = versions.get(path)
+        resolved["capture_version"] = True
+        if previous is not None and operation in _TEXT_MUTATIONS:
+            resolved["expected_sha256"] = previous
 
-    if sandbox is not None and sandbox.enabled:
-        result = _parse_result(await sandbox.filesystem(operation, effective_args))
-    else:
-        result = execute(
-            operation,
-            _resolved_args(operation, effective_args, sandbox),
-        )
+    data = execute(operation, resolved) if sandbox is None else await sandbox.filesystem(operation, resolved)
+    result = _parse_result(data) if isinstance(data, str) else data
+
+    if sandbox is not None and result.get("ok") and operation in {"delete", "move"}:
+        if removal_versions := _FILE_VERSIONS.get(sandbox):
+            removed = Path(resolved["source"] if operation == "move" else resolved["path"])
+            if str(removed) in removal_versions:
+                removal_versions[str(removed)] = ABSENT_FILE_VERSION
+            if result.get("kind") == "directory":
+                for observed in removal_versions:
+                    if Path(observed).is_relative_to(removed):
+                        removal_versions[observed] = ABSENT_FILE_VERSION
+
+    if versions is not None and previous is not None and operation == "read" and not result.get("ok"):
+        error = result.get("error") or {}
+        if error.get("code") in {"file_not_found", "path_not_found"}:
+            versions[path] = ABSENT_FILE_VERSION
 
     if (
-        not result.get("ok")
-        or versions is None
-        or not isinstance(path, str)
-        or operation not in {"read", "stat", "write", "edit", "patch"}
+        versions is None
+        or not result.get("ok")
+        or (result.get("kind") == "directory" and operation == "read")
     ):
         return result
 
-    current = result.get("sha256")
-    previous = versions.get(path)
-    if (
-        operation in {"read", "stat"}
-        and path in versions
-        and previous != current
-    ):
+    current = result.pop("sha256", None)
+    if operation in {"read", "stat"} and previous is not None and previous != current:
         result["changed_since_last_observation"] = True
-        result["previous_sha256"] = previous
+    if operation == "stat":
+        return result
     if isinstance(current, str):
         versions[path] = current
+    elif operation == "patch" and result.get("deleted"):
+        versions[path] = ABSENT_FILE_VERSION
+    elif operation in {"edit", "patch"}:
+        result["changed_since_last_observation"] = True
     else:
         versions.pop(path, None)
     return result
@@ -747,12 +810,7 @@ def _resolved_args(
 ) -> dict[str, JsonValue]:
     if sandbox is not None:
         return sandbox.resolve_filesystem_args(operation, args)
-    resolved = dict(args)
-    for field, _access in PATH_ACCESS.get(operation, ()):
-        resolved[field] = str(
-            Path(str(args[field])).expanduser().absolute()
-        )
-    return resolved
+    return resolve_operation_paths(operation, args, Path.cwd())
 
 
 def _parse_result(value: str) -> dict[str, JsonValue]:
@@ -774,7 +832,7 @@ def _parse_result(value: str) -> dict[str, JsonValue]:
 
 def _failure(data: dict[str, JsonValue]) -> ToolFailed:
     error = data.get("error") or {}
-    return _failure_result(
+    return failed_text(
         str(error.get("code") or "filesystem_error"),
         str(error.get("message") or "Filesystem operation failed"),
     )

@@ -18,12 +18,27 @@ from __future__ import annotations
 
 import pytest
 
-from XBotv2.tui.impl.view.plan import (
-    UnknownAnchor,
-    newer_anchor,
-    older_anchor,
-    plan_window,
-)
+from XBotv2.tui.impl.timeline import NoticeEntry, Timeline
+from XBotv2.tui.impl.view.plan import plan_entries
+from XBotv2.tui.impl.view.transcript import TranscriptView
+
+
+def _timeline(entries):
+    timeline = Timeline()
+    for entry_id in entries:
+        timeline.upsert(NoticeEntry(id=entry_id))
+    return timeline
+
+
+def plan_window(entries, mounted, *, anchor=None, limit):
+    window = _timeline(entries).window(size=limit, end=anchor)
+    return plan_entries(window.ids, mounted)
+
+
+def page_anchor(entries, mounted, *, newer=False, limit=None):
+    timeline = _timeline(entries)
+    window = timeline.window(size=len(mounted), end=mounted[-1] if mounted else None)
+    return timeline.page_anchor(window, size=limit or len(mounted), newer=newer)
 
 
 def ids(count: int) -> tuple[str, ...]:
@@ -38,7 +53,6 @@ def test_an_empty_timeline_plans_nothing() -> None:
     assert plan.mounted == ()
     assert plan.mount == ()
     assert plan.remove == ()
-    assert plan.at_tail is True
 
 
 def test_a_fresh_view_mounts_the_newest_entries_up_to_the_limit() -> None:
@@ -46,13 +60,11 @@ def test_a_fresh_view_mounts_the_newest_entries_up_to_the_limit() -> None:
     assert plan.mounted == ("e6", "e7", "e8", "e9")
     assert plan.mount == ("e6", "e7", "e8", "e9")
     assert plan.remove == ()
-    assert plan.at_tail is True
 
 
 def test_a_short_timeline_mounts_everything() -> None:
     plan = plan_window(ids(2), (), limit=10)
     assert plan.mounted == ("e0", "e1")
-    assert plan.at_tail is True
 
 
 def test_planning_the_same_window_twice_changes_nothing() -> None:
@@ -74,7 +86,6 @@ def test_a_new_entry_at_the_tail_pays_for_itself_by_dropping_the_oldest() -> Non
     assert plan.mounted == ("e1", "e2", "e3")
     assert plan.mount == ("e3",)
     assert plan.remove == ("e0",)
-    assert plan.at_tail is True
 
 
 def test_a_new_entry_while_paged_back_leaves_the_window_alone() -> None:
@@ -88,7 +99,6 @@ def test_a_new_entry_while_paged_back_leaves_the_window_alone() -> None:
     assert after.mounted == ("e1", "e2")
     assert after.mount == ()
     assert after.remove == ()
-    assert after.at_tail is False
 
 
 def test_returning_to_the_tail_shows_everything_that_arrived() -> None:
@@ -97,7 +107,6 @@ def test_returning_to_the_tail_shows_everything_that_arrived() -> None:
     assert plan.mounted == ("e3", "e4", "e5")
     assert plan.mount == ("e3", "e4", "e5")
     assert plan.remove == ("e1", "e2")
-    assert plan.at_tail is True
 
 
 # --- paging ---------------------------------------------------------------
@@ -106,7 +115,6 @@ def test_returning_to_the_tail_shows_everything_that_arrived() -> None:
 def test_an_anchored_window_ends_at_its_anchor() -> None:
     plan = plan_window(ids(10), (), anchor="e5", limit=3)
     assert plan.mounted == ("e3", "e4", "e5")
-    assert plan.at_tail is False
 
 
 def test_paging_up_keeps_the_overlap_and_drops_the_newest() -> None:
@@ -115,7 +123,7 @@ def test_paging_up_keeps_the_overlap_and_drops_the_newest() -> None:
     timeline = ids(10)
     first = plan_window(timeline, (), limit=3)
     assert first.mounted == ("e7", "e8", "e9")
-    second = plan_window(timeline, first.mounted, anchor=older_anchor(timeline, first.mounted), limit=3)
+    second = plan_window(timeline, first.mounted, anchor=page_anchor(timeline, first.mounted), limit=3)
     assert second.mounted == ("e5", "e6", "e7")
     assert second.mount == ("e5", "e6")
     assert second.remove == ("e8", "e9")
@@ -125,7 +133,7 @@ def test_paging_down_keeps_the_overlap_and_drops_the_oldest() -> None:
     timeline = ids(10)
     window = plan_window(timeline, (), anchor="e4", limit=3)
     assert window.mounted == ("e2", "e3", "e4")
-    onward = plan_window(timeline, window.mounted, anchor=newer_anchor(timeline, window.mounted, limit=3), limit=3)
+    onward = plan_window(timeline, window.mounted, anchor=page_anchor(timeline, window.mounted, newer=True, limit=3), limit=3)
     assert onward.mounted == ("e3", "e4", "e5")
     assert onward.remove == ("e2",)
 
@@ -134,41 +142,39 @@ def test_the_mounted_set_never_exceeds_the_limit_while_paging() -> None:
     timeline = ids(50)
     mounted: tuple[str, ...] = ()
     for _ in range(20):
-        plan = plan_window(timeline, mounted, anchor=older_anchor(timeline, mounted) if mounted else "e39", limit=5)
+        plan = plan_window(timeline, mounted, anchor=page_anchor(timeline, mounted) if mounted else "e39", limit=5)
         assert len(plan.mounted) <= 5, plan.mounted
         mounted = plan.mounted
 
 
 def test_older_anchor_is_none_at_the_oldest_entry() -> None:
     timeline = ids(3)
-    assert older_anchor(timeline, ("e0", "e1")) is None
+    assert page_anchor(timeline, ("e0", "e1")) is None
 
 
 def test_newer_anchor_is_none_once_the_window_reaches_the_tail() -> None:
     timeline = ids(6)
-    assert newer_anchor(timeline, ("e3", "e4", "e5"), limit=3) is None
+    assert page_anchor(timeline, ("e3", "e4", "e5"), newer=True, limit=3) is None
 
 
 def test_newer_anchor_moves_one_window_at_a_time() -> None:
     timeline = ids(20)
-    assert newer_anchor(timeline, ("e0", "e1", "e2"), limit=3) == "e3"
+    assert page_anchor(timeline, ("e0", "e1", "e2"), newer=True, limit=3) == "e3"
 
 
 def test_anchors_on_an_empty_or_unmounted_timeline_are_none() -> None:
-    assert older_anchor((), ()) is None
-    assert newer_anchor((), (), limit=3) is None
+    assert page_anchor((), ()) is None
+    assert page_anchor((), (), newer=True, limit=3) is None
 
 
 # --- the mounted set must stay coherent -----------------------------------
 
 
-def test_a_hole_in_the_mounted_set_is_repaired_by_replacing_it() -> None:
-    """A gap would leave the reader looking at a transcript with a piece
-    missing; the old client simply kept the gap."""
+def test_a_hole_is_filled_without_replacing_its_neighbours() -> None:
     plan = plan_window(ids(6), ("e2", "e4"), limit=4)
     assert plan.mounted == ("e2", "e3", "e4", "e5")
-    assert plan.remove == ("e2", "e4")
-    assert plan.mount == ("e2", "e3", "e4", "e5")
+    assert plan.remove == ()
+    assert plan.mount == ("e3", "e5")
 
 
 def test_entries_the_timeline_no_longer_holds_are_removed() -> None:
@@ -186,13 +192,13 @@ def test_a_wholly_stale_mounted_set_is_replaced() -> None:
 
 def test_an_unknown_anchor_fails_loudly() -> None:
     """Silently re-anchoring is how the reader used to be moved without asking."""
-    with pytest.raises(UnknownAnchor):
+    with pytest.raises(KeyError):
         plan_window(ids(3), (), anchor="gone", limit=2)
 
 
 def test_limit_must_be_positive() -> None:
     with pytest.raises(ValueError):
-        plan_window(ids(3), (), limit=0)
+        TranscriptView(None, limit=0)
 
 
 # --- payload fidelity -----------------------------------------------------
@@ -206,7 +212,6 @@ def test_the_plan_never_names_an_entry_it_did_not_receive() -> None:
 
 
 def test_a_stale_neighbour_is_removed_without_touching_the_live_entries() -> None:
-    """Only a genuine hole forces a replacement; a stale neighbour does not."""
     plan = plan_window(ids(6), ("e1", "e3"), limit=4)
     assert plan.mounted == ("e2", "e3", "e4", "e5")
     assert plan.remove == ("e1",)

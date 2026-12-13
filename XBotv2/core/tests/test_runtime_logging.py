@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import httpx
 import pytest
 import xcore
@@ -66,8 +67,11 @@ def test_setup_logging_captures_xbot_and_xcore_namespaces(tmp_path) -> None:
                 handler.flush()
 
         contents = log_file.read_text(encoding="utf-8")
-        assert "xbotv2.tools: tool.record" in contents
-        assert "xcore.api.plugins: plugin.record" in contents
+        assert re.search(
+            r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z \[INFO\] \[xbotv2\.tools\]", contents, re.M
+        )
+        assert "[xbotv2.tools] tool.record (test_runtime_logging.py:" in contents
+        assert "[xcore.api.plugins] plugin.record (test_runtime_logging.py:" in contents
     finally:
         for root, (handlers, level, propagate) in zip(roots, previous, strict=True):
             for handler in root.handlers:
@@ -101,7 +105,9 @@ def test_logging_adds_context_and_honours_category_levels(tmp_path) -> None:
     assert "hidden event" not in contents
     assert "visible detail request_id=\"req-7\" session_id=\"session-3\"" in contents
     assert contents.count('session_id="session-3"') == 2
-    assert 'tool.done session_id="session-3" request_id="req-7"' in contents
+    assert (
+        'tool.done session_id="session-3" request_id="req-7" (test_runtime_logging.py:' in contents
+    )
 
 
 def test_logging_keeps_traceback_but_omits_exception_message(tmp_path) -> None:
@@ -129,7 +135,7 @@ async def test_api_logs_request_response_and_correlation_id() -> None:
         def bind(self, _category: str):
             return self
 
-        def info(self, event: str, **fields: object) -> None:
+        def debug(self, event: str, **fields: object) -> None:
             records.append((event, fields))
 
         def log(self, _level: int, event: str, **fields: object) -> None:

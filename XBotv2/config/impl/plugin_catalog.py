@@ -2,14 +2,11 @@
 
 from __future__ import annotations
 
-import hashlib
-from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-import yaml
+
 from pydantic import BaseModel, JsonValue
-from XBotv2.loader.api.configuration import plugin_config_json_schema, validate_plugin_config
-from XBotv2.loader.api.tree import resolve_agent_tree
+
 from XBotv2.config.api.contracts import (
     PatchPluginConfig,
     PluginConfigCatalog,
@@ -18,16 +15,58 @@ from XBotv2.config.api.contracts import (
     PluginConfigScope,
     PluginConfigUnavailable,
 )
-from XBotv2.persistence.api.files import write_text_atomic
+from XBotv2.config.api.overlay import (
+    PluginOverlayDocument,
+    edit_plugin_overrides,
+    read_overlay_file,
+    write_overlay_file,
+)
+from XBotv2.core.api.domain import merge_json_objects
 from XBotv2.core.api.paths import RuntimePaths
-from XBotv2.loader.api.contracts import PluginEntry, PluginOverlay
+from XBotv2.loader.api.configuration import plugin_config_json_schema, validate_plugin_config
+from XBotv2.loader.api.contracts import (
+    PluginEntry,
+    PluginOverlay,
+    PluginTree,
+)
+from XBotv2.loader.api.tree import DEFAULT_TREE, OverlayYamlError, parse_overlay_yaml
+
+SCOPES: tuple[PluginConfigScope, ...] = ("global", "workspace", "session")
 
 
-@dataclass(frozen=True)
-class PluginOverlayDocument:
-    scope: PluginConfigScope
-    revision: str
-    text: str
+@dataclass(frozen=True, slots=True)
+class PluginLayer:
+    document: PluginOverlayDocument
+    inherited: PluginTree
+    effective: PluginTree
+    overrides: dict[str, dict[str, JsonValue]]
+
+
+def plugin_layers(paths, workspace, session_id, *, through: PluginConfigScope = "session",
+                  expand_env: bool = False, target: PluginOverlayDocument | None = None):
+    workspace = Path(workspace).resolve()
+    tree = PluginTree.from_yaml(DEFAULT_TREE, expand_env=expand_env)
+    for scope in SCOPES:
+        path = _overlay_path(paths, workspace, scope, session_id)
+        document = target if target is not None and target.scope == scope else read_overlay_file(path, scope)
+        overlay = PluginOverlay.parse(
+            parse_overlay_yaml(document.text, path, scope),
+            expand_env=expand_env and document is not target,
+        )
+        effective = tree.patched_with(overlay)
+        overrides = {patch.id: patch.config for patch in overlay.patches if isinstance(patch.config, dict)}
+        yield PluginLayer(document, tree, effective, overrides)
+        if scope == through:
+            break
+        tree = effective
+
+
+def plugin_layer(paths, workspace, scope, session_id, *, expand_env=False, target=None) -> PluginLayer:
+    for layer in plugin_layers(paths, workspace, session_id, through=scope,
+                               expand_env=expand_env, target=target):
+        if layer.document.scope == scope:
+            return layer
+    raise ValueError(f"Unknown configuration scope: {scope!r}")
 
 
 def plugin_config_catalog(
@@ -39,112 +78,84 @@ def plugin_config_catalog(
 ) -> PluginConfigCatalog:
     """Describe resolved plugin declarations without mounting their lifecycles."""
     workspace = Path(workspace_root).resolve()
-    overlay_path = _overlay_path(paths, workspace, scope, session_id)
-    scope_configs = _overlay_configs(overlay_path)
-    tree = resolve_agent_tree(
-        paths=paths,
-        workspace_root=workspace,
-        no_plugins=False,
-        plugin_dirs=None,
-        extra_plugins=None,
-        session_id=session_id if scope == "session" else None,
-        include_global=True,
-        include_workspace=scope in {"workspace", "session"},
-        include_session=scope == "session",
-    )
+    layer = plugin_layer(paths, workspace, scope, session_id)
     plugins = [
-        _descriptor(entry, scope_configs.get(entry.id, {}), loader)
-        for entry in tree.entries
+        _descriptor(entry, layer.overrides.get(entry.id, {}), loader)
+        for entry in layer.effective.entries
     ]
     return PluginConfigCatalog(
         scope=scope,
         workspace_root=str(workspace),
-        revision=_revision(overlay_path),
-        # Session-scope overlays are read live by the settings service
-        # (policy/user_context), but a mounted plugin keeps the config it
-        # applied with until it is next mounted: the catalog therefore does
-        # not promise current-session application.
+        revision=layer.document.revision,
         applies_to="new_sessions",
         plugins=plugins,
     )
 
 
-def update_plugin_config(
+def prepare_plugin_config(
     paths: RuntimePaths,
     workspace_root: Path | str,
     plugin_id: str,
     patch: PatchPluginConfig,
-    session_id: str | None = None,
+    session_id: str | None,
     *, loader,
-) -> PluginConfigCatalog:
-    """Validate and replace one layer's config object for a declared plugin."""
+) -> PluginOverlayDocument:
+    return prepare_plugin_configs(
+        paths, workspace_root, patch.scope, patch.revision, {plugin_id: patch.config},
+        session_id, loader=loader,
+    )
+
+
+def prepare_plugin_configs(
+    paths: RuntimePaths,
+    workspace_root: Path | str,
+    scope: PluginConfigScope,
+    revision: str,
+    configs: dict[str, dict[str, JsonValue]],
+    session_id: str | None,
+    *, loader,
+) -> PluginOverlayDocument:
+    """Validate every change against the same overlay revision."""
     workspace = Path(workspace_root).resolve()
-    path = _overlay_path(paths, workspace, patch.scope, session_id)
-    actual_revision = _revision(path)
-    if patch.revision != actual_revision:
+    document = read_overlay_document(paths, workspace, scope, session_id)
+    if revision != document.revision:
         raise PluginConfigConflict(
             "Plugin configuration changed on disk; reload before saving."
         )
 
-    lower_tree = resolve_agent_tree(
-        paths=paths,
-        workspace_root=workspace,
-        no_plugins=False,
-        plugin_dirs=None,
-        extra_plugins=None,
-        include_global=patch.scope != "global",
-        include_workspace=patch.scope == "session",
-        include_session=False,
-    )
     try:
-        entry = _entry(lower_tree.entries, plugin_id)
-        base_config = entry.config
-    except PluginConfigUnavailable:
-        # A plugin may first be declared in the layer being edited.
-        current_tree = resolve_agent_tree(
-            paths=paths, workspace_root=workspace, no_plugins=False,
-            plugin_dirs=None, extra_plugins=None,
-            session_id=session_id if patch.scope == "session" else None,
-            include_global=True,
-            include_workspace=patch.scope in {"workspace", "session"},
-            include_session=patch.scope == "session",
-        )
-        entry = _entry(current_tree.entries, plugin_id)
-        base_config = {}
-    schema = _declared_schema(entry, loader)
-    effective = _merge_config(base_config, patch.config)
-    try:
-        validate_plugin_config(schema, effective)
-    except ValueError as exc:
-        raise ValueError(str(exc)) from exc
-
-    document = _overlay_document(path)
-    rows = _document_rows(document)
-    _replace_config(rows, plugin_id, patch.config)
-    PluginOverlay.parse(document)
-    write_text_atomic(
-        path,
-        yaml.safe_dump(document, allow_unicode=True, sort_keys=False),
-    )
-    return plugin_config_catalog(paths, workspace, patch.scope, session_id, loader=loader)
+        layer = plugin_layer(paths, workspace, scope, session_id, expand_env=True, target=document)
+    except OverlayYamlError as error:
+        raise PluginConfigUnavailable(str(error)) from error
+    for plugin_id, config in configs.items():
+        inherited = layer.inherited.entry(plugin_id)
+        entry = layer.effective.entry(plugin_id)
+        if entry is None:
+            raise PluginConfigUnavailable(f"Unknown plugin id: {plugin_id}")
+        schema = declared_schema(entry, loader)
+        validate_plugin_config(schema, merge_json_objects(inherited.config if inherited else {}, config))
+        document = edit_plugin_overrides(document, plugin_id, config)
+    return document
 
 
-def read_overlay_document(paths: RuntimePaths, workspace_root: Path | str, scope: PluginConfigScope, session_id: str | None) -> PluginOverlayDocument:
+def read_overlay_document(
+    paths: RuntimePaths,
+    workspace_root: Path | str,
+    scope: PluginConfigScope,
+    session_id: str | None,
+) -> PluginOverlayDocument:
     path = _overlay_path(paths, Path(workspace_root).resolve(), scope, session_id)
-    return PluginOverlayDocument(scope=scope, revision=_revision(path), text=path.read_text(encoding="utf-8") if path.exists() else "plugins: []\n")
+    return read_overlay_file(path, scope)
 
 
-def write_overlay_document(paths: RuntimePaths, workspace_root: Path | str, document: PluginOverlayDocument, session_id: str | None) -> PluginOverlayDocument:
+def write_overlay_document(
+    paths: RuntimePaths,
+    workspace_root: Path | str,
+    document: PluginOverlayDocument,
+    session_id: str | None,
+) -> PluginOverlayDocument:
     path = _overlay_path(paths, Path(workspace_root).resolve(), document.scope, session_id)
-    if _revision(path) != document.revision:
-        raise PluginConfigConflict("Plugin overlay changed on disk; reload before saving.")
-    try:
-        value = yaml.safe_load(document.text)
-        PluginOverlay.parse(value)
-    except (TypeError, ValueError, yaml.YAMLError) as exc:
-        raise ValueError(f"Invalid plugin overlay: {exc}") from exc
-    write_text_atomic(path, document.text)
-    return read_overlay_document(paths, workspace_root, document.scope, session_id)
+    return write_overlay_file(path, document)
 
 
 def _descriptor(
@@ -153,7 +164,7 @@ def _descriptor(
     loader,
 ) -> PluginConfigDescriptor:
     try:
-        schema = _declared_schema(entry, loader)
+        schema = declared_schema(entry, loader)
     except (ImportError, TypeError, ValueError) as exc:
         return PluginConfigDescriptor(
             plugin_id=entry.id,
@@ -173,20 +184,13 @@ def _descriptor(
     )
 
 
-def _declared_schema(entry: PluginEntry, loader) -> type[BaseModel]:
+def declared_schema(entry: PluginEntry, loader) -> type[BaseModel]:
     schema = loader.config_schema(entry)
     if not (isinstance(schema, type) and issubclass(schema, BaseModel)):
         raise PluginConfigUnavailable(
             "This plugin does not declare a Pydantic Config model."
         )
     return schema
-
-
-def _entry(entries: list[PluginEntry], plugin_id: str) -> PluginEntry:
-    for entry in entries:
-        if entry.id == plugin_id:
-            return entry
-    raise PluginConfigUnavailable(f"Unknown plugin id: {plugin_id}")
 
 
 def _overlay_path(
@@ -204,79 +208,8 @@ def _overlay_path(
     return paths.session(session_id).config_file
 
 
-def _revision(path: Path) -> str:
-    content = path.read_bytes() if path.exists() else b""
-    return hashlib.sha256(content).hexdigest()
-
-
-def _overlay_configs(path: Path) -> dict[str, dict[str, JsonValue]]:
-    document = _overlay_document(path)
-    configs: dict[str, dict[str, JsonValue]] = {}
-    for row in _document_rows(document):
-        plugin_id = row.get("id", row.get("name"))
-        config = row.get("config")
-        if isinstance(plugin_id, str) and isinstance(config, dict):
-            configs[plugin_id] = dict(config)
-    return configs
-
-
-def _overlay_document(path: Path) -> list[JsonValue] | dict[str, JsonValue]:
-    if not path.exists():
-        return []
-    value = yaml.safe_load(path.read_text(encoding="utf-8"))
-    if value is None:
-        return []
-    if not isinstance(value, (list, dict)):
-        raise ValueError(f"{path} must contain a plugin list or mapping")
-    return value
-
-
-def _document_rows(
-    document: list[JsonValue] | dict[str, JsonValue],
-) -> list[dict[str, JsonValue]]:
-    values: JsonValue
-    if isinstance(document, list):
-        values = document
-    else:
-        present = [key for key in ("plugins", "entries") if key in document]
-        if len(present) != 1:
-            raise ValueError("plugin overlay must contain exactly one of plugins or entries")
-        values = document[present[0]]
-    if not isinstance(values, list) or not all(isinstance(row, dict) for row in values):
-        raise ValueError("plugin overlay entries must be mappings")
-    return values
-
-
-def _replace_config(
-    rows: list[dict[str, JsonValue]],
-    plugin_id: str,
-    config: dict[str, JsonValue],
-) -> None:
-    for row in rows:
-        if row.get("id", row.get("name")) == plugin_id:
-            row["config"] = dict(config)
-            return
-    rows.append({"id": plugin_id, "config": dict(config)})
-
-
-def _merge_config(
-    base: Mapping[str, JsonValue],
-    overlay: Mapping[str, JsonValue],
-) -> dict[str, JsonValue]:
-    merged = dict(base)
-    for key, value in overlay.items():
-        current = merged.get(key)
-        merged[key] = (
-            _merge_config(current, value)
-            if isinstance(current, dict) and isinstance(value, dict)
-            else value
-        )
-    return merged
-
-
 __all__ = [
     "PluginConfigConflict",
     "PluginConfigUnavailable",
     "plugin_config_catalog",
-    "update_plugin_config",
 ]

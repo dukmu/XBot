@@ -1,8 +1,9 @@
 """Command-line parsing and entrypoint tests."""
 
 import argparse
-import asyncio
+import os
 import types
+import webbrowser
 from pathlib import Path
 
 import pytest
@@ -65,6 +66,66 @@ def test_once_requires_and_preserves_prompt():
     assert args.prompt == "review this repository"
 
 
+def test_once_resumes_a_mock_session_without_remote_credentials(monkeypatch, tmp_path, capsys):
+    monkeypatch.delenv("MINIMAX_API_TOKEN", raising=False)
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    monkeypatch.delenv("XBOT_PROVIDER", raising=False)
+    data_dir = tmp_path / "data"
+    args = ["once", "--data-dir", str(data_dir), "--no-plugins"]
+
+    assert cli.main([*args, "--workspace", str(tmp_path), "--provider", "mock", "first prompt"]) == 0
+    assert "Mock: first prompt" in capsys.readouterr().out
+    assert cli.main(["session", "list", "--data-dir", str(data_dir)]) == 0
+    line, = capsys.readouterr().out.splitlines()
+    session_id, _title = line.split("\t", 1)
+
+    other_workspace = tmp_path / "other-workspace"
+    other_workspace.mkdir()
+    monkeypatch.chdir(other_workspace)
+    assert cli.main([*args, "--session", session_id, "next prompt"]) == 0
+    assert "Mock: next prompt" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("finished", [True, False])
+def test_once_stdout_contains_only_a_completed_answer(tmp_path, capsys, finished):
+    data_dir = tmp_path / "data"
+    config_dir = data_dir / "config"
+    config_dir.mkdir(parents=True)
+    config = """\
+plugins:
+  - id: llm
+    config:
+      providers:
+        mock:
+          models:
+            - model: mock
+              max_output_tokens: 4096
+              mock_responses:
+                - content: Reading the file.
+                  tool_calls:
+                    - name: read
+                      args: {path: note.txt}
+"""
+    if finished:
+        config += "                - content: Final answer\n"
+    (config_dir / "plugins.yaml").write_text(config, encoding="utf-8")
+    (tmp_path / "note.txt").write_text("Tool evidence", encoding="utf-8")
+
+    result = cli.main(["once", "--provider", "mock", "--data-dir", str(data_dir),
+                       "--workspace", str(tmp_path), "--no-plugins", "run a tool"])
+
+    captured = capsys.readouterr()
+    assert "Reading the file." in captured.err
+    assert "Tool evidence" in captured.err
+    if finished:
+        assert result == 0
+        assert captured.out == "Final answer\n"
+    else:
+        assert result == 1
+        assert captured.out == ""
+        assert "MockLLM exhausted" in captured.err
+
+
 def test_xbot_environment_defaults(monkeypatch):
     monkeypatch.setenv("XBOT_PROVIDER", "current")
     monkeypatch.setenv("XBOT_PORT", "4200")
@@ -82,13 +143,13 @@ def compiled_web_root(monkeypatch, tmp_path):
     monkeypatch.setattr(cli, "_WEB_STATIC_ROOT", root)
 
 
-def test_web_missing_assets_reports_install_or_source_build(monkeypatch, tmp_path):
+async def test_web_missing_assets_reports_install_or_source_build(monkeypatch, tmp_path):
     monkeypatch.setattr(cli, "_WEB_STATIC_ROOT", tmp_path / "missing-web")
     with pytest.raises(SystemExit, match="install a distribution containing the Web assets"):
-        cli._run_web(None)
+        await cli._run_web(None)
 
 
-def test_web_runs_compiled_client_with_auto_uds_then_cleans_up(
+async def test_web_runs_compiled_client_with_auto_uds_then_cleans_up(
     monkeypatch,
     tmp_path,
 ):
@@ -97,6 +158,10 @@ def test_web_runs_compiled_client_with_auto_uds_then_cleans_up(
         def __init__(self):
             self.returncode = None
             self.terminated = False
+            self.pid = 123
+            read, write = os.pipe()
+            os.close(write)
+            self.stderr = os.fdopen(read, "rb")
 
         def poll(self):
             return self.returncode
@@ -116,28 +181,31 @@ def test_web_runs_compiled_client_with_auto_uds_then_cleans_up(
     spawned = {}
     health = {}
 
-    def spawn(args):
-        spawned["uds"] = args.uds
+    def spawn(args, path):
+        spawned["uds"] = path
         return server
 
-    def wait_for_health(url, **kwargs):
-        health.update(url=url, **kwargs)
+    async def wait_for_health(url, path, process):
+        health.update(url=url, uds_path=path, process=process)
         return True
 
     monkeypatch.setattr(cli, "_spawn_server", spawn)
     monkeypatch.setattr(cli, "_wait_for_health", wait_for_health)
     opened = []
-    monkeypatch.setattr(cli.webbrowser, "open", opened.append)
+    monkeypatch.setattr(webbrowser, "open", opened.append)
     import uvicorn
 
     served = {}
-    monkeypatch.setattr(
-        uvicorn,
-        "run",
-        lambda app, **kwargs: served.update(app=app, **kwargs),
-    )
+    class Serve:
+        def __init__(self, config):
+            self.config = config
 
-    cli._run_web(parse(["web", "--web-port", "5180"]))
+        async def serve(self):
+            served.update(host=self.config.host, port=self.config.port)
+
+    monkeypatch.setattr(uvicorn, "Server", Serve)
+
+    await cli._run_web(parse(["web", "--web-port", "5180"]))
 
     uds_path = Path(spawned["uds"])
     assert uds_path.parent == cli._DEFAULT_STATE_DIR
@@ -150,24 +218,27 @@ def test_web_runs_compiled_client_with_auto_uds_then_cleans_up(
     assert server.terminated
 
 
-def test_web_can_use_existing_server_without_spawning(monkeypatch, tmp_path):
+async def test_web_can_use_existing_server_without_spawning(monkeypatch, tmp_path):
     compiled_web_root(monkeypatch, tmp_path)
     monkeypatch.setattr(
         cli,
         "_spawn_server",
-        lambda _args: pytest.fail("external Web server must not spawn an API"),
+        lambda *_args: pytest.fail("external Web server must not spawn an API"),
     )
-    monkeypatch.setattr(cli.webbrowser, "open", lambda _url: None)
+    monkeypatch.setattr(webbrowser, "open", lambda _url: pytest.fail("--no-open must not open a browser"))
     import uvicorn
 
     served = {}
-    monkeypatch.setattr(
-        uvicorn,
-        "run",
-        lambda app, **kwargs: served.update(app=app, **kwargs),
-    )
+    class Serve:
+        def __init__(self, config):
+            self.config = config
 
-    cli._run_web(parse([
+        async def serve(self):
+            served.update(app=self.config.app)
+
+    monkeypatch.setattr(uvicorn, "Server", Serve)
+
+    await cli._run_web(parse([
         "web",
         "--server", "http://127.0.0.1:4100",
         "--no-open",

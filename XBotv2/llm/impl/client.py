@@ -4,23 +4,24 @@ from __future__ import annotations
 
 import logging
 import json
+import math
 import os
 from pydantic import JsonValue
 
-from XBotv2.llm.api.contracts import ModelConfig, ProviderConfig
-from XBotv2.llm.impl.config import merge_request_extras
+from XBotv2.llm.api.contracts import InvalidProviderConfig, ModelConfig, ProviderConfig
+from XBotv2.core.api.domain import merge_json_objects
 
 logger = logging.getLogger("xbotv2.llm")
 
 DEFAULT_PROVIDER_MAX_RETRIES = 16
+KEYED_PROTOCOLS = frozenset({"openai", "openai-responses", "anthropic"})
 
 
 def _require_api_key(provider: str, model: str, api_key: str) -> None:
     if not api_key:
-        raise ValueError(
+        raise InvalidProviderConfig(
             f"Provider {provider!r} for model {model!r} requires api_key. "
-            "Set the configured environment variable or the llm plugin's "
-            "providers.yaml api_key."
+            "Set api_key or api_key_env in the llm plugin configuration."
         )
 
 
@@ -37,20 +38,33 @@ def _retry_settings() -> tuple[int | None, float]:
     )
     if max_retries is not None and max_retries < 0:
         raise ValueError("XBOT_PROVIDER_MAX_RETRIES must be non-negative")
-    if backoff < 0:
+    if not math.isfinite(backoff) or backoff < 0:
         raise ValueError(
-            "XBOT_PROVIDER_RETRY_BACKOFF_FACTOR must be non-negative"
+            "XBOT_PROVIDER_RETRY_BACKOFF_FACTOR must be finite and non-negative"
         )
     return max_retries, backoff
+
+
+def provider_api_key(provider_config: ProviderConfig, model: str, *, required: bool = True) -> str:
+    api_key = provider_config.api_key or ""
+    if not api_key and provider_config.api_key_env:
+        name = provider_config.api_key_env
+        api_key = os.environ.get(name, "")
+        if not api_key:
+            raise InvalidProviderConfig(f"Set {name} to use model {model!r}.")
+    if required:
+        _require_api_key(provider_config.protocol, model, api_key)
+    return api_key
 
 
 def _provider_arguments(
     provider_config: ProviderConfig,
     model_config: ModelConfig,
+    *,
+    api_key_required: bool = True,
 ) -> dict[str, JsonValue]:
     """Resolve configuration shared by concrete remote adapters."""
-    api_key = provider_config.api_key or ""
-    _require_api_key(provider_config.protocol, model_config.model, api_key)
+    api_key = provider_api_key(provider_config, model_config.model, required=api_key_required)
     max_retries, retry_backoff_factor = _retry_settings()
     derived_extra_body: dict[str, JsonValue] = {}
     if model_config.thinking is not None:
@@ -58,7 +72,7 @@ def _provider_arguments(
     return {
         "api_key": api_key,
         "base_url": provider_config.base_url,
-        "extra_body": merge_request_extras(
+        "extra_body": merge_json_objects(
             derived_extra_body,
             model_config.extra_body,
         ),

@@ -1,7 +1,7 @@
 """Test construction through the same process and session APIs as the CLI."""
 from pathlib import Path
 import yaml
-from XBotv2.main import open_runtime
+from XBotv2.runtime import open_runtime
 from XBotv2.loader.api.contracts import PluginOverlay
 from XBotv2.session.api.contracts import OpenSession, OpenThread, SESSIONS
 
@@ -56,3 +56,25 @@ def engine_of(scope):
     """Concrete algorithm under test; public lifecycle tests use AGENT_LOOP."""
     from XBotv2.agentloop.api.contracts import AGENT_LOOP
     return scope.require(AGENT_LOOP)._engine
+
+
+def sandbox_executor(*, workspace_root, data_root=None, path_config=None,
+                     enabled=True, network=True, parent=None, variables=None,
+                     scratch=None, **roots):
+    from XBotv2.permissions.api.paths import FilesystemPolicy
+    from XBotv2.permissions.impl.paths import FilesystemPermissions
+    from XBotv2.sandbox.api.models import SandboxConfig
+    from XBotv2.sandbox.impl.executor import SandboxExecutor
+
+    workspace = Path(workspace_root)
+    paths = FilesystemPermissions(
+        path_config or FilesystemPolicy(),
+        workspace_root=workspace,
+        data_root=Path(data_root) if data_root is not None else workspace / ".xbot",
+        parent=parent.paths if parent is not None else None,
+        **roots,
+    )
+    return SandboxExecutor(
+        SandboxConfig(enabled=enabled, network=network), paths=paths,
+        variables=variables, parent=parent, scratch=scratch,
+    )

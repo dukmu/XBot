@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import threading
-import importlib
-from xcore.api.context import Context
-from XBotv2.main import open_runtime
-from XBotv2.loader.api.contracts import PluginOverlay
+
+import XBotv2.client as client_module
 from XBotv2.core.api.paths import RuntimePaths
-from XBotv2.tui.api.service import TERMINAL_CLIENT
+from XBotv2.runtime import open_runtime
+from XBotv2.tui.api.service import TERMINAL_CLIENT, TERMINAL_LAUNCH, TerminalLaunch
 from XBotv2.tui.impl.app import TuiApp
 from XBotv2.tui.impl.terminal import TextualTerminalClient
 
@@ -31,21 +30,16 @@ async def test_client_profile_provides_one_api_client_and_textual_terminal(
             self.closed = True
             identities.append(("close", asyncio.get_running_loop(), threading.get_ident()))
 
-    async def run_app(self) -> None:
+    async def run_app(self, *, inline: bool, inline_no_clear: bool) -> None:
+        assert inline == inline_no_clear
         identities.append(("run", asyncio.get_running_loop(), threading.get_ident()))
 
     monkeypatch.setattr(TuiApp, "run_async", run_app)
 
-    client_transport_module = importlib.import_module(
-        "XBotv2.client_transport.impl.plugin"
-    )
-    monkeypatch.setattr(client_transport_module, "XBotClient", FakeClient)
+    monkeypatch.setattr(client_module, "XBotClient", FakeClient)
     paths = RuntimePaths.from_data_dir(tmp_path / "state")
     paths.config_dir.mkdir(parents=True)
     (paths.config_dir / "plugins.yaml").write_text(
-        "- id: client-transport\n"
-        "  config:\n"
-        "    base_url: http://configured.example:4096\n"
         "- id: textual-tui\n"
         "  config:\n"
         "    history_window: 17\n"
@@ -53,10 +47,9 @@ async def test_client_profile_provides_one_api_client_and_textual_terminal(
         encoding="utf-8",
     )
     context = await open_runtime(
-        paths=paths, profile="client", overrides=PluginOverlay.parse([
-            {"id": "client-transport", "config": {"base_url": "http://127.0.0.1:4096"}},
-            {"id": "textual-tui", "config": {"workspace": str(tmp_path)}},
-        ]),
+        paths=paths, profile="client", client_url="http://127.0.0.1:4196",
+        client_uds_path=str(tmp_path / "client.sock"),
+        services={TERMINAL_LAUNCH: TerminalLaunch(workspace=str(tmp_path), agent="Explorer")},
     )
     try:
         api = context.require("client_api")
@@ -64,25 +57,30 @@ async def test_client_profile_provides_one_api_client_and_textual_terminal(
         assert isinstance(api, FakeClient)
         assert isinstance(terminal, TextualTerminalClient)
         commands = context.require("commands")
-        assert {command.name for command in commands.all()} >= {
+        local_commands = {command.name for command in commands.all()}
+        assert local_commands >= {
             "help",
-            "status",
             "session",
             "thread",
-            "provider",
-            "model",
-            "agent",
-            "thinking",
+            "export",
+            "import",
+            "status",
+            "statusline",
         }
-        assert api.base_url == "http://127.0.0.1:4096"
-        assert api.uds_path is None
+        assert local_commands.isdisjoint(
+            {"provider", "model", "agent", "thinking", "approve", "deny", "answer"}
+        )
+        assert api.base_url == "http://127.0.0.1:4196"
+        assert api.uds_path == str(tmp_path / "client.sock")
         assert terminal.app.transport_config.history_window == 17
         assert terminal.app.transport_config.session_id == "configured-session"
+        assert terminal.app.transport_config.workspace_root == str(tmp_path)
+        assert terminal.app.transport_config.agent == "Explorer"
         assert not context.has("client_launch")
         assert not api.closed
         await terminal.run()
     finally:
-        await context.destroy()
+        await context.close()
 
     assert api.closed
     assert identities == [

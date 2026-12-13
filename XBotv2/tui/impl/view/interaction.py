@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from typing import Callable
-
+from rich.text import Text
 from textual.app import ComposeResult
 from textual.containers import VerticalScroll
-from textual.widget import Widget
 from textual.widgets import Input, Static
+from XBotv2.tui.impl.view.display import terminal_body, terminal_label
+from XBotv2.tui.impl.view.panel import Panel, panel_heading
 
 
 INTERACTION_INPUT_CSS = """
@@ -21,10 +21,6 @@ InteractionInputPanel > #interaction-input-card {
     max-height: 100%;
     height: auto;
     padding: 0 1;
-}
-InteractionInputPanel #interaction-input-title {
-    height: auto;
-    text-style: bold;
 }
 InteractionInputPanel #interaction-input-question {
     height: auto;
@@ -46,41 +42,31 @@ InteractionInputPanel Input {
 """
 
 
-class InteractionInputPanel(Widget):
-    """Collect one non-empty answer without turning it into a chat message."""
+class InteractionInputPanel(Panel[str]):
+    """Collect an answer addressed to the pending question."""
 
     DEFAULT_CSS = INTERACTION_INPUT_CSS
-    BINDINGS = [("escape", "cancel", "Cancel")]
 
     def __init__(self, question: str, *, source: str = "") -> None:
         super().__init__()
-        self.on_result: Callable[[str | None], None] | None = None
         self.question = question
         self.source = source
 
     def compose(self) -> ComposeResult:
         with VerticalScroll(id="interaction-input-card"):
-            yield Static("Question", id="interaction-input-title")
-            yield Static(self.question, id="interaction-input-question")
+            yield panel_heading("Question", title_id="interaction-input-title", close_label="Skip")
+            yield Static(Text(terminal_body(self.question)), id="interaction-input-question")
             if self.source:
-                yield Static(f"Requested by {self.source}", id="interaction-input-source")
+                yield Static(Text(f"Requested by {terminal_label(self.source)}"), id="interaction-input-source")
             yield Input(placeholder="Type an answer", id="interaction-input")
-            yield Static("Enter submit · Esc dismiss", id="interaction-input-hint")
+            yield Static("Enter send, even if empty · Esc skip", id="interaction-input-hint")
 
     def on_mount(self) -> None:
         self.query_one("#interaction-input", Input).focus()
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
-        answer = event.value.strip()
-        if answer:
-            self._finish(answer)
-
-    def action_cancel(self) -> None:
-        self._finish(None)
-
-    def _finish(self, value: str | None) -> None:
-        if self.on_result is not None:
-            self.on_result(value)
+        event.stop()
+        self._finish(event.value)
 
 
 __all__ = ["INTERACTION_INPUT_CSS", "InteractionInputPanel"]

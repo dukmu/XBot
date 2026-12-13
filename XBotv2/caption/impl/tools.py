@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Literal, Protocol
 from XBotv2.caption.api.models import CaptionResult, CaptionTitleError
 from XBotv2.core.api.tools import Tool, failed_text, succeeded_text, ToolOutcome
@@ -41,4 +42,4 @@ def build_caption_tool(owner: _CaptionToolOwner) -> Tool:
             )
         return succeeded_text(f"Session title set to {applied.title!r}.")
 
-    return Tool.from_function(caption, name="caption")
+    return replace(Tool.from_function(caption, name="caption"), disclosure_group="session")

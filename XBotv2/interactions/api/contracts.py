@@ -1,8 +1,6 @@
-from __future__ import annotations
-from collections.abc import Callable
-from pydantic import BaseModel
 """Public service contract for live client interactions."""
 
+from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
@@ -14,6 +12,7 @@ from xcore.api.services import ServiceKey
 
 if TYPE_CHECKING:
     from XBotv2.interactions.api.models import UserInputOption
+
 
 class InteractionNotPending(RuntimeError):
     """Raised when a response targets no live interaction request."""
@@ -120,15 +119,8 @@ __all__ = [
 ]
 
 
-class ClientEventSink(Protocol):
-    async def __call__(
-        self,
-        event: InteractionRequest,
-    ) -> InteractionResolution: ...
-
-
 class ClientEventsPort(Protocol):
-    def install(self, sink: ClientEventSink | None) -> Callable[[], None]: ...
+    interactive: bool
 
     async def request(
         self,
@@ -139,10 +131,6 @@ class ClientEventsPort(Protocol):
         self,
         registration: InteractionRegistration,
     ) -> Callable[[], bool]: ...
-
-    def waiter_for(self, request: InteractionRequest) -> InteractionWaiterPort: ...
-
-    def timeout_for(self, request: InteractionRequest) -> float | None: ...
 
     def resolve(
         self,
@@ -167,7 +155,6 @@ class ClientEventsPort(Protocol):
     def pending_request_ids(self) -> list[str]: ...
 
     def pending_interactions(self) -> list[InteractionRequest]: ...
-
 
 
 CLIENT_EVENTS: ServiceKey[ClientEventsPort] = ServiceKey("client_events")

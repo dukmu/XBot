@@ -21,12 +21,12 @@ from textual.app import App, ComposeResult
 
 from XBotv2.agentloop.api.outputs import AssistantReasoningDelta, AssistantTextDelta
 from XBotv2.core.api.domain import CompletedStop, ModelTiming
-from XBotv2.session.api.records import AssistantRecord, HumanInputRecord
-from XBotv2.tui.impl.events import ConnectionChanged
+from XBotv2.session.api.records import AssistantRecord, DisplayBody, DisplayBodyPage, HumanInputRecord
+from XBotv2.tui.impl.events import ConnectionChanged, LocalNotice
 from XBotv2.tui.impl.protocol import FrameTranslator
 from XBotv2.tui.impl.state import SessionState, reduce
 from XBotv2.tui.impl.status import Connection
-from XBotv2.tui.impl.view.entries import BlockVisibility
+from XBotv2.tui.impl.timeline import AssistantEntry
 from XBotv2.tui.impl.view.transcript import ThinkingActivity, TranscriptScroll, TranscriptView
 from XBotv2.tui.tests.factories import (
     assistant_record,
@@ -120,8 +120,8 @@ def body_of(widget) -> str:
     return part_of(widget, ".body")
 
 
-def test_repeated_stream_updates_keep_only_one_tail_settle_chain(monkeypatch) -> None:
-    """Streaming reuses one layout-settle chain instead of stacking chains."""
+def test_stream_updates_pin_once_per_refresh(monkeypatch) -> None:
+    """Later layout passes follow the bottom in arrange without more scroll commands."""
     scroll = TranscriptScroll()
     callbacks = []
     pins = []
@@ -131,13 +131,12 @@ def test_repeated_stream_updates_keep_only_one_tail_settle_chain(monkeypatch) ->
     scroll.follow_tail_after_refresh()
     scroll.follow_tail_after_refresh()
     callbacks.pop(0)()
-    # A body/Think update can land while Textual is still settling the prior
-    # layout. It extends the same chain; it must not create a parallel one.
+    assert pins == [True] and not callbacks
     scroll.follow_tail_after_refresh()
     while callbacks:
         callbacks.pop(0)()
 
-    assert len(pins) == 4
+    assert len(pins) == 2
     assert scroll._tail_follow_pending is False
 
 
@@ -162,7 +161,7 @@ def test_a_cancelled_tail_callback_cannot_join_a_new_follow_chain(monkeypatch) -
     while callbacks:
         callbacks.pop(0)()
 
-    assert len(pins) == 3
+    assert len(pins) == 1
     assert scroll._tail_follow_pending is False
 
 
@@ -198,8 +197,9 @@ async def test_a_new_entry_at_the_tail_replaces_the_oldest_widget() -> None:
         assert oldest is not None
 
 
+@pytest.mark.parametrize("switch_thread", [False, True])
 async def test_window_replacement_batches_dom_mutations_without_intermediate_repaint(
-    monkeypatch,
+    monkeypatch, switch_thread,
 ) -> None:
     """A bounded tail shift must never paint its remove-before-mount state."""
     from textual.widget import Widget
@@ -209,26 +209,30 @@ async def test_window_replacement_batches_dom_mutations_without_intermediate_rep
         await app.view.render(state)
         batch_depths: list[int] = []
         original_mount = Widget.mount
-        original_remove = Widget.remove
+        original_remove = Widget.remove_children
 
         def tracked_mount(widget, *children, **kwargs):
             if widget is app.view.container:
                 batch_depths.append(app._batch_count)
             return original_mount(widget, *children, **kwargs)
 
-        def tracked_remove(widget):
-            if widget in app.view.container.children:
+        def tracked_remove(widget, *args, **kwargs):
+            if widget is app.view.container:
                 batch_depths.append(app._batch_count)
-            return original_remove(widget)
+            return original_remove(widget, *args, **kwargs)
 
         monkeypatch.setattr(Widget, "mount", tracked_mount)
-        monkeypatch.setattr(Widget, "remove", tracked_remove)
-        reduce(
-            state,
-            FrameTranslator(session_id=SESSION, thread_id=THREAD).translate(
-                frames(user("m3", "three"))[0]
-            )[0],
-        )
+        monkeypatch.setattr(Widget, "remove_children", tracked_remove)
+        if switch_thread:
+            state = build_state(user("child-message", "child thread"))
+            state.thread_id = "child"
+        else:
+            reduce(
+                state,
+                FrameTranslator(session_id=SESSION, thread_id=THREAD).translate(
+                    frames(user("m3", "three"))[0]
+                )[0],
+            )
 
         await app.view.render(state)
 
@@ -239,6 +243,57 @@ async def test_window_replacement_batches_dom_mutations_without_intermediate_rep
         )
 
 
+async def test_notice_during_thinking_keeps_the_tail_in_the_painted_frame(monkeypatch) -> None:
+    state = build_state(*(user(f"m{i}", f"message {i}") for i in range(12)))
+    reduce(state, AssistantReasoningDelta(text="first thought"))
+    async with harness(limit=20) as (app, pilot):
+        await app.view.render(state)
+        await pilot.pause()
+        scroll = app.view.container
+        assert scroll.scroll_y == scroll.max_scroll_y > 0
+        frames_at = []
+        display = app._display
+
+        def track(screen, renderable):
+            if renderable is not None:
+                frames_at.append((scroll.scroll_y, scroll.max_scroll_y))
+            display(screen, renderable)
+
+        monkeypatch.setattr(app, "_display", track)
+        reduce(state, LocalNotice(notice_kind="thread", text="Back on the main thread"))
+        await app.view.render(state)
+        await pilot.pause()
+        reduce(state, AssistantReasoningDelta(text="\nmore thinking after the notice"))
+        await app.view.render(state)
+        await pilot.pause()
+        assert frames_at
+        assert all(position == tail for position, tail in frames_at), frames_at
+
+
+@pytest.mark.parametrize("manual", [False, True])
+async def test_collapsing_live_thinking_leaves_short_history_at_the_top(manual) -> None:
+    from XBotv2.tui.impl.view.blocks import ClampedBlock
+
+    state = build_state(user("prompt", "prompt"))
+    reduce(state, AssistantReasoningDelta(text="line of thinking\n" * 28))
+    async with harness(limit=5) as (app, pilot):
+        await app.view.render(state)
+        await pilot.pause()
+        reduce(state, AssistantReasoningDelta(text="one more line\n"))
+        await app.view.render(state)
+        await pilot.pause()
+        if manual:
+            app.query_one(".reasoning", ClampedBlock).toggle()
+        else:
+            app.view.set_live_reasoning(False, state.stream_entry_id)
+            await app.view.render(state)
+        await pilot.pause()
+
+        scroll = app.view.container
+        assert scroll.scroll_y == scroll.max_scroll_y == 0
+        assert app.view.widget_for("prompt").region.y == scroll.region.y
+
+
 async def test_rendering_an_unchanged_state_mounts_nothing_new() -> None:
     state = build_state(user("m1", "one"), user("m2", "two"))
     async with harness(limit=5) as (app, _pilot):
@@ -246,6 +301,25 @@ async def test_rendering_an_unchanged_state_mounts_nothing_new() -> None:
         widget = app.view.widget_for("m1")
         assert await app.view.render(state) is False
         assert app.view.widget_for("m1") is widget, "an unchanged entry is not rebuilt"
+
+
+async def test_transcript_notices_have_markers_and_spacing_between_turns() -> None:
+    state = build_state(user("first", "check the result"))
+    reduce(state, LocalNotice(notice_kind="thread", text="Back on the main thread"))
+    reduce(state, LocalNotice(notice_kind="config", text="Overlay could not be read", level="warning"))
+    for event in FrameTranslator(session_id=SESSION, thread_id=THREAD).translate(
+        frames(user("next", "continue"))[0],
+    ):
+        reduce(state, event)
+    async with harness(limit=6, size=(70, 24)) as (app, pilot):
+        await app.view.render(state)
+        await pilot.pause()
+        first, info, warning, next_prompt = app.view.container.children
+        assert part_of(info, ".meta") == "• Back on the main thread"
+        assert part_of(warning, ".meta") == "! warning(config) · Overlay could not be read"
+        assert not info.query(".body") and not warning.query(".body")
+        for upper, lower in ((first, info), (info, warning), (warning, next_prompt)):
+            assert lower.region.y > upper.region.bottom
 
 
 async def test_reasoning_updates_do_not_reparse_an_unchanged_answer(monkeypatch):
@@ -303,7 +377,7 @@ async def test_markdown_preparation_does_not_block_input_or_screen_updates(monke
 
     def gated_render(self, console, options):
         started.set()
-        release.wait(timeout=1)
+        release.wait(timeout=10)
         yield from original(self, console, options)
 
     state = build_state(user("m1", "explain"))
@@ -453,7 +527,8 @@ async def test_middle_record_replacement_keeps_unchanged_history_rows_visible():
         assert "first" in screen and "new" in screen and "last" in screen
 
 
-async def test_streamed_thinking_widget_survives_canonical_completion_identity() -> None:
+@pytest.mark.parametrize("reading", [False, True])
+async def test_streamed_thinking_widget_survives_completion_with_a_new_tool(reading) -> None:
     from XBotv2.tui.impl.view.blocks import ClampedBlock
 
     state = build_state(user("human-record-1", "explain the next step"))
@@ -468,6 +543,9 @@ async def test_streamed_thinking_widget_survives_canonical_completion_identity()
         assert streamed_widget is not None
         streamed_block = streamed_widget.query_one(".reasoning", ClampedBlock)
         assert streamed_block.expanded
+        human_widget = app.view.widget_for("human-record-1")
+        if reading:
+            await pilot.click(streamed_block.body_widget, offset=(2, 0))
 
         reduce(state, AssistantRecord(
             id="assistant-record-1",
@@ -476,18 +554,21 @@ async def test_streamed_thinking_widget_survives_canonical_completion_identity()
             timing=ModelTiming(total_ms=1),
             stop=CompletedStop(),
         ))
+        for event in FrameTranslator(session_id=SESSION, thread_id=THREAD).translate(frames(tool_started("c1"))[0]):
+            reduce(state, event)
         await app.view.render(state)
         await pilot.pause()
 
         completed_widget = app.view.widget_for("assistant-record-1")
         assert completed_widget is streamed_widget
         completed_block = completed_widget.query_one(".reasoning", ClampedBlock)
-        assert not completed_block.expanded
+        assert completed_block is streamed_block
+        assert completed_block.expanded is reading
         assert completed_block.shown_text == "checking the request"
-        assert "ctrl+o expands" in completed_block.head_text
+        assert completed_block.head_text.startswith("▾ Think" if reading else "▸ Think")
 
-        human_widget = app.view.widget_for("human-record-1")
-        assert human_widget is not None
+        assert human_widget is app.view.widget_for("human-record-1")
+        assert app.view.widget_for("c1") is not None
         transcript = app.view.container
         assert (
             human_widget.region.y < transcript.region.bottom
@@ -577,8 +658,8 @@ async def test_a_tool_result_adopts_its_record_id_without_touching_other_rows() 
         assert widget is running, "completion updates the mounted tool row in place"
         from XBotv2.tui.impl.view.blocks import ClampedBlock
 
-        details = widget.query_one(".tool-result", ClampedBlock)
-        assert details.shown_text == "", "tool result is folded by default"
+        details = widget.query_one(".tool-call", ClampedBlock)
+        assert details.shown_text == "  ⎿ listing", "tool details are folded by default"
         details.toggle()
         await _pilot.pause()
         assert "listing" in details.shown_text
@@ -594,9 +675,9 @@ async def test_paging_older_moves_the_window_and_keeps_it_bounded() -> None:
         await app.view.render(state)
         assert app.view.mounted_ids == ("m6", "m7", "m8")
         assert await app.view.page_older(state) is True
-        assert app.view.mounted_ids == ("m3", "m4", "m5")
+        assert app.view.mounted_ids == ("m4", "m5", "m6")
         assert app.view.widget_count == 3
-        assert app.view.anchor == "m5"
+        assert app.view.anchor == "m6"
 
 
 async def test_paging_older_stops_at_the_oldest_entry() -> None:
@@ -606,17 +687,92 @@ async def test_paging_older_stops_at_the_oldest_entry() -> None:
         assert await app.view.page_older(state) is False
 
 
+async def test_paging_older_anchors_the_first_visible_overlapping_entry() -> None:
+    state = build_state(user("old1", "first page"), user("old2", "first page"))
+    state.timeline.upsert(AssistantEntry(id="tool-calls-only"))
+    for name in ("boundary", "next", "last"):
+        reduce(state, human_record(name, "\n".join([name] * 12)))
+    async with harness(limit=4, size=(80, 8)) as (app, pilot):
+        await app.view.render(state)
+        await settle(pilot)
+        scroll = app.view.container
+        scroll.scroll_to(y=0, animate=False, immediate=True)
+        await settle(pilot)
+        boundary = app.view.widget_for("boundary")
+        row = boundary.region.y
+        assert not app.view.widget_for("tool-calls-only").display
+        assert await app.view.page_older(state)
+        await settle(pilot)
+        assert scroll._reader_anchor is boundary
+        assert boundary.region.y == row
+
+
+async def test_first_frame_of_a_shorter_window_keeps_messages_visible() -> None:
+    original = build_state(*(user(f"old-{i}", f"old {i}\n" * 12) for i in range(10)))
+    shorter = build_state(*(user(f"new-{i}", f"new {i}") for i in range(3)))
+    async with harness(limit=10, size=(44, 12)) as (app, pilot):
+        await app.view.render(original)
+        await settle(pilot)
+        scroll = app.view.container
+        scroll.scroll_history(older=True, rows=6)
+        await settle(pilot)
+        assert scroll.scroll_y > 12
+
+        painted = []
+
+        def capture_frame() -> None:
+            first = app.view.widget_for("new-0")
+            if first is not None and not app._batch_count and len(scroll.children) == 3:
+                painted.append(first in app.screen._compositor.visible_widgets)
+
+        app.post_display_hook = capture_frame
+        await app.view.render(shorter)
+        await settle(pilot)
+        assert painted and all(painted)
+
+
+async def test_bulk_expansion_loads_archived_bodies_only_when_visible() -> None:
+    from XBotv2.tui.impl.view.blocks import LazyBodyBlock
+
+    state = build_state()
+    body = DisplayBody(preview="saved", length=14)
+    state.timeline.upsert(AssistantEntry(id="first", reasoning=body.preview, reasoning_ref=body))
+    for index in range(20):
+        reduce(state, human_record(f"m{index}", "between"))
+    state.timeline.upsert(AssistantEntry(id="last", reasoning=body.preview, reasoning_ref=body))
+    reads = []
+
+    async def read(_session, _thread, entry_id, field, offset):
+        reads.append((entry_id, field))
+        return DisplayBodyPage(content="saved thinking", total=14, offset=offset, next_offset=None)
+
+    async with harness(limit=25, size=(44, 12)) as (app, pilot):
+        app.view.body_reader = read
+        await app.view.render(state)
+        await settle(pilot)
+        scroll = app.view.container
+        with app.batch_update():
+            for block in scroll.query(LazyBodyBlock):
+                block.toggle(defer_read=True)
+        scroll.load_visible_archive_after_refresh()
+        await settle(pilot)
+        assert reads == [("last", "reasoning")]
+
+        scroll.scroll_home(animate=False, immediate=True)
+        await settle(pilot)
+        assert reads == [("last", "reasoning"), ("first", "reasoning")]
+
+
 async def test_paging_newer_returns_towards_the_tail() -> None:
     state = build_state(*[user(f"m{index}", str(index)) for index in range(9)])
     async with harness(limit=3) as (app, _pilot):
         await app.view.render(state)
         await app.view.page_older(state)
         await app.view.page_older(state)
-        assert app.view.mounted_ids == ("m0", "m1", "m2")
-        assert await app.view.page_newer(state) is True
-        assert app.view.mounted_ids == ("m3", "m4", "m5")
-        assert await app.view.page_newer(state) is True
-        assert app.view.mounted_ids == ("m6", "m7", "m8")
+        assert app.view.mounted_ids == ("m2", "m3", "m4")
+        for first in range(3, 7):
+            assert await app.view.page_newer(state) is True
+            assert app.view.mounted_ids == tuple(f"m{index}" for index in range(first, first + 3))
         assert app.view.anchor is None, "reaching the newest window is the tail"
         assert await app.view.page_newer(state) is False
 
@@ -643,7 +799,7 @@ async def test_an_anchor_that_left_the_timeline_falls_back_to_the_tail() -> None
         state.timeline.remove(anchored)
         await app.view.render(state)
         assert app.view.anchor is None
-        assert app.view.mounted_ids == ("m6", "m7", "m8")
+        assert app.view.mounted_ids == ("m5", "m7", "m8")
 
 
 async def settle(pilot, rounds: int = 4) -> None:
@@ -770,9 +926,6 @@ async def test_thinking_activity_is_transient_and_not_a_timeline_entry() -> None
         assert len(app.query(ThinkingActivity)) == 1
         assert "Thinking" in str(app.query_one(ThinkingActivity).content)
         assert state.timeline.ids() == ("u1",)
-        await app.view.render_activity("✳ Tool · turn:1 2.0s")
-        assert "2.0s" in str(app.query_one(ThinkingActivity).content)
-        assert state.timeline.ids() == ("u1",)
 
         await app.view.render(state, thinking=False)
         await settle(pilot)
@@ -780,35 +933,11 @@ async def test_thinking_activity_is_transient_and_not_a_timeline_entry() -> None
         assert state.timeline.ids() == ("u1",)
 
 
-async def test_hiding_reasoning_takes_it_out_of_the_mounted_window() -> None:
-    state = build_state(*reply("a1", "thinking hard"))
-    async with harness(limit=5) as (app, _pilot):
-        await app.view.render(state)
-        widget = first_assistant(app.view)
-        app.view.set_visibility(BlockVisibility(reasoning=False))
-        await app.view.render(state)
-        assert first_assistant(app.view) is widget, "the entry is updated, not rebuilt"
-        assert part_of(widget, ".reasoning") == ""
-        assert "the answer" in part_of(widget, ".body")
-
-
-async def test_showing_reasoning_again_restores_it() -> None:
-    state = build_state(*reply("a1", "thinking hard"))
-    async with harness(limit=5) as (app, _pilot):
-        app.view.set_visibility(BlockVisibility(reasoning=False))
-        await app.view.render(state)
-        widget = first_assistant(app.view)
-        assert part_of(widget, ".reasoning") == ""
-        app.view.set_visibility(BlockVisibility(reasoning=True))
-        await app.view.render(state)
-        assert "thinking hard" in part_of(widget, ".reasoning")
-
-
 async def test_the_same_visibility_is_not_a_change() -> None:
     state = build_state(*reply("a1", "thinking hard"))
     async with harness(limit=5) as (app, _pilot):
         await app.view.render(state)
-        assert app.view.set_visibility(BlockVisibility()) is False
+        assert app.view.set_live_reasoning(True) is False
         assert await app.view.render(state) is False, "nothing was invalidated"
 
 
@@ -854,7 +983,7 @@ def test_the_notice_says_what_the_client_knows_and_nothing_when_it_knows_all():
     from XBotv2.tui.impl.view.transcript import older_history_label
 
     assert older_history_label(HistoryComplete()) is None
-    assert "PageUp" in older_history_label(HistoryAvailable(cursor="c1"))
+    assert "Scroll up" in older_history_label(HistoryAvailable(cursor="c1"))
 
 
 def attached(*items: HumanInputRecord, cursor: str | None = None) -> SessionState:
@@ -889,10 +1018,12 @@ async def test_the_notice_is_above_the_window_and_gone_when_nothing_is_missing()
 
 
 async def test_history_page_shows_navigation_notice():
+    from XBotv2.tui.impl.state import HistoryWindow
+
     state = attached(history_user("m1", "one"), cursor="c1")
-    state.viewing_history = True
+    window = HistoryWindow(state.session_id, state.thread_id, state.timeline, state.older)
     async with harness(limit=5) as (app, pilot):
-        await app.view.render(state)
+        await app.view.render(window)
         await pilot.pause()
         assert "History" in str(app.view.older_notice.content)
-        assert "Ctrl+End" in str(app.view.older_notice.content)
+        assert "Scroll up for earlier messages" in str(app.view.older_notice.content)

@@ -1,14 +1,35 @@
-"""Backend-owned bookkeeping, without business-domain tables."""
+"""SQLite file format and owner participation triggers."""
 
-COMMON_SCHEMA = """
-CREATE TABLE IF NOT EXISTS plugin_kv(thread_id TEXT NOT NULL, namespace TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(thread_id,namespace,key));
-CREATE TABLE IF NOT EXISTS persistence_tables(table_name TEXT PRIMARY KEY, owner TEXT NOT NULL);
-"""
-ROLLOUT_SCHEMA = """
-CREATE TABLE IF NOT EXISTS records(stream_id TEXT NOT NULL, seq INTEGER NOT NULL, record_id TEXT NOT NULL, kind TEXT NOT NULL, offset INTEGER NOT NULL, length INTEGER NOT NULL, PRIMARY KEY(stream_id,seq), UNIQUE(stream_id,record_id));
-CREATE TABLE IF NOT EXISTS stream_heads(stream_id TEXT PRIMARY KEY, indexed_seq INTEGER NOT NULL DEFAULT 0, indexed_offset INTEGER NOT NULL DEFAULT 0, indexed_mtime_ns INTEGER NOT NULL DEFAULT 0);
-"""
+import re
 
-from XBotv2.persistence.impl.record_artifacts import SCHEMA as ARTIFACT_SCHEMA
 
-COMMON_SCHEMA += ARTIFACT_SCHEMA
+APPLICATION_ID = 0x58424442
+FORMAT_VERSION = 4
+
+_NAME = re.compile(r"[a-z][a-z0-9_]{0,63}\Z")
+
+
+def name(value: str) -> str:
+    if _NAME.fullmatch(value) is None:
+        raise ValueError(f"Invalid storage name: {value!r}")
+    return value
+
+
+def quoted(value: str) -> str:
+    return '"' + value.replace('"', '""') + '"'
+
+
+def owner_triggers(owner: str, model: str):
+    # Exact owner participation can be queried without opening owner records.
+    prefix = f"count:{owner}:{model}"
+    table = quoted(f"data:{owner}:{model}")
+    yield (
+        f"CREATE TRIGGER {quoted(prefix + ':insert')} AFTER INSERT ON {table} BEGIN "
+        "INSERT INTO storage_scope_owners VALUES (NEW._scope, "
+        f"'{owner}', 1) ON CONFLICT (scope, owner) DO UPDATE SET rows = rows + 1; END"
+    )
+    yield (
+        f"CREATE TRIGGER {quoted(prefix + ':delete')} AFTER DELETE ON {table} BEGIN "
+        f"UPDATE storage_scope_owners SET rows = rows - 1 WHERE scope = OLD._scope AND owner = '{owner}'; "
+        f"DELETE FROM storage_scope_owners WHERE scope = OLD._scope AND owner = '{owner}' AND rows = 0; END"
+    )

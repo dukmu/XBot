@@ -4,14 +4,12 @@ import styles from "./DiffBlock.module.css";
 
 export const DEFAULT_DIFF_MAX_LINES = 16;
 
-export interface DiffHunk {
-  path: string;
-  oldText: string | null;
-  newText: string;
-}
+export type DiffHunk = { path: string } & (
+  { oldText: string | null; newText: string } | { patch: string }
+);
 
 interface DiffRow {
-  kind: "path" | "del" | "add" | "gap";
+  kind: "path" | "del" | "add" | "gap" | "context";
   text: string;
 }
 
@@ -41,7 +39,8 @@ export function DiffBlock({
 
   const copy = async () => {
     try {
-      await navigator.clipboard.writeText(copyText(model.rows));
+      const single = diffs.length === 1 ? diffs[0] : undefined;
+      await navigator.clipboard.writeText(single && "patch" in single ? single.patch : copyText(model.rows));
       setCopied(true);
       copyTimer.current = window.setTimeout(() => {
         copyTimer.current = null;
@@ -98,6 +97,22 @@ function buildDiff(diffs: DiffHunk[]) {
     paths.add(diff.path);
     rows.push({ kind: diff.path === previousPath ? "gap" : "path", text: diff.path === previousPath ? "…" : diff.path });
     previousPath = diff.path;
+    if ("patch" in diff) {
+      let hunk = false;
+      for (const line of contentLines(diff.patch)) {
+        if (line.startsWith("@@ ")) {
+          hunk = true;
+          rows.push({ kind: "gap", text: line });
+        } else if (hunk) {
+          const prefix = line[0];
+          const kind = prefix === "+" ? "add" : prefix === "-" ? "del" : "context";
+          added += Number(kind === "add");
+          removed += Number(kind === "del");
+          rows.push({ kind, text: prefix === "\\" ? line : line.slice(1) });
+        }
+      }
+      continue;
+    }
     if (diff.oldText !== null) {
       for (const text of contentLines(diff.oldText)) {
         rows.push({ kind: "del", text });

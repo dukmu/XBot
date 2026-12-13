@@ -15,8 +15,10 @@ export function ReasoningRow({ text, running }: { text: string; running: boolean
       <button type="button" className={styles.summary} aria-expanded={expanded} onClick={() => setExpanded((value) => !value)}>
         <Brain size={14} />
         <span className={styles.title}>Think</span>
-        <i className={styles.separator} aria-hidden />
-        <span className={styles.preview} data-follow-end={running || undefined}>{summary}</span>
+        {!expanded && <>
+          <i className={styles.separator} aria-hidden />
+          <span className={styles.preview} data-follow-end={running || undefined}>{summary}</span>
+        </>}
         <ChevronRight size={13} className={expanded ? styles.open : undefined} />
       </button>
       {expanded && <div className={`${styles.content} reasoning-content`}>{text}</div>}

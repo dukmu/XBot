@@ -17,6 +17,15 @@ class CommandRequest(WireModel):
     raw: str = Field(min_length=1)
 
 
+class ScopedCommandRequest(CommandRequest):
+    session_id: str = ""
+    thread_id: str = ""
+
+
+class RemoteCommandExecution(CommandExecution):
+    include_client_commands: bool = False
+
+
 class CommandListResponse(WireModel):
     commands: list[CommandDescription]
 

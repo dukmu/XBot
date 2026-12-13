@@ -19,7 +19,9 @@ import asyncio
 from collections.abc import AsyncIterator
 from contextlib import aclosing
 from typing import Callable
+from XBotv2.llm.impl.client import KEYED_PROTOCOLS, provider_api_key
 from XBotv2.llm.api.contracts import (
+    InvalidProviderConfig,
     LlmConfig,
     ModelConfig,
     ProviderConfig,
@@ -41,13 +43,20 @@ ProviderFactory = Callable[..., Provider]
 class LlmService(LlmServicePort):
     """Provider route directory with configured provider definitions."""
 
-    def __init__(self, config: LlmConfig, *, factories: dict[str, ProviderFactory] | None = None) -> None:
+    def __init__(
+        self,
+        config: LlmConfig,
+        *,
+        factories: dict[str, ProviderFactory] | None = None,
+        pool: ProviderPool | None = None,
+        invalid_providers: dict[str, str] | None = None,
+        catalog_error: str = "",
+    ) -> None:
         self._factories: dict[str, ProviderFactory] = factories if factories is not None else {}
         self._config = config
-        self._clients = {}
-        self._closing = False
-        self._close_task = None
-        self._releasing = set()
+        self._invalid_providers = invalid_providers or {}
+        self._catalog_error = catalog_error
+        self._pool = pool if pool is not None else ProviderPool()
 
     def register(self, provider: str, factory: ProviderFactory) -> None:
         if provider in self._factories:
@@ -72,14 +81,35 @@ class LlmService(LlmServicePort):
         """Configured provider names (minimax / deepseek / ...)."""
         return tuple(self._config.providers)
 
+    def _unavailable_reason(self, provider: ProviderConfig) -> str:
+        if not self.has(provider.protocol):
+            return f"Unknown protocol implementation: {provider.protocol!r}"
+        if provider.protocol in KEYED_PROTOCOLS:
+            try:
+                provider_api_key(provider, provider.default_model)
+            except InvalidProviderConfig as error:
+                return str(error)
+        return ""
+
     def catalog(self) -> ProviderCatalog:
+        warnings = [
+            f"Invalid provider {name!r}: {problem}"
+            for name, problem in self._invalid_providers.items()
+        ]
+        default = self.default_name()
+        if self._catalog_error:
+            warnings.append(self._catalog_error)
+        elif default not in self._config.providers and default not in self._invalid_providers:
+            warnings.append(f"Default provider is unavailable: {default}")
         return ProviderCatalog(
-            default=self.default_name(),
+            default=default,
+            warnings=tuple(warnings),
             providers=tuple(
                 ProviderDescription(
                     name=name,
                     provider=provider.protocol,
                     default_model=provider.default_model,
+                    unavailable_reason=self._unavailable_reason(provider),
                     models=tuple(
                         ModelDescription(
                             model=model.model,
@@ -104,6 +134,10 @@ class LlmService(LlmServicePort):
         """Return one validated provider entry; ``default`` is an alias."""
         if name == "default":
             name = self._config.default_provider
+        if self._catalog_error:
+            raise InvalidProviderConfig(self._catalog_error)
+        if problem := self._invalid_providers.get(name):
+            raise InvalidProviderConfig(f"Invalid provider {name!r}: {problem}")
         provider = self._config.providers.get(name)
         if provider is None:
             available = ", ".join(self.names()) or "(none)"
@@ -118,16 +152,34 @@ class LlmService(LlmServicePort):
         provider_config: ProviderConfig,
         model_config: ModelConfig | None = None,
     ) -> "ProviderLease":
-        if self._closing:
-            raise RuntimeError("provider directory is closed")
         model_config = model_config or provider_config.resolve()
         factory = self._factories.get(provider_config.protocol)
         if factory is None:
-            raise ValueError(f"Unknown protocol implementation: {provider_config.protocol!r}")
-        key = (provider_config.model_dump_json(), model_config.model_dump_json())
+            raise InvalidProviderConfig(
+                f"Unknown protocol implementation: {provider_config.protocol!r}"
+            )
+        return self._pool.acquire(factory, provider_config, model_config)
+
+
+class ProviderPool:
+    """Retain matching clients across catalogs until their last use ends."""
+
+    def __init__(self) -> None:
+        self._clients = {}
+        self._close_task = None
+        self._releasing = set()
+
+    @property
+    def closing(self) -> bool:
+        return self._close_task is not None
+
+    def acquire(self, factory: ProviderFactory, provider: ProviderConfig, model: ModelConfig) -> ProviderLease:
+        if self.closing:
+            raise RuntimeError("provider pool is closed")
+        key = (provider.model_dump_json(), model.model_dump_json())
         entry = self._clients.get(key)
         if entry is None:
-            entry = _Client(factory(provider_config, model_config))
+            entry = _Client(factory(provider, model))
             self._clients[key] = entry
         entry.references += 1
         return ProviderLease(self, key, entry)
@@ -148,7 +200,6 @@ class LlmService(LlmServicePort):
 
     async def close(self):
         if self._close_task is None:
-            self._closing = True
             entries = list(self._clients.values())
             releasing = list(self._releasing)
             self._clients.clear()
@@ -172,7 +223,7 @@ class LlmService(LlmServicePort):
 
 
 class _Client:
-    def __init__(self, provider):
+    def __init__(self, provider: Provider):
         self.provider = provider
         self.references = 0
         self.streams = 0
@@ -182,11 +233,7 @@ class _Client:
 
     async def close(self):
         if self.close_task is None:
-            async def close_provider():
-                close = getattr(self.provider, "close", None)
-                if close is not None:
-                    await close()
-            self.close_task = asyncio.create_task(close_provider())
+            self.close_task = asyncio.create_task(self.provider.close())
         try:
             await asyncio.shield(self.close_task)
         except asyncio.CancelledError:
@@ -195,17 +242,17 @@ class _Client:
 
 
 class ProviderLease:
-    def __init__(self, service, key, entry):
-        self._service, self._key, self._entry = service, key, entry
+    def __init__(self, pool: ProviderPool, key, entry):
+        self._pool, self._key, self._entry = pool, key, entry
         self._released = False
 
     async def close(self):
         if not self._released:
             self._released = True
-            await self._service._release(self._key, self._entry)
+            await self._pool._release(self._key, self._entry)
 
     async def astream(self, request):
-        if self._released or self._service._closing:
+        if self._released or self._pool.closing:
             raise RuntimeError("provider lease is closed")
         entry = self._entry
         entry.references += 1
@@ -219,7 +266,7 @@ class ProviderLease:
             entry.streams -= 1
             if not entry.streams:
                 entry.drained.set()
-            await self._service._release(self._key, entry)
+            await self._pool._release(self._key, entry)
 
 
 class ModelService(ModelPort):

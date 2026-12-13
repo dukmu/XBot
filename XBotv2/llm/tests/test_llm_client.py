@@ -16,6 +16,7 @@ from XBotv2.core.api.domain import (
     MeasurementUnavailable,
     ModelRoute,
     ProviderMeasured,
+    ReasoningGenerationMode,
     ResolvedModelSelection,
     StandardGenerationMode,
     ToolCallId,
@@ -108,6 +109,34 @@ def test_openai_projection_preserves_roles_reasoning_and_tool_calls():
     assert [item["role"] for item in projected] == ["system", "user", "assistant", "tool"]
     assert projected[2]["tool_calls"] == [openai_tool_call(call)]
     assert projected[3]["tool_call_id"] == "call-1"
+    assert "reasoning_content" not in projected[2]
+    assert openai_messages(messages, replay_reasoning=True)[2]["reasoning_content"] == "think"
+
+
+def test_openai_tool_images_follow_all_parallel_replies(tmp_path):
+    from XBotv2.core.api.artifacts import ArtifactRef
+    from XBotv2.core.api.provider import ResolvedMediaPart
+
+    image = tmp_path / "capture.png"
+    image.write_bytes(b"abc")
+    media = ResolvedMediaPart(
+        artifact=ArtifactRef(id="capture", media_type="image/png"), absolute_path=str(image),
+    )
+    calls = tuple(ToolCall(id=ToolCallId(name), name=name, args={}) for name in ("capture", "read"))
+    history = (
+        ProviderAssistant(parts=calls),
+        ProviderTool(call_id="capture", parts=(TextPart(text="done"), media)),
+        ProviderTool(call_id="read", parts=(TextPart(text="contents"),)),
+    )
+    projected = openai_messages(history)
+    assert [item["role"] for item in projected] == ["assistant", "tool", "tool", "user"]
+    assert projected[1]["content"] == "done"
+    assert projected[-1]["content"] == [
+        {"type": "text", "text": "Media output from tool call capture"},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,YWJj"}},
+    ]
+    followup = ProviderAssistant(parts=(TextPart(text="finished"),))
+    assert openai_messages((*history, followup))[:-1] == projected
 
 
 def test_anthropic_projection_separates_system_and_groups_user_tool_messages():
@@ -209,6 +238,154 @@ async def test_openai_stream_completes_with_a_typed_terminal_event():
 
     assert isinstance(events[-1], ModelCompleted)
     assert "".join(part.text for part in events[-1].response.parts) == "hello"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event_type", ["response.failed", "error"])
+@pytest.mark.parametrize("code,category", [
+    ("context_length_exceeded", "context_overflow"),
+    ("server_error", "provider"),
+])
+async def test_responses_stream_preserves_failure_code(event_type, code, category):
+    import json
+    import httpx
+    from openai import AsyncOpenAI
+    from XBotv2.llm.impl.responses import OpenAIResponsesProvider
+
+    error = {"code": code, "message": "Generation failed"}
+    event = {"type": event_type, "sequence_number": 0}
+    if event_type == "response.failed":
+        event["response"] = {"status": "failed", "error": error}
+    else:
+        event.update(error)
+    provider = OpenAIResponsesProvider(api_key="test", base_url="https://api.example/v1")
+    await provider.client.close()
+    provider.client = AsyncOpenAI(
+        api_key="test", base_url="https://api.example/v1",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(
+            200, headers={"Content-Type": "text/event-stream"},
+            text=f"data: {json.dumps(event)}\n\n",
+        ))),
+    )
+    request = ModelRequest(
+        messages=(ProviderUser(parts=(TextPart(text="test"),)),),
+        tools=(),
+        selection=ResolvedModelSelection(
+            route=ModelRoute(provider="test", model="test-model"),
+            generation=GenerationSettings(mode=StandardGenerationMode(), max_output_tokens=128),
+            context_window=4096,
+        ),
+    )
+    try:
+        events = [item async for item in provider.astream(request)]
+    finally:
+        await provider.close()
+    assert len(events) == 1
+    assert isinstance(events[0], ModelFailed)
+    assert events[0].error.code == code
+    assert events[0].error.category == category
+
+
+@pytest.mark.asyncio
+async def test_responses_sse_round_trip_with_image_tool_and_reasoning(tmp_path):
+    import json
+    import httpx
+    from openai import AsyncOpenAI
+    from XBotv2.core.api.artifacts import ArtifactRef
+    from XBotv2.core.api.provider import ResolvedMediaPart
+    from XBotv2.core.api.stream import TextDelta, ToolCallDelta
+    from XBotv2.llm.impl.responses import OpenAIResponsesProvider
+
+    image = tmp_path / "image.png"
+    image.write_bytes(b"image-fixture")
+    media = ResolvedMediaPart(
+        artifact=ArtifactRef(id="image", media_type="image/png"), absolute_path=str(image),
+    )
+    reasoning = {
+        "type": "reasoning", "id": "rs_test", "encrypted_content": "opaque",
+        "summary": [{"type": "summary_text", "text": "Inspecting the image."}],
+    }
+    call = {
+        "type": "function_call", "id": "fc_test", "call_id": "call_test", "name": "describe",
+        "status": "completed", "arguments": '{"label":"tree"}',
+    }
+    reply = {
+        "type": "message", "id": "msg_test", "role": "assistant", "status": "completed",
+        "content": [{"type": "output_text", "text": "A tree.", "annotations": []}],
+    }
+    request_bodies = []
+
+    def transport(request):
+        assert request.method == "POST" and request.url.path == "/v1/responses"
+        body = json.loads(request.content)
+        request_bodies.append(body)
+        events = (
+            [
+                {"type": "response.reasoning_summary_text.delta", "delta": "Inspecting"},
+                {"type": "response.output_item.added", "output_index": 1, "item": {**call, "arguments": ""}},
+                {"type": "response.function_call_arguments.delta", "output_index": 1, "delta": call["arguments"]},
+            ] if len(request_bodies) == 1 else [{"type": "response.output_text.delta", "delta": "A tree."}]
+        )
+        events.append({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_test", "status": "completed", "model": "test-model",
+                "output": [reasoning, call] if len(request_bodies) == 1 else [reply],
+                "usage": {
+                    "input_tokens": 100, "input_tokens_details": {"cached_tokens": 65},
+                    "output_tokens": 12, "output_tokens_details": {"reasoning_tokens": 5}, "total_tokens": 112,
+                },
+            },
+        })
+        frames = "".join(f"data: {json.dumps(event)}\n\n" for event in events)
+        return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, text=frames)
+
+    provider = OpenAIResponsesProvider(
+        api_key="test", base_url="https://api.example/v1", input_modalities=["text", "image"],
+    )
+    await provider.client.close()
+    provider.client = AsyncOpenAI(
+        api_key="test", base_url="https://api.example/v1",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(transport)),
+    )
+    request = ModelRequest(
+        messages=(ProviderSystem(parts=(TextPart(text="System"),)), ProviderUser(parts=(media,))),
+        tools=(ToolSchema(name="describe", description="Describe image", parameters={"type": "object"}),),
+        selection=ResolvedModelSelection(
+            route=ModelRoute(provider="test", model="test-model"),
+            generation=GenerationSettings(mode=ReasoningGenerationMode(effort="medium"), max_output_tokens=128),
+            context_window=4096,
+        ),
+    )
+    try:
+        events = [event async for event in provider.astream(request)]
+        assert isinstance(events[0], ReasoningDelta)
+        assert isinstance(events[1], ToolCallDelta)
+        assert isinstance(events[-1], ModelCompleted), events[-1]
+        first = events[-1].response
+        assert first.usage.counters.input == 35 and first.usage.counters.cache_read == 65
+        assert first.observed_context == ProviderMeasured(tokens=100)
+        assert first.parts[-1] == ToolCall(id="call_test", name="describe", args={"label": "tree"})
+        follow_up = request.model_copy(update={"messages": (
+            *request.messages, ProviderAssistant(parts=first.parts),
+            ProviderTool(call_id="call_test", parts=(TextPart(text="A tree."),)),
+        )})
+        events = [event async for event in provider.astream(follow_up)]
+        assert isinstance(events[0], TextDelta)
+        assert isinstance(events[-1], ModelCompleted)
+    finally:
+        await provider.close()
+
+    first_request, second_request = request_bodies
+    assert first_request["store"] is False and first_request["include"] == ["reasoning.encrypted_content"]
+    assert first_request["input"][0] == {"role": "developer", "content": "System"}
+    assert first_request["input"][1]["content"][-1]["image_url"].startswith("data:image/png;base64,")
+    assert first_request["tools"][0]["name"] == "describe"
+    assert second_request["input"][-3]["encrypted_content"] == "opaque"
+    assert second_request["input"][-2]["call_id"] == "call_test"
+    assert second_request["input"][-1] == {
+        "type": "function_call_output", "call_id": "call_test", "output": "A tree.",
+    }
 
 
 @pytest.mark.asyncio
@@ -373,11 +550,15 @@ async def test_anthropic_stream_completes_with_a_typed_terminal_event():
 
 
 @pytest.mark.asyncio
-async def test_minimax_adaptive_thinking_is_sent_and_streamed_as_reasoning():
+@pytest.mark.parametrize(("model_name", "effort"), [
+    ("MiniMax-M3", None), ("MiniMax-M3.1-Flash", "high"), ("claude-sonnet-5-5", "medium"),
+])
+async def test_anthropic_thinking_is_sent_and_streamed_as_reasoning(model_name, effort):
     model = ModelConfig(
-        model="MiniMax-M3",
+        model=model_name,
         max_output_tokens=128,
         thinking="adaptive",
+        reasoning_effort=effort,
     )
     configured_provider = ProviderConfig(
         protocol="anthropic",
@@ -442,9 +623,10 @@ async def test_minimax_adaptive_thinking_is_sent_and_streamed_as_reasoning():
         messages=(ProviderUser(parts=(TextPart(text="hi"),)),),
         tools=(),
         selection=ResolvedModelSelection(
-            route=ModelRoute(provider="minimax", model=model.model),
+            route=ModelRoute(provider="test", model=model.model),
             generation=GenerationSettings(
-                mode=StandardGenerationMode(), max_output_tokens=128
+                mode=ReasoningGenerationMode(effort=effort) if effort else StandardGenerationMode(),
+                max_output_tokens=128,
             ),
             context_window=1_000_000,
         ),
@@ -452,8 +634,10 @@ async def test_minimax_adaptive_thinking_is_sent_and_streamed_as_reasoning():
 
     events = [event async for event in provider.astream(request)]
 
-    assert sent[0]["extra_body"] == {"thinking": {"type": "adaptive"}}
-    assert "reasoning_effort" not in sent[0]
+    extras = {"thinking": {"type": "adaptive"}}
+    if effort:
+        extras["output_config"] = {"effort": effort}
+    assert sent[0]["extra_body"] == extras
     assert any(isinstance(event, ReasoningDelta) for event in events)
     assert events[-1].response.parts[0].text == "reasoning"
 

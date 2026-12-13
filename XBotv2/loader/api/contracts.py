@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 import yaml
 from pydantic import JsonValue, TypeAdapter
+from XBotv2.core.api.domain import merge_json_objects
 from XBotv2.core.api.variables import expand_env_refs
 
 
@@ -51,6 +52,28 @@ _ENTRY_FIELDS = frozenset({"id", "name", "config", "disabled", "isolate", "profi
 _TOP_LEVEL_FIELDS = frozenset({"plugins", "entries"})
 
 
+class _PluginYamlLoader(getattr(yaml, "CSafeLoader", yaml.SafeLoader)):
+    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[str, Any]:
+        self.flatten_mapping(node)
+        result = {}
+        for key_node, value_node in node.value:
+            key = self.construct_object(key_node, deep=deep)
+            if not isinstance(key, str) or key in result:
+                message = (f"duplicate key {key!r}" if isinstance(key, str)
+                           else "plugin mapping keys must be strings")
+                raise yaml.constructor.ConstructorError(
+                    "while parsing plugin configuration", node.start_mark,
+                    message, key_node.start_mark,
+                )
+            result[key] = self.construct_object(value_node, deep=deep)
+        return result
+
+
+def load_plugin_yaml(source: str | TextIO) -> Any:
+    """Parse a single plugin configuration document without expanding references."""
+    return yaml.load(source, Loader=_PluginYamlLoader)
+
+
 def _resolve_ref(value: Any) -> Any:
     if isinstance(value, str):
         return expand_env_refs(value, source="plugin tree")
@@ -61,7 +84,8 @@ def _resolve_ref(value: Any) -> Any:
     return value
 
 
-def _raw_entries(data: Any) -> list[Any]:
+def plugin_document_entries(data: Any) -> list[Any]:
+    """Read the raw entries without resolving environment values or plugin schemas."""
     if data is None:
         return []
     if isinstance(data, list):
@@ -104,8 +128,8 @@ def _entry_id(data: dict[str, Any]) -> str:
     return _identifier(value, field_name="id")
 
 
-def _config(value: Any) -> dict[str, JsonValue]:
-    resolved = _resolve_ref(value)
+def _config(value: Any, *, expand_env: bool) -> dict[str, JsonValue]:
+    resolved = _resolve_ref(value) if expand_env else value
     if not isinstance(resolved, dict):
         raise TypeError("plugin config must resolve to a mapping")
     try:
@@ -150,14 +174,14 @@ def _profiles(value: Any) -> frozenset[str] | None:
     return frozenset(resolved)
 
 
-def _entry_from_dict(value: Any) -> PluginEntry:
+def _entry_from_dict(value: Any, *, expand_env: bool) -> PluginEntry:
     data = _mapping(value, subject="entry")
     if "name" not in data:
         raise ValueError("complete plugin entry requires a name")
     return PluginEntry(
         id=_entry_id(data),
         name=_identifier(data["name"], field_name="name"),
-        config=_config(data.get("config", {})),
+        config=_config(data.get("config", {}), expand_env=expand_env),
         disabled=_disabled(data.get("disabled", False)),
         optional=_disabled(data.get("optional", False)),
         isolate=_isolate(data.get("isolate")),
@@ -165,7 +189,7 @@ def _entry_from_dict(value: Any) -> PluginEntry:
     )
 
 
-def _patch_from_dict(value: Any) -> PluginPatch:
+def _patch_from_dict(value: Any, *, expand_env: bool) -> PluginPatch:
     data = _mapping(value, subject="patch")
     return PluginPatch(
         id=_entry_id(data),
@@ -174,7 +198,7 @@ def _patch_from_dict(value: Any) -> PluginPatch:
             if "name" in data
             else UNSET
         ),
-        config=_config(data["config"]) if "config" in data else UNSET,
+        config=_config(data["config"], expand_env=expand_env) if "config" in data else UNSET,
         disabled=_disabled(data["disabled"]) if "disabled" in data else UNSET,
         optional=_disabled(data["optional"]) if "optional" in data else UNSET,
         isolate=_isolate(data["isolate"]) if "isolate" in data else UNSET,
@@ -194,13 +218,13 @@ class PluginOverlay:
         self.patches = list(patches)
 
     @classmethod
-    def parse(cls, data: Any) -> "PluginOverlay":
-        return cls([_patch_from_dict(item) for item in _raw_entries(data)])
+    def parse(cls, data: Any, *, expand_env: bool = True) -> "PluginOverlay":
+        return cls([_patch_from_dict(item, expand_env=expand_env) for item in plugin_document_entries(data)])
 
     @classmethod
     def from_yaml(cls, path: Path | str) -> "PluginOverlay":
         with open(path, encoding="utf-8") as stream:
-            return cls.parse(yaml.safe_load(stream))
+            return cls.parse(load_plugin_yaml(stream))
 
 
 class PluginTree:
@@ -215,13 +239,13 @@ class PluginTree:
         self.entries = list(entries)
 
     @classmethod
-    def parse(cls, data: Any) -> "PluginTree":
-        return cls([_entry_from_dict(item) for item in _raw_entries(data)])
+    def parse(cls, data: Any, *, expand_env: bool = True) -> "PluginTree":
+        return cls([_entry_from_dict(item, expand_env=expand_env) for item in plugin_document_entries(data)])
 
     @classmethod
-    def from_yaml(cls, path: Path | str) -> "PluginTree":
+    def from_yaml(cls, path: Path | str, *, expand_env: bool = True) -> "PluginTree":
         with open(path, encoding="utf-8") as stream:
-            return cls.parse(yaml.safe_load(stream))
+            return cls.parse(load_plugin_yaml(stream), expand_env=expand_env)
 
     def patched_with(
         self,
@@ -253,31 +277,13 @@ class PluginTree:
         """Return one resolved declaration by id without exposing a mapping."""
         return next((item for item in self.entries if item.id == plugin_id), None)
 
-    def for_profile(self, profile: str) -> "PluginTree":
+    def for_profile(self, profile: str, *shared_profiles: str) -> "PluginTree":
+        active = {profile, *shared_profiles}
         return PluginTree([
             entry
             for entry in self.entries
-            if (
-                profile in entry.profiles
-                if entry.profiles is not None
-                else profile == "agent"
-            )
+            if active.intersection(entry.profiles if entry.profiles is not None else ("agent",))
         ])
-
-
-def _merge_config(
-    base: dict[str, JsonValue],
-    overlay: dict[str, JsonValue],
-) -> dict[str, JsonValue]:
-    merged = dict(base)
-    for key, value in overlay.items():
-        current = merged.get(key)
-        merged[key] = (
-            _merge_config(current, value)
-            if isinstance(current, dict) and isinstance(value, dict)
-            else value
-        )
-    return merged
 
 
 def _merge_entry(current: PluginEntry, patch: PluginPatch) -> PluginEntry:
@@ -287,7 +293,7 @@ def _merge_entry(current: PluginEntry, patch: PluginPatch) -> PluginEntry:
         config=(
             current.config
             if isinstance(patch.config, _Unset)
-            else _merge_config(current.config, patch.config)
+            else merge_json_objects(current.config, patch.config)
         ),
         disabled=(
             current.disabled

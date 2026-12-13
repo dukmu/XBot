@@ -1,6 +1,6 @@
 /* Presentation adapted from DeepSeek Harness ui-tool (MIT). */
 import { Check, ChevronRight, Circle, CircleDot, LoaderCircle, ScanSearch, Sparkles, X } from "lucide-react";
-import { memo, useState, type ReactNode } from "react";
+import { memo, useState } from "react";
 import type { TodoItemData } from "../api/types";
 import type { ToolEntry } from "../state/runtime";
 import { DiffBlock, type DiffHunk } from "./DiffBlock";
@@ -13,7 +13,6 @@ const TODO_ROW_TITLE = "Update to-do list";
 /** Ported skill row: `Skill <name>` with an instructions disclosure. */
 const SKILL_ROW_TITLE = "Skill";
 const SKILL_INSTRUCTIONS = "Instructions";
-const SKILL_INSPECT = "Inspect";
 
 export const ToolCall = memo(function ToolCall({
   tool,
@@ -37,12 +36,10 @@ export const ToolCall = memo(function ToolCall({
       className={`tool-block status-${tool.status}${selected ? " tool-block-selected" : ""}`}
       data-state={running ? "running" : tool.status}
       data-tool={tool.name}
+      open={open}
       onToggle={(event) => setOpen(event.currentTarget.open)}
     >
-      <summary
-        onClick={() => onSelect?.(tool)}
-        data-testid={`tool-row-${tool.toolCallId}`}
-      >
+      <summary data-testid={`tool-row-${tool.toolCallId}`}>
         <span className="tool-status-icon">
           {running
             ? <LoaderCircle size={14} className="spin" />
@@ -55,38 +52,35 @@ export const ToolCall = memo(function ToolCall({
         <span className="tool-summary">{skill ? tool.name : toolSummary(tool, todos)}</span>
         <ChevronRight size={13} className="summary-chevron" />
       </summary>
-      {open && (skill
-        ? <SkillBody tool={tool} onInspect={onSelect ? () => onSelect(tool) : undefined} />
-        : <ToolBody tool={tool} todos={todos} />)}
+      {open && (
+        <div className={`tool-details${skill ? " skill-details" : ""}`}>
+          {skill ? <SkillBody tool={tool} /> : <ToolBody tool={tool} todos={todos} />}
+          <ToolMedia tool={tool} />
+          {onSelect && (
+            <button type="button" className="tool-inspect" onClick={() => onSelect(tool)}>
+              <ScanSearch size={12} /> Inspect
+            </button>
+          )}
+        </div>
+      )}
     </details>
   );
 });
 
-/**
- * Ported skill body: the loaded instructions in a labelled region, with the
- * way into the full call record (`Inspect`) beside them.
- */
-function SkillBody({ tool, onInspect }: { tool: ToolEntry; onInspect?: () => void }) {
+function SkillBody({ tool }: { tool: ToolEntry }) {
   const instructions = typeof tool.result === "string"
     ? tool.result
     : tool.result === null || tool.result === ""
       ? tool.status === "running" || tool.status === "pending" ? "Loading the skill…" : "No instructions"
       : JSON.stringify(tool.result, null, 2);
   return (
-    <div className="tool-details skill-details">
+    <>
       <section className="skill-instructions" aria-label={SKILL_INSTRUCTIONS}>
         <div className="skill-instructions-title">{SKILL_INSTRUCTIONS}</div>
         <pre className="skill-instructions-body">{instructions}</pre>
       </section>
       {tool.error && <Detail label="Error" value={tool.error} />}
-      {onInspect && (
-        <button type="button" className="skill-inspect" onClick={onInspect}>
-          <ScanSearch size={12} />
-          {SKILL_INSPECT}
-        </button>
-      )}
-      <ToolMedia tool={tool} />
-    </div>
+    </>
   );
 }
 
@@ -96,42 +90,45 @@ function ToolBody({ tool, todos }: { tool: ToolEntry; todos: TodoItemData[] | nu
   const path = stringOf(args.path);
   const query = stringOf(args.query);
   const terminalTool = Boolean(command && /(?:shell|bash|exec|terminal|command)/i.test(tool.name));
-  const argumentsBlock = <ToolArguments value={tool.args} terminal={terminalTool} />;
-  if (todos) return <ToolDetails tool={tool}>{argumentsBlock}<TodoChecklist items={todos} /></ToolDetails>;
+  const argumentsBlock = <ToolArguments value={tool.args} omit={terminalTool ? "command" : undefined} />;
+  if (todos) return <>{argumentsBlock}<TodoChecklist items={todos} /></>;
   // A search keeps its structured result until now: the ported card groups the
   // matches per file instead of dumping the tool's JSON into the row.
   const search = searchCard(tool);
-  if (search) return <ToolDetails tool={tool}>{argumentsBlock}<SearchCard {...search} /></ToolDetails>;
+  if (search) return <>{argumentsBlock}<SearchCard {...search} /></>;
   const diff = appliedDiff(tool);
-  if (diff) return <ToolDetails tool={tool}>{argumentsBlock}<DiffBlock diffs={[diff]} maxLines={8} /></ToolDetails>;
-  if (command && /(?:shell|bash|exec|terminal|command)/i.test(tool.name)) {
+  if (diff) return <><DiffBlock diffs={[diff]} maxLines={8} />{argumentsBlock}</>;
+  if (terminalTool) {
     return (
-      <ToolDetails tool={tool}>{argumentsBlock}{resultBlock(tool, "tool-terminal-result")}</ToolDetails>
+      <>
+        <section className="tool-specialized-card tool-terminal-result">
+          <div className="tool-detail-section tool-command-argument">
+            <ToolOutput label="Command" value={command} />
+          </div>
+          {resultDetails(tool, "Output")}
+        </section>
+        {argumentsBlock}
+      </>
     );
   }
   if (path && /(?:file|read|write|edit|patch)/i.test(tool.name)) {
     return (
-      <ToolDetails tool={tool}>{argumentsBlock}{resultBlock(tool, "tool-file-result")}</ToolDetails>
+      <>{argumentsBlock}{resultBlock(tool, "tool-file-result")}</>
     );
   }
   if (query && /search/i.test(tool.name)) {
     return (
-      <ToolDetails tool={tool}>{argumentsBlock}{resultBlock(tool, "tool-search-result")}</ToolDetails>
+      <>{argumentsBlock}{resultBlock(tool, "tool-search-result")}</>
     );
   }
   return (
-    <ToolDetails tool={tool}>
+    <>
       {argumentsBlock}
       {tool.result !== null && tool.result !== "" && <Detail label="Result" value={tool.result} />}
       {tool.data !== null && <Detail label="Data" value={tool.data} />}
       {tool.error && <Detail label="Error" value={tool.error} />}
-
-    </ToolDetails>
+    </>
   );
-}
-
-function ToolDetails({ tool, children }: { tool: ToolEntry; children: ReactNode }) {
-  return <div className="tool-details">{children}<ToolMedia tool={tool} /></div>;
 }
 
 function ToolMedia({ tool }: { tool: ToolEntry }) {
@@ -150,6 +147,9 @@ function appliedDiff(tool: ToolEntry): DiffHunk | null {
   const args = recordOf(tool.args);
   const path = stringOf(args.path);
   if (!path.trim()) return null;
+  if (args.mode === "patch" && typeof args.patch === "string") {
+    return { path, patch: args.patch };
+  }
   if (args.mode === "write" && typeof args.content === "string") {
     return { path, oldText: null, newText: args.content };
   }
@@ -168,22 +168,26 @@ function Detail({ label, value }: { label: string; value: unknown }) {
 }
 
 function resultBlock(tool: ToolEntry, className: string) {
+  return <section className={`tool-specialized-card ${className}`}>{resultDetails(tool, "Result")}</section>;
+}
+
+function resultDetails(tool: ToolEntry, label: string) {
   const hasResult = tool.result !== null && tool.result !== "";
   const hasError = tool.error !== null;
   const placeholder = tool.status === "running" || tool.status === "pending"
     ? "Waiting for output…"
     : "No output";
   return (
-    <section className={`tool-specialized-card ${className}`}>
-      <Detail label="Result" value={hasResult ? tool.result : placeholder} />
+    <>
+      <Detail label={label} value={hasResult ? tool.result : placeholder} />
       {hasError && <Detail label="Error" value={tool.error} />}
-    </section>
+    </>
   );
 }
 
-function ToolArguments({ value, terminal }: { value: unknown; terminal: boolean }) {
-  const args = recordOf(value);
-  const entries = Object.entries(args);
+function ToolArguments({ value, omit }: { value: unknown; omit?: string }) {
+  const entries = Object.entries(recordOf(value)).filter(([name, value]) => name !== omit && value !== null);
+  if (omit && entries.length === 0) return null;
   return (
     <details className="tool-arguments" aria-label="Arguments">
       <summary>
@@ -195,22 +199,11 @@ function ToolArguments({ value, terminal }: { value: unknown; terminal: boolean 
           ? <span className="tool-arguments-empty">No arguments</span>
           : entries.map(([name, argument]) => (
             <div className="tool-argument-card" key={name}>
-              {terminal && name === "command" && typeof argument === "string"
-                ? <CommandArgument value={argument} />
-                : <ToolOutput label={name} value={argument} />}
+              <ToolOutput label={name} value={argument} />
             </div>
           ))}
       </div>
     </details>
-  );
-}
-
-function CommandArgument({ value }: { value: string }) {
-  return (
-    <div className="tool-command-argument">
-      <span className="tool-argument-label">command</span>
-      <pre><code><span className="tool-command-prompt">$ </span>{value}</code></pre>
-    </div>
   );
 }
 

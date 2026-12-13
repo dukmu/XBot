@@ -1,6 +1,6 @@
 """Bubblewrap execution backend for XBotv2 sandboxing.
 
-The backend receives mount specs from SandboxPolicy and enforces
+The backend receives mount specs from SandboxExecutor and enforces
 them via bubblewrap process isolation. It does not inspect tool
 arguments or make access decisions.
 """
@@ -15,7 +15,31 @@ import subprocess
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+from XBotv2.core.api.process import process_input
 from typing import BinaryIO, Iterable, Literal
+
+
+SANDBOX_TMP = Path("/tmp")
+
+
+class SandboxScratch:
+    """One private temporary directory for the lifetime of a runtime."""
+
+    def __init__(self) -> None:
+        self._directory: tempfile.TemporaryDirectory | None = None
+
+    @property
+    def path(self) -> Path:
+        if self._directory is None:
+            self._directory = tempfile.TemporaryDirectory(
+                prefix="xbot-sandbox-", dir=Path(tempfile.gettempdir()).resolve(),
+            )
+        return Path(self._directory.name)
+
+    def close(self) -> None:
+        if self._directory is not None:
+            self._directory.cleanup()
+            self._directory = None
 
 
 @dataclass(frozen=True)
@@ -54,13 +78,13 @@ class BubblewrapBackend:
         ]
 
     async def run_to_file(
-        self, payload, mount_specs, output: Path, *, cwd=None,
+        self, payload, mount_specs, output: Path, *, cwd=None, stdin=None,
     ) -> int:
         """Capture bytes from process launch, without decoding or buffering output."""
-        with output.open("wb") as writer:
+        with output.open("wb") as writer, process_input(stdin) as source:
             proc = subprocess.Popen(
                 self.process_args(payload, mount_specs, cwd),
-                stdin=subprocess.DEVNULL, stdout=writer, stderr=subprocess.STDOUT,
+                stdin=source, stdout=writer, stderr=subprocess.STDOUT,
                 start_new_session=os.name == "posix",
             )
             try:
@@ -152,8 +176,10 @@ def _build_args(
         *root_args,
         "--dev", "/dev",
         "--proc", "/proc",
-        "--tmpfs", "/tmp",
+        "--setenv", "TMPDIR", str(SANDBOX_TMP),
     ]
+    if not any(mount.target == SANDBOX_TMP for mount in mounts):
+        args.extend(["--tmpfs", str(SANDBOX_TMP)])
     if network:
         # Share the host network namespace so DNS and TCP egress
         # work inside the sandbox. Without this, --unshare-net is

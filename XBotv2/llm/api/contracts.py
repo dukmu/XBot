@@ -4,13 +4,27 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
+from xcore.api.events import EventKey
 from xcore.api.services import ServiceKey
 from typing import Literal, Protocol
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
-from XBotv2.core.api.provider import ModelRequest, ProviderMessage, ToolSchema
+from XBotv2.core.api.provider import ModelRequest
 from XBotv2.core.api.stream import ModelStreamEvent
 from XBotv2.core.api.operations import EmptyRequest, Operation
 from XBotv2.core.api.providers import Provider
+from XBotv2.core.api.domain import (
+    GenerationSettings, ModelRoute, ReasoningGenerationMode, RequestObservation,
+    ResolvedModelSelection, StandardGenerationMode, UsageDelta,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class AuxiliaryUsageObserved:
+    observation: RequestObservation
+    usage: UsageDelta
+
+
+AUXILIARY_USAGE_OBSERVED = EventKey[AuxiliaryUsageObserved]("llm/auxiliary-usage-observed")
 
 
 class ModelConfig(BaseModel):
@@ -56,6 +70,31 @@ class ModelConfig(BaseModel):
     def model_mode(self) -> str:
         return self.reasoning_effort or ""
 
+    def selection(self, provider: str) -> ResolvedModelSelection:
+        if self.max_output_tokens is None:
+            raise InvalidProviderConfig(
+                f"Model {provider}/{self.model} must declare max_output_tokens before it can be selected"
+            )
+        mode = (ReasoningGenerationMode(effort=self.reasoning_effort)
+                if self.reasoning_effort else StandardGenerationMode())
+        return ResolvedModelSelection(
+            route=ModelRoute(provider=provider, model=self.model),
+            generation=GenerationSettings(
+                mode=mode, temperature=self.temperature, max_output_tokens=self.max_output_tokens,
+            ),
+            context_window=self.max_context_tokens,
+        )
+
+    def supports_effort(self, effort: str) -> bool:
+        return effort in (self.effort or ()) or effort == self.reasoning_effort
+
+
+class ChatCompatibility(BaseModel):
+    """Optional wire behavior for providers implementing Chat Completions."""
+
+    model_config = ConfigDict(extra="forbid")
+    replay_reasoning: bool = False
+
 
 class ProviderConfig(BaseModel):
     """One provider endpoint and its model catalog."""
@@ -64,8 +103,12 @@ class ProviderConfig(BaseModel):
 
     protocol: str = "openai"
     base_url: str | None = None
-    api_key: str | None = None
-    default_model: str
+    api_key: str | None = Field(default=None, json_schema_extra={"writeOnly": True})
+    api_key_env: str | None = Field(
+        default=None, pattern=r"^[A-Za-z_][A-Za-z0-9_]*$",
+        description="Read this environment variable when the provider is used",
+    )
+    default_model: str = ""
     models: list[ModelConfig] = Field(default_factory=list)
     request_timeout_seconds: float | None = Field(
         default=60.0, gt=0,
@@ -75,9 +118,17 @@ class ProviderConfig(BaseModel):
     # ``x-opencode-session: "$${session_id}"`` (expanded automatically with the
     # session's runtime variables by the config-load boundary).
     headers: dict[str, str] = Field(default_factory=dict)
+    compatibility: ChatCompatibility = Field(default_factory=ChatCompatibility)
 
     @model_validator(mode="after")
     def _validate_catalog(self) -> "ProviderConfig":
+        if self.protocol == "llama-server":
+            if not self.base_url:
+                raise ValueError("llama-server requires a base_url")
+            if not self.models:
+                return self
+            if not self.default_model:
+                self.default_model = self.models[0].model
         if not self.models:
             raise ValueError("models must list at least one model")
         names = {model.model for model in self.models}
@@ -116,12 +167,32 @@ class UnknownProviderError(LlmSelectionError):
     code = "provider_not_found"
 
 
+class InvalidProviderConfig(LlmSelectionError):
+    code = "provider_config_invalid"
+
+
+MODEL_SELECTION_ERROR_CODES = frozenset(
+    (UnknownProviderError.code, UnknownModelError.code, InvalidProviderConfig.code)
+)
+
+
+def model_selection_failure(error: BaseException) -> LlmSelectionError | None:
+    cause: BaseException | None = error
+    seen: set[int] = set()
+    while cause is not None and id(cause) not in seen:
+        if isinstance(cause, LlmSelectionError):
+            return cause
+        seen.add(id(cause))
+        cause = cause.__cause__
+    return None
+
+
 class LlmConfig(BaseModel):
     """Tree configuration owned by the LLM plugin."""
 
     model_config = ConfigDict(extra="forbid")
 
-    default_provider: str = "default"
+    default_provider: str = Field(default="default", description="Provider name used when starting a session without a selection.")
     providers: dict[str, ProviderConfig] = Field(default_factory=dict)
 
 
@@ -141,12 +212,14 @@ class ProviderDescription(BaseModel):
     provider: str = Field(min_length=1)
     default_model: str = Field(min_length=1)
     models: tuple[ModelDescription, ...] = ()
+    unavailable_reason: str = Field(default="", exclude_if=lambda reason: not reason)
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
 class ProviderCatalog(BaseModel):
     default: str
     providers: tuple[ProviderDescription, ...] = ()
+    warnings: tuple[str, ...] = ()
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
@@ -199,6 +272,14 @@ class SelectProvider:
 
 
 @dataclass(frozen=True, slots=True)
+class ModelSelectionOverride:
+    """A route selected for a new thread, with an optional reasoning override."""
+
+    route: ModelRoute
+    reasoning_effort: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class ProviderSelection:
     provider: str
     model: str
@@ -243,12 +324,16 @@ __all__ = [
     "LlmSelectionError",
     "UnknownModelError",
     "UnknownProviderError",
+    "InvalidProviderConfig",
+    "MODEL_SELECTION_ERROR_CODES",
+    "model_selection_failure",
     "EffortSelection",
     "LIST_PROVIDERS",
     "LlmCatalogPort",
     "LlmServicePort",
     "ModelDescription",
     "ModelPort",
+    "ModelSelectionOverride",
     "ProviderCatalog",
     "ProviderDescription",
     "ProviderSelection",

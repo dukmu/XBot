@@ -5,20 +5,20 @@ from __future__ import annotations
 from dataclasses import dataclass
 from xcore.api.services import ServiceKey
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, Protocol, TypeAlias
+from typing import TYPE_CHECKING, Literal, Protocol
 from XBotv2.core.api.operations import EmptyRequest, Operation
 from XBotv2.core.api.providers import Provider
 from XBotv2.core.api.variables import RuntimeVariables
-from pydantic import BaseModel, ConfigDict, Field, field_validator
-from XBotv2.core.api.domain import AgentExecutionLimits, GenerationMode, ModelRoute
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
+from XBotv2.core.api.domain import (
+    AgentExecutionLimits, GenerationMode, ModelRoute, ResolvedModelSelection,
+)
 from XBotv2.agentloop.api.contracts import AllTools
-from XBotv2.permissions.api.models import PermissionPolicy
 
 if TYPE_CHECKING:
-    from XBotv2.agentloop.api.contracts import AgentLoopPort
     from XBotv2.session.api.contracts import ThreadInfo
     from XBotv2.config.api.contracts import RuntimeConfig
-    from XBotv2.llm.api.contracts import EffortSelection, ProviderSelection
+    from XBotv2.llm.api.contracts import EffortSelection, ModelSelectionOverride, ProviderSelection
 
 AgentMode = Literal["primary", "subagent", "all"]
 
@@ -57,9 +57,7 @@ class AgentDefinition(BaseModel):
     prompt: str = ""
     model_policy: AgentModelPolicy = Field(default_factory=AgentModelPolicy)
     limits: AgentExecutionLimits = Field(default_factory=AgentExecutionLimits)
-    permission_policy: PermissionPolicy = Field(
-        default_factory=lambda: PermissionPolicy(default_decision="allow")
-    )
+    plugin_config: dict[str, dict[str, JsonValue]] = Field(default_factory=dict)
     tool_policy: AgentToolPolicy = Field(default_factory=AgentToolPolicy)
     hidden: bool = False
 
@@ -72,6 +70,9 @@ class AgentDefinition(BaseModel):
             raise ValueError("Agent description must not be empty")
         return value
 
+    def supports_thread(self, *, subagent: bool) -> bool:
+        return self.mode in ("all", "subagent" if subagent else "primary")
+
 
 @dataclass(frozen=True, slots=True)
 class AgentCreateOptions:
@@ -79,6 +80,8 @@ class AgentCreateOptions:
     selected_agent: str | None = None
     agent_definition: AgentDefinition | None = None
     model_override: Provider | None = None
+    parent_model: ResolvedModelSelection | None = None
+    selection_override: ModelSelectionOverride | None = None
 
 
 @dataclass(frozen=True, slots=True)

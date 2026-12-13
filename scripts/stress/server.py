@@ -9,7 +9,7 @@ from typing import Any
 from xcore.api.context import Context
 import httpx
 import yaml
-from XBotv2.main import open_runtime
+from XBotv2.runtime import open_runtime
 from XBotv2.client import XBotClient
 from XBotv2.core.api.paths import RuntimePaths
 from XBotv2.loader.api.contracts import PluginOverlay
@@ -59,11 +59,10 @@ def _write_config(data_dir: Path, provider_url: str, *, compact_recent: int | No
                     },
                 },
                 *([
-                    {"id": "team", "name": "team", "config": {"enabled": True}},
                     {"id": "permissions", "name": "permissions", "config": {
                         "default_decision": "ask",
                         "rules": [
-                            {"tool_pattern": "(?:task_create|task_update|team_publish|team_latest|shell)",
+                            {"tool_pattern": "(?:discover_tools|todo|team|shell)",
                              "decision": "allow"},
                             {"tool_pattern": ".*", "param_patterns": {"command": "rm -rf /.*"},
                              "decision": "deny"},
@@ -74,7 +73,7 @@ def _write_config(data_dir: Path, provider_url: str, *, compact_recent: int | No
                     "keep_recent_turns": compact_recent,
                 }}] if compact_recent is not None else []),
                 {"id": "caption", "name": "caption", "config": {"auto": False}},
-                {"id": "sandbox", "name": "sandbox", "config": {"enabled": False, "resources": []}},
+                {"id": "sandbox", "name": "sandbox", "config": {"enabled": False}},
             ],
             sort_keys=False,
         ),

@@ -35,46 +35,48 @@ async def test_web_app_serves_assets_and_spa_routes(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_web_app_proxies_api_without_prefix(tmp_path, monkeypatch):
-    observed = {}
-    asgi_client = httpx.AsyncClient
+async def test_web_app_proxies_with_one_pool_and_preserves_wire_headers(tmp_path, monkeypatch):
+    requests = []
+    opened = []
+    closed = []
 
-    class FakeClient:
-        def __init__(self, **kwargs):
-            observed["client"] = kwargs
+    async def upstream(request):
+        requests.append(request)
+        return httpx.Response(
+            200, stream=httpx.ByteStream(b'data: ready\n\n'), headers=[
+                ("content-type", "text/event-stream"),
+                ("connection", "x-upstream"), ("x-upstream", "local"),
+                ("set-cookie", "a=1"), ("set-cookie", "b=2"),
+            ],
+        )
 
-        def build_request(self, method, url, **kwargs):
-            observed.update(method=method, url=url, request=kwargs)
-            return httpx.Request(method, f"http://localhost{url}")
-
-        async def send(self, request, *, stream):
-            observed["stream"] = stream
-            return httpx.Response(
-                200,
-                headers={"content-type": "application/json"},
-                stream=httpx.ByteStream(b'{"status":"ok"}'),
-                request=request,
-            )
-
+    class Transport(httpx.MockTransport):
         async def aclose(self):
-            observed["closed"] = True
+            closed.append(True)
 
-    monkeypatch.setattr(web_server.httpx, "AsyncClient", FakeClient)
-    app = web_server.create_web_app(
-        _static_root(tmp_path),
-        api_url="http://localhost",
-        uds_path="/tmp/xbot.sock",
-    )
+    def transport(*, uds):
+        opened.append(uds)
+        return Transport(upstream)
 
-    async with asgi_client(
-        transport=httpx.ASGITransport(app=app),
-        base_url="http://test",
+    monkeypatch.setattr(web_server.httpx, "AsyncHTTPTransport", transport)
+    app = web_server.create_web_app(_static_root(tmp_path), api_url="http://localhost", uds_path="/tmp/xbot.sock")
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test",
     ) as client:
-        response = await client.get("/api/health?verbose=true")
+        response = await client.post(
+            "/api/events?tag=a&tag=b", content=b"posted",
+            headers={"connection": "x-local", "x-local": "value"},
+        )
+        assert response.text == "data: ready\n\n"
+        assert response.headers.get_list("set-cookie") == ["a=1", "b=2"]
+        assert "x-upstream" not in response.headers
+        client.cookies.clear()
+        await client.get("/api/health")
+        assert not closed
 
-    assert response.json() == {"status": "ok"}
-    assert observed["method"] == "GET"
-    assert observed["url"] == "/health"
-    assert str(observed["request"]["params"]) == "verbose=true"
-    assert observed["stream"] is True
-    assert observed["closed"] is True
+    assert opened == ["/tmp/xbot.sock"] and closed == [True]
+    first, second = requests
+    assert first.method == "POST" and first.url.path == "/events"
+    assert first.url.params.get_list("tag") == ["a", "b"]
+    assert first.content == b"posted" and "x-local" not in first.headers
+    assert "cookie" not in second.headers

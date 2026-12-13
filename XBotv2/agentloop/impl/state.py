@@ -4,10 +4,20 @@ from __future__ import annotations
 from dataclasses import dataclass
 from xcore.api.context import Context
 from XBotv2.agentloop.api.state import LOOP_STATE
+from XBotv2.core.api.domain import ResolvedRuntimeSelection
+from XBotv2.core.api.metadata import (
+    ThreadMetadata,
+    ThreadMetadataLifecycle,
+    MetadataReady,
+    MetadataUninitialized,
+    ThreadMetadataNotInitialized,
+    ThreadMetadataChanged,
+    ThreadMetadataInitialized,
+    THREAD_METADATA_CHANGED,
+    THREAD_METADATA_INITIALIZED,
+)
 from XBotv2.core.api.variables import RuntimeVariables
-from XBotv2.core.api.messages import ConversationMessage
 from XBotv2.agentloop.impl.history import ConversationHistory
-from XBotv2.agentloop.impl.metadata import ThreadMetadataState
 from XBotv2.session.api.contracts import SessionKey
 
 
@@ -30,17 +40,13 @@ class LoopRuntimeState:
         ctx: Context,
         *,
         key: SessionKey,
-        messages: list[ConversationMessage] | ConversationHistory | None = None,
-        turn_count: int = 0,
-        resumed: bool = False,
-        variables: RuntimeVariables = RuntimeVariables(),
+        history: ConversationHistory,
+        turn_count: int,
+        resumed: bool,
+        variables: RuntimeVariables,
     ) -> None:
         self.variables = variables
-        self.history = (
-            messages
-            if isinstance(messages, ConversationHistory)
-            else ConversationHistory(messages or ())
-        )
+        self.history = history
         self.metadata = ThreadMetadataState(
             ctx,
             session_id=key.session_id,
@@ -62,42 +68,6 @@ class LoopRuntimeState:
     @turn_count.setter
     def turn_count(self, value: int) -> None:
         self.session.turn_count = value
-
-    def restore_turn_count(self, count: int) -> None:
-        """Restore the lifetime counter from the append-only trace (hydration).
-
-        Only the loop driver increments it; hydration restores it once on a
-        resumed session.
-        """
-        self.turn_count = count
-
-    def restore_resumed(self, resumed: bool) -> None:
-        """Record whether this session resumed durable state (hydration)."""
-        self.resumed = resumed
-
-    def set_history(self, history: ConversationHistory) -> None:
-        self.history = history
-
-    async def replace_messages(self, messages: list[ConversationMessage]) -> None:
-        await self.history.replace(messages, operation="replace")
-
-    async def replace_message_range(
-        self,
-        start: int,
-        end: int,
-        messages: list[ConversationMessage],
-        *,
-        operation: str,
-        preserve_transcript: bool = False,
-    ) -> None:
-        await self.history.replace_range(
-            start,
-            end,
-            messages,
-            operation=operation,
-            preserve_transcript=preserve_transcript,
-        )
-
 
 @dataclass(slots=True)
 class SessionRuntimeState:
@@ -124,3 +94,84 @@ class SessionRuntimeState:
     @property
     def workspace_root(self) -> str:
         return self.metadata.value.workspace_root
+
+
+class ThreadMetadataState:
+    """Own one thread's metadata lifecycle and publish each state transition.
+
+    A runtime starts without effective metadata. The Agent resolver or
+    persistence hydration initializes it exactly once; subsequent replacements
+    publish the complete previous and current values.
+    """
+
+    def __init__(
+        self,
+        ctx: Context,
+        *,
+        session_id: str,
+        thread_id: str,
+    ) -> None:
+        self.ctx = ctx
+        self._session_id = session_id
+        self._thread_id = thread_id
+        self._state: ThreadMetadataLifecycle = MetadataUninitialized()
+
+    @property
+    def value(self) -> ThreadMetadata:
+        if isinstance(self._state, MetadataUninitialized):
+            raise ThreadMetadataNotInitialized(
+                f"Thread metadata is not initialized for "
+                f"{self._session_id}/{self._thread_id}"
+            )
+        return self._state.metadata
+
+    @property
+    def lifecycle(self) -> ThreadMetadataLifecycle:
+        return self._state
+
+    async def initialize(self, value: ThreadMetadata) -> None:
+        if not isinstance(self._state, MetadataUninitialized):
+            raise RuntimeError(
+                f"Thread metadata already initialized for "
+                f"{self._session_id}/{self._thread_id}"
+            )
+        value = value.with_default_title(
+            session_id=self._session_id,
+            thread_id=self._thread_id,
+        )
+        self._state = MetadataReady(value)
+        await self.ctx.emit(
+            THREAD_METADATA_INITIALIZED,
+            ThreadMetadataInitialized(
+                session_id=self._session_id,
+                thread_id=self._thread_id,
+                current=value,
+            ),
+        )
+
+    async def replace(self, value: ThreadMetadata) -> None:
+        value = value.with_default_title(
+            session_id=self._session_id,
+            thread_id=self._thread_id,
+        )
+        previous = self.value
+        if value == previous:
+            return
+        self._state = MetadataReady(value)
+        await self.ctx.emit(
+            THREAD_METADATA_CHANGED,
+            ThreadMetadataChanged(
+                session_id=self._session_id,
+                thread_id=self._thread_id,
+                previous=previous,
+                current=value,
+            ),
+        )
+
+    async def replace_runtime_selection(
+        self,
+        selection: ResolvedRuntimeSelection,
+    ) -> None:
+        await self.replace(
+            self.value.model_copy(update={"runtime_selection": selection})
+        )

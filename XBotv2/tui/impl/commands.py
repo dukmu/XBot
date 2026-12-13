@@ -50,41 +50,67 @@ def register_client_commands(commands: CommandsPort, app) -> None:
             "/help [command]",
             app._cmd_help,
         ),
+        _client_command("settings", "Open this TUI's settings", "/settings", app._cmd_settings),
+        _client_command("status", "Inspect the current session, usage and speed", "/status", app._cmd_status),
+        _client_command("statusline", "Choose and arrange status line items", "/statusline", app._cmd_statusline),
+        _client_command("debug", "Show client diagnostics", "/debug", app._cmd_debug),
         _client_command(
-            "settings", "Open this TUI's settings", "/settings", app._cmd_settings
+            "session",
+            "Resume, archive, restore or delete a session",
+            "/session [session-id | archived | (archive|restore|delete) [session-id]]",
+            app._cmd_session,
         ),
         _client_command(
-            "session", "Switch to another session; with no argument, choose from a list", "/session [session-id]", app._cmd_session
+            "thread",
+            "View a session thread; subagent threads are read-only",
+            "/thread [thread-id]",
+            app._cmd_thread,
         ),
         _client_command(
-            "thread", "View a session thread; subagent threads are read-only", "/thread [thread-id]", app._cmd_thread
+            "detail",
+            "Expand or fold streaming thinking",
+            "/detail [on|off|toggle]",
+            app._cmd_detail,
         ),
         _client_command(
-            "thinking", "Show or hide the model's reasoning blocks", "/thinking [on|off|toggle]", app._cmd_thinking
+            "attach",
+            "Attach a local image to the next message",
+            "/attach <path> | /attach clear",
+            app._cmd_attach,
         ),
         _client_command(
-            "details", "Show or hide tool call payloads", "/details [on|off|toggle]", app._cmd_details
+            "export", "Save this thread's conversation archive", "/export <path>", app._cmd_export,
         ),
         _client_command(
-            "attach", "Attach a local image to the next message", "/attach <path> | /attach clear", app._cmd_attach
-        ),
-        _client_command(
-            "approve", "Approve a pending permission request", "/approve <interaction-id> [once|session]", app._cmd_approve
-        ),
-        _client_command(
-            "deny", "Deny a pending permission request", "/deny <interaction-id>", app._cmd_deny
-        ),
-        _client_command(
-            "answer", "Answer a pending user-input request", "/answer <interaction-id> <text>", app._cmd_answer
+            "import", "Import a conversation archive", "/import <path>", app._cmd_import,
         ),
         _client_command(
             "clear-screen", "Clear the visible transcript", "/clear-screen", app._cmd_clear_screen
         ),
-        _client_command("copy", "Copy the latest reply", "/copy", app._cmd_copy),
+        _client_command("pwd", "Show the session workspace", "/pwd", app._cmd_pwd),
+        _client_command("cd", "Change the session workspace", "/cd <directory>", app._cmd_cd),
+        _client_command(
+            "recover", "Recall a queued input after an interruption", "/recover", app._cmd_recover
+        ),
         _client_command("exit", "Quit the client", "/exit", app._cmd_exit),
     )
     for command in definitions:
         commands.register(command)
+    navigation = app.local_session_navigation
+    if navigation is not None and navigation.reload is not None:
+        commands.register(
+            _client_command(
+                "new", "Start a new session in a workspace", "/new [workspace]", app._cmd_new
+            )
+        )
+        commands.register(
+            _client_command(
+                "reload",
+                "Reload the local runtime and apply configuration changes",
+                "/reload",
+                app._cmd_reload,
+            )
+        )
 
 
 class CommandRegistry:
@@ -213,14 +239,6 @@ class CommandRegistry:
                 ranked.append((1, index, spec))
         ranked.sort(key=lambda item: (item[0], item[1]))
         return tuple(spec for _, _, spec in ranked)
-
-    def labels(self) -> tuple[str, ...]:
-        return tuple(
-            f"{spec.name}  {spec.description}"
-            for spec in (self.get(name) for name in self.names())
-            if spec is not None
-        )
-
 
 def format_command_help(spec: CommandDescription) -> str:
     """Render the public catalog entry without restating command metadata."""

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import json
+from dataclasses import replace
 from typing import Literal
 from XBotv2.core.api.parts import TextPart
 from XBotv2.core.api.tools import (
@@ -13,7 +14,6 @@ from XBotv2.core.api.tools import (
     ToolFailed,
     ToolOutput,
     ToolSucceeded,
-    ToolOutcome,
 )
 from XBotv2.interactions.api.contracts import InteractionsPort
 from XBotv2.interactions.api.models import Answered, UserInputOption
@@ -26,7 +26,6 @@ _ASK_USER_SCHEMA = {
         "question": {"type": "string", "minLength": 1},
         "options": {
             "type": "array",
-            "minItems": 2,
             "items": {
                 "type": "object",
                 "additionalProperties": False,
@@ -39,7 +38,7 @@ _ASK_USER_SCHEMA = {
         },
         "timeout_seconds": {"type": "number", "exclusiveMinimum": 0},
     },
-    "required": ["question", "options"],
+    "required": ["question"],
 }
 
 
@@ -58,15 +57,17 @@ def send_message_to_user(
 
 async def ask_user_for_input(
     question: str,
-    options: tuple[UserInputOption, ...],
+    options: tuple[UserInputOption, ...] = (),
     timeout_seconds: float | None = None,
     *,
     interactions: InteractionsPort,
     tool_call_id: str = "",
 ) -> ToolSucceeded | ToolFailed:
-    """Pause this tool call until the client answers one necessary question."""
-    if len(options) < 2:
-        raise ValueError("ask_user requires at least two options")
+    """Pause for one necessary question. Options are suggestions and may be omitted.
+
+    The user can enter their own answer or skip. Continue with the available
+    information if the question is skipped.
+    """
     result = await interactions.request_user_input(
         question,
         options=options,
@@ -96,14 +97,14 @@ def build_ask_user_tool(interactions: InteractionsPort) -> Tool:
 
     async def invoke(
         question: str,
-        options: list[dict[str, str]],
+        options: list[dict[str, str]] | None = None,
         timeout_seconds: float | None = None,
         *,
         tool_call: ToolCall,
     ) -> ToolSucceeded | ToolFailed:
         return await ask_user_for_input(
             question,
-            tuple(UserInputOption.model_validate(option) for option in options),
+            tuple(UserInputOption.model_validate(option) for option in (options or ())),
             timeout_seconds,
             interactions=interactions,
             tool_call_id=tool_call.id,
@@ -118,4 +119,6 @@ def build_ask_user_tool(interactions: InteractionsPort) -> Tool:
     )
 
 
-notify_user = Tool.from_function(send_message_to_user, name="notify_user")
+notify_user = replace(
+    Tool.from_function(send_message_to_user, name="notify_user"), disclosure_group="interactions"
+)

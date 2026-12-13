@@ -5,7 +5,7 @@ import asyncio
 from collections.abc import Iterable, Iterator, Sequence
 from typing import overload
 from uuid import uuid4
-from XBotv2.core.api.domain import Cursor, HistoryRevision
+from XBotv2.core.api.domain import Cursor, HistoryRevision, TransactionRef
 from XBotv2.core.api.messages import ConversationMessage, HumanInputMessage
 from XBotv2.core.api.history import (
     HistorySink,
@@ -23,15 +23,18 @@ class ConversationHistory(Sequence[ConversationMessage]):
         messages: Iterable[ConversationMessage] = (),
         *,
         sink: HistorySink | None = None,
+        committed_version: int | None = None,
+        turn_starts: Iterable[str] = (),
     ) -> None:
         self._surface = list(messages)
-        if len({message.id for message in self._surface}) != len(self._surface):
+        self._surface_by_id = {message.id: message for message in self._surface}
+        self._turn_starts = dict.fromkeys(turn_starts)
+        if len(self._surface_by_id) != len(self._surface):
             raise ValueError("Conversation message identities must be unique")
         self._sink = sink
-        self._storage_version = None
+        self._storage_version = committed_version
         self._mutation_lock = asyncio.Lock()
         self._surface_revision = uuid4().hex
-        self._transcript_revision = uuid4().hex
 
     def snapshot(self) -> tuple[ConversationMessage, ...]:
         """The current surface: the conversation as it stands, identities in it."""
@@ -41,38 +44,60 @@ class ConversationHistory(Sequence[ConversationMessage]):
         """The identity of every message on the current surface, in order."""
         return tuple(message.id for message in self._surface)
 
+    def get(self, message_id: str) -> ConversationMessage | None:
+        return self._surface_by_id.get(message_id)
+
+    def turn_starts(self) -> tuple[str, ...]:
+        return tuple(self._turn_starts)
+
+    async def last_request_prefix(self):
+        return await self._sink.last_request_prefix() if self._sink is not None else None
+
+    def start_turn_at(self, first: int) -> None:
+        """Include the inputs already accepted for this turn before the primary input."""
+        self._turn_starts.pop(self._surface[-1].id)
+        self._turn_starts[self._surface[first].id] = None
+
     @property
     def surface_revision(self) -> HistoryRevision:
         return HistoryRevision(self._surface_revision)
 
     @property
-    def transcript_revision(self) -> HistoryRevision:
-        return HistoryRevision(self._transcript_revision)
+    def committed_version(self) -> int | None:
+        return self._storage_version
 
     async def synchronize(self):
         if self._sink is None:
             return
         state = await self._sink.surface_state(self._storage_version)
         if state is not None:
-            self._storage_version, messages = state
+            self._storage_version, messages, turn_starts = state
             self._surface = list(messages)
+            self._surface_by_id = {message.id: message for message in messages}
+            self._turn_starts = dict.fromkeys(turn_starts)
             self._surface_revision = uuid4().hex
-            self._transcript_revision = uuid4().hex
 
-    async def append(self, message: ConversationMessage) -> None:
-        await self.extend((message,))
+    async def append(
+        self, message: ConversationMessage, *, starts_turn: bool = False
+    ) -> int | None:
+        return await self._extend((message,), starts_turn=starts_turn)
 
     async def extend(self, messages: Iterable[ConversationMessage]) -> None:
         added = tuple(messages)
-        if not added:
-            return
+        if added:
+            await self._extend(added)
+
+    async def _extend(
+        self, added: tuple[ConversationMessage, ...], *, starts_turn: bool = False
+    ) -> int | None:
         async with self._mutation_lock:
             await self.synchronize()
-            self._validate_identities(added)
+            additions = self._index_additions(added)
+            turns = None
             if self._sink is not None:
                 try:
-                    self._storage_version = await self._sink.append(
-                        added, expected_version=self._storage_version
+                    self._storage_version, turns = await self._sink.append(
+                        added, expected_version=self._storage_version, starts_turn=starts_turn
                     )
                 except BaseException as error:
                     try:
@@ -81,7 +106,11 @@ class ConversationHistory(Sequence[ConversationMessage]):
                         raise error from recovery_error
                     raise
             self._surface.extend(added)
+            self._surface_by_id.update(additions)
+            if starts_turn:
+                self._turn_starts[added[0].id] = None
             self._surface_revision = uuid4().hex
+            return turns
 
     async def replace(
         self,
@@ -93,9 +122,7 @@ class ConversationHistory(Sequence[ConversationMessage]):
         if not self._surface:
             await self.extend(replacement)
             return
-        await self.replace_range(
-            0, len(self._surface), replacement, operation=operation
-        )
+        await self.replace_range(0, len(self._surface), replacement, operation=operation)
 
     async def replace_range(
         self,
@@ -105,6 +132,7 @@ class ConversationHistory(Sequence[ConversationMessage]):
         *,
         operation: str,
         preserve_transcript: bool = False,
+        complete_transaction: TransactionRef | None = None,
     ) -> None:
         """Replace a current span only if its pre-await revision still applies."""
         proposed_revision = self.surface_revision
@@ -113,17 +141,14 @@ class ConversationHistory(Sequence[ConversationMessage]):
             if proposed_revision != self.surface_revision:
                 raise ValueError("History changed before replacement commit")
             if start < 0 or end > len(self._surface) or start >= end:
-                raise ValueError(
-                    "History replacement range must be non-empty and current"
-                )
+                raise ValueError("History replacement range must be non-empty and current")
             replacement = tuple(messages)
             if preserve_transcript and len(replacement) != 1:
                 raise ValueError(
                     "Transcript-preserving replacement must produce one surface record"
                 )
-            identities = self._validate_identities(replacement)
-            source = self._surface[start:end]
-            source_ids = tuple(message.id for message in source)
+            additions = self._index_additions(replacement)
+            source_ids = tuple(self._surface[index].id for index in range(start, end))
             if self._sink is not None:
                 try:
                     self._storage_version = await self._sink.replace_surface(
@@ -132,6 +157,7 @@ class ConversationHistory(Sequence[ConversationMessage]):
                         operation=operation,
                         preserve_transcript=preserve_transcript,
                         expected_version=self._storage_version,
+                        complete_transaction=complete_transaction,
                     )
                 except BaseException as error:
                     try:
@@ -139,15 +165,12 @@ class ConversationHistory(Sequence[ConversationMessage]):
                     except Exception as recovery_error:
                         raise error from recovery_error
                     raise
-            if not preserve_transcript:
-                self._transcript_revision = uuid4().hex
             self._surface[start:end] = replacement
+            for identity in source_ids:
+                del self._surface_by_id[identity]
+                self._turn_starts.pop(identity, None)
+            self._surface_by_id.update(additions)
             self._surface_revision = uuid4().hex
-
-    async def begin_turn(self, input_id: str) -> int | None:
-        if self._sink is not None:
-            return await self._sink.begin_turn(input_id)
-        return None
 
     async def record(self, event: DurableEvent, *, durable: bool = False) -> None:
         """Append a log-only trajectory event without changing the surface."""
@@ -163,14 +186,13 @@ class ConversationHistory(Sequence[ConversationMessage]):
             return frozenset()
         return await self._sink.open_transactions(transaction_kind)
 
-    def _validate_identities(
+    def _index_additions(
         self, messages: Sequence[ConversationMessage]
-    ) -> list[str]:
-        identities = [message.id for message in messages]
-        duplicates = {message.id for message in self._surface}.intersection(identities)
-        if len(identities) != len(set(identities)) or duplicates:
+    ) -> dict[str, ConversationMessage]:
+        indexed = {message.id: message for message in messages}
+        if len(indexed) != len(messages) or any(key in self._surface_by_id for key in indexed):
             raise ValueError("Conversation message identities must be unique")
-        return identities
+        return indexed
 
     def page(
         self,
@@ -209,22 +231,14 @@ class ConversationHistory(Sequence[ConversationMessage]):
     async def undo(self, turns: int) -> tuple[ConversationMessage, ...]:
         if turns < 1:
             raise ValueError("Undo turns must be positive")
-        user_indexes = [
-            index
-            for index, message in enumerate(self._surface)
-            if isinstance(message, HumanInputMessage)
-        ]
-        if turns > len(user_indexes):
-            raise ValueError(
-                f"Cannot undo {turns} turns; history has {len(user_indexes)}."
-            )
-        await self.replace_range(
-            user_indexes[-turns],
-            len(self._surface),
-            (),
-            operation="undo",
-        )
-        return self.snapshot()
+        found = 0
+        for index in range(len(self._surface) - 1, -1, -1):
+            if isinstance(self._surface[index], HumanInputMessage):
+                found += 1
+                if found == turns:
+                    await self.replace_range(index, len(self._surface), (), operation="undo")
+                    return self.snapshot()
+        raise ValueError(f"Cannot undo {turns} turns; history has {found}.")
 
     async def clear(self) -> None:
         if self._surface:
@@ -236,9 +250,7 @@ class ConversationHistory(Sequence[ConversationMessage]):
     @overload
     def __getitem__(self, index: slice) -> list[ConversationMessage]: ...
 
-    def __getitem__(
-        self, index: int | slice
-    ) -> ConversationMessage | list[ConversationMessage]:
+    def __getitem__(self, index: int | slice) -> ConversationMessage | list[ConversationMessage]:
         return self._surface[index]
 
     def __iter__(self) -> Iterator[ConversationMessage]:
