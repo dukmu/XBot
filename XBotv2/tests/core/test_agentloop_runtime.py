@@ -1336,3 +1336,33 @@ async def test_budget_report_follows_history_and_disables_tools(temp_data_dir, t
     assert isinstance(final.messages[-2], ProviderTool)
     assert 'source="execution_limit"' in final.messages[-1].parts[0].text
     assert "Tools are disabled" in final.messages[-1].parts[0].text
+
+
+@pytest.mark.parametrize("limit", ["max_iterations", "max_tool_calls"])
+async def test_single_budget_reminder_keeps_tools_and_history(temp_data_dir, temp_workspace, limit):
+    model = MockLLM(responses=[
+        {"tool_calls": [{"id": f"call-{i}", "name": "read", "args": {"path": "."}}]}
+        for i in range(8)
+    ] + [{"content": "Finished."}])
+    scope = await thread_scope(
+        paths=RuntimePaths.from_data_dir(temp_data_dir),
+        session_id="budget-reminder",
+        thread_id="main",
+        workspace_root=temp_workspace,
+        llm_override=model,
+        extra_plugins=[{"id": "caption", "config": {"auto": False}}],
+    )
+    engine = engine_of(scope)
+    engine.configure(**{limit: 8})
+    item = InboxItem(target=InboxTarget.NEXT_TURN, input=HumanInput(content="Inspect the workspace"))
+    events = [event async for event in engine.run_turn(item)]
+    assert events[-1].outcome.stop_reason == limit
+    requests = model.request_history
+    assert len(requests) == 9
+    reminder = requests[6]
+    assert reminder.tools == requests[0].tools
+    assert reminder.messages[:len(requests[5].messages)] == requests[5].messages
+    assert "including this step: 2" in reminder.messages[-1].parts[0].text
+    assert requests[7].messages[:len(reminder.messages)-1] == reminder.messages[:-1]
+    assert isinstance(requests[7].messages[-1], ProviderTool)
+    assert not requests[8].tools
