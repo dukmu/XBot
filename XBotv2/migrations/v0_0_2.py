@@ -2,13 +2,13 @@
 
 from hashlib import sha256
 import json
+from pathlib import Path
 
 from XBotv2.core.api.errors import OperationError
 from XBotv2.persistence.api.contracts import ThreadScope
 from XBotv2.persistence.api.log import MAX_BATCH_BYTES
-from XBotv2.persistence.impl.catalog import DomainRecord, ScopeOwner, ddl
 from XBotv2.persistence.impl.jsonl import Jsonl
-from XBotv2.persistence.impl.orm import Domain, Transaction, owner_schema
+from XBotv2.persistence.impl.orm import Domain, Transaction
 from XBotv2.persistence.impl.schema import quoted
 
 
@@ -21,35 +21,13 @@ _CHECKPOINT = "data:agentloop:rollout_checkpoint"
 _FOREIGN = "legacy_storage_domains_v3"
 
 
-def _target_models():
-    from XBotv2.agentloop.impl.storage import MODELS as agent
-    from XBotv2.goal.impl.plugin import GoalRecord
-    from XBotv2.jobs.impl.history import JobRecord
-    from XBotv2.permissions.impl.storage import GrantRecord
-    from XBotv2.session.impl.storage import CatalogRecord, SessionRecord, ThreadRecord
-    from XBotv2.team.impl.storage import MODELS as team
-    from XBotv2.todolist.impl.storage import MODELS as todo
-    from XBotv2.usage.impl.storage import UsageRecord
-    from XBotv2.workspaces.impl.storage import MODELS as workspaces
-
-    return {
-        "agentloop": agent,
-        "goal": (GoalRecord,),
-        "jobs": (JobRecord,),
-        "permissions": (GrantRecord,),
-        "session": (SessionRecord, ThreadRecord, CatalogRecord),
-        "teams": team,
-        "todolist": todo,
-        "usage": (UsageRecord,),
-        "workspaces": workspaces,
-    }
-
-
 def upgrade(connection, paths, _workspace, backups):
-    target_models = _target_models()
+    # The target schema belongs to this release, including its indexes and triggers.
+    schema = json.loads(Path(__file__).with_suffix(".schema.json").read_text(encoding="utf-8"))
+    targets = schema["domains"]
     connection.execute("PRAGMA defer_foreign_keys = ON")
     domains = connection.execute("SELECT owner, version, models FROM storage_domains").fetchall()
-    known = {owner for owner, _, _ in domains if owner in target_models}
+    known = {owner for owner, _, _ in domains if owner in targets}
     old_tables = {
         f"data:{owner}:{model['name']}"
         for owner, _, definition in domains
@@ -81,9 +59,8 @@ def upgrade(connection, paths, _workspace, backups):
         )
     connection.execute("DROP TABLE storage_scope_owners")
     connection.execute("DROP TABLE storage_domains")
-    for model in (DomainRecord, ScopeOwner):
-        for sql, args in ddl(model):
-            connection.execute(sql, args)
+    for statement in schema["catalog"]:
+        connection.execute(statement)
     if foreign:
         connection.executemany(
             "INSERT INTO storage_domains VALUES (?, ?)",
@@ -91,22 +68,24 @@ def upgrade(connection, paths, _workspace, backups):
         )
         connection.execute("INSERT INTO storage_scope_owners SELECT * FROM xbot_v3_owners")
 
-    for owner, models in target_models.items():
+    for owner, target in targets.items():
         if owner not in known:
             continue
-        digest, statements = owner_schema(owner, models)
-        connection.execute("INSERT INTO storage_domains VALUES (?, ?)", (owner, digest))
-        for statement in statements:
+        connection.execute(
+            "INSERT INTO storage_domains VALUES (?, ?)", (owner, bytes.fromhex(target["digest"]))
+        )
+        for statement in target["statements"]:
             connection.execute(statement)
-        for model in models:
-            table = model._meta.table_name
-            if table in copies and table != _CHECKPOINT:
-                _copy_rows(connection, model, copies[table])
+
+    for table, source in copies.items():
+        if table == _CHECKPOINT:
+            continue
+        columns = [row[1] for row in connection.execute(f"PRAGMA table_info({quoted(table)})")]
+        if columns:
+            _copy_rows(connection, table, columns, source)
 
     if "agentloop" in known:
-        _upgrade_rollouts(
-            connection, paths, target_models["agentloop"], copies.get(_CHECKPOINT), backups
-        )
+        _upgrade_rollouts(connection, paths, copies.get(_CHECKPOINT), backups)
 
 
 def _drop_tables(connection, names):
@@ -127,9 +106,7 @@ def _drop_tables(connection, names):
             del references[table]
 
 
-def _copy_rows(connection, model, source):
-    table = model._meta.table_name
-    columns = tuple(field.column_name for field in model._meta.sorted_fields)
+def _copy_rows(connection, table, columns, source):
     target = f"INSERT INTO {quoted(table)} ({', '.join(map(quoted, columns))})"
     if table == _ARTIFACTS:
         projection = ", ".join(
@@ -164,8 +141,10 @@ def _copy_rows(connection, model, source):
     connection.execute(f"{target} SELECT {projection} FROM {source}")
 
 
-def _upgrade_rollouts(connection, paths, models, checkpoint, backups):
-    domain = Domain(None, "agentloop", models, ())
+def _upgrade_rollouts(connection, paths, checkpoint, backups):
+    from XBotv2.agentloop.impl.storage import MODELS
+
+    domain = Domain(None, "agentloop", MODELS, ())
     scopes = connection.execute(
         "SELECT id, session, thread FROM storage_scopes WHERE thread <> '' ORDER BY id"
     )

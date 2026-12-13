@@ -79,6 +79,7 @@ namespaces = true
 xcore = ["py.typed"]
 XBotv2 = [
     "xcore.yaml",
+    "migrations/*.schema.json",
     "py.typed",
     "web_dist/index.html", "web_dist/assets/*", "web_dist/assets/**/*",
     "docs/**/*.md",

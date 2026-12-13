@@ -76,6 +76,7 @@ class _Backups:
 
     def rewrite(self, path: Path, build) -> None:
         """Stage a large file and retain the original for rollback."""
+        path = path.absolute()
         with lock_text_document(path):
             if path.is_symlink() or not path.is_file():
                 raise OperationError("migration_file", f"Expected a regular file at {path}")
@@ -84,9 +85,10 @@ class _Backups:
                 try:
                     changed = build(staged)
                     if changed:
-                        backup = self.directory / "files" / path.relative_to(path.anchor)
-                        _copy_file(path, backup)
-                        self._rewritten[path] = backup
+                        if path not in self._rewritten:
+                            backup = self.directory / "files" / path.relative_to(path.anchor)
+                            _copy_file(path, backup)
+                            self._rewritten[path] = backup
                         os.chmod(staged, S_IMODE(path.stat().st_mode))
                         with staged.open("rb") as target:
                             os.fsync(target.fileno())

@@ -43,6 +43,11 @@ without a previous tag can declare its verified source commit in its migration
 module. The first release uses a fixed preview commit.
 
 Put every built-in configuration and storage change in that release module.
+Keep the target tables, indexes, triggers and domain digests in a versioned
+schema snapshot alongside the migration. For example, `v0_0_2.schema.json`
+defines format 4. Keep each snapshot fixed when changing plugin models.
+The format-4 rollout conversion also uses the AgentLoop event decoder and
+projector. Preserve their format-4 behavior when introducing a new event format.
 Use the runner's file replacement callback for configuration writes so it can
 back up and restore them. The database changes run in the same SQLite
 transaction as the marker update. Keep tests for upgrading the previous format,

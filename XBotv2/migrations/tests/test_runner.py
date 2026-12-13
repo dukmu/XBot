@@ -86,8 +86,22 @@ def test_failure_restores_a_streamed_rollout_before_retry(installation):
     rollout = paths.data_dir / "rollout.jsonl"
     rollout.write_bytes(b'previous-session-record\n')
     upgrade = second.upgrade
+    first = runner._RELEASES[0]
+    first_upgrade = first.upgrade
+
+    def first_rewrite(connection, paths, workspace, backups):
+        first_upgrade(connection, paths, workspace, backups)
+
+        def convert(staged):
+            staged.write_bytes(b"intermediate-session-record\n")
+            return True
+
+        backups.rewrite(rollout, convert)
+
+    first.upgrade = first_rewrite
 
     def replace_rollout(_connection, _paths, _workspace, backups):
+        assert rollout.read_bytes() == b"intermediate-session-record\n"
         def convert(staged):
             staged.write_bytes(b'upgraded-session-record\n')
             return True
