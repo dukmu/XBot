@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Literal
 
+from pydantic import field_validator
 from starlette.responses import JSONResponse
 from xcore.api.context import Context
 
@@ -30,10 +31,26 @@ from XBotv2.session.impl.config import SessionConfig
 
 class ScopeOpen(WireModel):
     session_id: str = ""
-    thread_id: str = "agent"
+    thread_id: str = "main"
     workspace_root: str | None = None
     mode: Literal["new", "reuse", "resume"] = "new"
     parent_thread_id: str = ""
+
+    @field_validator("thread_id")
+    @classmethod
+    def resolve_thread(cls, value: str) -> str:
+        return value.strip() or "main"
+
+
+def open_error_status(code: str) -> int:
+    if code.endswith("_not_found"):
+        return 404
+    if code in {
+        "busy", "session_in_use", "session_busy", "session_closing", "workspace_conflict",
+        "parent_thread_conflict", "parent_thread_not_active",
+    }:
+        return 409
+    return 400
 
 
 class StreamCursor(WireModel):
@@ -68,12 +85,6 @@ class ScopeOperations:
 
     async def open(self, request: ScopeOpen) -> ScopeFound | JSONResponse:
         key = OperationThreadScope(session_id=request.session_id, thread_id=request.thread_id)
-        if not request.thread_id:
-            return ScopeError(
-                status=400,
-                code="invalid_scope_request",
-                message="Provide a thread_id and new/reuse/resume mode",
-            ).response()
         if request.parent_thread_id == request.thread_id:
             return ScopeError(
                 status=400, code="invalid_parent", message="A scope cannot be its own parent"
@@ -107,17 +118,9 @@ class ScopeOperations:
                 ).response()
             return self._not_found(key)
         except OperationError as exc:
-            conflict = {
-                "session_in_use",
-                "session_busy",
-                "session_closing",
-                "workspace_conflict",
-                "parent_thread_conflict",
-                "parent_thread_not_active",
-            }
-            status = 409 if exc.code in conflict else 400
             return ScopeError(
-                status=status, code=exc.code, message=exc.message, retryable=exc.retryable
+                status=open_error_status(exc.code), code=exc.code,
+                message=exc.message, retryable=exc.retryable,
             ).response()
         except Exception as exc:
             if failure := model_selection_failure(exc):

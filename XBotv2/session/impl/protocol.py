@@ -22,6 +22,7 @@ from XBotv2.protocol.api.http_util import (
     HttpServerError,
 )
 from XBotv2.protocol.api.models import ServerEvent
+from XBotv2.session.impl.http import open_error_status
 from XBotv2.protocol.api.sse import SSE_KEEPALIVE_SECONDS, encode_server_event
 from XBotv2.protocol.api.version import PROTOCOL_VERSION, SHARED_HTTP_VERSION
 from XBotv2.agentloop.api.outputs import (
@@ -262,11 +263,7 @@ def build_session_router(
             raise HttpServerError(
                 exc.code,
                 exc.message,
-                status=409
-                if exc.code in {"session_busy", "session_in_use", "session_closing"}
-                else 404
-                if exc.code.endswith("_not_found")
-                else 400,
+                status=open_error_status(exc.code),
                 retryable=exc.retryable,
             ) from exc
         except Exception as exc:  # noqa: BLE001

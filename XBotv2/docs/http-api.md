@@ -23,6 +23,9 @@ protocol handshake is `POST /hello`.
 For a client that can connect to either runtime, send
 `{"protocol_version":"xbot.v4"}` to `POST /hello`. The reply includes the
 selected version and runtime name. An omitted or blank thread selects `main`.
+Both session opening routes return HTTP 409 with retryable code `busy` if a
+different process holds the session writer lease. Reuse the owning server or
+let it close the session before resuming elsewhere.
 Existing Python clients can continue to use `xbotv2.v3` and the resource routes
 below. The operation catalog reflects the plugins available in this process.
 

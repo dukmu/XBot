@@ -207,6 +207,7 @@ def create_app(
         if exc.code.endswith("_not_found"):
             status = 404
         elif exc.code in {
+            "busy",
             "event_stream_connected",
             "parent_thread_not_active",
             "session_in_use",

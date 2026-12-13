@@ -302,7 +302,8 @@ async def test_shared_scope_conflicts_on_duplicate_creation_and_can_resume(boote
             return await client.post("/operations", json={"operation": name, "request": request})
 
         replies = await asyncio.gather(
-            call("session.scope.open", key), call("session.scope.open", key)
+            call("session.scope.open", {"session_id": key["session_id"]}),
+            call("session.scope.open", {**key, "thread_id": "  "}),
         )
         created, duplicate = sorted(replies, key=lambda result: result.status_code)
         assert created.status_code == 200
