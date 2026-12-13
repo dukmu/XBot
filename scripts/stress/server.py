@@ -62,7 +62,7 @@ def _write_config(data_dir: Path, provider_url: str, *, compact_recent: int | No
                     {"id": "permissions", "name": "permissions", "config": {
                         "default_decision": "ask",
                         "rules": [
-                            {"tool_pattern": "(?:discover_tools|task_create|task_update|team|shell)",
+                            {"tool_pattern": "(?:discover_tools|todo|team|shell)",
                              "decision": "allow"},
                             {"tool_pattern": ".*", "param_patterns": {"command": "rm -rf /.*"},
                              "decision": "deny"},

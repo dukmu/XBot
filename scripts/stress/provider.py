@@ -124,7 +124,10 @@ class NetworkMockLLM:
                 content = message.get("content", "")
                 if not self.product_workload or "Product workload turn " in str(content):
                     break
-        if payload.get("tools"):
+        # Compaction retains the agent's schemas for prompt caching.
+        final = payload["messages"][-1]
+        summary = final.get("role") == "user" and "<summary_request>" in str(final.get("content"))
+        if payload.get("tools") and not summary:
             self.agent_requests += 1
         else:
             self.auxiliary_requests += 1
@@ -135,9 +138,9 @@ class NetworkMockLLM:
             return JSONResponse({"error": {"message": "injected provider HTTP error"}}, status_code=503)
         if fault == "timeout":
             await asyncio.sleep(self.timeout_delay_seconds)
-        return StreamingResponse(self.stream(payload, request_id, fault), media_type="text/event-stream")
+        return StreamingResponse(self.stream(payload, request_id, fault, summary), media_type="text/event-stream")
 
-    async def stream(self, payload: dict[str, Any], request_id: int, fault: str):
+    async def stream(self, payload: dict[str, Any], request_id: int, fault: str, summary: bool):
         frame_index = 0
 
         async def frame(delta: dict[str, Any], finish_reason: str | None = None) -> bytes:
@@ -162,13 +165,17 @@ class NetworkMockLLM:
             return
         yield await frame({"reasoning_content": "reasoning"})
         recent_tools = 0
+        discovery_attempted = False
         number = None
         turn_text = ""
         saw_notice = False
         for message in reversed(payload["messages"]):
             role = message.get("role")
-            if role == "tool" and not message.get("tool_call_id", "").startswith("stress-discover_tools-"):
-                recent_tools += 1
+            if role == "tool":
+                if message.get("tool_call_id", "").startswith("stress-discover_tools-"):
+                    discovery_attempted = True
+                else:
+                    recent_tools += 1
             if role != "user":
                 continue
             if not self.product_workload:
@@ -184,28 +191,30 @@ class NetworkMockLLM:
                 turn_text = str(content)
                 break
             saw_notice = True
-        if self.product_workload and payload.get("tools"):
+        if self.product_workload and payload.get("tools") and not summary:
             if number is None:
                 raise ValueError("product turn marker missing from provider request")
             if saw_notice:
                 self.product_notice_requests += 1
-        available = {tool["function"]["name"] for tool in (payload.get("tools") or ())}
-        required = {"task_create", "task_update", "team"}
+        available = {tool["function"]["name"] for tool in (payload.get("tools") or ())} if not summary else set()
+        required = {"todo", "team"}
         discover = self.product_workload and available and not required <= available
+        if discover and discovery_attempted:
+            raise ValueError(f"Missing tools after discovery: {sorted(required - available)}")
         if self.mock_tools and available and (discover or recent_tools < self.tool_steps):
             self.tool_calls += 1
             name = "shell"
             arguments_data = {"command": self.shell_command}
             if discover:
-                name, arguments_data = "discover_tools", {"query": "task_create task_update team"}
+                name, arguments_data = "discover_tools", {"query": "todo team"}
             elif self.product_workload:
                 team = re.search(r"team_id=([0-9a-f]+)", turn_text)
                 actions = []
                 if number == 1:
-                    actions.extend(("task_create", {"subject": f"Workload task {i}"}) for i in range(1, 6))
+                    actions.extend(("todo", {"action": "add", "subject": f"Workload task {i}"}) for i in range(1, 6))
                 target = re.search(r"complete_task=([A-Za-z0-9._-]+)", turn_text)
                 if target:
-                    actions.append(("task_update", {"taskId": target.group(1), "status": "completed"}))
+                    actions.append(("todo", {"action": "update", "id": target.group(1), "status": "completed"}))
                 if team:
                     team_id = team.group(1)
                     actions.append(("team", {"action": "publish", "team_id": team_id, "text": f"update {number}", "notify": "none"}))

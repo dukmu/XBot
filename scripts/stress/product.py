@@ -484,8 +484,7 @@ async def _run(args):
                 raise RuntimeError("workload did not complete the requested model/tool round trips")
             if completed_compactions != compactions or completed_children != children:
                 raise RuntimeError("workload did not complete compaction or child targets")
-            if (events["tool.task_create"] != n * 5
-                or events["tool.task_update"] != n * 4
+            if (events["tool.todo"] != n * 9
                 or events["team_published"] != turns
                 or events["team_read"] < n * 4):
                 raise RuntimeError("todo/team workload did not meet its targets")

@@ -82,8 +82,7 @@ async def test_product_todo_and_team_board(tmp_path):
             assert await count_board(observer, "s", team_id) == 5
         assert harness.provider.agent_requests == 41
         assert harness.provider.product_notice_requests > 0
-        assert events["tool.task_create"] == 5
-        assert events["tool.task_update"] == 1
+        assert events["tool.todo"] == 6
         assert events["team_published"] == 5
         assert events["team_read"] == 1
         assert events["team_messages_read"] == 3
