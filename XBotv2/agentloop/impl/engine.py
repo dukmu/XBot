@@ -108,7 +108,6 @@ from XBotv2.core.api.parts import ReasoningPart, TextPart
 from XBotv2.core.api.provider import (
     ModelRequest,
     ProviderMessage,
-    ProviderSystem,
     ToolSchema,
 )
 from XBotv2.core.api.providers import ProviderFailure
@@ -133,7 +132,7 @@ from XBotv2.agentloop.api.context_events import (
     CONTEXT_BUILD_INPUTS_READY,
     ContextBuildRequest,
 )
-from XBotv2.agentloop.api.context import CompiledContext, RequestContext
+from XBotv2.agentloop.api.context import CompiledContext, RequestContext, RequestNote
 from XBotv2.core.api.tokens import estimate_request_tokens
 from XBotv2.llm.api.contracts import ModelPort
 from XBotv2.core.api.tools import (
@@ -515,14 +514,8 @@ class Engine:
                     context = built
                     context_messages = context.messages
                     if finishing_for is not None:
-                        notice_at = int(bool(context_messages) and context_messages[0].role == "system")
-                        notice = ProviderSystem(
-                            parts=(TextPart(text=self._limit_notice(finishing_for)),)
-                        )
-                        context_messages = (
-                            *context_messages[:notice_at], notice,
-                            *context_messages[notice_at:],
-                        )
+                        notice = RequestNote("execution_limit", self._limit_notice(finishing_for))
+                        context_messages = (*context_messages, notice.as_message())
                     candidate = await self._prepare_model_request(
                         context_messages, finalizing=finalizing
                     )
@@ -977,7 +970,7 @@ class Engine:
             else ("Iteration", self.max_iterations)
         )
         return (
-            f"{name} limit reached ({limit}). Do not call more tools. Give the human a concise "
+            f"{name} limit reached ({limit}). Tools are disabled. Reply in plain text with a concise "
             "status, clearly identify unfinished work, and state the next required action."
         )
 

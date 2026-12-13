@@ -1310,3 +1310,29 @@ async def test_cancelled_stream_keeps_only_user_input_and_same_runtime_recovers(
     finally:
         release_stream.set()
         await services.stop()
+
+
+async def test_budget_report_follows_history_and_disables_tools(temp_data_dir, temp_workspace):
+    model = MockLLM(responses=[
+        {"tool_calls": [{"id": "first", "name": "read", "args": {"path": "."}}]},
+        {"content": "Inspected the workspace."},
+    ])
+    scope = await thread_scope(
+        paths=RuntimePaths.from_data_dir(temp_data_dir),
+        session_id="execution-budget",
+        thread_id="main",
+        workspace_root=temp_workspace,
+        llm_override=model,
+        extra_plugins=[{"id": "caption", "config": {"auto": False}}],
+    )
+    engine = engine_of(scope)
+    engine.configure(max_tool_calls=1)
+    item = InboxItem(target=InboxTarget.NEXT_TURN, input=HumanInput(content="Inspect the workspace"))
+    events = [event async for event in engine.run_turn(item)]
+    assert events[-1].outcome.stop_reason == "max_tool_calls"
+    first, final = model.request_history
+    assert first.tools and not final.tools
+    assert final.messages[:len(first.messages)] == first.messages
+    assert isinstance(final.messages[-2], ProviderTool)
+    assert 'source="execution_limit"' in final.messages[-1].parts[0].text
+    assert "Tools are disabled" in final.messages[-1].parts[0].text

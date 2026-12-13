@@ -248,3 +248,33 @@ async def test_user_attachments_resolve_logical_ids_to_request_local_paths(artif
     assert f'path="{artifact_store.model_path(ref)}"' in prompt
     assert 'name="notes.txt"' in prompt
     assert "Use filesystem or shell tools" in prompt
+
+
+@pytest.mark.parametrize(
+    ("limits", "expected"),
+    [
+        (AgentExecutionLimits(), ""),
+        (AgentExecutionLimits(max_turns=8), "8 model steps"),
+        (AgentExecutionLimits(max_tool_calls=12), "12 tool calls"),
+        (AgentExecutionLimits(max_turns=8, max_tool_calls=12), "8 model steps, 12 tool calls"),
+    ],
+)
+def test_turn_limits_are_stable_across_requests(limits, expected):
+    builder = ContextBuilder()
+    selection = _selection().model_copy(update={"limits": limits})
+    prefixes = []
+    for turn in (1, 2):
+        context = builder.build_components(
+            history=(_human(),),
+            runtime_selection=selection,
+            user_identity=UserContext(user_id="u1", user_name="Alice"),
+            memory="",
+            runtime_paths=RuntimeVariables({}),
+            turn=turn,
+        )
+        prefixes.append(builder.messages_from_components(context)[0].parts[0].text)
+    assert prefixes[0] == prefixes[1]
+    if expected:
+        assert f"Per user turn: at most {expected}." in prefixes[0]
+    else:
+        assert "Per user turn:" not in prefixes[0]
