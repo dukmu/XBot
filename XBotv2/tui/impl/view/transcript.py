@@ -109,7 +109,6 @@ class TranscriptScroll(VerticalScroll):
         self._reader_anchor_y = 0
         self._reading_block: ReferenceType[ClampedBlock] | None = None
         self._tail_follow_pending = False
-        self._tail_follow_remaining = 0
         self._tail_follow_generation = 0
         self._reader_viewport = self.size
         self._anchor_refresh_pending = False
@@ -130,6 +129,22 @@ class TranscriptScroll(VerticalScroll):
         self._reading_block = ref(event.block)
         self.cancel_tail_follow()
         self.preserve_reader_position()
+
+    def reveal_block(self, block: ClampedBlock) -> None:
+        """Keep the requested heading visible while the expanded body loads."""
+        self.cancel_tail_follow()
+        self.clear_reader_anchor()
+        self._reading_block = ref(block)
+
+        def reveal() -> None:
+            if (
+                self._reading_block is not None and self._reading_block() is block
+                and block.is_attached and block.expanded
+            ):
+                self.scroll_to_widget(block, top=True, animate=False, immediate=True)
+                self.load_visible_archive_after_refresh()
+
+        self.call_after_refresh(reveal)
 
     def resume_live_body(self) -> None:
         block = self._reading_block() if self._reading_block is not None else None
@@ -194,15 +209,16 @@ class TranscriptScroll(VerticalScroll):
 
     def _load_visible_archive(self) -> None:
         self._archive_refresh_pending = False
-        # Looking up an offscreen widget's region forces Textual to rebuild
-        # the full screen layout. The compositor already knows what it drew.
-        for widget in self.screen._compositor.visible_widgets:
-            if (
-                isinstance(widget, (ArchivedMessageBody, LazyBodyBlock))
-                and isinstance(widget.parent, EntryWidget)
-                and widget.parent.parent is self
-            ):
-                widget.load_preview()
+        # Textual may still expose the previous frame after a scroll. Use the
+        # same indexed layout and current offset as the reader anchor.
+        height = self.scrollable_content_region.height
+        for entry, y in self.visible_entry_rows().items():
+            if not any(isinstance(child, (ArchivedMessageBody, LazyBodyBlock)) for child in entry.children):
+                continue
+            for item in entry.arrange(entry.content_size).placements:
+                if (isinstance(item.widget, (ArchivedMessageBody, LazyBodyBlock))
+                        and y + item.region.y < height and y + item.region.bottom > 0):
+                    item.widget.load_preview()
 
     def visible_entry_rows(self) -> dict[EntryWidget, int]:
         viewport = self.scrollable_content_region.size.region + self.scroll_offset
@@ -241,7 +257,6 @@ class TranscriptScroll(VerticalScroll):
 
     def follow_tail_after_refresh(self) -> None:
         """Settle the newest layout without stacking another scroll chain."""
-        self._tail_follow_remaining = 3
         if self._tail_follow_pending:
             return
         self._tail_follow_pending = True
@@ -254,12 +269,8 @@ class TranscriptScroll(VerticalScroll):
                 or generation != self._tail_follow_generation
             ):
                 return
+            self._tail_follow_pending = False
             self.scroll_to_tail()
-            self._tail_follow_remaining -= 1
-            if self._tail_follow_remaining:
-                self.call_after_refresh(follow)
-            else:
-                self._tail_follow_pending = False
 
         self.call_after_refresh(follow)
 
@@ -267,7 +278,6 @@ class TranscriptScroll(VerticalScroll):
         """Cancel deferred tail pins before explicit reader navigation."""
         self.anchor(False)
         self._tail_follow_pending = False
-        self._tail_follow_remaining = 0
         self._tail_follow_generation += 1
 
 

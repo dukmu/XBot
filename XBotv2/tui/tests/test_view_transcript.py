@@ -120,8 +120,8 @@ def body_of(widget) -> str:
     return part_of(widget, ".body")
 
 
-def test_repeated_stream_updates_keep_only_one_tail_settle_chain(monkeypatch) -> None:
-    """Streaming reuses one layout-settle chain instead of stacking chains."""
+def test_stream_updates_pin_once_per_refresh(monkeypatch) -> None:
+    """Later layout passes follow the bottom in arrange without more scroll commands."""
     scroll = TranscriptScroll()
     callbacks = []
     pins = []
@@ -131,13 +131,12 @@ def test_repeated_stream_updates_keep_only_one_tail_settle_chain(monkeypatch) ->
     scroll.follow_tail_after_refresh()
     scroll.follow_tail_after_refresh()
     callbacks.pop(0)()
-    # A body/Think update can land while Textual is still settling the prior
-    # layout. It extends the same chain; it must not create a parallel one.
+    assert pins == [True] and not callbacks
     scroll.follow_tail_after_refresh()
     while callbacks:
         callbacks.pop(0)()
 
-    assert len(pins) == 4
+    assert len(pins) == 2
     assert scroll._tail_follow_pending is False
 
 
@@ -162,7 +161,7 @@ def test_a_cancelled_tail_callback_cannot_join_a_new_follow_chain(monkeypatch) -
     while callbacks:
         callbacks.pop(0)()
 
-    assert len(pins) == 3
+    assert len(pins) == 1
     assert scroll._tail_follow_pending is False
 
 

@@ -1935,10 +1935,9 @@ class TuiApp(App[None]):
             container.load_visible_archive_after_refresh()
         if following and container is not None:
             if tool is None:
-                self.call_after_refresh(container.scroll_to_tail)
+                container.follow_tail_after_refresh()
             else:
-                container.cancel_tail_follow()
-                self.call_after_refresh(container.scroll_to_widget, tool, top=True, animate=False)
+                container.reveal_block(tool)
 
     async def action_palette(self) -> None:
         await self._show_panel(CommandPalette(self.commands), callback=self._command_chosen)
