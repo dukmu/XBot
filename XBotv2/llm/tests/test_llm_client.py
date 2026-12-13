@@ -113,6 +113,32 @@ def test_openai_projection_preserves_roles_reasoning_and_tool_calls():
     assert openai_messages(messages, replay_reasoning=True)[2]["reasoning_content"] == "think"
 
 
+def test_openai_tool_images_follow_all_parallel_replies(tmp_path):
+    from XBotv2.core.api.artifacts import ArtifactRef
+    from XBotv2.core.api.provider import ResolvedMediaPart
+
+    image = tmp_path / "capture.png"
+    image.write_bytes(b"abc")
+    media = ResolvedMediaPart(
+        artifact=ArtifactRef(id="capture", media_type="image/png"), absolute_path=str(image),
+    )
+    calls = tuple(ToolCall(id=ToolCallId(name), name=name, args={}) for name in ("capture", "read"))
+    history = (
+        ProviderAssistant(parts=calls),
+        ProviderTool(call_id="capture", parts=(TextPart(text="done"), media)),
+        ProviderTool(call_id="read", parts=(TextPart(text="contents"),)),
+    )
+    projected = openai_messages(history)
+    assert [item["role"] for item in projected] == ["assistant", "tool", "tool", "user"]
+    assert projected[1]["content"] == "done"
+    assert projected[-1]["content"] == [
+        {"type": "text", "text": "Media output from tool call capture"},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,YWJj"}},
+    ]
+    followup = ProviderAssistant(parts=(TextPart(text="finished"),))
+    assert openai_messages((*history, followup))[:-1] == projected
+
+
 def test_anthropic_projection_separates_system_and_groups_user_tool_messages():
     messages = (
         ProviderSystem(parts=(TextPart(text="system"),)),

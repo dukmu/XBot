@@ -81,6 +81,11 @@ chooses the Chat Completions parameter; Responses always sends
 `max_output_tokens`. `extra_body` passes protocol-specific fields.
 `mock_responses` is used by the local `mock` adapter.
 
+For Chat Completions, tool replies stay together in call order. Images from
+those replies follow the group as user content labelled with the original call
+ID. This conversion only affects the outgoing request. Conversation history
+keeps the images attached to their tool results.
+
 `openai` is the Chat Completions protocol, `openai-responses` is Responses, and
 `anthropic` uses Messages. The bundled OpenCode Go endpoint remains the
 runtime default. The provider named `openai` uses Responses and GPT-6.2 Sol

@@ -280,7 +280,12 @@ def openai_messages(
     replay_reasoning: bool = False,
 ) -> list[dict[str, JsonValue]]:
     result: list[dict[str, JsonValue]] = []
+    # Parallel calls must all receive their tool replies before any user content.
+    media_results: list[dict[str, JsonValue]] = []
     for message in messages:
+        if media_results and not isinstance(message, ProviderTool):
+            result.extend(media_results)
+            media_results.clear()
         if isinstance(message, ProviderSystem):
             result.append({"role": "system", "content": "\n\n".join(part.text for part in message.parts)})
             continue
@@ -292,6 +297,12 @@ def openai_messages(
                     "tool_call_id": message.call_id,
                 }
             )
+            media = tuple(part for part in message.parts if isinstance(part, ResolvedMediaPart))
+            if media:
+                media_results.append({
+                    "role": "user",
+                    "content": _openai_content(media, f"Media output from tool call {message.call_id}"),
+                })
             continue
         role = "user" if isinstance(message, ProviderUser) else "assistant"
         parts = message.parts
@@ -312,6 +323,7 @@ def openai_messages(
                 openai_tool_call(tool_call) for tool_call in tool_calls
             ]
         result.append(item)
+    result.extend(media_results)
     return result
 
 
