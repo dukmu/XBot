@@ -83,3 +83,28 @@ Merge the verified candidate into `main` and tag that commit with the version,
 for example `v0.0.2`. Create a GitHub release draft manually and attach the
 verified wheel and source distribution. Review the artifacts and release notes
 before publishing.
+
+## Platform and client acceptance
+
+Run **Platform acceptance** from GitHub Actions on the candidate commit.
+Version tags also trigger it. Development pushes only trigger it when the
+workflow file itself changes on the release-quality branch. One Linux job
+builds the wheel and all three hosts install that artifact. Check each host's
+test count and CLI exit status. See [platform scope](compatibility.md#platform-boundary)
+for filesystem and sandbox requirements.
+
+Before a release, ask a user to work in a disposable repository with a
+failing test and an unrelated uncommitted change. Use the installed package
+and a working model. Record the commit, OS, terminal or browser, task outcome,
+where help was needed and whether an interrupted task was recoverable.
+Keep sessions and credentials private.
+
+| Client | User task | Evidence to collect |
+| --- | --- | --- |
+| CLI | Run the repair with `xbot once`, find it with `xbot session list`, and verify the result independently. | The test passes, the unrelated change survives, and exit status and the final report agree with the files. |
+| TUI | Resume the task. Type a multiline follow-up, inspect a tool result while output streams, scroll back, steer the task, decline a request, then quit and reopen. | The user can find the controls, read without losing position, tell what is pending and resume without duplicate work. |
+| Web | Open the session at desktop and phone widths. Attach a file, reload during streaming, answer a pending question and inspect the result after reconnecting. | Text remains readable, the attachment opens, each answer is applied once and the transcript agrees with the terminal. |
+
+Track human feedback separately from scripted PTY and browser results. Treat
+lost edits, unexpected writes, duplicate submissions and a stuck approval as
+release blockers. Repeat the affected task after a fix.

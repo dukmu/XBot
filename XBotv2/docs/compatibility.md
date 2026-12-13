@@ -46,15 +46,20 @@ public store has no in-place DDL migration interface for external plugins.
 
 ## Platform boundary
 
-The tested release environment is Linux x86-64 with CPython 3.13. File
-storage requires POSIX locking, atomic replacement, directory synchronization
-and a local filesystem suitable for SQLite WAL. The sandbox also requires
-a functioning bubblewrap installation. Browser tools require the optional
-Playwright package and a matching Chromium. The built Web client ships in
-the wheel. Node and npm are needed only to rebuild it.
+Use a local filesystem suitable for SQLite WAL and atomic replacement.
+POSIX hosts use flock and synchronize directories after publication. On
+Windows, separate open handles compete for a byte-range lock. File data is
+flushed before replacement, but Windows has no equivalent directory fsync
+in this implementation. Keep independent backups for power-loss recovery.
 
-Termux, macOS and native Windows have no release certification for this
-candidate. Native Windows lacks the current POSIX locking implementation.
-Test the server, TUI, restart, migration and sandbox on each target before
-adding it to the supported matrix. A mobile browser viewport test exercises
-the Web client and says nothing about an Android terminal installation.
+The [platform workflow](releases.md#platform-and-client-acceptance) checks
+one wheel on Ubuntu 24.04 with Python 3.11, macOS and Windows with Python
+3.13. Its scope covers installation, bundled Web assets, opening the session
+catalog twice, storage access and migration rollback. Linux x86-64 with
+Python 3.13 also runs the local terminal and browser suites.
+
+Sandboxed commands require bubblewrap. Browser tools need Playwright and a
+matching Chromium. Node and npm are needed only to rebuild the Web client.
+Validate terminal interaction, server restart, tools and sandbox behavior
+on each target before promising full platform support. Termux still needs
+a device run.
