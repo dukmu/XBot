@@ -34,12 +34,17 @@ CompletionPopup {
 CompletionPopup.visible {
     display: block;
 }
-CompletionPopup > .completion-row {
+CompletionPopup > .completion-row, CompletionPopup > .completion-usage {
     height: 1;
     width: 1fr;
     padding: 0 1;
     text-wrap: nowrap;
     text-overflow: ellipsis;
+}
+CompletionPopup > .completion-usage {
+    dock: bottom;
+    color: $text-muted;
+    padding-left: 3;
 }
 CompletionPopup > .completion-row.selected {
     color: ansi_default;
@@ -201,6 +206,8 @@ class CompletionPopup(Vertical):
         super().__init__(*args, **kwargs)
         self.registry = registry
         self.state = CompletionState()
+        self._usage = Static("", classes="completion-usage", markup=False)
+        self._usage.display = False
         self._rows: list[Static] = []
         self._start = 0
         self._column = 0
@@ -210,7 +217,12 @@ class CompletionPopup(Vertical):
     def visible(self) -> bool:
         return self.state.visible
 
+    def compose(self):
+        yield self._usage
+
     def show(self, state: CompletionState) -> None:
+        if state == self.state:
+            return
         if state.query != self.state.query or state.matches != self.state.matches:
             self._start = 0
             self._column = min(26, max((cell_len(f"/{match.name}") for match in state.matches), default=0))
@@ -238,6 +250,11 @@ class CompletionPopup(Vertical):
             text.append(" " * (self._column - cell_len(name) + 2))
             text.append(terminal_label(match.description), style="dim")
             row.update(text)
+        command = state.current
+        usage = terminal_label(command.usage).strip() if command else ""
+        self._usage.display = bool(command and usage and usage != f"/{command.name}")
+        if self._usage.display:
+            self._usage.update(usage)
         self.set_class(state.visible, "visible")
 
     def on_click(self, event: Click) -> None:

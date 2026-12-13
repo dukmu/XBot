@@ -843,6 +843,10 @@ async def test_typing_a_slash_shows_the_completion_popup() -> None:
         assert popup.visible is True
         assert app.completion.current is not None
         assert app.completion.current.name == "help"
+        usage = popup.query_one(".completion-usage")
+        assert usage.display and str(usage.content) == "/help [command]"
+        assert usage.region.y > popup.query_one(".selected").region.y
+        assert usage.region.bottom <= composer.region.y
 
 
 async def test_tab_accepts_the_highlighted_command() -> None:
