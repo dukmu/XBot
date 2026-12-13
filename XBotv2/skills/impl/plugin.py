@@ -29,7 +29,7 @@ class SkillsConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
-@facet(inject=(TOOLS,), config=SkillsConfig, supports_subagents=True)
+@facet(inject=(TOOLS,), optional=(COMMANDS,), config=SkillsConfig, supports_subagents=True)
 def mount_thread(ctx, config: SkillsConfig):
     registry = SkillRegistry()
     tools = ctx.require(TOOLS)
