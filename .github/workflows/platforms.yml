@@ -1,10 +1,6 @@
 name: Platform acceptance
 on:
   workflow_dispatch:
-  push:
-    tags: ['v*']
-    branches: ['dev-release-quality']
-    paths: ['.github/workflows/platforms.yml']
 
 permissions:
   contents: read

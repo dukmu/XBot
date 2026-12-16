@@ -86,9 +86,8 @@ before publishing.
 
 ## Platform and client acceptance
 
-Run **Platform acceptance** from GitHub Actions on the candidate commit.
-Version tags also trigger it. Development pushes only trigger it when the
-workflow file itself changes on the release-quality branch. One Linux job
+Once the workflow is on the default branch, manually run **Platform acceptance**
+from GitHub Actions for the candidate branch or tag. One Linux job
 builds the wheel and all three hosts install that artifact. Check each host's
 test count and CLI exit status. See [platform scope](compatibility.md#platform-boundary)
 for filesystem and sandbox requirements.
