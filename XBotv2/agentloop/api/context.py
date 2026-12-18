@@ -9,9 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from xcore.api.services import ServiceKey
 from XBotv2.core.api.messages import ConversationMessage
 from XBotv2.core.api.artifacts import ArtifactStorePort
-from XBotv2.core.api.parts import TextPart
-from XBotv2.core.api.prompts import prompt_element
-from XBotv2.core.api.provider import ProviderMessage, ProviderUser
+from XBotv2.core.api.provider import ProviderMessage
 
 PromptStage = Literal[
     "system_prefix",
@@ -65,10 +63,6 @@ class RequestNote:
 
     source: str
     text: str
-
-    def as_message(self) -> ProviderUser:
-        value = prompt_element("runtime_context", self.text, attributes={"source": self.source})
-        return ProviderUser(parts=(TextPart(text=value),))
 
 
 PromptComponent: TypeAlias = InlinePromptComponent | FilePromptComponent

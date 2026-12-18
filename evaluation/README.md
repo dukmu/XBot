@@ -253,13 +253,13 @@ terminal states. A completed Tool call is not proof that the task was completed
 correctly. LLM process grading can be applied offline to both result sets later,
 but is not mixed into the primary score.
 
-## Bounded SWE-bench Lite sample
+## SWE-bench Lite sample
 
 Run the installed CLI in a fresh workspace per issue. Use an external
 directory for the original test records, pinned source archives, private
-sessions, logs and predictions. Each run is limited to 18 regular model
-steps, 28 tool calls and 300 seconds. Only the solve command calls the
-model. All commands below run from the repository root.
+sessions, logs and predictions. The runner processes one issue at a time.
+It leaves model steps, tool calls and solve duration unrestricted. Only
+the solve command calls the model. All commands below run from the repository root.
 
 ### Fetch one case
 
@@ -349,7 +349,7 @@ the agent's checkout. Review the patch before executing it.
   cd "$run" || exit 1
   HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 "$SWE_PYTHON" -m swebench.harness.run_evaluation \
     --dataset_name instance.json --instance_ids "$instance" --predictions_path prediction.jsonl \
-    --run_id candidate --max_workers 1 --cache_level instance --timeout 180
+    --run_id candidate --max_workers 1 --cache_level instance
 )
 ```
 

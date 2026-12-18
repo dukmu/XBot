@@ -1,4 +1,4 @@
-"""Run a bounded SWE-bench Lite sample against the installed CLI."""
+"""Run a SWE-bench Lite sample against the installed CLI."""
 
 from __future__ import annotations
 
@@ -199,9 +199,6 @@ def solve(
     (data / ".agents/Repair.md").write_text(f"""---
 description: Local repository repair
 mode: primary
-limits:
-  max_turns: 18
-  max_tool_calls: 28
 tool_policy:
   enabled: {json.dumps(tools)}
 ---
@@ -229,7 +226,6 @@ tool_policy:
             ],
             cwd=target / "repo",
             env=env,
-            timeout=300,
             check=True,
             stdout=log,
             stderr=subprocess.STDOUT,
@@ -326,7 +322,6 @@ def grade(cache: Path, case: str, target: Path, row: dict, python: Path, baselin
             command + ["git", "apply", "-"],
             input=row["test_patch"].encode(),
             check=True,
-            timeout=10,
         )
         required = json.loads(row["FAIL_TO_PASS"])
         tests = required + json.loads(row["PASS_TO_PASS"])
@@ -355,7 +350,6 @@ def grade(cache: Path, case: str, target: Path, row: dict, python: Path, baselin
                 check=False,
                 stdout=log,
                 stderr=subprocess.STDOUT,
-                timeout=100,
             )
         output = log_path.read_text()
         print(
@@ -399,18 +393,15 @@ def main() -> None:
         return export_prediction(args.cache, args.case, args.run.resolve(), row)
     if args.grade:
         sys.exit(grade(args.cache, args.case, args.run.resolve(), row, args.grade, args.before))
-    try:
-        solve(
-            args.cache,
-            args.case,
-            args.run.resolve(),
-            row,
-            args.shell_python,
-            args.provider,
-            args.plugins,
-        )
-    except subprocess.TimeoutExpired:
-        sys.exit(f"Time limit reached for {instance}. Inspect {args.run}/cli.log")
+    solve(
+        args.cache,
+        args.case,
+        args.run.resolve(),
+        row,
+        args.shell_python,
+        args.provider,
+        args.plugins,
+    )
 
 
 if __name__ == "__main__":

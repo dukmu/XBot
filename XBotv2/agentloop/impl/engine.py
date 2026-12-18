@@ -108,6 +108,7 @@ from XBotv2.core.api.parts import ReasoningPart, TextPart
 from XBotv2.core.api.provider import (
     ModelRequest,
     ProviderMessage,
+    ProviderSystem,
     ToolSchema,
 )
 from XBotv2.core.api.providers import ProviderFailure
@@ -132,7 +133,7 @@ from XBotv2.agentloop.api.context_events import (
     CONTEXT_BUILD_INPUTS_READY,
     ContextBuildRequest,
 )
-from XBotv2.agentloop.api.context import CompiledContext, RequestContext, RequestNote
+from XBotv2.agentloop.api.context import CompiledContext, RequestContext
 from XBotv2.core.api.tokens import estimate_request_tokens
 from XBotv2.llm.api.contracts import ModelPort
 from XBotv2.core.api.tools import (
@@ -478,7 +479,6 @@ class Engine:
         turn_complete = False
         finishing_for: str | None = None
         remaining_calls = self.max_tool_calls
-        budget_reminded = False
         retrying_iteration = False
         retry_request: ModelRequest | None = None
         prepared: _ModelRequestReady | None = None
@@ -493,14 +493,8 @@ class Engine:
                     finishing_for = "max_iterations"
                 else:
                     iteration += 1
-                notice = None
-                if finishing_for:
-                    notice = self._limit_notice(finishing_for)
-                elif not budget_reminded:
-                    notice = self._budget_reminder(iteration, remaining_calls)
-                    budget_reminded = notice is not None
-
             finalizing = finishing_for is not None
+
             if retry_request is not None:
                 request, retry_request = retry_request, None
                 if finalizing and request.tools:
@@ -520,9 +514,15 @@ class Engine:
                         break
                     context = built
                     context_messages = context.messages
-                    if notice:
-                        note = RequestNote("execution_limit", notice)
-                        context_messages = (*context_messages, note.as_message())
+                    if finishing_for is not None:
+                        notice_at = int(bool(context_messages) and context_messages[0].role == "system")
+                        notice = ProviderSystem(
+                            parts=(TextPart(text=self._limit_notice(finishing_for)),)
+                        )
+                        context_messages = (
+                            *context_messages[:notice_at], notice,
+                            *context_messages[notice_at:],
+                        )
                     candidate = await self._prepare_model_request(
                         context_messages, finalizing=finalizing
                     )
@@ -537,11 +537,11 @@ class Engine:
             provenance = context.provenance
             request_provenance = None
             if (
-                context.messages is provenance.messages
-                and len(model_request.messages) == len(context_messages)
+                not finalizing and context.messages is provenance.messages
+                and len(model_request.messages) == len(provenance.messages)
                 and all(
                     actual is expected
-                    for actual, expected in zip(model_request.messages, context_messages)
+                    for actual, expected in zip(model_request.messages, provenance.messages)
                 )
             ):
                 request_provenance = provenance
@@ -970,22 +970,6 @@ class Engine:
             outcome=TurnFinished(stop_reason=stop_reason),
         )
 
-    def _budget_reminder(self, iteration: int, remaining_calls: int | None) -> str | None:
-        """Give one heads-up in the last quarter, before tools are disabled."""
-        limits = []
-        if self.max_iterations is not None:
-            limits.append((self.max_iterations + 1 - iteration, self.max_iterations, "model steps"))
-        if remaining_calls is not None and self.max_tool_calls is not None:
-            limits.append((remaining_calls, self.max_tool_calls, "tool calls"))
-        if not any(left * 4 <= total for left, total, _ in limits):
-            return None
-        available = ", ".join(f"{left} {unit}" for left, _, unit in limits)
-        return (
-            f"Remaining this turn, including this step: {available}. "
-            "Prioritize completing and checking the requested work. "
-            "If blocked, describe the blocker and what remains."
-        )
-
     def _limit_notice(self, reason: str) -> str:
         name, limit = (
             ("Tool call", self.max_tool_calls)
@@ -993,8 +977,8 @@ class Engine:
             else ("Iteration", self.max_iterations)
         )
         return (
-            f"{name} limit reached ({limit}). Tools are disabled. In at most three sentences, "
-            "report what you completed, what remains unverified and the next action. Do not resume analysis."
+            f"{name} limit reached ({limit}). Do not call more tools. Give the human a concise "
+            "status, clearly identify unfinished work, and state the next required action."
         )
 
     def interrupt_model_step(self) -> None:
