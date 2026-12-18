@@ -45,7 +45,7 @@ async def web_search(
     max_results: int = 5,
     freshness: Literal["day", "week", "month", "year"] | None = None,
 ) -> CallToolResult:
-    """Search the public Web and return titles, source URLs, and snippets (1–10 results)."""
+    """Search the public Web and return titles, source URLs, and snippets."""
     web: WebAccess = ctx.request_context.lifespan_context
     policy = SearchPolicy()
     return _mcp_result(

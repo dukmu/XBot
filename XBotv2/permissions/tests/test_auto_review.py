@@ -1,6 +1,7 @@
 """Session approval through the registered tool guard and client router."""
 
 import asyncio
+import json
 from uuid import uuid4
 
 import pytest
@@ -201,10 +202,11 @@ async def test_failed_review_denies_with_a_safe_reason(tmp_path, failure, reason
 
 
 async def test_approval_uses_current_main_route_or_explicit_judge(tmp_path):
+    reason = "The fixed reviewer refused access to credentials. " + "Scope is unclear. " * 25
     models = {
         "normal": "Ready.",
         "switched": APPROVE,
-        "judge": '{"decision":"deny","reason":"The fixed reviewer refused access to credentials."}',
+        "judge": json.dumps({"decision": "deny", "reason": reason}),
     }
     main = await thread_scope(
         session_id="approval", paths=RuntimePaths.from_data_dir(tmp_path / "data"),
@@ -239,7 +241,7 @@ async def test_approval_uses_current_main_route_or_explicit_judge(tmp_path):
         })
         result = await _execute(main, "lookup", name="report")
         assert isinstance(result, ToolDenied) and "fixed reviewer" in result.reason
-        assert reviews[-1].status == "denied" and "fixed reviewer" in reviews[-1].reason
+        assert reviews[-1].status == "denied" and reviews[-1].reason == reason.strip()
         assert "switched" == main.require(AGENT_RUNTIME).current_selection().model
     finally:
         await main.root.close()

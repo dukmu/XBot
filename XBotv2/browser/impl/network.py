@@ -512,7 +512,8 @@ class WebAccess:
         query = query.strip()
         if not query:
             return failed_text("invalid_query", "Search query must not be empty")
-        limit = min(max(max_results, 1), 10)
+        if max_results < 1:
+            return failed_text("invalid_arguments", "max_results must be positive")
         timelimit = {
             "day": "d",
             "week": "w",
@@ -554,7 +555,7 @@ class WebAccess:
                         results = await _blocking_io(
                             DDGS(timeout=timeout, proxy=proxy).text,
                             query, region=region, safesearch=safesearch,
-                            timelimit=timelimit, max_results=limit, backend=source,
+                            timelimit=timelimit, max_results=max_results, backend=source,
                         )
                     except Exception as exc:
                         detail = exc.args[0] if exc.args else None

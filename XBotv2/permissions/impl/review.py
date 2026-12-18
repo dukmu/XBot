@@ -75,7 +75,7 @@ _MAX_INPUT_CHARS = 8_000
 
 class ReviewVerdict(BaseModel):
     decision: Literal["approve_once", "deny"]
-    reason: str = Field(min_length=1, max_length=400)
+    reason: str = Field(min_length=1)
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 

@@ -469,7 +469,7 @@ async def test_web_search_normalizes_ddgs_results(monkeypatch):
     try:
         result = await access.search(
             "xbot",
-            max_results=5,
+            max_results=15,
             freshness="week",
             backend="auto",
             region="wt-wt",
@@ -484,7 +484,7 @@ async def test_web_search_normalizes_ddgs_results(monkeypatch):
     assert _text(result).count("Readable Agent runtime") == 1
     assert "Repeated result" not in _text(result)
     assert fake.kwargs["query"] == "xbot"
-    assert fake.kwargs["max_results"] == 5
+    assert fake.kwargs["max_results"] == 15
     assert fake.kwargs["timelimit"] == "w"
 
 

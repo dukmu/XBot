@@ -6,8 +6,6 @@ from typing import Annotated, Literal, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-MAX_GOAL_OBJECTIVE_CHARS = 4_000
-MAX_GOAL_CHECKPOINT_CHARS = 4_000
 MAX_GOAL_ROUNDS = (1 << 63) - 1
 GoalActivation: TypeAlias = Literal["armed", "disarmed", "none"]
 
@@ -32,12 +30,12 @@ class NoGoal(BaseModel):
 class _Goal(BaseModel):
     goal_id: str = Field(min_length=1)
     revision: int = Field(ge=1)
-    objective: str = Field(min_length=1, max_length=MAX_GOAL_OBJECTIVE_CHARS)
+    objective: str = Field(min_length=1)
     started_at: float
     stats: GoalStats = Field(default_factory=GoalStats)
     round_limit: int | None = Field(default=None, ge=1, le=MAX_GOAL_ROUNDS)
-    checkpoint: str | None = Field(default=None, max_length=MAX_GOAL_CHECKPOINT_CHARS)
-    next_action: str | None = Field(default=None, max_length=MAX_GOAL_CHECKPOINT_CHARS)
+    checkpoint: str | None = None
+    next_action: str | None = None
     checkpoint_revision: int | None = Field(default=None, ge=1)
     model_config = ConfigDict(extra="forbid", frozen=True)
 

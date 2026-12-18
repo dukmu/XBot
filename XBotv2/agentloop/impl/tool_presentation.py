@@ -8,7 +8,7 @@ from XBotv2.agentloop.impl.tool_registry import ToolRegistry
 from XBotv2.core.api.provider import ToolSchema
 
 DISCOVERY_TOOL = "discover_tools"
-_MAX_LOADED = 3
+_AUTO_LOAD_LIMIT = 3
 _QUERY_WORD = re.compile(r"[^\W_]+")
 _COMMON_WORDS = frozenset({"a", "an", "and", "for", "how", "i", "the", "to", "use", "with"})
 
@@ -82,7 +82,7 @@ class ToolPresentation:
 
         Leave both blank to list families. A query searches all families unless
         a group is given.
-        Give up to three exact tool names in query, separated by spaces or
+        Give exact tool names in query, separated by spaces or
         commas, to load them together. Loaded schemas are visible on the next
         step.
         """
@@ -117,12 +117,10 @@ class ToolPresentation:
                     exact_entries[name].registered_name: exact_entries[name] for name in requested
                 }.values()
             )
-            if len(matches) > _MAX_LOADED:
-                return "Choose at most three exact tool names per query."
         elif phrase:
             terms = set(phrase) - _COMMON_WORDS or set(phrase)
             ranked = nlargest(
-                _MAX_LOADED,
+                _AUTO_LOAD_LIMIT,
                 ((_match(entry, query, terms), entry) for entry in candidates),
                 key=lambda item: item[0],
             )
@@ -138,13 +136,9 @@ class ToolPresentation:
         if not matches:
             scope = f"the {group!r} family and query" if group else "the query"
             return f"No enabled tools matched {scope}."
-        if not phrase and len(matches) > _MAX_LOADED:
-            if len(matches) > 12:
-                return (
-                    f"{len(matches)} enabled tools match. Specify a narrower tool name or purpose."
-                )
+        if not phrase and len(matches) > _AUTO_LOAD_LIMIT:
             names = ", ".join(entry.tool.name for entry in matches)
-            return f"Choose up to three {group} tools by exact name in one query: {names}"
+            return f"Choose {group} tools by exact name: {names}"
         for entry in matches:
             if DISCOVERY_TOOL in self._schema_by_name and self._revealed.get(entry.registered_name) is not entry:
                 self._revealed.pop(entry.registered_name, None)

@@ -39,7 +39,7 @@ the thread's configured process and filesystem executor. Jobs owns
 The default Agent receives these tools directly. `discover_tools` loads
 task-board operations from `planning`, explicit access requests from
 `access`, and archive, caption and compaction operations from `session`.
-Use up to three exact names separated by spaces or commas in one `query` to
+Use exact names separated by spaces or commas in one `query` to
 load their schemas on the next model step. New schemas follow the current
 ones in query order. The owning plugin applies its authorization checks
 when the tool runs.

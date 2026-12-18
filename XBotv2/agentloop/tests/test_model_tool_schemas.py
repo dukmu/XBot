@@ -113,6 +113,7 @@ def test_discovery_browses_larger_groups_without_loading_and_appends_ranked_sche
         "browser_screenshot": "Capture a page screenshot",
         "browser_read": "Read text from a page",
         "browser_close": "Close the page after a click",
+        **{f"browser_custom_{i}": "Optional action" for i in range(10)},
     }
     for name, description in definitions.items():
         tools.register(
@@ -123,7 +124,8 @@ def test_discovery_browses_larger_groups_without_loading_and_appends_ranked_sche
             )
         )
     before = tools.schemas()
-    assert "Choose up to three browser tools" in tools.presentation.discover_tools(group="browser")
+    listing = tools.presentation.discover_tools(group="browser")
+    assert all(name in listing for name in definitions)
     assert tools.schemas() == before
     assert tools.presentation.discover_tools(query="browser_screenshot").endswith(
         "browser_screenshot"
@@ -139,19 +141,17 @@ def test_discovery_browses_larger_groups_without_loading_and_appends_ranked_sche
         tools.presentation.discover_tools(
             group="browser", query="browser_open browser_read, browser_close browser_click"
         )
-        == "Choose at most three exact tool names per query."
+        == "Schemas available on the next model step: browser_open, browser_read, browser_close, browser_click"
     )
-    assert tools.schemas() == final
+    expanded = tools.schemas()
+    assert expanded[: len(final)] == final
+    assert [schema.name for schema in expanded[len(final):]] == [
+        "browser_open", "browser_read", "browser_close",
+    ]
     assert (
         tools.presentation.discover_tools(
             group="browser", query="browser_close browser_open, browser_read"
         )
         == "Schemas available on the next model step: browser_close, browser_open, browser_read"
     )
-    expanded = tools.schemas()
-    assert expanded[: len(final)] == final
-    assert tuple(schema.name for schema in expanded[len(final) :]) == (
-        "browser_close",
-        "browser_open",
-        "browser_read",
-    )
+    assert tools.schemas() == expanded
