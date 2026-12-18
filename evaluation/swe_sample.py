@@ -1,4 +1,4 @@
-"""Run a SWE-bench Lite sample against the installed CLI."""
+"""Run a SWE-bench Lite or Verified sample against the installed CLI."""
 
 from __future__ import annotations
 
@@ -17,7 +17,28 @@ from pathlib import Path
 
 import yaml
 
-CASES = {"11148": "pytest-dev__pytest", "11143": "pytest-dev__pytest", "24066": "sympy__sympy"}
+CASES = {
+    "11148": "pytest-dev__pytest",
+    "11143": "pytest-dev__pytest",
+    "24066": "sympy__sympy",
+    "16597": "sympy__sympy",
+    "16263": "django__django",
+    "15957": "django__django",
+    "13344": "django__django",
+    "11885": "django__django",
+    "7590": "sphinx-doc__sphinx",
+    "6992": "pydata__xarray",
+}
+
+
+def package(case: str) -> str:
+    return CASES[case].split("__")[1]
+
+
+def source_dir(case: str) -> str:
+    return "src" if package(case) == "pytest" else package(case)
+
+
 VERSION = "version = '7.4.0'\nversion_tuple = (7, 4, 0)\n"
 
 
@@ -52,6 +73,66 @@ def shell_environment(target: Path, python: Path) -> dict[str, str]:
     return dict(os.environ, PATH=f"{target}:{os.environ['PATH']}", SHELL=str(shell))
 
 
+def docker_shell(target: Path, case: str) -> dict[str, str]:
+    """Route shell invocations to a fixed offline image. Keep file tools in bwrap."""
+    repo = target / "repo"
+    scratch = target / "tmp"
+    scratch.mkdir()
+    shell = target / "data" / "shell"
+    bwrap = shutil.which("bwrap")
+    if not bwrap:
+        raise RuntimeError("File tools require bwrap")
+    shell.touch()
+    image = f"swebench/sweb.eval.x86_64.{CASES[case].replace('__', '_1776_')}-{case}:latest"
+    image_id = subprocess.check_output(
+        ["docker", "image", "inspect", "--format", "{{.Id}}", image], text=True
+    ).strip()
+    (target / "image.txt").write_text(f"{image} {image_id}\n")
+    python_path = os.pathsep.join(map(str, (repo / "src", repo)))
+    args = [
+        "docker",
+        "run",
+        "--rm",
+        "-i",
+        "--pull=never",
+        "--network=none",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        "--user",
+        f"{os.getuid()}:{os.getgid()}",
+        "--volume",
+        f"{repo}:{repo}",
+        "--volume",
+        f"{repo}:/testbed",
+        "--volume",
+        f"{scratch}:/tmp",
+        "--env",
+        "HOME=/tmp",
+        "--env",
+        f"PYTHONPATH={python_path}",
+        "--env",
+        "PATH=/opt/miniconda3/envs/testbed/bin:/usr/local/bin:/usr/bin:/bin",
+        "--entrypoint",
+        "/bin/bash",
+    ]
+    # The host adapter accepts only the sandbox's shell payload, with a fixed
+    # image and bind list. The command is a single argument to bash in Docker.
+    launcher = target / "bwrap"
+    launcher.write_text(f"""#!{sys.executable} -I
+import os, sys
+args = sys.argv[1:]
+split = args.index("--")
+payload = args[split + 1:]
+if len(payload) == 3 and payload[0].endswith("/data/shell") and payload[1] == "-lc":
+    if args[split-2] != "--chdir" or "--unshare-net" not in args[:split]:
+        sys.exit("Expected offline shell sandbox")
+    os.execvp("docker", {args!r} + ["--workdir", args[split-1], {image_id!r}, "-c", payload[2]])
+os.execve({bwrap!r}, ["bwrap", *args], {{"HOME":"/tmp","PATH":{str(Path(sys.executable).parent)!r}+":/usr/bin:/bin"}})
+""")
+    launcher.chmod(0o700)
+    return dict(os.environ, PATH=f"{target}:{os.environ['PATH']}", SHELL=str(shell))
+
+
 async def check_shell(
     target: Path, python: Path, case: str, env: dict[str, str], config: list[dict]
 ) -> None:
@@ -64,12 +145,13 @@ async def check_shell(
     from XBotv2.session.api.contracts import SESSIONS, OpenSession
 
     repo = target / "repo"
-    module = "sympy" if case == "24066" else "_pytest"
-    source = repo if case == "24066" else repo / "src"
+    module = "_pytest" if package(case) == "pytest" else package(case)
+    source = repo / "src" if package(case) == "pytest" else repo
     probe = f"""
-import os, pathlib, pytest, {module}
+import os, pathlib, {module}
+{"import pytest" if module not in ("django", "sympy") else ""}
 root = pathlib.Path({str(source)!r})
-assert pathlib.Path({module}.__file__).resolve().is_relative_to(root)
+assert root in pathlib.Path({module}.__file__).resolve().parents
 assert 'XBOT_EVAL_SENTINEL' not in os.environ
 assert not any(pathlib.Path({str(python.parent.parent)!r}).glob("lib/python*/site-packages/{module}/*.py"))
 print("isolated")
@@ -121,6 +203,7 @@ def solve(
     python: Path | None,
     provider: str,
     plugins: Path | None,
+    docker: bool = False,
 ) -> None:
     extract(cache, case, target, row)
     data = target / "data"
@@ -129,9 +212,13 @@ def solve(
     instructions = "Tests will be run separately."
     env = os.environ.copy()
     resources = []
-    if python:
+    if docker:
+        python = Path("/opt/miniconda3/envs/testbed/bin/python")
+        env = docker_shell(target, case)
+    elif python:
         python = python.absolute()
         env = shell_environment(target, python)
+    if python:
         repo = target / "repo"
         subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
         subprocess.run(["git", "add", "."], cwd=repo, check=True)
@@ -150,21 +237,25 @@ def solve(
             check=True,
         )
         tools.append("shell")
-        prefix = python.parent.parent
-        resources.append({"path": str(prefix), "access": "readonly"})
-        # Do not expose solutions from a newer copy of the project under test.
-        for name in ("sympy",) if case == "24066" else ("pytest", "_pytest"):
-            for package in sorted(
-                {p.resolve() for p in prefix.glob(f"lib/python*/site-packages/{name}")}
-            ):
-                resources.append({"path": str(package), "access": "deny"})
-        if case != "24066":
+        if not docker:
+            prefix = python.parent.parent
+            resources.append({"path": str(prefix), "access": "readonly"})
+            # Do not expose solutions from a newer copy of the project under test.
+            for name in ("pytest", "_pytest") if package(case) == "pytest" else (package(case),):
+                for installed in sorted(
+                    {p.resolve() for p in prefix.glob(f"lib/python*/site-packages/{name}")}
+                ):
+                    resources.append({"path": str(installed), "access": "deny"})
+        if package(case) == "pytest":
             (target / "repo/src/_pytest/_version.py").write_text(VERSION)
+        runner = {"django": "tests/runtests.py --parallel 1", "sympy": "bin/test"}.get(
+            package(case), "-m pytest"
+        )
         instructions = (
             "The repository is a single snapshot without upstream history. Work independently "
             "using only this checkout. Do not look for answers in other versions or caches. "
             "Use the offline shell to reproduce and verify the fix. Run "
-            f"{shlex.quote(str(python))} -m pytest "
+            f"{shlex.quote(str(python))} {runner} "
             "with focused tests. The independent grader uses a clean checkout."
         )
     config = [
@@ -251,7 +342,7 @@ def submit_sources(target: Path, repo: Path, source: str) -> None:
 
 def export_prediction(cache: Path, case: str, target: Path, row: dict) -> None:
     """Produce single-row inputs for the upstream Docker harness."""
-    source = "sympy" if case == "24066" else "src"
+    source = source_dir(case)
     with tempfile.TemporaryDirectory(dir=target) as directory:
         stage = Path(directory) / "stage"
         extract(cache, case, stage, row)
@@ -378,6 +469,7 @@ def main() -> None:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--export", action="store_true")
     mode.add_argument("--grade", type=Path)
+    mode.add_argument("--docker", action="store_true")
     mode.add_argument("--shell-python", type=Path)
     parser.add_argument("--provider", default="opencode-go")
     parser.add_argument("--plugins", type=Path)
@@ -391,6 +483,8 @@ def main() -> None:
         parser.error("--before requires --grade")
     if args.export:
         return export_prediction(args.cache, args.case, args.run.resolve(), row)
+    if args.grade and args.case not in {"11143", "11148", "24066"}:
+        parser.error("Use --export and the official Docker scorer for Verified tasks")
     if args.grade:
         sys.exit(grade(args.cache, args.case, args.run.resolve(), row, args.grade, args.before))
     solve(
@@ -401,6 +495,7 @@ def main() -> None:
         args.shell_python,
         args.provider,
         args.plugins,
+        args.docker,
     )
 
 

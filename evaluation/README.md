@@ -253,7 +253,7 @@ terminal states. A completed Tool call is not proof that the task was completed
 correctly. LLM process grading can be applied offline to both result sets later,
 but is not mixed into the primary score.
 
-## SWE-bench Lite sample
+## SWE-bench Lite and Verified samples
 
 Run the installed CLI in a fresh workspace per issue. Use an external
 directory for the original test records, pinned source archives, private
@@ -263,9 +263,11 @@ the solve command calls the model. All commands below run from the repository ro
 
 ### Fetch one case
 
-Choose an ID from the [Lite test split](https://huggingface.co/datasets/princeton-nlp/SWE-bench_Lite).
+Choose an ID from [Lite](https://huggingface.co/datasets/princeton-nlp/SWE-bench_Lite) or [Verified](https://huggingface.co/datasets/princeton-nlp/SWE-bench_Verified).
 The row numbers below apply to the original Princeton split. Verify the
 returned ID before saving any data. Reuse existing files when available.
+
+#### Lite
 
 | Case | Instance | Row | Target |
 | --- | --- | --- | --- |
@@ -273,14 +275,29 @@ returned ID before saving any data. Reuse existing files when available.
 | 11143 | pytest-dev__pytest-11143 | 167 | Assertion rewriting |
 | 24066 | sympy__sympy-24066 | 295 | Dimensionless quantities |
 
+#### Verified
+
+| Case | Instance | Row | Target |
+| --- | --- | --- | --- |
+| 7590 | sphinx-doc__sphinx-7590 | 392 | C++ user-defined literals |
+| 6992 | pydata__xarray-6992 | 316 | Reset indexes consistently |
+| 16597 | sympy__sympy-16597 | 455 | Assumptions and inference |
+| 16263 | django__django-16263 | 223 | Count queries with unused annotations |
+| 15957 | django__django-15957 | 211 | Prefetch sliced querysets |
+| 13344 | django__django-13344 | 108 | Async middleware |
+| 11885 | django__django-11885 | 65 | Combine deletion queries |
+
+Set `split` to `Lite` or `Verified` and copy the case, row and instance from the same table.
+
 ```bash
 cache=../.cache/xbot-swe
 mkdir -p "$cache"
+split=Lite
 case_id=24066
 row=295
 instance=sympy__sympy-24066
 if [ ! -f "$cache/$instance.json" ]; then
-  curl -fsSL "https://datasets-server.huggingface.co/rows?dataset=princeton-nlp%2FSWE-bench_Lite&config=default&split=test&offset=$row&length=1" |
+  curl -fsSL "https://datasets-server.huggingface.co/rows?dataset=princeton-nlp%2FSWE-bench_${split}&config=default&split=test&offset=$row&length=1" |
     .venv/bin/python -c 'import json, sys, pathlib
 record = json.load(sys.stdin)["rows"][0]["row"]
 assert record["instance_id"] == sys.argv[1]
@@ -294,7 +311,29 @@ print("https://codeload.github.com/{}/tar.gz/{}".format(r["repo"],r["base_commit
 fi
 ```
 
-### Solve and verify locally
+### Solve in the task image
+
+Install Docker and bwrap on the host. Export `OPENCODEGO_API_KEY` for
+the default provider. Run the following in Bash, then use the official
+scorer below. Each solve needs a fresh run directory.
+
+```bash
+image="swebench/sweb.eval.x86_64.${instance/__/_1776_}:latest"
+docker image inspect "$image" >/dev/null 2>&1 || docker pull "$image"
+run="$cache/candidate-$case_id"
+env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u SOCKS_PROXY \
+    -u http_proxy -u https_proxy -u all_proxy -u socks_proxy \
+.venv/bin/python evaluation/swe_sample.py "$cache" "$run" "$case_id" --docker
+```
+
+The CLI runs on the host. Each shell command runs as the calling user in a
+fresh offline container using the image ID recorded in `image.txt`. Commands
+share the checkout and a private `/tmp`. File tools use XBot's bwrap sandbox.
+Before calling the model, the runner checks that imports come from the
+checkout and a host environment variable stays outside the task shell.
+Keep credentials out of the checkout.
+
+### Solve and verify Lite locally
 
 Export `OPENCODEGO_API_KEY` and set `GRADE_PYTHON` to the absolute interpreter
 path in a dedicated Python 3.11 environment with pytest, pluggy 1.5,

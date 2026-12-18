@@ -61,3 +61,62 @@ def test_provider_overlay_keeps_keys_out_of_workspace(tmp_path):
     entry = provider_overlay(config, "local", env)
     assert entry["config"]["providers"] == {"local": {"api_key_env": "XBOT_EVAL_KEY"}}
     assert env == {"XBOT_EVAL_KEY": "sensitive"}
+
+
+@pytest.mark.parametrize(
+    ("case", "source"),
+    [
+        ("11143", "src"),
+        ("16597", "sympy"),
+        ("16263", "django"),
+        ("7590", "sphinx"),
+        ("6992", "xarray"),
+    ],
+)
+def test_production_root(case, source):
+    from evaluation.swe_sample import source_dir
+
+    assert source_dir(case) == source
+
+
+def test_docker_shell_pins_image_and_keeps_script_inside_container(tmp_path, monkeypatch):
+    import os
+    import subprocess
+
+    from evaluation.swe_sample import docker_shell
+
+    (tmp_path / "data").mkdir()
+    docker = tmp_path / "docker"
+    docker.write_text("""#!/bin/sh
+if [ "$1" = image ]; then
+    echo "$@" > "$0.inspect"
+    echo sha256:fixed
+else
+    printf '%s\\n' "$@"
+fi
+""")
+    docker.chmod(0o700)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    monkeypatch.setattr(shutil, "which", lambda _: "/bin/false")
+    env = docker_shell(tmp_path, "6992")
+    assert (
+        (tmp_path / "docker.inspect")
+        .read_text()
+        .endswith("swebench/sweb.eval.x86_64.pydata_1776_xarray-6992:latest\n")
+    )
+    script = "echo hello && touch should-not-exist"
+    args = [
+        str(tmp_path / "bwrap"),
+        "--unshare-net",
+        "--chdir",
+        str(tmp_path / "repo"),
+        "--",
+        env["SHELL"],
+        "-lc",
+        script,
+    ]
+    result = subprocess.check_output(args, env=env, cwd=tmp_path, text=True).splitlines()
+    assert result[-3:] == ["sha256:fixed", "-c", script]
+    assert "--network=none" in result and "--pull=never" in result
+    assert not (tmp_path / "should-not-exist").exists()
+    assert subprocess.run(args[:1] + args[2:], check=False, env=env).returncode != 0
