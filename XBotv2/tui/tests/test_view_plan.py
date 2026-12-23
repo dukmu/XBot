@@ -147,6 +147,16 @@ def test_the_mounted_set_never_exceeds_the_limit_while_paging() -> None:
         mounted = plan.mounted
 
 
+def test_short_last_step_keeps_a_full_window_at_the_beginning() -> None:
+    timeline = ids(11)
+    current = plan_window(timeline, (), limit=10)
+    anchor = page_anchor(timeline, current.mounted, limit=10)
+    first = plan_window(timeline, current.mounted, anchor=anchor, limit=10)
+    assert first.mount == ("e0",)
+    assert first.remove == ("e10",)
+    assert len(first.mounted) == 10
+
+
 def test_older_anchor_is_none_at_the_oldest_entry() -> None:
     timeline = ids(3)
     assert page_anchor(timeline, ("e0", "e1")) is None

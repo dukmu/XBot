@@ -135,6 +135,13 @@ class EntryWidget(Vertical):
     """
 
     DEFAULT_CSS = ENTRY_CSS
+    deferred_tool: Callable[[], list[Widget]] | None = None
+
+    def materialize(self):
+        if self.deferred_tool is not None:
+            build, self.deferred_tool = self.deferred_tool, None
+            return self.mount(*build())
+        return None
 
 
 class TranscriptBody(Static):
@@ -572,6 +579,13 @@ def _attachment_widget(label: str, identities: str) -> Static:
     return widget
 
 
+def _tool_children(entry, expanded_block_lines, body_reader):
+    return [
+        _tool_block(entry, body_reader=body_reader, expanded_block_lines=expanded_block_lines),
+        *_tool_artifact_blocks(entry, expanded_block_lines, body_reader),
+    ]
+
+
 def entry_widget(
     entry: Entry,
     *,
@@ -581,6 +595,7 @@ def entry_widget(
     live_reasoning: bool = True,
     body_reader=None,
     before_body_layout: Callable[[], None] | None = None,
+    defer_tool: bool = False,
 ) -> EntryWidget:
     """Build the widget for one entry.
 
@@ -604,10 +619,11 @@ def entry_widget(
             for index, (label, body) in enumerate(entry.sections)
         )
     elif isinstance(entry, ToolEntry):
-        children.append(_tool_block(
-            entry, body_reader=body_reader, expanded_block_lines=expanded_block_lines,
-        ))
-        children.extend(_tool_artifact_blocks(entry, expanded_block_lines, body_reader))
+        if defer_tool and not (entry.media or entry.artifacts or entry.turn_footer):
+            row = EntryWidget(name=entry.id, classes=entry_classes(entry))
+            row.deferred_tool = partial(_tool_children, entry, expanded_block_lines, body_reader)
+            return row
+        children.extend(_tool_children(entry, expanded_block_lines, body_reader))
     elif isinstance(entry, NoticeEntry) and _folded_notice(entry):
         children.append(_body_block(
             entry, entry.detail, renderable=body_renderable,
@@ -747,6 +763,7 @@ async def update_entry_widget(
         elif footer is not None:
             await footer.remove()
     if isinstance(entry, ToolEntry):
+        widget.deferred_tool = None
         await _sync_tool_block(widget, entry, expanded_block_lines=expanded_block_lines, body_reader=body_reader)
         if not isinstance(previous, ToolEntry) or previous.artifacts != entry.artifacts:
             artifacts = widget.query(".tool-artifact")

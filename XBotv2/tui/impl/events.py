@@ -50,7 +50,9 @@ from XBotv2.session.api.events import (
     QueueReplacedEvent,
 )
 from XBotv2.session.api.protocol import OpenSessionResponse
+from XBotv2.core.api.domain import Cursor
 from XBotv2.tui.impl.status import Connection
+from XBotv2.tui.impl.timeline import Timeline
 
 InteractionRequest = Union[PermissionRequest, UserInputRequest]
 
@@ -68,6 +70,12 @@ class ConnectionChanged:
 @dataclass(frozen=True)
 class DisplayHistoryLoaded:
     payload: DisplayHistoryPage
+
+
+@dataclass(frozen=True)
+class HistoryPrepended:
+    timeline: Timeline
+    older_cursor: Cursor | None
 
 
 @dataclass(frozen=True)
@@ -180,6 +188,7 @@ class UserInputFailed:
 
 UiEvent = Union[
     DisplayHistoryLoaded,
+    HistoryPrepended,
     ArchivedThreadOpened,
     ConnectionChanged,
     OpenSessionResponse,

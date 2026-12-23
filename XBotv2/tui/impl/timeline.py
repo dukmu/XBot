@@ -315,7 +315,8 @@ class Timeline:
         else:
             if window.start_index == 0:
                 return None
-            index = window.start_index + len(window.ids) // 2 - 1
+            step = min(window.start_index, (min(size, len(window.ids)) + 1) // 2)
+            index = window.end_index - 1 - step
         if index < window.total // 2:
             return next(islice(self._entries, index, None))
         return next(islice(reversed(self._entries), window.total - index - 1, None))

@@ -1319,6 +1319,7 @@ async def test_real_cli_tui_pty_shows_thinking_block_while_reasoning_streams(
             lambda screen: (
                 REPLY in screen
                 and "▸ Think" in screen
+                and "Worked for" in screen
                 and "the request before answering." not in screen
                 and "show your reasoning" in screen
             ),

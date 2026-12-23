@@ -175,6 +175,28 @@ async def test_ctrl_c_copies_rendered_markdown_without_exiting(text: str, select
         assert app.is_running
 
 
+@pytest.mark.parametrize("available", [True, False])
+async def test_local_wsl_clipboard_and_terminal_fallback(monkeypatch, available) -> None:
+    from unittest.mock import AsyncMock
+
+    app = app_for(ScriptedBackend())
+    monkeypatch.setenv("WSL_INTEROP", "test")
+    monkeypatch.delenv("SSH_CONNECTION", raising=False)
+    native = AsyncMock()
+    native.returncode = 0
+    start = AsyncMock(return_value=native, side_effect=None if available else FileNotFoundError())
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", start)
+    sent = []
+    app.copy_to_clipboard = sent.append
+    text = "中文 😀\nsecond line"
+    assert await app._send_terminal_clipboard(text)
+    if available:
+        native.communicate.assert_awaited_once_with(text.encode("utf-16-le"))
+        assert not sent
+    else:
+        assert sent == [text]
+
+
 async def test_the_app_boots_and_shows_a_status_line() -> None:
     backend = ScriptedBackend()
     app = app_for(backend)
@@ -997,10 +1019,105 @@ async def test_scrolling_loads_adjacent_server_pages_and_keeps_boundary() -> Non
         for _ in range(16):
             await pilot.press("pagedown")
             await settle(pilot)
-            if app.controller._history_state is None:
+            if not app.view.can_jump_to_bottom(app.controller.transcript):
                 break
+        assert transcript.anchor is None and scroll.is_vertical_scroll_end
+        assert len(backend.page_reads) == 2
         assert app.controller._history_state is None
         assert "tail-9" in transcript.mounted_ids
+
+
+async def test_resumed_folded_history_stays_filled_during_fast_wheel_reversals() -> None:
+    from textual.events import MouseScrollDown, MouseScrollUp
+    from XBotv2.session.api.records import ToolRecord
+    from XBotv2.tui.tests.factories import history_page
+
+    recent = [
+        ToolRecord.model_validate(tool_record(str(i), "shell", "ok"))
+        if i % 10 else human_record(f"tail-{i}", f"tail {i}")
+        for i in range(50)
+    ]
+    backend = ScriptedBackend(
+        session=snapshot(history=recent, history_cursor="older"),
+        pages=[history_page(*(human_record(f"old-{i}", f"older {i}") for i in range(50)))],
+    )
+    app = app_for(backend, transcript_limit=100)
+    async with app.run_test(size=(90, 35)) as pilot:
+        await settle(pilot)
+        transcript = app.view.transcript
+        scroll = transcript.container
+        previous = transcript.widget_for("old-49")
+        assert previous is not None and scroll.max_scroll_y > 0
+        for direction in (MouseScrollUp, MouseScrollDown) * 4:
+            for _ in range(8):
+                scroll.post_message(direction(scroll, 2, 2, 0, 0, 0, False, False, False))
+            await pilot.pause()
+            viewport = scroll.scrollable_content_region
+            rows = app.screen._compositor.render_strips()
+            assert any(row.text.strip() for row in rows[viewport.bottom - 2:viewport.bottom])
+            assert transcript.widget_for("old-49") is previous
+        assert len(backend.page_reads) == 1
+        assert scroll.is_vertical_scroll_end
+        assert not app.controller.composer_model().viewing_history
+
+
+async def test_wheel_reversal_during_history_request_uses_the_new_layout() -> None:
+    from textual.events import MouseScrollDown
+    from XBotv2.tui.tests.factories import history_page
+
+    backend = ScriptedBackend(
+        session=snapshot(history=[human_record(str(i), f"current {i}") for i in range(20)], history_cursor="older"),
+        pages=[history_page(*(human_record(f"old-{i}", f"earlier {i}") for i in range(20)))],
+    )
+    requested, release = asyncio.Event(), asyncio.Event()
+    fetch = backend.list_messages
+
+    async def delayed(*args, **kwargs):
+        requested.set()
+        await release.wait()
+        return await fetch(*args, **kwargs)
+
+    backend.list_messages = delayed
+    app = app_for(backend, transcript_limit=100)
+    async with app.run_test(size=(80, 18)) as pilot:
+        await settle(pilot)
+        view = app.view.transcript
+        scroll = view.container
+        scroll.scroll_history(older=True, rows=scroll.max_scroll_y)
+        await asyncio.wait_for(requested.wait(), 3)
+        for _ in range(3):
+            scroll.post_message(MouseScrollDown(scroll, 2, 2, 0, 0, 0, False, False, False))
+        await pilot.pause()
+        release.set()
+        await settle(pilot)
+        assert view.widget_for("0").region.y == scroll.region.y - 3 * app.scroll_sensitivity_y
+        assert len(backend.page_reads) == 1
+
+
+async def test_archived_tool_groups_create_details_on_demand() -> None:
+    from XBotv2.session.api.records import ToolRecord
+    from XBotv2.tui.impl.view.transcript import ToolGroup
+
+    records = [
+        ToolRecord.model_validate(tool_record(str(i), "shell", "one\ntwo")) for i in range(4)
+    ]
+    app = app_for(ScriptedBackend(session=snapshot(history=records)))
+    async with app.run_test(size=(90, 24)) as pilot:
+        await settle(pilot)
+        group = app.query_one(ToolGroup)
+        assert not app.query(".tool-call")
+        await pilot.press("ctrl+o")
+        await settle(pilot)
+        assert group.expanded
+        calls = list(app.query(".tool-call"))
+        assert len(calls) == 4
+        assert all(call.expanded and "two" in call.shown_text for call in calls)
+        await pilot.press("ctrl+o")
+        await settle(pilot)
+        assert not group.expanded
+        await pilot.click(group.head_widget)
+        await settle(pilot)
+        assert group.expanded and list(app.query(".tool-call")) == calls
 
 
 async def test_resizing_at_the_live_tail_leaves_first_key_in_the_composer() -> None:
@@ -1093,6 +1210,8 @@ async def test_pageup_reveals_loaded_history_when_both_pages_fit_the_window() ->
         tail = app.view.transcript.widget_for("tail-24")
         assert tail is not None
         assert tail.region.y < viewport.bottom and tail.region.bottom > viewport.y
+        assert transcript.widget_for("old-24") is old
+        assert len(backend.page_reads) == 1
 
 
 # --- the command palette and slash commands ------------------------------

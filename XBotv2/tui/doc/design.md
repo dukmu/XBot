@@ -126,7 +126,9 @@ Esc to return to the list with the filter still applied.
 In slash completion, Tab fills the selected
 command and Enter runs it. Up and Down move within the visible list.
 Multiline paste edits the composer or the active queue editor. Ctrl+C copies the
-terminal selection through OSC 52.
+selected text. Local WSL sessions use the Windows clipboard via `clip.exe`
+when available. Other terminals and the fallback use OSC 52, which requires
+terminal clipboard support.
 
 Use `/statusline` to select and order footer items. Space toggles, Left and Right
 reorder, Enter saves, and Escape cancels. The footer wraps selected items across
@@ -246,7 +248,10 @@ Paste this overlay into the applicable [configuration file](../../loader/doc/des
 `render_interval` is the minimum interval between streamed text updates.
 `transcript_limit` sets the normal transcript window. When grouped tool calls
 leave fewer rows than the viewport, the TUI can include one adjacent window of
-already loaded entries. `history_window` and `history_retention` control fetched
+already loaded entries. If the restored page fits without scrolling and older
+messages are available, the TUI fetches more history within the window limit.
+Adjacent pages that fit together stay mounted when returning to the latest
+message. `history_window` and `history_retention` control fetched
 and retained history. `expanded_block_lines`
 includes the heading. `fullscreen` selects the fullscreen terminal renderer.
 `status_line` is an ordered list of fields and can be edited with `/statusline`.
