@@ -38,11 +38,21 @@ Conversation turns use compact markers, tools and reasoning remain foldable, and
 
 Enter sends with the thread's configured `agentloop.default_delivery`. The bundled default is `steer`. During a turn, Ctrl+Enter or Alt+S explicitly steers, Alt+N delivers at the next step boundary, and Tab queues a new turn. Shift+Enter or Alt+J adds a line to the draft. If the session is disconnected or still opening, submitting preserves the draft.
 
-Approvals, questions, and selection lists share the same TUI controls. An approval or question stays next to the conversation it belongs to. Command panels open over the transcript and leave its layout and composer draft in place. Ctrl+Q opens queued inputs. A message queued for another turn can move to the next step or steer. A next-step message can steer. Enter saves an edit, Shift+Enter adds a line, and Esc restores the previous draft.
+When approval or an answer is needed, the prompt temporarily replaces the
+composer. Read the proposed action before choosing an option. For shell commands,
+the command appears above the choices. The transcript keeps the outcome and
+the composer restores the draft after the prompt closes.
+
+The provider, model and thread selectors open above the input. Sessions and
+settings use the full terminal. Esc returns to the previous view. Ctrl+Q opens queued inputs. A message queued for another turn can move to the next step or steer. A next-step message can steer. Enter saves an edit, Shift+Enter adds a line, and Esc restores the previous draft.
 
 Up and Down browse the composer's submission history at the edges of the draft. The newest position restores the unsent draft and its cursor. With completion open, the arrows select a suggestion. History includes submitted text and slash commands from the open TUI, plus accepted messages already loaded for the current thread. Reopening a thread can recall its loaded messages. Slash command entries are held in TUI memory. Recall restores the full text and keeps the original submit behavior. Files from the recalled message must be reattached.
 
-`/session` lists sessions in the active workspace. Choose **All workspaces** or type `/session all` to find conversations elsewhere. The archive covers all workspaces. Press Enter on a session to resume it, or `d` to choose between archiving and permanent deletion. In **Archived sessions**, `d` offers restoration to the saved workspace and permanent deletion. You can also run `/session <id>`, `/session archive [id]`, `/session restore [id]` or `/session delete [id]`. Omit the ID from an action to use the current session. The TUI asks for confirmation before deletion. Deleting the current session opens a new one in its workspace. The session and thread pickers read one page at a time.
+`/session` opens a full-page list for the active workspace. Use ↑/↓ to select a
+conversation, Page Up or Page Down to move by a screenful and Enter to open it.
+Press / to filter the loaded page by title, workspace or ID. Esc leaves the
+filter while retaining the query. Use Tab or click to reach the workspace and
+archive controls above the list. Choose **All workspaces** or type `/session all` to find conversations elsewhere. The archive covers all workspaces. Press Enter on a session to resume it, or `d` to choose between archiving and permanent deletion. In **Archived**, `d` offers restoration to the saved workspace and permanent deletion. You can also run `/session <id>`, `/session archive [id]`, `/session restore [id]` or `/session delete [id]`. Omit the ID from an action to use the current session. The TUI asks for confirmation before deletion. Deleting the current session opens a new one in its workspace. The session and thread pickers read one page at a time.
 
 In a local terminal, `/new [workspace]` opens a fresh session. Omit the path to use the current workspace, or give an existing directory. Relative paths start from the current workspace, and quotes allow spaces, as in `/new '../Release notes'`. A session opens again in its saved workspace. Switch after the turn, queue, approvals and background work are clear. Switching sessions keeps the unsent draft and attachments for each visited session in memory.
 
@@ -90,6 +100,11 @@ Click the heading to read a goal report or compaction summary. During compaction
 the status line shows progress. Counts marked ≈ estimate tokens in the displayed
 text (the preview or current page for long entries). Turn totals use provider usage.
 
+Tool headings identify the file, query, URL or delegated action when available.
+An edit with a complete replacement or patch shows added and removed lines.
+Expand the heading to compare the changes. Green lines start with `+` and red
+lines with `-`, so the diff also works without color.
+
 One tool disclosure opens its input and output in a single scroll area. Input
 is available as soon as the tool starts. Output appears when the result arrives.
 Foreground shell output labels the combined stdout and stderr and reads directly
@@ -117,20 +132,23 @@ Use `/statusline` to select and order footer items. Space toggles, Left and Righ
 reorder, Enter saves, and Escape cancels. The footer wraps selected items across
 rows. Local preferences live in `config/textual-statusline.json` and override
 the bundled defaults. `/status` writes its report into the transcript and
-leaves focus in the composer. It reports the current turn and model step,
-thread identity, usage, cache hits and timing. It also shows the latest model request's
+leaves focus in the composer. Its summary shows the current model, workspace, session,
+thread, turn and step. A context bar shows how much of the window is in use.
+Last-turn usage, cache hits and rates appear when available. Expand **Thread
+usage** for totals, **Thread timing** for model and tool time, or **Latest
+model request** for the latest model request's
 estimated input by component, including instructions, conversation, injected
 context, tool results and schemas, and compaction summaries. This breakdown is
 available once the running service has prepared a request for the thread.
 Each turn ends with its wall time and the provider-reported input and output
 across the turn's model requests. Cached input is included in the total. The
-summary also shows how many requests contributed, how much input missed the
-cache, and the hit rate. The server carries the turn totals in its final event,
+summary shows the cache hit rate and the number of requests when more than
+one contributed. Expand Thread usage in `/status` for the last turn's uncached input. The server carries the turn totals in its final event,
 so missing individual step events does not alter the totals. The archive
 stores that event and restores the same summary when the session reopens.
 Older turns without a saved event have no timing summary. The thread totals
 in `/status` include auxiliary model usage. Input rate uses time to first delta
-and output rate uses decode time. Missing timing samples are labeled accordingly.
+and output rate uses decode time. Rows with no measurements are omitted.
 
 On a native Linux terminal the CLI TUI uses its event loop for terminal and
 transport I/O and one worker for blocking operations such as Markdown layout.
@@ -148,14 +166,15 @@ The background disclosure reports running and queued counts above the composer.
 It disappears when the active list becomes empty. `/jobs history` shows results
 and output for completed jobs.
 
-If the session cannot load its provider or model, `warning(model)` explains the
-failure. Open `/settings` to edit the plugin configuration and run `/reload` to
+A warning in the transcript explains provider or model loading failures. Open `/settings` to edit the plugin configuration and run `/reload` to
 apply the change. Fill in the endpoint, protocol and model when configuring a
 custom provider.
 
 The Settings sidebar lists plugin forms, a read-only Runtime variables page,
 and the YAML overlay. Each form shows inherited values for the selected scope.
-Choose Customize to change an inherited value here. Inherit removes the local
+Choose Customize to change an inherited value here. Groups open directly.
+On narrow terminals the nested editor uses the space of the resource list.
+Esc returns to the parent and restores the list at the top level. Inherit removes the local
 override. Set creates a local value, Reset returns to a schema default and Remove
 deletes a local entry. Copy duplicates a list item or a named entry, including
 inherited fields. For a mapping, type the new name in New key before clicking
@@ -164,7 +183,7 @@ Open a group to edit its fields. Use Add key for a mapping entry such as a
 provider, or Add item for a list entry such as a model. Back and Esc return to
 the parent while keeping the draft. The JSON button opens the source for a
 plugin form. Choose Plugin overlay to edit the YAML file.
-Click Review or press Ctrl+G to see changes. Ctrl+S saves. Close keeps a draft
+A dot on Save marks a modified draft. Click Review or press Ctrl+G to see changes in a colored diff. Ctrl+S saves. Close keeps a draft
 for the next `/settings`. A save conflict preserves the draft. Choose Discard or
 press Ctrl+D to load the current saved version.
 

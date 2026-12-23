@@ -80,8 +80,6 @@ class TurnMetrics:
         )
         if (hit := cache_hit_rate(tokens)) is not None:
             details.append(f"{hit:.0%} cache hit")
-            details.append(f"{input_total(tokens) - tokens.cache_read:,} cache-miss in")
-        if self.model_requests:
-            noun = "request" if self.model_requests == 1 else "requests"
-            details.append(f"{self.model_requests} model {noun}")
+        if self.model_requests > 1:
+            details.append(f"{self.model_requests} requests")
         return " · ".join(details)

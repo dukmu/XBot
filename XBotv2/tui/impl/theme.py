@@ -68,9 +68,21 @@ Screen {
     border: round ansi_bright_black;
     padding: 0 1;
 }
-#overlay-panel > Panel.editor {
+#overlay-panel > Panel.editor, #overlay-panel > Panel.page {
     width: 100%; height: 100%; max-width: 100%; max-height: 100%;
     border: none; padding: 0;
+}
+#overlay-panel > Panel.page {
+    padding: 1 2;
+}
+#inline-panel.interacting { max-height: 82%; }
+#inline-panel > SelectionPanel {
+    border-top: solid ansi_bright_black;
+    background: ansi_default;
+}
+#inline-panel .panel-close, #overlay-panel .panel-close {
+    min-width: 7;
+    padding: 0;
 }
 #completion {
     height: auto;
@@ -128,6 +140,7 @@ Screen {
     margin-left: 2;
     background: ansi_default;
     color: ansi_default;
+    text-style: dim;
     link-style: none;
     link-style-hover: underline;
 }

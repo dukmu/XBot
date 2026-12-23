@@ -55,7 +55,10 @@ def job_row(job: JobView, *, width: int = 80) -> str:
     kind = job.kind
     elapsed = _elapsed(job)
     state = job.state.replace("_", " ")
-    head = f"{glyph}  {job.id} · {kind} · {state} · {job.label}".rstrip()
+    head = f"{glyph}  {job.label or kind} · {state}"
+    if job.label:
+        head += f" · {kind}"
+    head += f" · {job.id}"
     if elapsed:
         head = f"{head}  {elapsed}"
     lines = [clip_cells(terminal_label(head), width)]

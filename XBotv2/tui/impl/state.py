@@ -60,7 +60,7 @@ from XBotv2.core.api.domain import (
     UsageSnapshot,
 )
 from XBotv2.jobs.api.contracts import ACTIVE_JOB_STATES, JobView
-from XBotv2.permissions.api.models import NamedPermission, PermissionRequest, ToolPermission
+from XBotv2.permissions.api.models import PermissionRequest, ToolPermission
 from XBotv2.permissions.api.protocol import PermissionResponseRecorded, PermissionReviewStatus
 from XBotv2.agentloop.api.models import PendingInputData
 from XBotv2.session.api.records import (
@@ -357,7 +357,7 @@ def reduce(state: SessionState, event: UiEvent, *, now: float | None = None) -> 
         state.timeline.upsert(NoticeEntry(
             id=state.next_local_id(f"local:{event.notice_kind}"),
             notice_kind=event.notice_kind,
-            text=title, detail=detail,
+            text=title, detail=detail, sections=event.sections,
             level=event.level,
         ))
 
@@ -388,11 +388,9 @@ def reduce(state: SessionState, event: UiEvent, *, now: float | None = None) -> 
 
     elif isinstance(event, InteractionOpened):
         state.pending_interactions[str(event.request.interaction_id)] = event.request
-        state.timeline.upsert(NoticeEntry(
-            id=_interaction_entry_id(event.request),
-            notice_kind=f"interaction:{_interaction_kind(event.request)}",
-            text=_interaction_text(event.request),
-        ))
+        # The interactive panel owns the pending prompt. Only its resolution
+        # belongs in the transcript.
+        state.timeline.remove(f"permission_review:{event.request.interaction_id}")
         _refresh_interaction_facts(state)
 
     elif isinstance(event, PermissionReviewStatus):
@@ -401,15 +399,16 @@ def reduce(state: SessionState, event: UiEvent, *, now: float | None = None) -> 
         elif state.reviewing_permission and state.reviewing_permission.interaction_id == event.interaction_id:
             state.reviewing_permission = None
         origin = f"{event.thread_id} · " if state.thread_id and event.thread_id != state.thread_id else ""
-        outcome = {
-            "reviewing": "Reviewing · Esc for manual approval",
-            "needs_human": "Awaiting human review",
-        }.get(event.status, event.status.capitalize())
-        state.timeline.upsert(NoticeEntry(
-            id=f"permission_review:{event.interaction_id}", notice_kind="permission_review",
-            text=f"Auto-review · {origin}{event.subject} · {outcome}", detail=event.reason,
-            level={"needs_human": "warning", "denied": "error"}.get(event.status, "info"),
-        ))
+        review_id = f"permission_review:{event.interaction_id}"
+        if event.status == "needs_human":
+            state.timeline.remove(review_id)
+        else:
+            outcome = "Reviewing · Esc for manual approval" if event.status == "reviewing" else event.status.capitalize()
+            state.timeline.upsert(NoticeEntry(
+                id=review_id, notice_kind="permission_review",
+                text=f"Auto-review · {origin}{event.subject} · {outcome}", detail=event.reason,
+                level="error" if event.status == "denied" else "info",
+            ))
 
     elif isinstance(event, InteractionResolved):
         opened = state.pending_interactions.pop(event.payload.interaction_id, None)
@@ -983,37 +982,15 @@ def _interaction_kind(request: InteractionRequest) -> str:
     raise TypeError(f"Unsupported interaction request: {request!r}")
 
 
-def _interaction_text(
-    request: InteractionRequest,
-    resolution: InteractionResolved | None = None,
-) -> str:
-    lines = [f"ID: {request.interaction_id}"]
-    if isinstance(request, PermissionRequest):
-        if isinstance(request.subject, ToolPermission):
-            subject = request.subject.tool_call.name
-        elif isinstance(request.subject, NamedPermission):
-            subject = request.subject.tool
-        else:  # pragma: no cover - PermissionSubject is closed
-            raise TypeError(f"Unsupported permission subject: {request.subject!r}")
-        lines.append(f"{subject}: {request.reason}")
-    elif isinstance(request, UserInputRequest):
-        lines.append(request.question)
-        lines.extend(
-            f"{index}. {option.label} — {option.description}"
-            for index, option in enumerate(request.options, start=1)
-        )
-    else:
-        raise TypeError(f"Unsupported interaction request: {request!r}")
-    if resolution is not None:
-        payload = resolution.payload
-        if isinstance(payload, PermissionResponseRecorded):
-            result_kind = payload.approval.kind
-        elif isinstance(payload, UserInputRecorded):
-            result_kind = payload.resolution.kind
-        else:  # pragma: no cover - InteractionResolved is closed
-            raise TypeError(f"Unsupported interaction resolution: {payload!r}")
-        lines.append(f"→ {result_kind}")
-    return "\n".join(lines)
+def _interaction_text(request: InteractionRequest, resolution: InteractionResolved) -> str:
+    payload = resolution.payload
+    if isinstance(request, PermissionRequest) and isinstance(payload, PermissionResponseRecorded):
+        subject = request.subject
+        name = subject.tool_call.name if isinstance(subject, ToolPermission) else subject.tool
+        return f"• {name} → {payload.approval.kind}"
+    if isinstance(request, UserInputRequest) and isinstance(payload, UserInputRecorded):
+        return f"? {request.question} → {payload.resolution.kind}"
+    raise TypeError("Interaction response does not match the request")
 
 
 def _refresh_interaction_facts(state: SessionState) -> None:

@@ -344,6 +344,8 @@ async def test_review_shows_form_changes_and_saves_only_on_request():
         await pilot.press("ctrl+g")
         preview = app.query_one("#settings-preview", TextArea)
         assert preview.read_only
+        added = next(i for i, line in enumerate(preview.text.splitlines()) if line.startswith("+ "))
+        assert any(str(span.style) == "green" for span in preview.get_line(added).spans)
         assert '-  "count": 2,' in preview.text
         assert '+  "count": 8,' in preview.text
         assert backend.calls == [("read", "new:one", "global")]
@@ -378,11 +380,10 @@ async def test_complex_field_uses_the_entire_right_editor_and_keeps_its_draft():
             await pilot.press("enter")
 
         await press_button("settings-field-action-2")
-        await press_button("settings-field-2")
+        assert "providers" in str(app.query_one("#settings-heading").content).casefold()
         await press_button("settings-field-action-0")
-        await press_button("settings-field-0")
+        assert "example" in str(app.query_one("#settings-heading").content).casefold()
         await press_button("settings-field-action-0")
-        await press_button("settings-field-0")
         pane = app.query_one("#settings-editor")
         assert pane.region.height >= 24
         assert app.query_one("#settings-list", OptionList).region.width > 0

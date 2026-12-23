@@ -317,7 +317,7 @@ async def test_transcript_notices_have_markers_and_spacing_between_turns() -> No
         await pilot.pause()
         first, info, warning, next_prompt = app.view.container.children
         assert part_of(info, ".meta") == "• Back on the main thread"
-        assert part_of(warning, ".meta") == "! warning(config) · Overlay could not be read"
+        assert part_of(warning, ".meta") == "! Overlay could not be read"
         assert not info.query(".body") and not warning.query(".body")
         for upper, lower in ((first, info), (info, warning), (warning, next_prompt)):
             assert lower.region.y > upper.region.bottom

@@ -46,7 +46,7 @@ from XBotv2.tui.impl.view.blocks import (
     ClampedBlock,
     LazyBodyBlock,
 )
-from XBotv2.tui.impl.view.display import clip_cells, terminal_body, terminal_label
+from XBotv2.tui.impl.view.display import clip_cells, diff_style, terminal_body, terminal_label
 from XBotv2.tui.impl.timeline import (
     OPEN_TOOL_STATUSES,
     AssistantEntry,
@@ -79,6 +79,12 @@ EntryWidget > .attachments {
     color: $text-muted;
 }
 EntryWidget > .turn-footer { height: auto; }
+EntryWidget.report {
+    border-left: solid ansi_bright_black;
+    padding-left: 1;
+}
+EntryWidget.report > .report-summary { height: auto; }
+EntryWidget.report > .report-section-first { margin-top: 1; }
 EntryWidget > .body, EntryWidget > .reasoning {
     height: auto;
     width: 1fr;
@@ -320,10 +326,8 @@ _DELIVERY_NOTES: dict[Delivery, str] = {
 
 #: Notices the user explicitly asked for: reference output, not chatter.
 _REQUESTED_REPORTS = frozenset({"help", "status", "jobs", "client", "provider"})
-_NOTICE_HEADERS = {
-    "interaction:permission": "? Permission required",
-    "interaction:user_input": "? Question",
-}
+_INTERACTIONS = frozenset({"interaction:permission", "interaction:user_input"})
+
 
 _MARKDOWN_INLINE_MARKERS: tuple[str, ...] = ("```", "##", "**")
 _MARKDOWN_INLINE = re.compile(r"`[^`\n]+`|\*[^*\n]+\*|_[^_\n]+_|\[[^\]\n]+\]\([^)]+\)")
@@ -345,17 +349,19 @@ def entry_header(entry: Entry, *, assistant_label: str = "Assistant") -> str:
             return entry.text
         if entry.notice_kind == "status" and not _inline_notice(entry):
             return "/status"
-        if entry.notice_kind in _NOTICE_HEADERS:
-            return _interaction_summary(entry)
+        if entry.notice_kind in _INTERACTIONS:
+            return entry.text
         if entry.notice_kind in {"completion_notice", "turn_summary", "permission_review"}:
             return entry.text
         if entry.level in {"warning", "error", "debug"}:
-            return f"{entry.level}({entry.source or entry.notice_kind})"
+            if entry.level == "debug":
+                return f"debug({entry.source or entry.notice_kind})"
+            return (entry.source or entry.notice_kind).replace("_", " ").capitalize()
         if entry.notice_kind == "client_message":
             return entry.source or "Notice"
-        return _NOTICE_HEADERS.get(entry.notice_kind, entry.notice_kind)
+        return entry.notice_kind
     if isinstance(entry, ErrorEntry):
-        return f"error({entry.source})"
+        return f"{entry.source.replace('_', ' ').capitalize()} error"
     raise TypeError(f"Unsupported entry: {entry!r}")
 
 
@@ -377,7 +383,7 @@ def entry_body(entry: Entry) -> str:
     if isinstance(entry, NoticeEntry):
         if _folded_notice(entry) or entry.notice_kind == "permission_review":
             return entry.detail
-        if entry.notice_kind in _NOTICE_HEADERS or _inline_notice(entry):
+        if entry.notice_kind in _INTERACTIONS or _inline_notice(entry):
             return ""
         return f"{entry.text}\n{entry.detail}".strip() if entry.detail else entry.text
     if isinstance(entry, ErrorEntry):
@@ -387,26 +393,6 @@ def entry_body(entry: Entry) -> str:
 
 def _inline_notice(entry: NoticeEntry) -> bool:
     return entry.body_ref is None and not entry.detail and "\n" not in entry.text
-
-
-def _interaction_summary(entry: NoticeEntry) -> str:
-    """Keep the prompt details in the interaction panel, then retain its outcome."""
-    title = _NOTICE_HEADERS[entry.notice_kind]
-    lines = entry.text.splitlines()
-    if lines and lines[0].startswith("ID: "):
-        lines = lines[1:]
-    else:
-        return title
-    resolution = lines.pop() if lines and lines[-1].startswith("→ ") else ""
-    if entry.notice_kind == "interaction:permission" and lines:
-        subject, separator, _reason = lines[0].partition(": ")
-        description = " ".join(lines) if resolution or not separator else subject
-    elif resolution:
-        description = " ".join(line for line in lines if not re.match(r"^\d+\. ", line))
-    else:
-        description = ""
-    parts = [title, description, resolution, entry.detail]
-    return " · ".join(part for part in parts if part)
 
 
 def _folded_notice(entry: NoticeEntry) -> bool:
@@ -440,6 +426,8 @@ def clamped(entry: Entry) -> bool:
 
 
 def entry_classes(entry: Entry) -> str:
+    if isinstance(entry, NoticeEntry) and entry.notice_kind == "status" and not _inline_notice(entry):
+        return "entry notice report"
     return f"entry {entry.kind.value}"
 
 
@@ -601,7 +589,21 @@ def entry_widget(
     of length; folding it would make the final response look like diagnostics.
     """
     children: list[Widget] = []
-    if isinstance(entry, ToolEntry):
+    if isinstance(entry, NoticeEntry) and entry.notice_kind == "status" and not _inline_notice(entry):
+        summary = Text()
+        for line in entry.text.splitlines():
+            if summary:
+                summary.append("\n")
+            summary.append(line[:13], style="dim")
+            summary.append(line[13:])
+        children.append(Static(summary, classes="report-summary"))
+        children.extend(
+            ClampedBlock(body, label=label, always_collapsible=True, preview_lines=0,
+                         classes="report-section-first" if index == 0 else "",
+                         max_lines=expanded_block_lines, limit_expanded=True)
+            for index, (label, body) in enumerate(entry.sections)
+        )
+    elif isinstance(entry, ToolEntry):
         children.append(_tool_block(
             entry, body_reader=body_reader, expanded_block_lines=expanded_block_lines,
         ))
@@ -924,17 +926,25 @@ def _header(entry: Entry, assistant_label: str) -> Text:
     if isinstance(entry, ErrorEntry):
         return Text(f"× {terminal_label(label)}", style="red")
     if isinstance(entry, NoticeEntry):
-        if entry.notice_kind in _NOTICE_HEADERS:
-            return Text(terminal_label(label))
+        if entry.notice_kind in _INTERACTIONS:
+            return Text(terminal_label(label), style="dim not bold")
         markers = {"warning": ("!", "yellow"), "error": ("×", "red"), "debug": ("·", "dim")}
         marker, style = markers.get(entry.level, ("•", "dim not bold"))
         if _inline_notice(entry) and entry.text and label != entry.text:
-            label = f"{label} · {entry.text}" if entry.level in markers or entry.source else entry.text
+            label = f"{entry.source} · {entry.text}" if entry.source else entry.text
         return Text(f"{marker} {terminal_label(label)}", style=style)
     return Text(terminal_label(label))
 
 
-_EDIT_PATH_WIDTH = 52
+_SUBJECT_WIDTH = 52
+_TOOL_SUBJECTS = {
+    "read": ("Reading", "Read", "Read", ("path", "url")),
+    "edit": ("Editing", "Edited", "Edit", ("path",)),
+    "web_search": ("Searching", "Searched", "Search", ("query",)),
+    "web_fetch": ("Fetching", "Fetched", "Fetch", ("url",)),
+    "subagent": ("Agent", "Agent", "Agent", ("action", "agent", "thread_id")),
+    "interact": ("Agent", "Agent", "Agent", ("action", "thread_id")),
+}
 
 
 def _tool_call_label(entry: ToolEntry) -> str:
@@ -947,9 +957,13 @@ def _tool_call_label(entry: ToolEntry) -> str:
         first, separator, _ = command.lstrip().partition("\n")
         preview = terminal_label(first).strip() + (" …" if separator else "")
         return f"● {verb} {clip_cells(preview, 48)}"
-    if entry.name == "edit" and isinstance(path := _tool_args(entry).get("path"), str) and path:
-        verb = "Editing" if entry.status in OPEN_TOOL_STATUSES else "Edited" if entry.status == "success" else "Edit"
-        return f"● {verb} {clip_cells(terminal_label(path), _EDIT_PATH_WIDTH)}"
+    if spec := _TOOL_SUBJECTS.get(entry.name):
+        running, done, action, fields = spec
+        args = _tool_args(entry)
+        subject = " · ".join(terminal_label(args[key]) for key in fields if isinstance(args.get(key), str) and args[key])
+        if subject:
+            verb = running if entry.status in OPEN_TOOL_STATUSES else done if entry.status == "success" else action
+            return f"● {verb} {clip_cells(subject, _SUBJECT_WIDTH)}"
     call = terminal_label(entry.name)
     arguments = _tool_arguments(entry.args)
     if arguments:
@@ -976,7 +990,7 @@ def _archived_command(entry: ToolEntry) -> str:
         return matched[1]
 
 
-def _tool_outcome_label(entry: ToolEntry, result: str) -> str:
+def _tool_outcome_label(entry: ToolEntry, result: str, presentation: tuple[str, str] | None) -> str:
     if entry.status in OPEN_TOOL_STATUSES:
         return ""
     if entry.name == "edit" and entry.status == "success":
@@ -984,9 +998,17 @@ def _tool_outcome_label(entry: ToolEntry, result: str) -> str:
             edit = json.loads(result)
         except (ValueError, RecursionError):
             edit = None
+        if isinstance(edit, dict) and edit.get("changed") is False:
+            return "  ⎿ No changes"
+        if presentation and (presentation[0] == "Patch" or presentation[0].startswith("Changes · ")):
+            lines = presentation[1].splitlines()
+            if presentation[0] == "Patch":
+                lines = lines[2:]
+            added = sum(line.startswith("+") for line in lines)
+            removed = sum(line.startswith("-") for line in lines)
+            if added or removed:
+                return f"  ⎿ +{added} −{removed} lines"
         if isinstance(edit, dict):
-            if edit.get("changed") is False:
-                return "  ⎿ No changes"
             if count := edit.get("replacements"):
                 return f"  ⎿ {count} {'replacement' if count == 1 else 'replacements'}"
         return "  ⎿ Done"
@@ -1059,12 +1081,8 @@ def _tool_renderable(text: str, *, diff: bool) -> Text:
             rendered.append("\n")
         if line in {"Command", "Patch"} or line.startswith(("Changes · ", "Contents · ")):
             style = "bold"
-        elif line.startswith(("@@", "--- ", "+++ ")) and diff:
-            style = "dim"
-        elif line.startswith(("+", "-")) and diff:
-            style = "green" if line.startswith("+") else "red"
         else:
-            style = ""
+            style = diff_style(line) if diff else ""
         rendered.append(line, style=style)
     return rendered
 
@@ -1146,7 +1164,7 @@ def _tool_block(
     presentation = _tool_input(entry.name, _tool_args(entry))
     if presentation is not None:
         label, value = presentation
-        path_in_title = label.startswith("Changes · ") and cell_len(label.removeprefix("Changes · ")) <= _EDIT_PATH_WIDTH
+        path_in_title = label.startswith("Changes · ") and cell_len(label.removeprefix("Changes · ")) <= _SUBJECT_WIDTH
         heading = "" if path_in_title else f"{label}\n"
         sections.extend(((heading, None, len(heading)), (value, None, len(value))))
     elif entry.text_args:
@@ -1169,7 +1187,7 @@ def _tool_block(
         label=_tool_call_label(entry),
         classes="tool-call",
         always_show_label=True,
-        collapsed_preview=_tool_outcome_label(entry, raw_result if entry.name == "edit" else result),
+        collapsed_preview=_tool_outcome_label(entry, raw_result if entry.name == "edit" else result, presentation),
         preview_lines=0,
         inline_label=True,
         max_lines=expanded_block_lines,

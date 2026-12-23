@@ -110,8 +110,8 @@ def test_a_finished_tool_shows_how_long_it_took() -> None:
     [
         ("shell", {"command": "git status"}, "Ran git status"),
         ("edit", {"path": "/repo/app.py"}, "Edited /repo/app.py"),
-        ("web_search", {"query": "Textual widgets"}, "web_search(query: Textual widgets)"),
-        ("read", {"path": "/repo/README.md"}, "read(path: /repo/README.md)"),
+        ("web_search", {"query": "Textual widgets"}, "Searched Textual widgets"),
+        ("read", {"path": "/repo/README.md"}, "Read /repo/README.md"),
     ],
 )
 def test_every_tool_call_says_what_it_will_act_on(
@@ -123,12 +123,12 @@ def test_every_tool_call_says_what_it_will_act_on(
 def test_notice_and_error_headers() -> None:
     assert entry_header(NoticeEntry(id="n1", notice_kind="compact", text="t")) == "compact"
     assert entry_header(NoticeEntry(
-        id="p1", notice_kind="interaction:permission", text="request"
-    )) == "? Permission required"
+        id="p1", notice_kind="interaction:permission", text="• edit → allowed"
+    )) == "• edit → allowed"
     assert entry_header(NoticeEntry(
-        id="q1", notice_kind="interaction:user_input", text="question"
-    )) == "? Question"
-    assert entry_header(ErrorEntry(id="e1", message="boom")) == "error(runtime)"
+        id="q1", notice_kind="interaction:user_input", text="? Which? → answered"
+    )) == "? Which? → answered"
+    assert entry_header(ErrorEntry(id="e1", message="boom")) == "Runtime error"
 
 
 def test_an_unknown_entry_is_rejected_loudly() -> None:

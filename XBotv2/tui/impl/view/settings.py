@@ -24,7 +24,7 @@ from XBotv2.core.api.domain import merge_json_objects
 from XBotv2.config.api.outline import OutlineEdit, OutlineNode, document_outline, edit_outline_value
 from XBotv2.config.api.protocol import ListEditRequest, MappingEditRequest
 from XBotv2.config.api.collection_edit import edit_outline_list, edit_outline_mapping
-from XBotv2.tui.impl.view.display import terminal_body, terminal_label
+from XBotv2.tui.impl.view.display import diff_style, terminal_body, terminal_label
 from XBotv2.tui.impl.view.panel import Panel, panel_heading
 from XBotv2.tui.impl.view.plugin_config import FieldKey, SchemaField, collection_item, schema_field, schema_fields
 
@@ -73,6 +73,11 @@ SettingsPanel.narrow #settings-resources { width: 100%; max-width: 100%; height:
 SettingsPanel.narrow #settings-filter { margin: 0; }
 SettingsPanel.narrow #settings-content { width: 100%; padding-left: 0; }
 SettingsPanel.narrow #settings-toolbar { margin: 0; }
+SettingsPanel.narrow.nested #settings-resources { display: none; }
+SettingsPanel.narrow.nested #settings-scope { width: 13; }
+SettingsPanel.narrow #settings-help { height: auto; max-height: 2; }
+.settings-field-label { text-wrap: nowrap; text-overflow: ellipsis; }
+#settings-message { color: ansi_cyan; }
 SettingsPanel.narrow #settings-actions Button { width: 100%; margin: 0; padding: 0; }
 SettingsPanel.narrow #settings-actions.with-inherit { grid-size: 3; }
 SettingsPanel.narrow #settings-actions {
@@ -85,12 +90,20 @@ SettingsPanel.narrow #settings-actions {
 """
 
 
+class SettingsDiff(TextArea):
+    def get_line(self, line_index: int) -> Text:
+        line = super().get_line(line_index)
+        if style := diff_style(line.plain):
+            line.stylize(style)
+        return line
+
+
 class SettingsPanel(Panel[None]):
     """Browse and edit server-described configuration without resource-specific logic."""
 
     DEFAULT_CSS = SETTINGS_CSS
     BINDINGS: ClassVar[list[BindingType]] = [
-        ("ctrl+s", "save", "Save"),
+        Binding("ctrl+s", "save", "Save", priority=True),
         Binding("ctrl+d", "discard", "Discard", priority=True),
         ("ctrl+o", "outline", "Nodes"),
         Binding("ctrl+f", "find", "Find in source", priority=True),
@@ -172,6 +185,13 @@ class SettingsPanel(Panel[None]):
 
     def on_resize(self, event: Resize) -> None:
         self.set_class(event.size.width < 60, "narrow")
+        if self._form_path:
+            self._update_heading()
+
+    def _update_heading(self) -> None:
+        parts = [self.resource.title, *(part.label for part in self._form_path)]
+        title = parts[-1] if self.has_class("narrow") else " / ".join(parts)
+        self.query_one("#settings-heading", Static).update(terminal_label(title))
 
     def _refresh_list(self) -> None:
         query = self.query_one("#settings-filter", Input).value.casefold().strip()
@@ -261,10 +281,11 @@ class SettingsPanel(Panel[None]):
         self._find_index = None
         if self.document is None:
             return
+        self.set_class(bool(self._form_path), "nested")
         heading = self.query_one("#settings-heading", Static)
         field = self._form_path[-1] if self._form_path else None
-        title = " / ".join([self.resource.title, *(part.label for part in self._form_path)])
-        heading.update(terminal_label(title))
+        self._update_heading()
+        # Keep the full source available on demand, outside the editable document.
         heading.tooltip = Text(terminal_label(self.document.source)) if self.document.source else None
         description = str(field.schema.get("description") or "") if field else self.resource.description
         if self.resource.read_only:
@@ -426,6 +447,9 @@ class SettingsPanel(Panel[None]):
                     values[field.name] = _default_value(field)
             self._invalid.discard(field.name)
             self._message("")
+            if not present and field.kind in {"object", "array"}:
+                await self._open_field(field)
+                return
             await self._render_editor()
             target = name if present else name.replace("-action", "")
             if control := self.query_one_optional(f"#{target}", Widget):
@@ -440,11 +464,15 @@ class SettingsPanel(Panel[None]):
                 if self._form_read_only() or field.schema.get("readOnly") is True:
                     return
                 values[field.name] = _default_value(field)
-            self._form_path.append(field)
-            await self._render_editor()
-            self._focus_source()
-            if not self.query_one_optional("#settings-text", TextArea):
-                self.query_one("#settings-mode", Button).focus()
+            await self._open_field(field)
+
+    async def _open_field(self, field: SchemaField) -> None:
+        self._form_path.append(field)
+        await self._render_editor()
+        source = self.query_one_optional("#settings-text", TextArea)
+        if source is None:
+            source = self.query_one_optional("#settings-add-key", Input)
+        (source or self.query_one("#settings-mode", Button)).focus()
 
     @on(Input.Submitted, "#settings-add-key")
     async def add_key_submitted(self) -> None:
@@ -595,10 +623,10 @@ class SettingsPanel(Panel[None]):
         self._preview_focus = self.app.focused or self.query_one("#settings-review", Button)
         for child in editor.children:
             child.display = False
-        preview = TextArea(difference, id="settings-preview", read_only=True)
+        preview = SettingsDiff(difference, id="settings-preview", read_only=True)
         await editor.mount(preview)
         preview.focus()
-        self._message("Ctrl+G returns to the draft · Ctrl+S saves")
+        self._message("")
         self._refresh_actions()
 
     async def _close_preview(self) -> None:
@@ -665,16 +693,21 @@ class SettingsPanel(Panel[None]):
             self.query_one(f"#settings-{name}", Button).display = not table_view
         help_line = self.query_one("#settings-help", Static)
         help_line.display = not table_view
-        help_line.update(
-            "Ctrl+F find · Ctrl+G review · Ctrl+S save" if self.query_one_optional("#settings-text")
-            else "Ctrl+G review · Ctrl+S save"
-        )
+        if self._preview_focus is not None:
+            hint = "Ctrl+G Edit · Ctrl+S Save"
+        else:
+            hint = "Ctrl+G Review · Ctrl+S Save"
+            if self.query_one_optional("#settings-text"):
+                hint = "Ctrl+F Find · " + hint
+        help_line.update(hint)
         save = self.query_one("#settings-save", Button)
+        dirty = self._dirty()
+        save.label = "Save •" if dirty else "Save"
         save.disabled = (
             self.read_only
             or self._busy
             or self.document is None
-            or not self._dirty()
+            or not dirty
             or bool(self._invalid)
             or self._conflict
             or bool(self._outline)

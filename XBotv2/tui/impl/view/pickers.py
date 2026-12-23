@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import PurePath
 from typing import Sequence
 from XBotv2.session.api.contracts import SessionSummary, ThreadSummary
 from XBotv2.tui.impl.view.selection import Option
@@ -36,6 +37,7 @@ def session_options(
     return tuple(
         Option(
             value=item.session_id,
+            column=PurePath(item.workspace_root).name,
             label=item.title or item.session_id,
             detail=_detail(
                 item.session_id,

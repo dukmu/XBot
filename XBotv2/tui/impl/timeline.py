@@ -129,6 +129,7 @@ class NoticeEntry(Entry):
     notice_kind: str = "info"
     text: str = ""
     detail: str = ""
+    sections: tuple[tuple[str, str], ...] = ()
     level: str = "info"
     source: str = ""
     body_ref: DisplayBody | None = None

@@ -127,7 +127,8 @@ class TextualViewAdapter:
         return (
             isinstance(state, HistoryWindow)
             or self.transcript.anchor is not None
-            or not self.reader_at_end
+            # Reading a disclosure pauses auto-follow even when all rows fit.
+            or (not self.reader_at_end and not self.transcript.container.is_vertical_scroll_end)
         )
 
     def update_transcript_navigation(self, state: SessionState | HistoryWindow) -> None:
@@ -358,7 +359,8 @@ class TuiApp(App[None]):
             new_input_id=self._new_input_id,
         )
         self.watch(transcript, "scroll_y", self._update_transcript_navigation, init=False)
-        self.watch(transcript, "virtual_size", self._update_transcript_navigation, init=False)
+        # Textual publishes the virtual size before the viewport has settled.
+        self.watch(transcript, "virtual_size", lambda: self.call_after_refresh(self._update_transcript_navigation), init=False)
         completion = self.query_one("#completion", CompletionPopup)
         self.completion.attach(completion)
         completion.on_choose = self._choose_completion
@@ -640,7 +642,7 @@ class TuiApp(App[None]):
                 initial_value=state.provider if providers else f"{state.provider}/{state.model}",
                 show_selected_detail=True,
             ),
-            callback=lambda key: self._chosen(key, select),
+            callback=lambda key: self._chosen(key, select), inline=True,
         )
 
     async def _run_server_command(self, parsed: ParsedCommand, identity: tuple[str, str]) -> None:
@@ -681,6 +683,7 @@ class TuiApp(App[None]):
         placeholder: str = "Filter",
         show_selected_detail: bool = False,
         option_action: tuple[str, Callable[[str], None]] | None = None,
+        page: bool = False, links: Sequence[Option] = (),
     ) -> SelectionPanel:
         choices = tuple(options)
         return SelectionPanel(
@@ -694,7 +697,7 @@ class TuiApp(App[None]):
             cancel_value=cancel_value,
             initial_value=initial_value,
             show_selected_detail=show_selected_detail,
-            option_action=option_action,
+            option_action=option_action, page=page, links=links,
         )
 
     async def _close_panel(self, panel) -> None:
@@ -703,6 +706,7 @@ class TuiApp(App[None]):
             panel.on_result = None
             with self.batch_update():
                 panel.parent.display = False
+                self.query_one("#composer", Composer).display = True
                 self.screen.set_focus(self.query_one("#composer", Composer).input, scroll_visible=False)
                 await panel.remove()
 
@@ -732,6 +736,9 @@ class TuiApp(App[None]):
 
         panel.on_result = finish
         with self.batch_update():
+            interacting = panel is self._active_interaction_screen
+            container.set_class(interacting, "interacting")
+            self.query_one("#composer", Composer).display = not interacting
             container.display = True
             await container.mount(panel)
 
@@ -895,7 +902,11 @@ class TuiApp(App[None]):
             origin = self.controller.state.delegated_approvals.get(request.interaction_id)
             if origin is not None:
                 lines.insert(0, f"Requesting thread: {origin[0]}")
-        lines.append(request.reason)
+        if arguments and isinstance(command := arguments.get("command"), str):
+            lines.append(f"$ {command}")
+            arguments = {key: value for key, value in arguments.items() if key != "command"}
+        if request.reason != f"Permission approval required for tool: {subject}.":
+            lines.append(request.reason)
         if request.review_reason:
             lines.append(f"Auto-review · {request.review_reason}")
         payload = format_payload(arguments) if arguments else ""
@@ -957,28 +968,43 @@ class TuiApp(App[None]):
                 "Keyboard shortcuts", (), searchable=False,
                 description=(
                     "Compose\n"
-                    "Enter sends · Shift+Enter or Alt+J adds a line\n"
-                    "Ctrl+Enter or Alt+S steers · Alt+N sends at the next step\n"
-                    "Tab queues while running · ↑↓ recalls inputs at the editor edge\n"
-                    "Type / for command suggestions · ↑↓ choose · Tab insert · Enter run\n\n"
+                    "Enter          Send\n"
+                    "Shift+Enter    New line · Alt+J\n"
+                    "Ctrl+Enter     Steer · Alt+S\n"
+                    "Alt+N          Send next step\n"
+                    "Tab            Queue while running\n"
+                    "↑↓             History at editor edge\n"
+                    "/              Commands · Tab inserts\n\n"
                     "Conversation\n"
-                    "Esc jumps to the bottom or interrupts · Ctrl+End returns to live output\n"
-                    "PgUp/PgDn scroll · Ctrl+O expands or folds details\n"
-                    "Ctrl+P commands · Ctrl+T threads · Ctrl+Q input queue\n"
-                    "Alt+P opens a pending request · Esc takes over automatic review\n"
-                    "Ctrl+C copies selected text or quits · Ctrl+D quits\n\n"
+                    "Esc            Bottom, then interrupt\n"
+                    "Ctrl+End       Live output\n"
+                    "PgUp/PgDn      Scroll\n"
+                    "Ctrl+O         Expand or fold details\n"
+                    "Ctrl+P         Commands\n"
+                    "Ctrl+T         Threads\n"
+                    "Ctrl+Q         Input queue\n"
+                    "Alt+P          Pending request\n"
+                    "Esc            Take over auto-review\n"
+                    "Ctrl+C         Copy selection or quit\n"
+                    "Ctrl+D         Quit\n\n"
                     "Sessions and threads\n"
-                    "/session opens sessions · d manages the selected session\n"
-                    "/thread opens threads · s stops the selected thread\n"
-                    "↑↓ move · Enter selects · / filters · Esc leaves the filter or closes\n\n"
-                    "Input queue and approvals\n"
-                    "Enter opens actions for a queued input or confirms an approval\n"
-                    "Esc cancels the edit or closes the menu\n\n"
+                    "d              Manage session\n"
+                    "s              Stop thread\n"
+                    "/              Filter list\n"
+                    "Enter          Select or confirm\n"
+                    "Esc            Leave filter or close\n\n"
                     "Settings\n"
-                    "Ctrl+O YAML nodes · Ctrl+F find · Ctrl+G review\n"
-                    "Ctrl+S save · Ctrl+D discard · Esc returns to the previous view\n"
-                    "In YAML nodes: e edit · a add item · m add key · M add sibling\n"
-                    "d removes a node · Alt+↑/↓ moves list items"
+                    "Ctrl+O         YAML nodes\n"
+                    "Ctrl+F         Find\n"
+                    "Ctrl+G         Review changes\n"
+                    "Ctrl+S         Save\n"
+                    "Ctrl+D         Discard\n"
+                    "Esc            Back\n\n"
+                    "YAML nodes\n"
+                    "e / d          Edit / remove\n"
+                    "a              Add item\n"
+                    "m / M          Add key / sibling\n"
+                    "Alt+↑/↓        Move list item"
                 ),
                 hint="PgUp/PgDn scroll · Esc close",
             ), callback=lambda _: None,
@@ -987,6 +1013,7 @@ class TuiApp(App[None]):
     async def _choose_catalog(
         self, *, title: str, load, rows, select, current: str,
         filters: tuple[str, str], resource: str, notice_kind: str,
+        page_view: bool = False, links: Sequence[Option] = (),
         option_action: tuple[str, str, Callable[[str], Awaitable[None]]] | None = None,
     ) -> None:
         default_filter, paged_filter = filters
@@ -1005,7 +1032,7 @@ class TuiApp(App[None]):
             if page.next_cursor is not None:
                 navigation["\0next"] = page.next_cursor
                 options.append(Option(value="\0next", label="Next page →"))
-            if not options:
+            if not options and not page_view:
                 self._notify(title.lower(), f"Nothing to choose from in {title.lower()}.")
                 return
 
@@ -1022,15 +1049,15 @@ class TuiApp(App[None]):
             hint = "↑↓ move · Enter select · Esc close"
             if option_action is not None:
                 key, label, _ = option_action
-                hint = f"↑↓ move · Enter select · {key} {label} · / filter · Esc close"
+                hint = f"Enter Open  {key} {label.title()}  / Filter"
             await self._show_panel(
                 self._selection_screen(
                     title, options, initial_value=current,
                     placeholder=paged_filter if navigation else default_filter,
-                    show_selected_detail=True, hint=hint,
+                    show_selected_detail=True, hint=hint, page=page_view, links=links,
                     option_action=(option_action[0], act) if option_action is not None else None,
                 ),
-                callback=lambda value: self._chosen(value, apply),
+                callback=lambda value: self._chosen(value, apply), inline=not page_view,
             )
 
         await show_page()
@@ -1061,16 +1088,21 @@ class TuiApp(App[None]):
         title = "Archived sessions" if archived else "Sessions"
         if workspace:
             title += f" · {Path(workspace).name or workspace}"
-        targets = () if archived else (
-            Option("\0scope", "All workspaces" if workspace else "Current workspace"),
-            Option("\0archived", "Archived sessions"),
-        )
+        targets = []
+        if archived:
+            targets.append(Option("\0sessions", "Back to sessions"))
+        else:
+            if self.workspace:
+                targets.append(Option("\0scope", "All workspaces" if workspace else "Current workspace"))
+            targets.append(Option("\0archived", "Archived"))
 
         async def actions(value: str) -> None:
             await self._choose_session_action(value, archived=archived)
 
         async def select(value: str) -> None:
-            if value == "\0archived":
+            if value == "\0sessions":
+                await self._choose_sessions()
+            elif value == "\0archived":
                 await self._choose_sessions(archived=True)
             elif value == "\0scope":
                 await self._choose_sessions(all_workspaces=bool(workspace))
@@ -1082,10 +1114,8 @@ class TuiApp(App[None]):
         await self._choose_catalog(
             title=title,
             load=self._backend.list_archived_sessions if archived else partial(self.controller.transport.list_sessions, workspace_root=workspace),
-            rows=lambda page, *, current: (
-                *session_options(page.sessions, current=current),
-                *(targets if page.previous_cursor is None else ()),
-            ),
+            rows=lambda page, *, current: session_options(page.sessions, current=current),
+            page_view=True, links=targets,
             select=select, current=self.controller.state.session_id,
             filters=("Filter by title, ID or workspace", "Filter this page by title, ID or workspace"),
             resource=title.lower(), notice_kind="session", option_action=("d", "manage", actions),
@@ -1304,7 +1334,7 @@ class TuiApp(App[None]):
         identity = state.session_id, state.thread_id
         model = await self._status_with_branch()
         if state is self.controller.state and identity == (state.session_id, state.thread_id):
-            self._notify("status", status_report(model, state))
+            self.controller.dispatch(status_report(model, state))
 
     async def _status_with_branch(self) -> StatusLine:
         assert self.controller is not None
