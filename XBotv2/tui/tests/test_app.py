@@ -1939,7 +1939,7 @@ async def test_detail_off_only_shows_the_streaming_think_heading() -> None:
     async with app.run_test(size=(100, 24)) as pilot:
         await settle(pilot)
         app.view.transcript.set_live_reasoning(True)
-        assert "visible preview" in transcript_text(app)
+        assert "visible preview" not in transcript_text(app)
         assert "SECRET-OUTPUT" not in transcript_text(app)
         await pilot.press("ctrl+o")
         await settle(pilot)
@@ -2717,7 +2717,7 @@ async def test_shell_stdout_artifact_pages_inside_one_disclosure() -> None:
         assert len(calls) == 2 and calls[1][2] > 0
         block.toggle()
         await settle(pilot)
-        assert block.shown_text == "  ⎿ preview"
+        assert block.region.height == 1 and not block.shown_text
 
 async def test_media_only_history_and_nontext_tool_artifacts_are_visible() -> None:
     from XBotv2.core.api.artifacts import ArtifactKind, ArtifactRef

@@ -1090,3 +1090,51 @@ async def test_tool_group_grows_without_closing_or_swallowing_live_errors_and_re
         group.toggle()
         assert not app.view.widget_for("three").display
         assert all(app.view.widget_for(key).display for key in ("error", "four", "text", "five"))
+
+
+async def test_folded_runs_leave_earlier_conversation_visible_after_collapse():
+    from XBotv2.tui.impl.timeline import ToolEntry
+    from XBotv2.tui.impl.view.transcript import ToolGroup
+
+    state = build_state(*(user(f"m{i}", f"prior message {i}") for i in range(12)))
+    for i in range(12):
+        state.timeline.upsert(ToolEntry(id=f"read-{i}", name="read", status="success", result="ok"))
+    async with harness(limit=12, size=(60, 8)) as (app, pilot):
+        await app.view.render(state)
+        await pilot.pause()
+        scroll = app.view.container
+        group = app.query_one(ToolGroup)
+        assert scroll.max_scroll_y > 0
+        group.toggle()
+        await pilot.pause()
+        scroll.scroll_to_tail()
+        await pilot.pause()
+        group.toggle()
+        await pilot.pause()
+        assert scroll.scroll_y == scroll.max_scroll_y
+        assert app.view.widget_for("m11") in scroll.visible_entry_rows()
+
+
+async def test_wheel_burst_moves_once_and_preserves_distance(monkeypatch):
+    from textual.events import MouseScrollDown, MouseScrollUp
+
+    state = build_state(*(user(f"m{i}", str(i)) for i in range(40)))
+    async with harness(limit=40) as (app, pilot):
+        await app.view.render(state)
+        await pilot.pause()
+        scroll = app.view.container
+        before = scroll.scroll_y
+        moves = []
+        move = scroll.scroll_history
+
+        def track(**kwargs):
+            moves.append(kwargs)
+            move(**kwargs)
+
+        monkeypatch.setattr(scroll, "scroll_history", track)
+        scroll.post_message(MouseScrollDown(scroll, 2, 2, 0, 0, 0, False, False, False))
+        for _ in range(6):
+            scroll.post_message(MouseScrollUp(scroll, 2, 2, 0, 0, 0, False, False, False))
+        await pilot.pause()
+        assert before - scroll.scroll_y == 6 * app.scroll_sensitivity_y
+        assert len(moves) == 1

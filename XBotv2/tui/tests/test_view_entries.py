@@ -457,8 +457,7 @@ async def test_a_long_tool_result_is_hidden_until_expanded_inside_a_block(height
         (block,) = blocks
         assert block.label.startswith("● bash")
         assert block.collapsible is True
-        assert block.region.height <= height, "the preview must stay inside the height cap"
-        assert block.shown_text == "  ⎿ output 0"
+        assert block.region.height == 1 and not block.shown_text
         block.toggle()
         await pilot.pause()
         assert block.region.height == height
@@ -586,6 +585,7 @@ async def test_short_call_fits_then_folds_on_resize_without_repeating_the_comman
         await pilot.resize_terminal(36, 24)
         await pilot.pause()
         assert block.collapsible and "▸" in block.head_text
+        assert block.region.height == 1 and not block.shown_text
         block.toggle()
         await pilot.pause()
         assert block.shown_text == command + "\n\nSTDOUT / STDERR\nok"
@@ -673,3 +673,19 @@ async def test_archived_multiline_result_reads_as_text_after_expanding() -> None
         await pilot.click(block.head_widget)
         await pilot.pause()
         assert "first line\n  second line" in block.shown_text
+
+
+@pytest.mark.parametrize("status", ["success", "error"])
+async def test_folded_shell_only_previews_failures(status):
+    app = EntryHarness(tool(name="shell", args={"command": "make"}, status=status, result="line one\nline two"))
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.pause()
+        block = app.query_one(ClampedBlock)
+        assert block.collapsible
+        if status == "success":
+            assert block.region.height == 1 and not block.shown_text
+        else:
+            assert "Error · line one" in block.shown_text
+        block.toggle()
+        await pilot.pause()
+        assert "line one\nline two" in block.shown_text

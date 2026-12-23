@@ -1000,7 +1000,7 @@ def _tool_outcome_label(entry: ToolEntry, result: str, presentation: tuple[str, 
         except (ValueError, RecursionError):
             edit = None
         if isinstance(edit, dict) and edit.get("changed") is False:
-            return "  ⎿ No changes"
+            return "No changes"
         if presentation and (presentation[0] == "Patch" or presentation[0].startswith("Changes · ")):
             lines = presentation[1].splitlines()
             if presentation[0] == "Patch":
@@ -1008,17 +1008,15 @@ def _tool_outcome_label(entry: ToolEntry, result: str, presentation: tuple[str, 
             added = sum(line.startswith("+") for line in lines)
             removed = sum(line.startswith("-") for line in lines)
             if added or removed:
-                return f"  ⎿ +{added} −{removed} lines"
+                return f"+{added} −{removed} lines"
         if isinstance(edit, dict):
             if count := edit.get("replacements"):
-                return f"  ⎿ {count} {'replacement' if count == 1 else 'replacements'}"
-        return "  ⎿ Done"
+                return f"{count} {'replacement' if count == 1 else 'replacements'}"
+        return ""
     preview = terminal_label(result.lstrip().partition("\n")[0])
     if entry.status == "success":
-        summary = preview or "Done"
-    else:
-        summary = f"{entry.status.title()} · {preview}" if preview else entry.status.title()
-    return f"  ⎿ {summary}"
+        return preview
+    return f"{entry.status.title()} · {preview}" if preview else entry.status.title()
 
 
 def _tool_marker_style(entry: ToolEntry) -> str:
@@ -1187,12 +1185,16 @@ def _tool_block(
         else:
             sections.append((result, "result", entry.result_ref.length if entry.result_ref and raw_result == result else len(result)))
 
+    outcome = _tool_outcome_label(entry, raw_result if entry.name == "edit" else result, presentation)
+    if entry.name == "edit" and entry.status == "success" and outcome:
+        title = f"{title}  ·  {outcome}"
+        outcome = ""
     options = dict(
         label=title,
         expanded_label=expanded_title,
         classes="tool-call",
         always_show_label=True,
-        collapsed_preview=_tool_outcome_label(entry, raw_result if entry.name == "edit" else result, presentation),
+        collapsed_preview=f"  ⎿ {outcome}" if outcome and entry.status != "success" else "",
         preview_lines=0,
         inline_label=True,
         max_lines=expanded_block_lines,
@@ -1215,8 +1217,7 @@ def _tool_block(
         complete = not entry.live_args and (inputs or not entry.text_args and args.strip() in {"", "{}"})
         single = all("\n" not in format_payload(v).rstrip() for v in inputs.values())
         if complete and single and inputs.keys() <= set(visible) and "\n" not in result.rstrip():
-            outcome = options["collapsed_preview"].removeprefix("  ⎿ ")
-            summary = f"{title}  ·  {outcome}" if outcome and outcome != "Done" else title
+            summary = f"{title}  ·  {outcome}" if outcome else title
         options["inline_summary"] = summary
         if type(existing) is ClampedBlock:
             existing.label = title
