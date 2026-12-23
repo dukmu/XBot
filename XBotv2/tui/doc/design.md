@@ -105,7 +105,7 @@ An edit with a complete replacement or patch shows added and removed lines.
 Expand the heading to compare the changes. Green lines start with `+` and red
 lines with `-`, so the diff also works without color.
 
-Calls that fit on one line show the result next to the action. Longer calls expand in a single scroll area. Adjacent successful reads, shell commands, searches and fetches of the same kind share a heading. Open the group to inspect individual calls. Input
+Calls that fit on one line show the result next to the action. Longer calls expand in a single scroll area. Adjacent successful calls share one heading with the total count, including calls from different plugins. Open the group to inspect individual calls in order. Running calls and errors remain visible. Input
 is available as soon as the tool starts. Output appears when the result arrives.
 Foreground shell output combines stdout and stderr and reads directly
 from its text artifact when the tool spills output to disk. Other text artifacts
