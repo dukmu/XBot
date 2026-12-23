@@ -36,7 +36,7 @@ from XBotv2.tui.impl.state import (
     HistoryWindow,
     SessionState,
 )
-from XBotv2.tui.impl.timeline import AssistantEntry, Entry, ToolEntry
+from XBotv2.tui.impl.timeline import AssistantEntry, Entry, Timeline, TimelineWindow, ToolEntry
 from XBotv2.tui.impl.config import DEFAULT_EXPANDED_BLOCK_LINES
 from XBotv2.tui.impl.view.blocks import ClampedBlock, LazyBodyBlock
 from XBotv2.tui.impl.view.entries import (
@@ -86,7 +86,20 @@ class TranscriptScroll(VerticalScroll):
             return
         event.prevent_default()
         event.stop()
-        self.scroll_history(older=isinstance(event, MouseScrollUp), rows=self.app.scroll_sensitivity_y)
+        older = isinstance(event, MouseScrollUp)
+        if self._wheel_target is None:
+            self._wheel_target = self.scroll_y
+            self.call_later(self._flush_wheel)
+        step = self.app.scroll_sensitivity_y
+        # Clamp each step so reversing at either edge moves away immediately.
+        self._wheel_target = min(self.max_scroll_y, max(0, self._wheel_target + (-step if older else step)))
+        self._wheel_older = older
+
+    def _flush_wheel(self) -> None:
+        target, self._wheel_target = self._wheel_target, None
+        if target is not None:
+            delta = target - self.scroll_y
+            self.scroll_history(older=delta < 0 if delta else self._wheel_older, rows=abs(delta))
 
     @on(ScrollUp)
     @on(ScrollDown)
@@ -105,13 +118,14 @@ class TranscriptScroll(VerticalScroll):
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
+        self._wheel_target: float | None = None
+        self._wheel_older = False
         self._reader_anchor: EntryWidget | None = None
         self._reader_anchor_y = 0
         self._reading_block: ReferenceType[ClampedBlock] | None = None
         self._tail_follow_pending = False
         self._tail_follow_generation = 0
         self._reader_viewport = self.size
-        self._anchor_refresh_pending = False
         self._archive_refresh_pending = False
 
     @property
@@ -158,14 +172,6 @@ class TranscriptScroll(VerticalScroll):
             return
         self.load_visible_archive_after_refresh()
         self.clear_reader_anchor()
-        if not self.is_vertical_scroll_end and not self._anchor_refresh_pending:
-            self._anchor_refresh_pending = True
-            self.call_after_refresh(self._refresh_reader_anchor)
-
-    def _refresh_reader_anchor(self) -> None:
-        self._anchor_refresh_pending = False
-        if not self.is_vertical_scroll_end:
-            self.preserve_reader_position()
 
     def arrange(self, size: Size, optimal: bool = False) -> DockArrangeResult:
         arrangement = super().arrange(size, optimal)
@@ -212,7 +218,10 @@ class TranscriptScroll(VerticalScroll):
         # Textual may still expose the previous frame after a scroll. Use the
         # same indexed layout and current offset as the reader anchor.
         height = self.scrollable_content_region.height
-        for entry, y in self.visible_entry_rows().items():
+        rows = self.visible_entry_rows()
+        if rows and self._reader_anchor is None and not self.following_tail:
+            self._remember_reader_anchor(rows)
+        for entry, y in rows.items():
             if not any(isinstance(child, (ArchivedMessageBody, LazyBodyBlock)) for child in entry.children):
                 continue
             for item in entry.arrange(entry.content_size).placements:
@@ -229,8 +238,9 @@ class TranscriptScroll(VerticalScroll):
             if isinstance(item.widget, EntryWidget) and item.region.height
         }
 
-    def _remember_reader_anchor(self) -> None:
-        rows = self.visible_entry_rows()
+    def _remember_reader_anchor(self, rows=None) -> None:
+        if rows is None:
+            rows = self.visible_entry_rows()
         if rows:
             self._reader_anchor = min(rows, key=rows.__getitem__)
             self._reader_anchor_y = rows[self._reader_anchor]
@@ -307,6 +317,10 @@ def older_history_label(older: OlderHistory) -> str | None:
     if isinstance(older, HistoryAvailable):
         return "Scroll up for earlier messages"
     return None
+
+
+def _groupable(entry: Entry | None) -> bool:
+    return isinstance(entry, ToolEntry) and entry.status == "success" and not entry.turn_footer
 
 
 class ToolGroup(ClampedBlock):
@@ -401,9 +415,36 @@ class TranscriptView:
     def widget_for(self, entry_id: str) -> Widget | None:
         return self._widgets.get(entry_id)
 
+    def _window(self, timeline: Timeline) -> TimelineWindow:
+        window = timeline.window(size=self.limit, end=self._anchor)
+        if not window.start_index:
+            return window
+        # A run of folded calls consumes one row. Borrow at most one adjacent
+        # window from the retained timeline when the current one is sparse.
+        height = self.container.scrollable_content_region.height
+        rows = 0
+        calls = folded = False
+        for identity in reversed(window.ids):
+            entry = timeline.get(identity)
+            if isinstance(entry, AssistantEntry) and not (
+                entry.content or entry.reasoning or entry.reasoning_ref or entry.body_ref or entry.turn_footer
+            ):
+                continue
+            grouped = _groupable(entry)
+            if calls and grouped:
+                folded = True
+            else:
+                rows += 1
+                if rows >= height:
+                    return window
+            calls = grouped
+        if not folded:
+            return window
+        return timeline.window(size=2 * self.limit, end=self._anchor)
+
     def window(self, state: SessionState | HistoryWindow) -> ViewPlan:
         """The plan this view would apply for ``state`` right now."""
-        window = state.timeline.window(size=self.limit, end=self._anchor)
+        window = self._window(state.timeline)
         return plan_entries(window.ids, self._mounted)
 
     # --- rendering ----------------------------------------------------
@@ -591,7 +632,7 @@ class TranscriptView:
             entry = self._rendered.get(identity)
             if isinstance(entry, AssistantEntry) and not self._widgets[identity].display:
                 continue
-            if isinstance(entry, ToolEntry) and entry.status == "success" and not entry.turn_footer:
+            if _groupable(entry):
                 run.append(identity)
                 if len(run) == 2:
                     groups[run[0]] = run
@@ -744,7 +785,7 @@ class TranscriptView:
         async with self._lock:
             if self._anchor is not None and self._anchor not in state.timeline:
                 return False
-            window = state.timeline.window(size=self.limit, end=self._anchor)
+            window = self._window(state.timeline)
             if not window.ids or (newer and self._anchor is None):
                 return False
             anchor = state.timeline.page_anchor(window, size=self.limit, newer=newer)

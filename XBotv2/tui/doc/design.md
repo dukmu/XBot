@@ -105,7 +105,7 @@ An edit with a complete replacement or patch shows added and removed lines.
 Expand the heading to compare the changes. Green lines start with `+` and red
 lines with `-`, so the diff also works without color.
 
-Calls that fit on one line show the result next to the action. Longer calls expand in a single scroll area. Adjacent successful calls share one heading with the total count, including calls from different plugins. Open the group to inspect individual calls in order. Running calls and errors remain visible. Input
+Calls that fit on one line show the result next to the action. Longer calls show only the heading until expanded. Failures keep a short reason visible. Adjacent successful calls share one heading with the total count, including calls from different plugins. Open the group to inspect individual calls in order. Running calls and errors remain visible. Input
 is available as soon as the tool starts. Output appears when the result arrives.
 Foreground shell output combines stdout and stderr and reads directly
 from its text artifact when the tool spills output to disk. Other text artifacts
@@ -244,8 +244,10 @@ against the chosen directory when it reattaches.
 Paste this overlay into the applicable [configuration file](../../loader/doc/design.md#configuration-files).
 
 `render_interval` is the minimum interval between streamed text updates.
-`transcript_limit` controls the rendered tail and `history_window` and
-`history_retention` control fetched and retained history. `expanded_block_lines`
+`transcript_limit` sets the normal transcript window. When grouped tool calls
+leave fewer rows than the viewport, the TUI can include one adjacent window of
+already loaded entries. `history_window` and `history_retention` control fetched
+and retained history. `expanded_block_lines`
 includes the heading. `fullscreen` selects the fullscreen terminal renderer.
 `status_line` is an ordered list of fields and can be edited with `/statusline`.
 `session_id` and `thread_id` select the default attach target. The launcher
