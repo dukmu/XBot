@@ -81,7 +81,7 @@ def test_compaction_updates_the_input_state_without_client_owned_flags() -> None
         facts=StatusFacts(connection=Connection.CONNECTED, compaction=True)
     )
 
-    assert "compact" in composer_hint(compacting).lower()
+    assert composer_hint(compacting) == ""
     assert composer_can_submit(compacting, text="new turn") is False
 
 

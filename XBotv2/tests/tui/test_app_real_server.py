@@ -1293,7 +1293,8 @@ async def test_real_cli_tui_pty_shows_thinking_block_while_reasoning_streams(
             lambda screen: (
                 "Think" in screen
                 and "streaming" in screen
-                and "First, I am checking" in screen
+                and "First, I am checking" not in screen
+                and "▸ Think" in screen
                 and REPLY not in screen
             ),
             description="a visible Think block before the final answer",
@@ -1313,7 +1314,7 @@ async def test_real_cli_tui_pty_shows_thinking_block_while_reasoning_streams(
             lambda screen: (
                 REPLY in screen
                 and "▸ Think" in screen
-                and "the request before answering." in screen
+                and "the request before answering." not in screen
                 and "show your reasoning" in screen
             ),
             description="the same Think block after the assistant completes",
@@ -1330,6 +1331,12 @@ async def test_real_cli_tui_pty_shows_thinking_block_while_reasoning_streams(
         assert "▸ Think" in completed
         assert not any("█ █ ▸ Think" in line for line in completed.splitlines())
 
+        _tmux("send-keys", "-t", session_name, "C-o")
+        await _wait_for_tmux_screen(
+            session_name,
+            lambda screen: "▾ Think" in screen and "the request before answering." in screen,
+            description="the complete reasoning after reconnecting and expanding",
+        )
         _tmux("send-keys", "-t", session_name, "-l", "follow-up after thinking")
         _tmux("send-keys", "-t", session_name, "Enter")
         follow_up = await _wait_for_tmux_screen(
@@ -1519,6 +1526,11 @@ async def test_minimax_thinking_runs_through_provider_server_and_textual_pty(
             session_name,
             lambda screen: pty_connected(screen),
             description="the real client to attach to the MiniMax-configured server",
+        )
+        _tmux("send-keys", "-t", session_name, "/detail on", "Enter")
+        await _wait_for_tmux_screen(
+            session_name, lambda screen: "Live thinking expanded" in screen,
+            description="the live thinking preference",
         )
         _tmux("send-keys", "-t", session_name, "-l", "explain the next step")
         _tmux("send-keys", "-t", session_name, "Enter")
@@ -2869,8 +2881,8 @@ async def test_real_tui_compact_command_renders_event_and_persists_summary_traje
             lambda: app.controller is not None
             and app.controller.state.facts.compaction
             and "Compacting" in status_text(app)
-            and "Compacting" in composer.hint_text,
-            description="the server compaction state in status and composer",
+            and "Compacting" not in composer.hint_text,
+            description="a single compaction indicator in the status line",
         )
         assert app.controller is not None
         assert not composer_can_submit(app.controller.composer_model(), text="another turn")
@@ -2878,8 +2890,14 @@ async def test_real_tui_compact_command_renders_event_and_persists_summary_traje
         assert composer.text == "x"
         await wait_for(
             pilot,
-            lambda: "Conversation compacted" in transcript_text(app)
-            and "summary of the earlier discussion" in transcript_text(app),
+            lambda: "▸ Compacted" in transcript_text(app),
+            description="a folded compaction summary",
+        )
+        assert "summary of the earlier discussion" not in transcript_text(app)
+        await pilot.press("ctrl+o")
+        await wait_for(
+            pilot,
+            lambda: "summary of the earlier discussion" in transcript_text(app),
             description="the live compaction event and summary in the transcript",
         )
         assert app.view.transcript.widget_for(entry_id) is original_entry
@@ -2960,8 +2978,8 @@ async def test_real_cli_compaction_survives_process_resume_and_continues(
         compacted = await _wait_for_tmux_screen(
             first,
             lambda screen: (
-                "Conversation compacted" in screen
-                and "summary of the earlier discussion" in screen
+                "▸ Compacted" in screen
+                and "summary of the earlier discussion" not in screen
             ),
             description="the compacted transcript in the first TUI process",
         )
@@ -2979,13 +2997,18 @@ async def test_real_cli_compaction_survives_process_resume_and_continues(
             resumed_name,
             lambda screen: (
                 "question 4" in screen
-                and "Conversation compacted" in screen
-                and "summary of the earlier discussion" in screen
+                and "▸ Compacted" in screen
+                and "summary of the earlier discussion" not in screen
                 and pty_connected(screen)
             ),
             description="the preserved transcript and compaction summary after resume",
         )
-        assert resumed.count("Conversation compacted") == 1
+        assert resumed.count("Compacted") == 1
+        _tmux("send-keys", "-t", resumed_name, "C-o")
+        await _wait_for_tmux_screen(
+            resumed_name, lambda screen: "summary of the earlier discussion" in screen,
+            description="the saved summary after expanding the block",
+        )
         (captures / "resumed.txt").write_text(resumed, encoding="utf-8")
 
         _tmux("send-keys", "-t", resumed_name, "-l", "continue after compact")
@@ -4176,6 +4199,11 @@ async def test_real_cli_fullscreen_transcript_stream_and_tool_progress(base_url,
         assert len(ready.splitlines()) == 35
         assert _tmux("display-message", "-p", "-t", name, "#{alternate_on}").strip() == "1"
         (captures / "ready.txt").write_text(ready, encoding="utf-8")
+        _tmux("send-keys", "-t", name, "/detail on", "Enter")
+        await _wait_for_tmux_screen(
+            name, lambda screen: "Live thinking expanded" in screen,
+            description="the live thinking preference",
+        )
         _tmux("send-keys", "-t", name, "-l", "check the complete transcript")
         _tmux("send-keys", "-t", name, "Enter")
         thinking = await _wait_for_tmux_screen(

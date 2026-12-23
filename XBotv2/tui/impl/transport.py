@@ -343,6 +343,13 @@ class TransportSession:
         delays = self._config.reconnect_delays
         return delays[attempt] if attempt < len(delays) else self._config.watchdog_seconds
 
+    def _transient(self, exc: Exception) -> bool:
+        return isinstance(exc, self._CONNECTION_ERRORS) or (
+            isinstance(exc, XBotClientError) and (
+                exc.retryable or exc.status_code in {408, 429, 502, 503, 504}
+            )
+        )
+
     async def _hello(self) -> None:
         attempt = 0
         # Retrying a hello is safe even when the server is late to bind. An
@@ -355,7 +362,9 @@ class TransportSession:
                     thread_id=self._config.thread_id,
                 )
                 return
-            except self._CONNECTION_ERRORS as exc:
+            except (*self._CONNECTION_ERRORS, XBotClientError) as exc:
+                if not self._transient(exc):
+                    raise
                 if attempt == 0:
                     self._emit(ConnectionChanged(Connection.DISCONNECTED, str(exc)))
                 await self._sleep(self._retry_delay(attempt))
@@ -567,9 +576,9 @@ class TransportSession:
         """One page of this session's threads for the picker."""
         return await self._backend.list_threads(self._session_id, cursor=cursor)
 
-    async def list_sessions(self, *, cursor: str | None = None) -> SessionListResponse:
+    async def list_sessions(self, *, cursor: str | None = None, workspace_root: str | None = None) -> SessionListResponse:
         """One page of sessions for the session picker."""
-        return await self._backend.list_sessions(cursor=cursor)
+        return await self._backend.list_sessions(cursor=cursor, workspace_root=workspace_root)
 
     # --- reading ------------------------------------------------------
 
@@ -581,6 +590,8 @@ class TransportSession:
             attachment = self._translator
             try:
                 applied = await self._consume_once()
+                if applied is not None and not self._stopped and (not applied or not self._config.reconnect_delays):
+                    raise ConnectionError("Event stream closed. Reconnecting…")
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -598,7 +609,7 @@ class TransportSession:
                     attempt = 0
                     continue
                 if attempt >= len(self._config.reconnect_delays):
-                    if not isinstance(exc, self._CONNECTION_ERRORS):
+                    if not self._config.reconnect_delays or not self._transient(exc):
                         self._fail(exc)
                         return
                     if not disconnected:
@@ -620,15 +631,11 @@ class TransportSession:
                 attempt = 0
                 disconnected = False
                 continue
-            if applied:
-                attempt = 0
-            if attempt >= len(self._config.reconnect_delays):
-                self._fail(
-                    RuntimeError("session event stream ended without a shutdown")
-                )
-                return
+            if disconnected:
+                self._emit(ConnectionChanged(Connection.CONNECTED))
+                disconnected = False
+            attempt = 0
             await self._sleep(self._retry_delay(attempt))
-            attempt += 1
 
     async def _consume_once(self) -> int | None:
         """Read one subscription until it ends, fails, or is restarted.

@@ -20,6 +20,7 @@ from textual.widget import Widget
 from textual.widgets import Button, Checkbox, DataTable, Input, OptionList, Select, Static, TextArea
 
 from XBotv2.client import XBotClientError
+from XBotv2.core.api.domain import merge_json_objects
 from XBotv2.config.api.outline import OutlineEdit, OutlineNode, document_outline, edit_outline_value
 from XBotv2.config.api.protocol import ListEditRequest, MappingEditRequest
 from XBotv2.config.api.collection_edit import edit_outline_list, edit_outline_mapping
@@ -60,8 +61,9 @@ SettingsPanel { width: 100%; height: 1fr; }
 .settings-field-value { height: 1; color: $text-muted; }
 .settings-field-action { height: 1; min-width: 5; border: none !important; }
 .settings-field-open { height: 1; width: auto; border: none !important; }
-#settings-add-row { height: 3; }
-#settings-add-key { width: 1fr; }
+#settings-add-row { height: 1; margin: 1 0; }
+#settings-add-row Button { height: 1; min-width: 9; border: none !important; }
+#settings-add-key { width: 1fr; height: 1; border: none !important; padding: 0 1; }
 #settings-message { height: auto; }
 #settings-actions { height: 1; align-horizontal: right; }
 #settings-actions Button { height: 1; min-width: 5; margin-left: 1; border: none !important; }
@@ -70,9 +72,12 @@ SettingsPanel.narrow #settings-body { layout: vertical; }
 SettingsPanel.narrow #settings-resources { width: 100%; max-width: 100%; height: 4; }
 SettingsPanel.narrow #settings-filter { margin: 0; }
 SettingsPanel.narrow #settings-content { width: 100%; padding-left: 0; }
+SettingsPanel.narrow #settings-toolbar { margin: 0; }
+SettingsPanel.narrow #settings-actions Button { width: 100%; margin: 0; padding: 0; }
+SettingsPanel.narrow #settings-actions.with-inherit { grid-size: 3; }
 SettingsPanel.narrow #settings-actions {
     layout: grid;
-    grid-size: 3;
+    grid-size: 4;
     grid-columns: 1fr;
     grid-rows: 1;
     height: auto;
@@ -341,10 +346,18 @@ class SettingsPanel(Panel[None]):
         title = Static(terminal_label(field.label), classes="settings-field-label", markup=False)
         action_id = f"settings-field-action-{index}"
         self._actions[action_id] = field
-        label = ("Reset" if declared else "Remove") if present else "Override"
+        inherited = field.name in self._form_inherited()
+        if present:
+            label = "Inherit" if inherited else "Reset" if declared else "Remove"
+        else:
+            label = "Customize" if inherited else "Set"
         action = Button(label, id=action_id, classes="settings-field-action",
                         disabled=disabled, compact=True)
-        children: list[Widget] = [Horizontal(title, action, classes="settings-field-header")]
+        header = [title]
+        if not declared and not disabled and collection_item(self._form_schema()) is not None:
+            header.append(Button("Copy", id=f"settings-copy-{index}", classes="settings-field-action", compact=True))
+        header.append(action)
+        children: list[Widget] = [Horizontal(*header, classes="settings-field-header")]
         if description := field.schema.get("description"):
             children.append(Static(terminal_body(str(description)), classes="settings-field-help", markup=False))
         if present:
@@ -361,7 +374,8 @@ class SettingsPanel(Panel[None]):
                 children.append(_field_control(field, value, control_id, disabled=disabled))
         else:
             value = _inherited_label(field, self._inherited(field))
-            children.append(Static(f"Inherited  {terminal_label(value)}", classes="settings-field-value", markup=False))
+            source = "Inherited" if inherited else "Default" if "default" in field.schema else ""
+            children.append(Static(f"{source}  {terminal_label(value)}" if source else "Not set", classes="settings-field-value", markup=False))
         return Vertical(*children, classes="settings-field")
 
     def _focus_source(self) -> None:
@@ -395,6 +409,8 @@ class SettingsPanel(Panel[None]):
                 self._focus_source()
         elif name == "settings-add":
             await self._add_form_entry()
+        elif name.startswith("settings-copy-"):
+            await self._add_form_entry(source=self._actions[name.replace("-copy-", "-field-action-")])
         elif name in self._actions:
             field = self._actions[name]
             if self._invalid - {field.name}:
@@ -434,7 +450,7 @@ class SettingsPanel(Panel[None]):
     async def add_key_submitted(self) -> None:
         await self._add_form_entry()
 
-    async def _add_form_entry(self) -> None:
+    async def _add_form_entry(self, *, source: SchemaField | None = None) -> None:
         if self._invalid:
             self._message("Correct the invalid value before adding an entry.")
             return
@@ -447,11 +463,27 @@ class SettingsPanel(Panel[None]):
             key = len(values)
         else:
             key = self.query_one("#settings-add-key", Input).value.strip()
-            if not key or key in values or key in self._form_inherited() or key in (schema.get("properties") or {}):
+            reserved = set(values) | set(self._form_inherited()) | set(schema.get("properties") or {})
+            if source is not None and not key:
+                key = f"{source.name}-copy"
+                suffix = 2
+                while key in reserved:
+                    key = f"{source.name}-copy-{suffix}"
+                    suffix += 1
+            if not key or key in reserved:
                 self._message("Enter a new, unique key.")
                 return
         field = schema_field(key, item, self.document.config_schema)
-        value = copy.deepcopy(field.schema.get("default", _default_value(field)))
+        if source is None:
+            value = copy.deepcopy(field.schema.get("default", _default_value(field)))
+        elif isinstance(values, list):
+            value = copy.deepcopy(values[source.name])
+        else:
+            inherited = self._inherited(source)
+            current = values.get(source.name, inherited)
+            if isinstance(inherited, dict) and isinstance(current, dict) and current is not inherited:
+                current = merge_json_objects(inherited, current)
+            value = copy.deepcopy(current)
         if isinstance(values, list):
             values.append(value)
         else:
@@ -652,6 +684,7 @@ class SettingsPanel(Panel[None]):
         )
         inherit = self.query_one("#settings-inherit", Button)
         inherit.display = self.document is not None and self.document.inherited is False
+        self.query_one("#settings-actions").set_class(inherit.display, "with-inherit")
         inherit.disabled = not self._can_inherit()
         review = self.query_one("#settings-review", Button)
         review.disabled = (

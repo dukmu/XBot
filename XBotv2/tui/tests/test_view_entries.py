@@ -109,7 +109,7 @@ def test_a_finished_tool_shows_how_long_it_took() -> None:
     ("name", "args", "visible"),
     [
         ("shell", {"command": "git status"}, "Ran git status"),
-        ("edit", {"path": "/repo/app.py"}, "edit(path: /repo/app.py)"),
+        ("edit", {"path": "/repo/app.py"}, "Edited /repo/app.py"),
         ("web_search", {"query": "Textual widgets"}, "web_search(query: Textual widgets)"),
         ("read", {"path": "/repo/README.md"}, "read(path: /repo/README.md)"),
     ],
@@ -441,7 +441,8 @@ async def test_edit_disclosure_shows_colored_changes_without_json_escapes() -> N
         (block,) = blocks_of(app.query_one(EntryWidget))
         block.toggle()
         await pilot.pause()
-        assert "Changes · file.py\n-old()\n+new()" in block.shown_text
+        assert "file.py" in block.head_text
+        assert block.shown_text == "-old()\n+new()"
         assert block.body_widget is not None
         assert {str(span.style) for span in block.body_widget.content.spans} >= {"red", "green"}
 
@@ -507,11 +508,11 @@ async def test_trailing_blank_lines_do_not_extend_a_transcript_reply() -> None:
         assert entry.content == raw
 
 
-async def test_long_thinking_preview_uses_two_terminal_rows() -> None:
+async def test_long_thinking_stays_on_one_row_until_opened() -> None:
     app = EntryHarness(assistant(content="", reasoning="\n\n" + "检查结果 " * 80))
     async with app.run_test(size=(36, 18)) as pilot:
         block = app.query_one(".reasoning", ClampedBlock)
-        assert block.body_widget.region.height == 2
+        assert block.region.height == 1
         await pilot.click(block.head_widget)
         await pilot.pause()
         assert block.expanded
@@ -612,3 +613,50 @@ async def test_help_is_never_folded() -> None:
         from textual.widgets import Static
 
         assert "command-14" in str(entry.query_one(".body", Static).content)
+
+
+async def test_archived_edit_with_implicit_mode_renders_a_diff_on_open():
+    import json
+    from XBotv2.session.api.records import DisplayBody, DisplayBodyPage
+
+    prefix = "unchanged line\n" * 30
+    data = json.dumps({"path": "a.py", "old_text": prefix + "old", "new_text": prefix + "new"})
+    reads = []
+
+    async def read(identity, field, offset, limit):
+        reads.append(field)
+        return DisplayBodyPage(content=data, offset=0, total=len(data), next_offset=None)
+
+    ref = DisplayBody(preview=data[:512], length=len(data))
+    app = EntryHarness(tool(name="edit", args_ref=ref), body_reader=read)
+    async with app.run_test(size=(76, 24)) as pilot:
+        await pilot.pause()
+        block = app.query_one(ClampedBlock)
+        assert reads == []
+        await pilot.click(block.head_widget)
+        await pilot.pause()
+        assert reads == ["args"]
+        assert "Changes · a.py" in block.shown_text
+        assert "-old\n+new" in block.shown_text
+        assert {str(span.style) for span in block.body_widget.content.spans} >= {"red", "green"}
+
+
+async def test_archived_multiline_result_reads_as_text_after_expanding() -> None:
+    import json
+    from XBotv2.session.api.records import DisplayBody, DisplayBodyPage
+    from XBotv2.tui.impl.view.blocks import ClampedBlock
+
+    raw = json.dumps({"message": "first line\nsecond line"})
+
+    async def read(identity, field, offset, limit):
+        assert field == "result"
+        return DisplayBodyPage(content=raw, offset=0, total=len(raw), next_offset=None)
+
+    ref = DisplayBody(preview=raw[:12], length=len(raw))
+    app = EntryHarness(tool(name="example", result_ref=ref), body_reader=read)
+    async with app.run_test(size=(45, 18)) as pilot:
+        await pilot.pause()
+        block = app.query_one(ClampedBlock)
+        await pilot.click(block.head_widget)
+        await pilot.pause()
+        assert "first line\n  second line" in block.shown_text

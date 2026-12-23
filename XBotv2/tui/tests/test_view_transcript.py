@@ -277,6 +277,7 @@ async def test_collapsing_live_thinking_leaves_short_history_at_the_top(manual) 
     state = build_state(user("prompt", "prompt"))
     reduce(state, AssistantReasoningDelta(text="line of thinking\n" * 28))
     async with harness(limit=5) as (app, pilot):
+        app.view.set_live_reasoning(True)
         await app.view.render(state)
         await pilot.pause()
         reduce(state, AssistantReasoningDelta(text="one more line\n"))
@@ -330,6 +331,7 @@ async def test_reasoning_updates_do_not_reparse_an_unchanged_answer(monkeypatch)
     reduce(state, AssistantTextDelta(text="**answer**"))
     reduce(state, AssistantReasoningDelta(text="first"))
     async with harness(limit=5) as (app, pilot):
+        app.view.set_live_reasoning(True)
         await app.view.render(state)
         await pilot.pause()
         widget = app.view.widget_for(state.stream_entry_id)
@@ -537,6 +539,7 @@ async def test_streamed_thinking_widget_survives_completion_with_a_new_tool(read
     assert streamed_id is not None
 
     async with harness(limit=5) as (app, pilot):
+        app.view.set_live_reasoning(True)
         await app.view.render(state)
         await pilot.pause()
         streamed_widget = app.view.widget_for(streamed_id)
@@ -564,7 +567,7 @@ async def test_streamed_thinking_widget_survives_completion_with_a_new_tool(read
         completed_block = completed_widget.query_one(".reasoning", ClampedBlock)
         assert completed_block is streamed_block
         assert completed_block.expanded is reading
-        assert completed_block.shown_text == "checking the request"
+        assert completed_block.shown_text == ("checking the request" if reading else "")
         assert completed_block.head_text.startswith("▾ Think" if reading else "▸ Think")
 
         assert human_widget is app.view.widget_for("human-record-1")
@@ -915,7 +918,8 @@ async def test_reasoning_is_mounted_by_default() -> None:
     async with harness(limit=5) as (app, _pilot):
         await app.view.render(state)
         widget = first_assistant(app.view)
-        assert "thinking hard" in part_of(widget, ".reasoning")
+        assert widget.query_one(".reasoning").head_text.startswith("▸ Think")
+        assert "thinking hard" not in part_of(widget, ".reasoning")
 
 
 async def test_thinking_activity_is_transient_and_not_a_timeline_entry() -> None:
@@ -937,7 +941,7 @@ async def test_the_same_visibility_is_not_a_change() -> None:
     state = build_state(*reply("a1", "thinking hard"))
     async with harness(limit=5) as (app, _pilot):
         await app.view.render(state)
-        assert app.view.set_live_reasoning(True) is False
+        assert app.view.set_live_reasoning(False) is False
         assert await app.view.render(state) is False, "nothing was invalidated"
 
 

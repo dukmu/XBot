@@ -330,7 +330,7 @@ class TranscriptView:
         self.limit = limit
         self.expanded_block_lines = expanded_block_lines
         self.assistant_label = assistant_label
-        self.live_reasoning = True
+        self.live_reasoning = False
         self._widgets: dict[str, Widget] = {}
         self._mounted: tuple[str, ...] = ()
         # The reader's only view of what the client does not hold. It is mounted

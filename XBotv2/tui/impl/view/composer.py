@@ -117,7 +117,7 @@ def composer_hint(model: ComposerModel, *, draft: str = "") -> str:
     if model.submission_in_flight:
         return "Sending…"
     if facts.compaction:
-        return "Compacting conversation…"
+        return ""
     hint = _attachment_note(model.pending_images) if model.pending_images else ""
     content = draft.lstrip()
     if not content or content.startswith("/"):
@@ -138,7 +138,7 @@ def composer_placeholder(model: ComposerModel) -> str:
     if facts.interaction is Interaction.USER_INPUT:
         return "waiting for an answer"
     if facts.compaction:
-        return "compacting conversation"
+        return ""
     if running:
         return "Send a follow-up"
     return "Ask XBot anything"

@@ -350,10 +350,14 @@ def reduce(state: SessionState, event: UiEvent, *, now: float | None = None) -> 
         state.stream_entry_id = None
 
     elif isinstance(event, LocalNotice):
+        title, detail = event.text, ""
+        if event.notice_kind == "goal" and event.level == "info" and "\n" in event.text:
+            title = "Goal · " + event.text.partition("\n")[0]
+            detail = event.text
         state.timeline.upsert(NoticeEntry(
             id=state.next_local_id(f"local:{event.notice_kind}"),
             notice_kind=event.notice_kind,
-            text=event.text,
+            text=title, detail=detail,
             level=event.level,
         ))
 
@@ -630,7 +634,7 @@ def _compaction_notice(identity: str, body: DisplayBody) -> NoticeEntry:
     return NoticeEntry(
         id=identity,
         notice_kind="compaction",
-        text="Conversation compacted",
+        text="Compacted",
         detail=body.preview,
         body_ref=body,
         body_field="summary",

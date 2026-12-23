@@ -1046,19 +1046,25 @@ class TuiApp(App[None]):
         target = target.strip()
         if command in {"archive", "restore", "delete"}:
             await self._change_session(command, target or current)
-        elif command == "archived" and not target:
-            await self._choose_sessions(archived=True)
+        elif command in {"archived", "all"} and not target:
+            await self._choose_sessions(archived=command == "archived", all_workspaces=True)
         elif command and not target:
             await self._switch_session(command)
         elif command:
-            self._notify("session", "Usage: /session [session-id | archived | (archive|restore|delete) [session-id]]")
+            self._notify("session", "Usage: /session [session-id | all | archived | (archive|restore|delete) [session-id]]")
         else:
             await self._choose_sessions()
 
-    async def _choose_sessions(self, *, archived: bool = False) -> None:
+    async def _choose_sessions(self, *, archived: bool = False, all_workspaces: bool = False) -> None:
         assert self.controller is not None
+        workspace = None if all_workspaces or archived else self.workspace or None
         title = "Archived sessions" if archived else "Sessions"
-        targets = () if archived else (Option("\0archived", "Archived sessions"),)
+        if workspace:
+            title += f" · {Path(workspace).name or workspace}"
+        targets = () if archived else (
+            Option("\0scope", "All workspaces" if workspace else "Current workspace"),
+            Option("\0archived", "Archived sessions"),
+        )
 
         async def actions(value: str) -> None:
             await self._choose_session_action(value, archived=archived)
@@ -1066,6 +1072,8 @@ class TuiApp(App[None]):
         async def select(value: str) -> None:
             if value == "\0archived":
                 await self._choose_sessions(archived=True)
+            elif value == "\0scope":
+                await self._choose_sessions(all_workspaces=bool(workspace))
             elif archived:
                 await actions(value)
             else:
@@ -1073,7 +1081,7 @@ class TuiApp(App[None]):
 
         await self._choose_catalog(
             title=title,
-            load=self._backend.list_archived_sessions if archived else self.controller.transport.list_sessions,
+            load=self._backend.list_archived_sessions if archived else partial(self.controller.transport.list_sessions, workspace_root=workspace),
             rows=lambda page, *, current: (
                 *session_options(page.sessions, current=current),
                 *(targets if page.previous_cursor is None else ()),

@@ -42,7 +42,7 @@ Approvals, questions, and selection lists share the same TUI controls. An approv
 
 Up and Down browse the composer's submission history at the edges of the draft. The newest position restores the unsent draft and its cursor. With completion open, the arrows select a suggestion. History includes submitted text and slash commands from the open TUI, plus accepted messages already loaded for the current thread. Reopening a thread can recall its loaded messages. Slash command entries are held in TUI memory. Recall restores the full text and keeps the original submit behavior. Files from the recalled message must be reattached.
 
-`/session` lists saved sessions. Press Enter on a session to resume it, or Del to choose between archiving and permanent deletion. In **Archived sessions**, Del offers restoration to the saved workspace and permanent deletion. You can also run `/session <id>`, `/session archive [id]`, `/session restore [id]` or `/session delete [id]`. Omit the ID from an action to use the current session. The TUI asks for confirmation before deletion. Deleting the current session opens a new one in its workspace. The session and thread pickers read one page at a time.
+`/session` lists sessions in the active workspace. Choose **All workspaces** or type `/session all` to find conversations elsewhere. The archive covers all workspaces. Press Enter on a session to resume it, or `d` to choose between archiving and permanent deletion. In **Archived sessions**, `d` offers restoration to the saved workspace and permanent deletion. You can also run `/session <id>`, `/session archive [id]`, `/session restore [id]` or `/session delete [id]`. Omit the ID from an action to use the current session. The TUI asks for confirmation before deletion. Deleting the current session opens a new one in its workspace. The session and thread pickers read one page at a time.
 
 In a local terminal, `/new [workspace]` opens a fresh session. Omit the path to use the current workspace, or give an existing directory. Relative paths start from the current workspace, and quotes allow spaces, as in `/new '../Release notes'`. A session opens again in its saved workspace. Switch after the turn, queue, approvals and background work are clear. Switching sessions keeps the unsent draft and attachments for each visited session in memory.
 
@@ -83,9 +83,12 @@ Continue controls. Archived reasoning, tool fields, and text artifacts load on
 expansion and release their pages on collapse. When Ctrl+O opens all mounted
 blocks, their bodies load as the reader reaches them. A saved preview stays
 visible while the first expanded page loads. Live assistant text and reasoning
-are retained in full. Use `/detail off` for just the streaming Think heading or
+are retained in full. Think starts folded. Use `/detail off` for just the streaming Think heading or
 `/detail on` to expand thinking as it arrives. A Think block opened or read by
 the user stays open when the model finishes that step.
+Click the heading to read a goal report or compaction summary. During compaction
+the status line shows progress. Counts marked ≈ estimate tokens in the displayed
+text (the preview or current page for long entries). Turn totals use provider usage.
 
 One tool disclosure opens its input and output in a single scroll area. Input
 is available as soon as the tool starts. Output appears when the result arrives.
@@ -152,7 +155,11 @@ custom provider.
 
 The Settings sidebar lists plugin forms, a read-only Runtime variables page,
 and the YAML overlay. Each form shows inherited values for the selected scope.
-Use Override to set a value at this scope and Reset to inherit it again.
+Choose Customize to change an inherited value here. Inherit removes the local
+override. Set creates a local value, Reset returns to a schema default and Remove
+deletes a local entry. Copy duplicates a list item or a named entry, including
+inherited fields. For a mapping, type the new name in New key before clicking
+Copy, or leave it empty to generate a name such as `provider-copy`.
 Open a group to edit its fields. Use Add key for a mapping entry such as a
 provider, or Add item for a list entry such as a model. Back and Esc return to
 the parent while keeping the draft. The JSON button opens the source for a

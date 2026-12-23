@@ -57,7 +57,7 @@ def register_client_commands(commands: CommandsPort, app) -> None:
         _client_command(
             "session",
             "Resume, archive, restore or delete a session",
-            "/session [session-id | archived | (archive|restore|delete) [session-id]]",
+            "/session [session-id | all | archived | (archive|restore|delete) [session-id]]",
             app._cmd_session,
         ),
         _client_command(

@@ -86,6 +86,7 @@ EntryWidget > .body, EntryWidget > .reasoning {
 EntryWidget.error > .body, EntryWidget.notice > .body {
     padding-left: 2;
 }
+EntryWidget.notice > ClampedBlock.body { padding-left: 0; }
 EntryWidget > .attachments { padding-left: 2; }
 EntryWidget ClampedBlock:focus {
     border-left: none;
@@ -374,7 +375,7 @@ def entry_body(entry: Entry) -> str:
             parts.append(f"result: {format_payload(entry.result)}")
         return "\n".join(parts)
     if isinstance(entry, NoticeEntry):
-        if entry.notice_kind in {"context", "permission_review"} or entry.body_field == "summary":
+        if _folded_notice(entry) or entry.notice_kind == "permission_review":
             return entry.detail
         if entry.notice_kind in _NOTICE_HEADERS or _inline_notice(entry):
             return ""
@@ -408,12 +409,18 @@ def _interaction_summary(entry: NoticeEntry) -> str:
     return " · ".join(part for part in parts if part)
 
 
+def _folded_notice(entry: NoticeEntry) -> bool:
+    return entry.notice_kind == "context" or entry.body_field == "summary" or (
+        entry.notice_kind == "goal" and entry.level == "info" and bool(entry.detail)
+    )
+
+
 def block_label(entry: Entry) -> str:
     """What the summary row of this entry's block calls the content."""
     if isinstance(entry, ToolEntry):
         return "Output"
     if isinstance(entry, NoticeEntry):
-        return entry.text if entry.notice_kind == "context" else entry.notice_kind
+        return entry.text if _folded_notice(entry) else entry.notice_kind
     return "output"
 
 
@@ -599,7 +606,7 @@ def entry_widget(
             entry, body_reader=body_reader, expanded_block_lines=expanded_block_lines,
         ))
         children.extend(_tool_artifact_blocks(entry, expanded_block_lines, body_reader))
-    elif isinstance(entry, NoticeEntry) and entry.notice_kind == "context":
+    elif isinstance(entry, NoticeEntry) and _folded_notice(entry):
         children.append(_body_block(
             entry, entry.detail, renderable=body_renderable,
             max_lines=expanded_block_lines, body_reader=body_reader,
@@ -673,9 +680,9 @@ def _body_block(
         return LazyBodyBlock(
             body_ref.preview, length=body_ref.length,
             reader=lambda offset: body_reader(entry.id, entry.body_field, offset),
-            label=block_label(entry), classes="body", max_lines=max_lines, limit_expanded=True,
+            label=block_label(entry), classes="body", max_lines=max_lines, limit_expanded=True, preview_lines=0,
         )
-    if isinstance(entry, NoticeEntry) and entry.notice_kind == "context":
+    if isinstance(entry, NoticeEntry) and _folded_notice(entry):
         return ClampedBlock(
             body, label=block_label(entry), classes="body",
             always_collapsible=True, preview_lines=0, max_lines=max_lines, limit_expanded=True,
@@ -796,7 +803,7 @@ def _reasoning_block(
         return LazyBodyBlock(
             entry.reasoning.strip(), length=ref.length,
             reader=lambda offset: body_reader(entry.id, "reasoning", offset),
-            label="Think", classes="reasoning", always_show_label=True,
+            label="Think", classes="reasoning", always_show_label=True, preview_lines=0,
             max_lines=max_lines, limit_expanded=True, expanded=expanded,
         )
     return ClampedBlock(
@@ -809,7 +816,7 @@ def _reasoning_block(
         expanded=expanded,
         streaming=entry.streaming,
         auto_expand_streaming=live_reasoning,
-        preview_lines=0 if entry.streaming and not live_reasoning else BLOCK_PREVIEW_LINES,
+        preview_lines=0,
         max_lines=max_lines, limit_expanded=True,
     )
 
@@ -832,7 +839,7 @@ async def _sync_reasoning(
         return
     if isinstance(existing, ClampedBlock) and not isinstance(existing, LazyBodyBlock) and ref is None:
         existing.auto_expand_streaming = live_reasoning
-        existing.preview_lines = 0 if entry.streaming and not live_reasoning else BLOCK_PREVIEW_LINES
+        existing.preview_lines = 0
         existing.show(entry.reasoning.strip(), streaming=entry.streaming)
         return
     expanded = False
@@ -927,6 +934,9 @@ def _header(entry: Entry, assistant_label: str) -> Text:
     return Text(terminal_label(label))
 
 
+_EDIT_PATH_WIDTH = 52
+
+
 def _tool_call_label(entry: ToolEntry) -> str:
     command = entry.args.get("command") or _archived_command(entry)
     if entry.name in {"shell", "start_shell"} and isinstance(command, str) and command.strip():
@@ -937,6 +947,9 @@ def _tool_call_label(entry: ToolEntry) -> str:
         first, separator, _ = command.lstrip().partition("\n")
         preview = terminal_label(first).strip() + (" …" if separator else "")
         return f"● {verb} {clip_cells(preview, 48)}"
+    if entry.name == "edit" and isinstance(path := _tool_args(entry).get("path"), str) and path:
+        verb = "Editing" if entry.status in OPEN_TOOL_STATUSES else "Edited" if entry.status == "success" else "Edit"
+        return f"● {verb} {clip_cells(terminal_label(path), _EDIT_PATH_WIDTH)}"
     call = terminal_label(entry.name)
     arguments = _tool_arguments(entry.args)
     if arguments:
@@ -969,7 +982,7 @@ def _tool_outcome_label(entry: ToolEntry, result: str) -> str:
     if entry.name == "edit" and entry.status == "success":
         try:
             edit = json.loads(result)
-        except ValueError:
+        except (ValueError, RecursionError):
             edit = None
         if isinstance(edit, dict):
             if edit.get("changed") is False:
@@ -1003,25 +1016,29 @@ def _tool_arguments(args: Mapping[str, Any]) -> str:
 _BODY_PAGE_SIZE = 4096
 
 
-def _tool_input(entry: ToolEntry) -> tuple[str, str] | None:
+def _tool_args(entry: ToolEntry) -> Mapping[str, Any]:
     args = entry.args
     ref = entry.args_ref
     if not args and ref is not None and ref.length == len(ref.preview):
         try:
             decoded = json.loads(ref.preview)
-        except ValueError:
-            return None
+        except (ValueError, RecursionError):
+            return {}
         if isinstance(decoded, dict):
-            args = decoded
+            return decoded
+    return args
+
+
+def _tool_input(name: str, args: Mapping[str, Any]) -> tuple[str, str] | None:
     command = args.get("command")
-    if entry.name in {"shell", "start_shell"} and isinstance(command, str):
+    if name in {"shell", "start_shell"} and isinstance(command, str):
         metadata = [f"{key}: {format_payload(value)}" for key, value in args.items() if key != "command" and value is not None]
         return "Command", command + ("\n\n" + "\n".join(metadata) if metadata else "")
-    if entry.name == "edit" and isinstance(args.get("path"), str):
+    if name == "edit" and isinstance(args.get("path"), str):
         path = args["path"]
-        if args.get("mode") == "patch" and isinstance(args.get("patch"), str):
+        if isinstance(args.get("patch"), str):
             return "Patch", args["patch"]
-        if args.get("mode") == "replace" and all(isinstance(args.get(key), str) for key in ("old_text", "new_text")):
+        if all(isinstance(args.get(key), str) for key in ("old_text", "new_text")):
             diff = list(unified_diff(
                 args["old_text"].splitlines(keepends=True),
                 args["new_text"].splitlines(keepends=True),
@@ -1030,6 +1047,8 @@ def _tool_input(entry: ToolEntry) -> tuple[str, str] | None:
             return f"Changes · {path}", "\n".join(line.removesuffix("\n") for line in diff[2:] if not line.startswith("@@ "))
         if isinstance(args.get("content"), str):
             return f"Contents · {path}", args["content"]
+    if args:
+        return "IN", format_payload(args).rstrip()
     return None
 
 
@@ -1074,6 +1093,27 @@ def _tool_artifact_blocks(entry: ToolEntry, max_lines: int, body_reader) -> list
     ]
 
 
+def _tool_result(entry: ToolEntry, raw: str) -> str:
+    """Format a whole result once. Shell output is always literal."""
+    if entry.name in {"shell", "start_shell"} or not raw.lstrip().startswith(("{", "[")):
+        return raw
+    try:
+        payload = json.loads(raw)
+        if entry.name == "edit" and entry.status == "success" and isinstance(payload, dict):
+            # Keep actual diagnostics. File details and changes already appear in the diff.
+            if payload.get("changed") is False:
+                return "No changes"
+            payload = {key: value for key, value in payload.items() if key not in {
+                "ok", "changed", "created", "mtime", "size_bytes", "line_count",
+                "replacements", "sha256", "path", "resolved_path",
+            }}
+            if not payload:
+                return ""
+        return format_payload(payload).rstrip()
+    except (ValueError, RecursionError):
+        return raw
+
+
 def _tool_block(
     entry: ToolEntry,
     *,
@@ -1097,13 +1137,17 @@ def _tool_block(
         if entry.result not in ("", None)
         else ""
     )
-    shell = entry.name == "shell"
+    raw_result = result
+    shell = entry.name in {"shell", "start_shell"}
+    if entry.result_ref is None or entry.result_ref.length == len(result):
+        result = _tool_result(entry, result)
     artifact = _shell_output_artifact(entry) if body_reader else None
     sections = []
-    presentation = _tool_input(entry)
+    presentation = _tool_input(entry.name, _tool_args(entry))
     if presentation is not None:
         label, value = presentation
-        heading = f"{label}\n"
+        path_in_title = label.startswith("Changes · ") and cell_len(label.removeprefix("Changes · ")) <= _EDIT_PATH_WIDTH
+        heading = "" if path_in_title else f"{label}\n"
         sections.extend(((heading, None, len(heading)), (value, None, len(value))))
     elif entry.text_args:
         key, ref = next(iter(entry.text_args.items()))
@@ -1119,13 +1163,13 @@ def _tool_block(
         if artifact is not None:
             sections.append(("", f"artifact:{artifact.id}", artifact.size))
         else:
-            sections.append((result, "result", entry.result_ref.length if entry.result_ref else len(result)))
+            sections.append((result, "result", entry.result_ref.length if entry.result_ref and raw_result == result else len(result)))
 
     options = dict(
         label=_tool_call_label(entry),
         classes="tool-call",
         always_show_label=True,
-        collapsed_preview=_tool_outcome_label(entry, result),
+        collapsed_preview=_tool_outcome_label(entry, raw_result if entry.name == "edit" else result),
         preview_lines=0,
         inline_label=True,
         max_lines=expanded_block_lines,
@@ -1159,12 +1203,26 @@ def _tool_block(
             if start >= stop:
                 continue
             if stop <= len(value):
-                pieces.append(value[start:stop])
+                piece = value[start:stop]
             else:
                 page = await body_reader(entry.id, field, start, limit=stop - start)
                 if page.offset != start or (page.next_offset or page.total) != stop:
                     raise ValueError("Tool body range is no longer available")
-                pieces.append(page.content)
+                piece = page.content
+            # Decode only complete fields. Keep paging in the original character offsets.
+            if field == "args" and start == 0 and stop == length:
+                try:
+                    decoded = json.loads(piece)
+                except (ValueError, RecursionError):
+                    decoded = None
+                if isinstance(decoded, dict) and (formatted := _tool_input(entry.name, decoded)):
+                    heading, piece = formatted
+                    pieces[-1] = heading + "\n"
+            elif field == "result" and start == 0 and stop == length and length > len(value):
+                piece = _tool_result(entry, piece)
+                if not piece and pieces:
+                    pieces.pop()  # Also omit the empty OUTPUT heading.
+            pieces.append(piece)
         return DisplayBodyPage(
             content="".join(pieces),
             offset=offset,
@@ -1173,13 +1231,15 @@ def _tool_block(
         )
 
     preview = "".join(value[:512] for value, _, _ in sections)
-    unit = "" if artifact else "chars"
     if isinstance(existing, LazyBodyBlock):
         existing.label = options["label"]
         existing.collapsed_preview = options["collapsed_preview"]
-        existing.update_source(preview, length=total, reader=read, unit=unit, marker_style=options["marker_style"])
+        existing.update_source(preview, length=total, reader=read, unit="", marker_style=options["marker_style"])
         return existing
-    return LazyBodyBlock(preview, length=total, reader=read, unit=unit, **options)
+    return LazyBodyBlock(
+        preview, length=total, reader=read,
+        render_page=partial(_tool_renderable, diff=entry.name == "edit"), **options,
+    )
 
 
 async def _sync_tool_block(
