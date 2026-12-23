@@ -16,7 +16,6 @@ scroll container, which is the only thing that actually knows.
 from __future__ import annotations
 
 import asyncio
-from itertools import groupby
 from weakref import ReferenceType, ref
 
 from rich.markdown import Markdown
@@ -319,22 +318,15 @@ class ToolGroup(ClampedBlock):
 
     def reveal(self, visible: bool) -> None:
         # The group title lives inside the first row, above its own call.
-        for block in self.members[0].query(".tool-call"):
-            block.display = visible
+        for child in self.members[0].children:
+            if child is not self:
+                child.display = visible
         for row in self.members[1:]:
             row.display = visible
 
     def toggle(self) -> None:
         super().toggle()
         self.reveal(self.expanded)
-
-
-_GROUP_LABELS = {
-    "read": "Read {n} files",
-    "shell": "Ran {n} commands",
-    "web_search": "Searched {n} times",
-    "web_fetch": "Fetched {n} pages",
-}
 
 
 class TranscriptView:
@@ -592,37 +584,43 @@ class TranscriptView:
         return bool(removals or mounted)
 
     async def _group_tools(self) -> None:
-        def category(identity):
-            entry = self._rendered.get(identity)
-            if (isinstance(entry, ToolEntry) and entry.status == "success" and not entry.turn_footer
-                    and not entry.media and not entry.artifacts):
-                return _GROUP_LABELS.get(entry.name)
-            return None
-
+        # Empty assistant records carry tool calls but occupy no transcript row.
         groups = {}
-        for label, ids in groupby(self._mounted, key=category):
-            if label:
-                members = tuple(ids)
-                if len(members) > 1:
-                    groups[members[0]] = ("● " + label.format(n=len(members)), tuple(self._widgets[i] for i in members))
+        run = []
+        for identity in self._mounted:
+            entry = self._rendered.get(identity)
+            if isinstance(entry, AssistantEntry) and not self._widgets[identity].display:
+                continue
+            if isinstance(entry, ToolEntry) and entry.status == "success" and not entry.turn_footer:
+                run.append(identity)
+                if len(run) == 2:
+                    groups[run[0]] = run
+            else:
+                run = []
         for key, group in tuple(self._groups.items()):
-            if key not in groups or group.members[0] is not groups[key][1][0]:
+            if key not in groups or group.members[0] is not self._widgets[key]:
                 group.reveal(True)
                 await group.remove()
                 del self._groups[key]
-        for key, (label, members) in groups.items():
+        for key, ids in groups.items():
+            members = tuple(self._widgets[i] for i in ids)
+            label = f"● {len(members)} tool calls"
             group = self._groups.get(key)
+            added = members
             if group is None:
                 group = self._groups[key] = ToolGroup(label, members)
                 await members[0].mount(group, before=0)
             elif group.members == members:
                 continue
             else:
-                group.reveal(True)
+                previous = set(group.members)
+                added = tuple(row for row in members if row not in previous)
+                for row in previous.difference(members):
+                    row.display = True
                 group.members = members
                 group.label = label
                 group.show("")
-            if not group.expanded and any(b.expanded for row in members for b in row.query(".tool-call")):
+            if not group.expanded and any(b.expanded for row in added for b in row.query(ClampedBlock)):
                 group.toggle()
             else:
                 group.reveal(group.expanded)

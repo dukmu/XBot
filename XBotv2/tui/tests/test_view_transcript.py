@@ -1031,18 +1031,18 @@ async def test_history_page_shows_navigation_notice():
         assert "Scroll up for earlier messages" in str(app.view.older_notice.content)
 
 
-async def test_consecutive_reads_share_one_heading_and_survive_window_eviction():
+async def test_consecutive_mixed_tools_share_one_heading_and_survive_window_eviction():
     from XBotv2.tui.impl.view.transcript import ToolGroup
 
     state = build_state(
         tool_started("a", "read"), ("tool_completed", tool_record("a", "read", "alpha")),
-        tool_started("b", "read"), ("tool_completed", tool_record("b", "read", "beta")),
+        tool_started("b", "edit"), ("tool_completed", tool_record("b", "edit", "beta")),
     )
     async with harness(limit=2) as (app, pilot):
         await app.view.render(state)
         await pilot.pause()
         group = app.query_one(ToolGroup)
-        assert "Read 2 files" in group.head_text
+        assert "2 tool calls" in group.head_text
         assert not group.members[1].display
         await pilot.click(group.head_widget)
         await pilot.pause()
@@ -1054,3 +1054,39 @@ async def test_consecutive_reads_share_one_heading_and_survive_window_eviction()
         await pilot.pause()
         assert not app.query(ToolGroup)
         assert app.view.widget_for("tool-b").display
+
+
+async def test_tool_group_grows_without_closing_or_swallowing_live_errors_and_replies():
+    from XBotv2.tui.impl.timeline import ToolEntry
+    from XBotv2.tui.impl.view.transcript import ToolGroup
+
+    state = build_state()
+    for entry in (
+        ToolEntry(id="one", name="read", status="success", result="first"),
+        AssistantEntry(id="empty"),
+        ToolEntry(id="two", name="custom_plugin", status="success", result="second"),
+        ToolEntry(id="three", name="shell", status="running"),
+    ):
+        state.timeline.upsert(entry)
+    async with harness(limit=12) as (app, pilot):
+        await app.view.render(state)
+        await pilot.pause()
+        group = app.query_one(ToolGroup)
+        assert len(group.members) == 2 and app.view.widget_for("three").display
+        group.toggle()
+        for entry in (
+            ToolEntry(id="three", name="shell", status="success", result="third"),
+            ToolEntry(id="error", name="edit", status="denied", result="denied"),
+            ToolEntry(id="four", name="read", status="success"),
+            AssistantEntry(id="text", content="A visible reply"),
+            ToolEntry(id="five", name="read", status="success"),
+        ):
+            state.timeline.upsert(entry)
+        await app.view.render(state)
+        await pilot.pause()
+        assert list(app.query(ToolGroup)) == [group]
+        assert group.expanded and "3 tool calls" in group.head_text
+        assert all(row.display for row in group.members)
+        group.toggle()
+        assert not app.view.widget_for("three").display
+        assert all(app.view.widget_for(key).display for key in ("error", "four", "text", "five"))
