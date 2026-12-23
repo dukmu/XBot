@@ -63,9 +63,14 @@ class TranscriptScroll(VerticalScroll):
     DEFAULT_CSS = "TranscriptScroll { scrollbar-gutter: stable; }"
 
     class HistoryEdge(Message):
-        def __init__(self, *, older: bool) -> None:
+        def __init__(self, *, older: bool, fill: bool = False) -> None:
             super().__init__()
             self.older = older
+            self.fill = fill
+
+    def fill_short_tail(self) -> None:
+        if self.following_tail and self.max_scroll_y == 0:
+            self.post_message(self.HistoryEdge(older=True, fill=True))
 
     def scroll_history(self, *, older: bool, rows: float | None = None) -> None:
         """Move the reader and load an adjacent page at the requested edge."""
@@ -87,13 +92,30 @@ class TranscriptScroll(VerticalScroll):
         event.prevent_default()
         event.stop()
         older = isinstance(event, MouseScrollUp)
+        step = self.app.scroll_sensitivity_y
+        if self._paging_wheel is not None:
+            # The old offset has no meaning during a window replacement.
+            # Keep relative input, bounded to one screen, until the frame lands.
+            height = self.scrollable_content_region.height
+            self._paging_wheel = max(-height, min(height, self._paging_wheel + (-step if older else step)))
+            return
         if self._wheel_target is None:
             self._wheel_target = self.scroll_y
             self.call_later(self._flush_wheel)
-        step = self.app.scroll_sensitivity_y
         # Clamp each step so reversing at either edge moves away immediately.
         self._wheel_target = min(self.max_scroll_y, max(0, self._wheel_target + (-step if older else step)))
         self._wheel_older = older
+
+    def reset_wheel(self) -> None:
+        self._paging_wheel = self._wheel_target = None
+
+    def begin_page(self) -> None:
+        self._paging_wheel = 0
+
+    def finish_page(self) -> None:
+        delta, self._paging_wheel = self._paging_wheel, None
+        if delta:
+            self.scroll_history(older=delta < 0, rows=abs(delta))
 
     def _flush_wheel(self) -> None:
         target, self._wheel_target = self._wheel_target, None
@@ -118,6 +140,7 @@ class TranscriptScroll(VerticalScroll):
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
+        self._paging_wheel: int | None = None
         self._wheel_target: float | None = None
         self._wheel_older = False
         self._reader_anchor: EntryWidget | None = None
@@ -323,14 +346,41 @@ def _groupable(entry: Entry | None) -> bool:
     return isinstance(entry, ToolEntry) and entry.status == "success" and not entry.turn_footer
 
 
+def _empty_assistant(entry: Entry | None) -> bool:
+    return isinstance(entry, AssistantEntry) and not (
+        entry.content or entry.reasoning or entry.turn_footer
+        or (entry.reasoning_ref and entry.reasoning_ref.length)
+        or (entry.body_ref and entry.body_ref.length)
+    )
+
+
+def _tool_runs(timeline: Timeline, ids: tuple[str, ...]) -> dict[str, list[str]]:
+    groups = {}
+    run = []
+    for identity in ids:
+        entry = timeline.get(identity)
+        if _empty_assistant(entry):
+            continue
+        if _groupable(entry):
+            run.append(identity)
+            if len(run) == 2:
+                groups[run[0]] = run
+        else:
+            run = []
+    return groups
+
+
 class ToolGroup(ClampedBlock):
     """Fold consecutive completed calls without copying their bodies or changing history."""
 
-    def __init__(self, label: str, members: tuple[Widget, ...]) -> None:
+    def __init__(self, label: str, members: tuple[EntryWidget, ...]) -> None:
         super().__init__("", label=label, always_collapsible=True, inline_label=True, classes="tool-group")
         self.members = members
 
     def reveal(self, visible: bool) -> None:
+        if visible:
+            for row in self.members:
+                row.materialize()
         # The group title lives inside the first row, above its own call.
         for child in self.members[0].children:
             if child is not self:
@@ -410,7 +460,7 @@ class TranscriptView:
     @property
     def reader_at_end(self) -> bool:
         """Whether the reader is following the tail -- asked, never remembered."""
-        return bool(self.container.following_tail)
+        return self._anchor is None and self.container.following_tail
 
     def widget_for(self, entry_id: str) -> Widget | None:
         return self._widgets.get(entry_id)
@@ -426,9 +476,7 @@ class TranscriptView:
         calls = folded = False
         for identity in reversed(window.ids):
             entry = timeline.get(identity)
-            if isinstance(entry, AssistantEntry) and not (
-                entry.content or entry.reasoning or entry.reasoning_ref or entry.body_ref or entry.turn_footer
-            ):
+            if _empty_assistant(entry):
                 continue
             grouped = _groupable(entry)
             if calls and grouped:
@@ -462,6 +510,7 @@ class TranscriptView:
         switching = self._identity != identity
         retired = ()
         if switching:
+            self.container.reset_wheel()
             retired = tuple(widget for widget in self._widgets.values() if widget.parent is self.container)
             self._groups.clear()
             self._widgets.clear()
@@ -533,10 +582,16 @@ class TranscriptView:
             if retired:
                 await self.container.remove_children(retired)
             changed = await self._render_older_notice(state)
-            changed = await self._apply(plan, prepared) or changed
+            regroup = plan.mount or plan.remove or any(
+                isinstance(entry, ToolEntry)
+                or _empty_assistant(entry) != _empty_assistant(self._rendered.get(entry.id))
+                for entry, _ in prepared.values()
+            )
+            groups = _tool_runs(state.timeline, plan.mounted) if regroup else None
+            changed = await self._apply(plan, prepared, groups) or changed
             changed = await self._refresh_changed(plan, prepared) or changed
-            if plan.mount or plan.remove or any(isinstance(entry, ToolEntry) for entry, _ in prepared.values()):
-                await self._group_tools()
+            if groups is not None:
+                await self._group_tools(groups)
             if thinking:
                 stream = state.timeline.get(state.stream_entry_id)
                 if isinstance(stream, AssistantEntry) and stream.reasoning:
@@ -549,6 +604,11 @@ class TranscriptView:
             self.container.follow_tail_after_refresh()
         if changed:
             self.container.load_visible_archive_after_refresh()
+        if (
+            following and plan.mount and isinstance(state, SessionState)
+            and isinstance(state.older, HistoryAvailable) and len(state.timeline) < self.limit
+        ):
+            self.container.call_after_refresh(self.container.fill_short_tail)
         return changed
 
     async def _render_older_notice(self, state: SessionState | HistoryWindow) -> bool:
@@ -579,6 +639,7 @@ class TranscriptView:
         self,
         plan: ViewPlan,
         prepared: dict[str, tuple[Entry, Text | Markdown | None]],
+        groups: dict[str, list[str]] | None,
     ) -> bool:
         removals = []
         for entry_id in plan.remove:
@@ -589,6 +650,8 @@ class TranscriptView:
         if removals:
             await self.container.remove_children(removals)
         mounted = {}
+        # Neighbouring archived calls initially need only their shared heading.
+        deferred = {key for run in groups.values() for key in run} if groups and plan.mount else ()
         for entry_id in plan.mount:
             if entry_id not in prepared:
                 continue
@@ -596,6 +659,7 @@ class TranscriptView:
             widget = entry_widget(
                 entry,
                 body_renderable=body,
+                defer_tool=entry_id in deferred and entry.args_ref is not None,
                 expanded_block_lines=self.expanded_block_lines,
                 assistant_label=self.assistant_label,
                 live_reasoning=self.live_reasoning,
@@ -624,24 +688,18 @@ class TranscriptView:
         self._mounted = plan.mounted
         return bool(removals or mounted)
 
-    async def _group_tools(self) -> None:
-        # Empty assistant records carry tool calls but occupy no transcript row.
-        groups = {}
-        run = []
-        for identity in self._mounted:
-            entry = self._rendered.get(identity)
-            if isinstance(entry, AssistantEntry) and not self._widgets[identity].display:
-                continue
-            if _groupable(entry):
-                run.append(identity)
-                if len(run) == 2:
-                    groups[run[0]] = run
-            else:
-                run = []
+    async def _group_tools(self, groups: dict[str, list[str]]) -> None:
+        pending = []
         for key, group in tuple(self._groups.items()):
             if key not in groups or group.members[0] is not self._widgets[key]:
-                group.reveal(True)
-                await group.remove()
+                for row in group.members:
+                    if row.parent is self.container:
+                        row.display = True
+                        row.materialize()
+                        for child in row.children:
+                            child.display = True
+                if group.is_attached:
+                    pending.append(group.remove())
                 del self._groups[key]
         for key, ids in groups.items():
             members = tuple(self._widgets[i] for i in ids)
@@ -650,14 +708,16 @@ class TranscriptView:
             added = members
             if group is None:
                 group = self._groups[key] = ToolGroup(label, members)
-                await members[0].mount(group, before=0)
+                pending.append(members[0].mount(group, before=0))
             elif group.members == members:
                 continue
             else:
                 previous = set(group.members)
                 added = tuple(row for row in members if row not in previous)
                 for row in previous.difference(members):
-                    row.display = True
+                    if row.parent is self.container:
+                        row.materialize()
+                        row.display = True
                 group.members = members
                 group.label = label
                 group.show("")
@@ -665,6 +725,16 @@ class TranscriptView:
                 group.toggle()
             else:
                 group.reveal(group.expanded)
+        if pending:
+            await asyncio.gather(*pending)
+
+    async def prepare_group_details(self) -> None:
+        pending = [
+            mount for group in self._groups.values() for row in group.members
+            if (mount := row.materialize()) is not None
+        ]
+        if pending:
+            await asyncio.gather(*pending)
 
     def _display_reader(self):
         if self.body_reader is not None:
@@ -788,7 +858,10 @@ class TranscriptView:
             window = self._window(state.timeline)
             if not window.ids or (newer and self._anchor is None):
                 return False
-            anchor = state.timeline.page_anchor(window, size=self.limit, newer=newer)
+            # Keep most rows mounted on large windows. Half a screen per
+            # transition limits the amount of widget work on a single frame.
+            size = min(self.limit, self.container.screen.size.height or self.limit)
+            anchor = state.timeline.page_anchor(window, size=size, newer=newer)
             if not newer and anchor is None:
                 return False
             self._anchor = anchor
@@ -819,6 +892,7 @@ class TranscriptView:
 
     async def go_to_tail(self, state: SessionState | HistoryWindow) -> None:
         self._anchor = None
+        self.container.reset_wheel()
         self.container.resume_live_body()
         async with self._lock:
             await self._render_locked(state)

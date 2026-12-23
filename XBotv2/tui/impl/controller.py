@@ -28,6 +28,8 @@ from XBotv2.tui.impl.config import DEFAULT_RENDER_INTERVAL
 from XBotv2.tui.impl.events import (
     DelegatedApprovals,
     ArchivedThreadOpened,
+    DisplayHistoryLoaded,
+    HistoryPrepended,
     InteractionRequest,
     LocalNotice,
     TranscriptCleared,
@@ -157,7 +159,9 @@ class TuiController:
                 self._invalidate(immediate=False)
                 return
         self._apply_deltas()
-        if isinstance(event, (OpenSessionResponse, ArchivedThreadOpened, HistoryUpdatedEvent, TranscriptCleared)):
+        if isinstance(event, (
+            OpenSessionResponse, ArchivedThreadOpened, DisplayHistoryLoaded, HistoryUpdatedEvent, TranscriptCleared,
+        )):
             self._history_generation += 1
             self._history_state = None
             self._live_trimmed = False
@@ -377,7 +381,10 @@ class TuiController:
             raise ValueError(f"No pending user-input request {request_id!r}")
         await self.transport.respond_user_input(request_id, answer)
 
-    async def _show_history_page(self, *, cursor=None, before_id=None, after_id=None, newer=False) -> bool:
+    async def _show_history_page(
+        self, *, cursor=None, before_id=None, after_id=None, newer=False,
+        retain_limit: int = 0, fill: bool = False,
+    ) -> bool:
         self._history_generation += 1
         generation = self._history_generation
         try:
@@ -401,12 +408,32 @@ class TuiController:
         if not newer:
             kept.reverse()
         truncated = len(kept) < len(page.items)
+        # Include fragments received while the history request was in flight.
+        self._apply_deltas()
         previous = self.transcript
         capacity = max(self._config.history_retention, 2 * self._config.history_window)
         timeline, removed_before, removed_after = previous.timeline.with_page(
             display_timeline(kept), newer=newer, limit=capacity, budget=_HISTORY_TEXT_BUDGET,
         )
         boundary_id = previous.timeline.head_id()
+        # Keep contiguous previews in the bounded live timeline. The renderer
+        # moves its own window; detached history is needed only after eviction.
+        if (
+            retain_limit and len(previous.timeline) < len(timeline) <= self._config.history_retention
+            and (not fill or len(timeline) <= retain_limit)
+            and not (removed_before or removed_after or truncated or self._live_trimmed)
+        ):
+            self.dispatch(HistoryPrepended(timeline, page.older_cursor))
+            moved = not fill and await self._view.page_older(self.state)
+            await self.flush()
+            if (
+                not fill and not moved and boundary_id and generation == self._history_generation
+                and not self._view.reader_at_end
+            ):
+                self._view.reveal_loaded_older(self.state, boundary_id)
+            return True
+        if fill:
+            return False
         old_window = self._history_state
         view = HistoryWindow(
             self.state.session_id, self.state.thread_id, timeline, previous.older,
@@ -437,7 +464,12 @@ class TuiController:
             self._view.reveal_loaded_older(view, boundary_id)
         return True
 
-    async def page_older(self) -> bool:
+    async def page_older(self, *, retain_limit: int = 0, fill: bool = False) -> bool:
+        if fill:
+            older = self.state.older
+            if self._history_state is not None or not isinstance(older, HistoryKnown) or self._live_trimmed:
+                return False
+            return await self._show_history_page(cursor=older.cursor, retain_limit=retain_limit, fill=True)
         generation = self._history_generation
         view = self.transcript
         if await self._view.page_older(view):
@@ -456,12 +488,14 @@ class TuiController:
         # Live-only notices and in-flight entries do not name archive records.
         for entry in self.state.timeline:
             if isinstance(entry, UserEntry) and entry.delivery is Delivery.ACCEPTED:
-                return await self._show_history_page(before_id=entry.id)
+                break
             if isinstance(entry, AssistantEntry) and not entry.streaming and not entry.id.startswith("local:"):
-                return await self._show_history_page(before_id=entry.id)
+                break
             if isinstance(entry, ToolEntry) and entry.status not in OPEN_TOOL_STATUSES:
-                return await self._show_history_page(before_id=entry.id)
-        return False
+                break
+        else:
+            return False
+        return await self._show_history_page(before_id=entry.id, retain_limit=retain_limit)
 
     async def page_newer(self) -> bool:
         generation = self._history_generation

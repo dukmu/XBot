@@ -716,6 +716,18 @@ async def test_paging_up_inside_the_window_asks_the_server_for_nothing(backend: 
     assert backend.page_reads == []
 
 
+async def test_previous_page_keeps_unpainted_stream_fragments(backend: ScriptedBackend) -> None:
+    backend.session = snapshot(history=[human_record("live", "question")], history_cursor="c1")
+    backend.pages = [history_page(human_record("prev", "older"))]
+    control, _ = controller(backend, view=RecordingView(can_move_older=False))
+    await control.connect()
+    control.dispatch(AssistantTextDelta(text="one"))
+    control.dispatch(AssistantTextDelta(text=" two"))
+    assert await control.page_older(retain_limit=100)
+    assert control.state.timeline.head_id() == "prev"
+    assert control.state.timeline.get(control.state.stream_entry_id).content == "one two"
+
+
 async def test_history_failure_keeps_view_and_allows_retry(backend: ScriptedBackend) -> None:
     backend.session = snapshot(history=[human_record("u9", "live")], history_cursor="c1")
     backend.page_error = RuntimeError("server is unreachable")

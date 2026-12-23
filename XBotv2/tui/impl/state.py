@@ -80,6 +80,7 @@ from XBotv2.session.api.protocol import OpenSessionResponse
 from XBotv2.tui.impl.events import (
     ArchivedThreadOpened,
     DisplayHistoryLoaded,
+    HistoryPrepended,
     DelegatedApprovals,
     ConnectionChanged,
     InteractionOpened,
@@ -283,6 +284,10 @@ def reduce(state: SessionState, event: UiEvent, *, now: float | None = None) -> 
         state.turn = summary.session_stats.turns
         state.queue = ()
         state.facts = replace(state.facts, server_turn=ServerTurn.IDLE, turn_open=False)
+
+    elif isinstance(event, HistoryPrepended):
+        state.timeline = event.timeline
+        state.older = _older_from_cursor(event.older_cursor)
 
     elif isinstance(event, DisplayHistoryLoaded):
         state.timeline = display_timeline(event.payload.items)

@@ -228,6 +228,7 @@ class ClampedBlock(VerticalScroll):
         self.head_widget: Static | None = None
         self.body_widget: Static | None = None
         self.set_class(limit_expanded, "bounded")
+        self._apply_disclosure_classes()
         self._apply_height()
 
     # --- what this block is -------------------------------------------
@@ -257,22 +258,18 @@ class ClampedBlock(VerticalScroll):
         return _plain(self.head_widget)
 
     def compose(self) -> ComposeResult:
-        self._apply_disclosure_classes()
         head = self._head_text()
         if head:
             self.head_widget = Static(self._render_head(head), classes="block-head")
             yield self.head_widget
-        self.body_widget = Static(
-            self._renderable
-            if (
-                self._renderable is not None
-                and (self._expanded or not self._plan.collapsible)
-            )
-            else Text(self._plan.body),
-            classes="block-body",
-        )
-        self.body_widget.display = bool(self._plan.body)
-        yield self.body_widget
+        if self._plan.body:
+            self.body_widget = Static(self._body_content(), classes="block-body")
+            yield self.body_widget
+
+    def _body_content(self):
+        if self._renderable is not None and (self._expanded or not self._plan.collapsible):
+            return self._renderable
+        return Text(self._plan.body)
 
     # --- changing it ---------------------------------------------------
     def on_mount(self) -> None:
@@ -443,14 +440,6 @@ class ClampedBlock(VerticalScroll):
     def _apply(self) -> None:
         head = self._head_text()
         head_text = self._render_head(head)
-        body_text = (
-            self._renderable
-            if (
-                self._renderable is not None
-                and (self._expanded or not self._plan.collapsible)
-            )
-            else Text(self._plan.body)
-        )
         if head:
             if self.head_widget is None:
                 self.head_widget = Static(head_text, classes="block-head")
@@ -462,10 +451,18 @@ class ClampedBlock(VerticalScroll):
             head = self.head_widget
             self.head_widget = None
             head.remove()
-        if self.body_widget is not None:
-            if self.body_widget.content != body_text:
-                self.body_widget.update(body_text)
-            self.body_widget.display = bool(self._plan.body)
+        if self._plan.body:
+            content = self._body_content()
+            if self.body_widget is None:
+                self.body_widget = Static(content, classes="block-body")
+                self.mount(self.body_widget)
+            else:
+                if self.body_widget.content != content:
+                    self.body_widget.update(content)
+                self.body_widget.display = True
+        elif self.body_widget is not None and self.body_widget.display:
+            self.body_widget.update(Text())
+            self.body_widget.display = False
         self._apply_disclosure_classes()
         self._apply_height()
 

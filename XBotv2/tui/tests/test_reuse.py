@@ -49,6 +49,7 @@ from XBotv2.tui.impl.events import (
     ConnectionChanged,
     DelegatedApprovals,
     DisplayHistoryLoaded,
+    HistoryPrepended,
     InteractionOpened,
     InteractionResolved,
     InterruptAsked,
@@ -109,6 +110,7 @@ SERVER_SHAPED = {
 }
 
 CLIENT_SIDE = {
+    HistoryPrepended,
     ConnectionChanged,
     DelegatedApprovals,
     LocalNotice,

@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import subprocess
 from collections import deque
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -1624,9 +1625,21 @@ class TuiApp(App[None]):
         assert self.controller is not None
         await self.controller.clear_transcript()
 
-    def _send_terminal_clipboard(self, text: str) -> bool:
+    async def _send_terminal_clipboard(self, text: str) -> bool:
+        # A local Windows clipboard does not depend on terminal OSC 52 support.
+        if not self.is_headless and os.environ.get("WSL_INTEROP") and not os.environ.get("SSH_CONNECTION"):
+            with suppress(OSError):
+                process = await asyncio.create_subprocess_exec(
+                    "/mnt/c/Windows/System32/clip.exe", stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+                await process.communicate(text.encode("utf-16-le"))
+                if process.returncode == 0:
+                    return True
         try:
             self.copy_to_clipboard(text)
+            if self._driver is not None:
+                self._driver.flush()
         except OSError as exc:
             self._notify("copy", f"Could not send text to the terminal clipboard: {exc}", level="warning")
             return False
@@ -1650,7 +1663,7 @@ class TuiApp(App[None]):
         selected = focused.selected_text if isinstance(focused, (Input, TextArea)) else ""
         selected = selected or self.screen.get_selected_text()
         if selected:
-            if self._send_terminal_clipboard(selected):
+            if await self._send_terminal_clipboard(selected):
                 self.screen.clear_selection()
                 self.notify(
                     f"Sent {len(selected)} characters to the terminal clipboard.",
@@ -1895,16 +1908,22 @@ class TuiApp(App[None]):
         ):
             return
         self._history_loading = True
+        scroll = self.view.transcript.container
+        scroll.begin_page()
+
+        def finish() -> None:
+            self._history_loading = False
+            scroll.finish_page()
+            self._update_transcript_navigation()
 
         async def load() -> None:
             try:
                 if event.older:
-                    await self.controller.page_older()
+                    await self.controller.page_older(retain_limit=self.transcript_limit, fill=event.fill)
                 else:
                     await self.controller.page_newer()
             finally:
-                self._history_loading = False
-                self._update_transcript_navigation()
+                self.call_after_refresh(finish)
 
         self.run_worker(load(), name="history-scroll")
 
@@ -1963,6 +1982,9 @@ class TuiApp(App[None]):
                     None,
                 )
         with self.batch_update():
+            if opening and transcript is not None:
+                await transcript.prepare_group_details()
+                blocks = [item for item in self.query(ClampedBlock) if item.collapsible]
             for item in blocks:
                 if item.expanded != opening:
                     if opening and container is not None and isinstance(item, LazyBodyBlock):
