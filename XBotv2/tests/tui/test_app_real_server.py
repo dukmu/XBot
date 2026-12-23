@@ -1427,7 +1427,7 @@ async def test_real_cli_keeps_long_unicode_tool_payload_operable_at_80x24(
             lambda screen: (
                 "▾" in screen
                 and "漢字" in screen
-                and "Command" in screen
+                and "printf" in screen and "Command" not in screen
                 and (not same_frame or "STDOUT / STDERR" in screen)
             ),
             description="the Unicode tool disclosure to expand",
@@ -4191,7 +4191,7 @@ async def test_real_tui_can_open_long_tool_arguments_before_the_result(real_clie
         assert await pilot.click(block.head_widget)
         await wait_for(pilot, lambda: "-INPUT-END" in block.shown_text, description="the full live input")
         assert "Running" in block.head_text
-        assert block.shown_text.startswith("Command\nsleep 3")
+        assert block.shown_text.startswith("sleep 3")
         assert "STDOUT / STDERR" not in block.shown_text
         assert block.head_widget.tooltip is None
 

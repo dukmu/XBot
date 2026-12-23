@@ -46,7 +46,7 @@ from XBotv2.tui.impl.view.blocks import (
     ClampedBlock,
     LazyBodyBlock,
 )
-from XBotv2.tui.impl.view.display import clip_cells, diff_style, terminal_body, terminal_label
+from XBotv2.tui.impl.view.display import diff_style, terminal_body, terminal_label
 from XBotv2.tui.impl.timeline import (
     OPEN_TOOL_STATUSES,
     AssistantEntry,
@@ -936,7 +936,6 @@ def _header(entry: Entry, assistant_label: str) -> Text:
     return Text(terminal_label(label))
 
 
-_SUBJECT_WIDTH = 52
 _TOOL_SUBJECTS = {
     "read": ("Reading", "Read", "Read", ("path", "url")),
     "edit": ("Editing", "Edited", "Edit", ("path",)),
@@ -947,25 +946,27 @@ _TOOL_SUBJECTS = {
 }
 
 
+def _shell_verb(entry: ToolEntry) -> str:
+    if entry.status in OPEN_TOOL_STATUSES:
+        return "Running" if entry.status == "running" else "Preparing"
+    return "Started" if entry.name == "start_shell" and entry.status == "success" else "Ran"
+
+
 def _tool_call_label(entry: ToolEntry) -> str:
     command = entry.args.get("command") or _archived_command(entry)
     if entry.name in {"shell", "start_shell"} and isinstance(command, str) and command.strip():
-        if entry.status in OPEN_TOOL_STATUSES:
-            verb = "Running" if entry.status == "running" else "Preparing"
-        else:
-            verb = "Started" if entry.name == "start_shell" and entry.status == "success" else "Ran"
         first, separator, _ = command.lstrip().partition("\n")
         preview = terminal_label(first).strip() + (" …" if separator else "")
-        return f"● {verb} {clip_cells(preview, 48)}"
+        return f"● {_shell_verb(entry)} {preview}"
     if spec := _TOOL_SUBJECTS.get(entry.name):
         running, done, action, fields = spec
         args = _tool_args(entry)
         subject = " · ".join(terminal_label(args[key]) for key in fields if isinstance(args.get(key), str) and args[key])
         if subject:
             verb = running if entry.status in OPEN_TOOL_STATUSES else done if entry.status == "success" else action
-            return f"● {verb} {clip_cells(subject, _SUBJECT_WIDTH)}"
+            return f"● {verb} {subject}"
     call = terminal_label(entry.name)
-    arguments = _tool_arguments(entry.args)
+    arguments = _tool_arguments(_tool_args(entry))
     if arguments:
         call = f"{call}({arguments})"
     elif entry.args_ref is not None and entry.args_ref.length > 2:
@@ -1012,7 +1013,7 @@ def _tool_outcome_label(entry: ToolEntry, result: str, presentation: tuple[str, 
             if count := edit.get("replacements"):
                 return f"  ⎿ {count} {'replacement' if count == 1 else 'replacements'}"
         return "  ⎿ Done"
-    preview = clip_cells(terminal_label(result.lstrip().partition("\n")[0]), 36)
+    preview = terminal_label(result.lstrip().partition("\n")[0])
     if entry.status == "success":
         summary = preview or "Done"
     else:
@@ -1027,12 +1028,12 @@ def _tool_marker_style(entry: ToolEntry) -> str:
 
 
 def _tool_arguments(args: Mapping[str, Any]) -> str:
-    """One bounded call summary; the complete payload remains in details."""
+    """Compose the summary before clipping to the current terminal width."""
     if not args:
         return ""
     summary = ", ".join(f"{key}: {format_payload(value)}" for key, value in args.items())
     summary = " ".join(summary.split())
-    return clip_cells(terminal_label(summary), 34)
+    return terminal_label(summary)
 
 
 _BODY_PAGE_SIZE = 4096
@@ -1161,22 +1162,25 @@ def _tool_block(
         result = _tool_result(entry, result)
     artifact = _shell_output_artifact(entry) if body_reader else None
     sections = []
-    presentation = _tool_input(entry.name, _tool_args(entry))
+    inputs = _tool_args(entry)
+    presentation = _tool_input(entry.name, inputs)
+    title = _tool_call_label(entry)
+    expanded_title = title
+    if entry.name != "edit" and (inputs or args or entry.text_args):
+        expanded_title = f"● {_shell_verb(entry) if shell else entry.name}"
     if presentation is not None:
         label, value = presentation
-        path_in_title = label.startswith("Changes · ") and cell_len(label.removeprefix("Changes · ")) <= _SUBJECT_WIDTH
-        heading = "" if path_in_title else f"{label}\n"
+        heading = f"{label}\n" if label == "Patch" else ""
         sections.extend(((heading, None, len(heading)), (value, None, len(value))))
     elif entry.text_args:
         key, ref = next(iter(entry.text_args.items()))
-        heading = f"{key.title()}\n"
+        heading = "" if key == "command" else f"{key.title()}\n"
         value = entry.live_args if entry.live_args is not None else ref.preview
         sections.extend(((heading, None, len(heading)), (value, f"argument:{key}", ref.length)))
-    elif args:
-        sections.append(("IN\n", None, 3))
+    elif args and args.strip() != "{}":
         sections.append((args, "args", entry.args_ref.length if entry.args_ref else len(args)))
     if result or artifact:
-        label = ("\n\n" if sections else "") + ("STDOUT / STDERR\n" if shell else "OUTPUT\n")
+        label = ("\n\nSTDOUT / STDERR\n" if shell else "\n\nOUTPUT\n") if sections else ""
         sections.append((label, None, len(label)))
         if artifact is not None:
             sections.append(("", f"artifact:{artifact.id}", artifact.size))
@@ -1184,7 +1188,8 @@ def _tool_block(
             sections.append((result, "result", entry.result_ref.length if entry.result_ref and raw_result == result else len(result)))
 
     options = dict(
-        label=_tool_call_label(entry),
+        label=title,
+        expanded_label=expanded_title,
         classes="tool-call",
         always_show_label=True,
         collapsed_preview=_tool_outcome_label(entry, raw_result if entry.name == "edit" else result, presentation),
@@ -1202,8 +1207,21 @@ def _tool_block(
         renderable = None if presentation is None else _tool_renderable(
             text, diff=presentation[0] == "Patch" or presentation[0].startswith("Changes · "),
         )
+        # A one-line result can replace the disclosure only if the title
+        # already accounts for every input and no hidden body is needed.
+        summary = None
+        spec = _TOOL_SUBJECTS.get(entry.name)
+        visible = ("command",) if shell else spec[3] if spec else inputs
+        complete = not entry.live_args and (inputs or not entry.text_args and args.strip() in {"", "{}"})
+        single = all("\n" not in format_payload(v).rstrip() for v in inputs.values())
+        if complete and single and inputs.keys() <= set(visible) and "\n" not in result.rstrip():
+            outcome = options["collapsed_preview"].removeprefix("  ⎿ ")
+            summary = f"{title}  ·  {outcome}" if outcome and outcome != "Done" else title
+        options["inline_summary"] = summary
         if type(existing) is ClampedBlock:
-            existing.label = options["label"]
+            existing.label = title
+            existing.inline_summary = summary
+            existing.expanded_label = expanded_title
             existing.always_collapsible = bool(text)
             existing.collapsed_preview = options["collapsed_preview"]
             existing.show(text, renderable=renderable, marker_style=options["marker_style"])
@@ -1235,7 +1253,8 @@ def _tool_block(
                     decoded = None
                 if isinstance(decoded, dict) and (formatted := _tool_input(entry.name, decoded)):
                     heading, piece = formatted
-                    pieces[-1] = heading + "\n"
+                    if entry.name == "edit":
+                        piece = heading + "\n" + piece
             elif field == "result" and start == 0 and stop == length and length > len(value):
                 piece = _tool_result(entry, piece)
                 if not piece and pieces:
@@ -1250,7 +1269,8 @@ def _tool_block(
 
     preview = "".join(value[:512] for value, _, _ in sections)
     if isinstance(existing, LazyBodyBlock):
-        existing.label = options["label"]
+        existing.label = title
+        existing.expanded_label = expanded_title
         existing.collapsed_preview = options["collapsed_preview"]
         existing.update_source(preview, length=total, reader=read, unit="", marker_style=options["marker_style"])
         return existing

@@ -662,10 +662,8 @@ async def test_a_tool_result_adopts_its_record_id_without_touching_other_rows() 
         from XBotv2.tui.impl.view.blocks import ClampedBlock
 
         details = widget.query_one(".tool-call", ClampedBlock)
-        assert details.shown_text == "  ⎿ listing", "tool details are folded by default"
-        details.toggle()
         await _pilot.pause()
-        assert "listing" in details.shown_text
+        assert "listing" in details.head_text and not details.collapsible
         assert body_of(last) == "❯ and later", "the last widget is not a dumping ground"
 
 
@@ -1031,3 +1029,28 @@ async def test_history_page_shows_navigation_notice():
         await pilot.pause()
         assert "History" in str(app.view.older_notice.content)
         assert "Scroll up for earlier messages" in str(app.view.older_notice.content)
+
+
+async def test_consecutive_reads_share_one_heading_and_survive_window_eviction():
+    from XBotv2.tui.impl.view.transcript import ToolGroup
+
+    state = build_state(
+        tool_started("a", "read"), ("tool_completed", tool_record("a", "read", "alpha")),
+        tool_started("b", "read"), ("tool_completed", tool_record("b", "read", "beta")),
+    )
+    async with harness(limit=2) as (app, pilot):
+        await app.view.render(state)
+        await pilot.pause()
+        group = app.query_one(ToolGroup)
+        assert "Read 2 files" in group.head_text
+        assert not group.members[1].display
+        await pilot.click(group.head_widget)
+        await pilot.pause()
+        assert group.members[1].display
+        group.toggle()
+        for event in FrameTranslator(session_id=SESSION, thread_id=THREAD).translate(frames(user("m", "next"))[0]):
+            reduce(state, event)
+        await app.view.render(state)
+        await pilot.pause()
+        assert not app.query(ToolGroup)
+        assert app.view.widget_for("tool-b").display

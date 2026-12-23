@@ -48,7 +48,7 @@ settings use the full terminal. Esc returns to the previous view. Ctrl+Q opens q
 
 Up and Down browse the composer's submission history at the edges of the draft. The newest position restores the unsent draft and its cursor. With completion open, the arrows select a suggestion. History includes submitted text and slash commands from the open TUI, plus accepted messages already loaded for the current thread. Reopening a thread can recall its loaded messages. Slash command entries are held in TUI memory. Recall restores the full text and keeps the original submit behavior. Files from the recalled message must be reattached.
 
-`/session` opens a full-page list for the active workspace. Use ↑/↓ to select a
+`/session` opens a full-page list for the active workspace, newest conversation first. Times use the local timezone. The selected row shows the full date and time. Use ↑/↓ to select a
 conversation, Page Up or Page Down to move by a screenful and Enter to open it.
 Press / to filter the loaded page by title, workspace or ID. Esc leaves the
 filter while retaining the query. Use Tab or click to reach the workspace and
@@ -105,9 +105,9 @@ An edit with a complete replacement or patch shows added and removed lines.
 Expand the heading to compare the changes. Green lines start with `+` and red
 lines with `-`, so the diff also works without color.
 
-One tool disclosure opens its input and output in a single scroll area. Input
+Calls that fit on one line show the result next to the action. Longer calls expand in a single scroll area. Adjacent successful reads, shell commands, searches and fetches of the same kind share a heading. Open the group to inspect individual calls. Input
 is available as soon as the tool starts. Output appears when the result arrives.
-Foreground shell output labels the combined stdout and stderr and reads directly
+Foreground shell output combines stdout and stderr and reads directly
 from its text artifact when the tool spills output to disk. Other text artifacts
 can be opened separately. Archive fields page by character offset and artifact
 pages read UTF-8 by byte offset. Click a block's heading to expand or collapse

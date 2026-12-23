@@ -570,17 +570,30 @@ async def test_short_reasoning_remains_a_collapsible_think_block() -> None:
         assert "▸ Think" in block.head_text
 
 
-async def test_short_tool_output_remains_collapsible() -> None:
-    app = EntryHarness(tool(args={"cmd": "pwd"}, result="/repo"))
-    async with app.run_test(size=(80, 24)) as pilot:
+async def test_short_call_fits_then_folds_on_resize_without_repeating_the_command() -> None:
+    command = "echo " + "路径" * 15
+    from XBotv2.session.api.records import DisplayBody
+
+    app = EntryHarness(tool(
+        name="shell", args={"command": command}, result="ok",
+        text_args={"command": DisplayBody(preview=command, length=len(command))},
+    ))
+    async with app.run_test(size=(100, 24)) as pilot:
         await pilot.pause()
         (block,) = blocks_of(app.query_one(EntryWidget))
-        assert block.collapsible
-        assert block.shown_text == "  ⎿ /repo"
+        assert not block.collapsible and block.region.height == 1
+        assert command in block.head_text and "ok" in block.head_text
+        await pilot.resize_terminal(36, 24)
+        await pilot.pause()
+        assert block.collapsible and "▸" in block.head_text
         block.toggle()
         await pilot.pause()
-        assert "IN\ncmd: pwd" in block.shown_text
-        assert "OUTPUT\n/repo" in block.shown_text
+        assert block.shown_text == command + "\n\nSTDOUT / STDERR\nok"
+        assert "echo" not in block.head_text
+        block.toggle()
+        await pilot.resize_terminal(100, 24)
+        await pilot.pause()
+        assert not block.collapsible and block.region.height == 1
 
 
 async def test_an_error_is_never_folded_away() -> None:

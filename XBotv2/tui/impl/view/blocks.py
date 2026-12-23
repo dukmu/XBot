@@ -14,6 +14,7 @@ from dataclasses import dataclass
 
 from XBotv2.core.api.tokens import estimate_text_tokens
 
+from rich.cells import cell_len
 from rich.text import Text
 from typing import ClassVar
 
@@ -28,7 +29,7 @@ from textual.scrollbar import ScrollDown, ScrollTo, ScrollUp
 from textual.widget import Widget
 from textual.widgets import Static
 from XBotv2.tui.impl.config import DEFAULT_EXPANDED_BLOCK_LINES as BLOCK_MAX_LINES
-from XBotv2.tui.impl.view.display import terminal_body, terminal_label
+from XBotv2.tui.impl.view.display import clip_cells, terminal_body, terminal_label
 
 #: How many lines a collapsed block previews.
 BLOCK_PREVIEW_LINES = 2
@@ -189,6 +190,8 @@ class ClampedBlock(VerticalScroll):
         preview_lines: int = BLOCK_PREVIEW_LINES,
         inline_label: bool = False,
         collapsed_preview: str | None = None,
+        inline_summary: str | None = None,
+        expanded_label: str | None = None,
         **kwargs,
     ) -> None:
         super().__init__(**kwargs)
@@ -205,6 +208,9 @@ class ClampedBlock(VerticalScroll):
         self.preview_lines = preview_lines
         self.inline_label = inline_label
         self.collapsed_preview = collapsed_preview
+        self.inline_summary = inline_summary
+        self.expanded_label = expanded_label
+        self._row_width = 0
         self._expanded = expanded or (streaming and auto_expand_streaming)
         self._manual_expanded: bool | None = True if expanded else None
         self._plan = plan_block(
@@ -404,17 +410,34 @@ class ClampedBlock(VerticalScroll):
         self.scroll_relative(y=-distance if older else distance, animate=False, immediate=True)
         return True
 
+    def on_resize(self) -> None:
+        if not self.inline_label or self._row_width == self.content_size.width:
+            return
+        self._row_width = self.content_size.width
+        self._replan(streaming=self._plan.streaming)
+        self._apply()
+
     def _replan(self, *, streaming: bool = False) -> None:
+        label = self.expanded_label if self._expanded and self.expanded_label else self.label
+        preview = self.collapsed_preview
+        if self.inline_label and self._row_width:
+            width = self._row_width
+            if self.inline_summary and not self._expanded and cell_len(self.inline_summary) <= width:
+                self._plan = BlockPlan(self.inline_summary, "", 1, False)
+                return
+            label = clip_cells(label, max(1, width - 3))
+            if preview:
+                preview = clip_cells(preview, width)
         self._plan = plan_block(
             self._text,
-            label=self.label,
+            label=label,
             expanded=self._expanded,
             streaming=streaming,
             always_collapsible=self.always_collapsible,
             max_lines=self.max_lines,
             preview_lines=self.preview_lines,
             inline_label=self.inline_label,
-            collapsed_preview=self.collapsed_preview,
+            collapsed_preview=preview,
         )
 
     def _apply(self) -> None:
