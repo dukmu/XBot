@@ -557,23 +557,22 @@ async def test_blank_session_projection_tracks_turn_and_clear(
         assert all(item["session_id"] != "blank-summary" for item in members.json()["sessions"])
 
     workspace_events = http_app.state.test_context.workspace_events
-    subscription = workspace_events.subscribe(workspace_events.sequence)
+    cursor = workspace_events.sequence
+    subscription = workspace_events.subscribe(cursor)
     await _submit_turn(client, http_app, "blank-summary", "main", {
         "request_id": "blank-turn",
         "content": "engage this session",
     })
     changes = [
-        (await asyncio.wait_for(anext(subscription), timeout=1)).change,
-        (await asyncio.wait_for(anext(subscription), timeout=1)).change,
+        (await asyncio.wait_for(anext(subscription), timeout=1)).change
+        for _ in range(workspace_events.sequence - cursor)
     ]
-    engaged = next(
-        change for change in changes
-        if isinstance(change, SessionResourceChanged)
-    )
-    assert engaged.session.blank is False
-    assert engaged.added is True
+    updates = [change for change in changes if isinstance(change, SessionResourceChanged)]
+    assert updates[0].session.blank is False and updates[0].added
     listed = (await client.get("/sessions")).json()["sessions"]
-    assert next(item for item in listed if item["session_id"] == "blank-summary")["blank"] is False
+    summary = next(item for item in listed if item["session_id"] == "blank-summary")
+    assert summary["blank"] is False
+    assert updates[-1].session.last_interaction_at == summary["last_interaction_at"]
 
     cleared = await client.post(
         "/sessions/blank-summary/threads/main/history/clear",
@@ -7088,3 +7087,23 @@ async def test_configuration_accepts_unknown_owner_over_http(client, http_app, m
     assert result.json()["content"] == {"value": "updated"}
     cleanup[0]()
     assert (await client.get(url)).status_code == 404
+
+
+async def test_session_recency_uses_main_turns_across_pages_not_title_edits(client, http_app):
+    for session_id in ("z-first", "a-second"):
+        opened = await client.post("/sessions", json={"session_id": session_id, "thread_id": "main"})
+        assert opened.status_code == 200
+        await _submit_turn(client, http_app, session_id, "main", {"content": "hello", "request_id": session_id})
+
+    first = (await client.get("/sessions", params={"limit": 1})).json()
+    latest, = first["sessions"]
+    assert latest["session_id"] == "a-second" and latest["last_interaction_at"]
+    params = {"limit": 1, "cursor": first["next_cursor"]}
+    older, = (await client.get("/sessions", params=params)).json()["sessions"]
+    assert older["session_id"] == "z-first"
+    assert older["last_interaction_at"] < latest["last_interaction_at"]
+    renamed = await client.patch("/sessions/z-first", json={"title": "New name"})
+    assert renamed.json()["last_interaction_at"] == older["last_interaction_at"]
+    await _submit_turn(client, http_app, "z-first", "main", {"content": "again", "request_id": "again"})
+    latest = (await client.get("/sessions")).json()["sessions"][0]
+    assert latest["session_id"] == "z-first" and latest["last_interaction_at"] > older["last_interaction_at"]

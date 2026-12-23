@@ -115,7 +115,7 @@ async def test_unavailable_model_keeps_the_error_in_the_transcript(
         await settle(pilot)
         assert "Model unavailable" in status_text(app)
         assert "/settings" not in status_text(app)
-        assert "warning(model)" in transcript_text(app)
+        assert "! " in transcript_text(app)
         assert message in transcript_text(app)
         app.query_one("#composer", Composer).load_text("/debug")
         await pilot.press("enter")
@@ -182,6 +182,7 @@ async def test_the_app_boots_and_shows_a_status_line() -> None:
         await settle(pilot)
         assert app.controller is not None
         assert "p/m" in status_text(app)
+        assert not app.query_one("#jump-to-bottom").display
         assert not app.query("#thinking-activity")
 
 
@@ -494,7 +495,8 @@ async def test_escape_denies_a_permission_instead_of_abandoning_it() -> None:
         assert "Run a command" in panel.description_text
         assert f"Auto-review · {request.review_reason}" in panel.description_text
         assert all(row.tooltip is None for row in panel.query(".selection-row"))
-        assert "! Auto-review · shell · Awaiting human review" in transcript_text(app)
+        assert "Awaiting human review" not in transcript_text(app)
+        assert not app.query_one(Composer).display
         assert "Approval required" in status_text(app)
 
         await pilot.press("escape")
@@ -1294,7 +1296,9 @@ async def test_slash_session_without_an_argument_opens_a_picker() -> None:
         await settle(pilot)
         assert bool(app.query(SelectionPanel))
         values = [option.value for option in app.query_one(SelectionPanel).model.options]
-        assert values == ["one", "two", "\0archived"]
+        assert values == ["one", "two"]
+        assert app.query_one(SelectionPanel).region.height == app.screen.size.height
+        assert app.query_one("#selection-links").is_on_screen
 
 
 @pytest.mark.parametrize("action", ["archive", "restore", "delete"])
@@ -1379,7 +1383,7 @@ async def test_question_mark_opens_shortcuts_and_stays_literal_in_a_draft() -> N
         await settle(pilot)
         panel = app.query_one(SelectionPanel)
         assert panel.title_text == "Keyboard shortcuts"
-        assert "Ctrl+O expands" in panel.description_text
+        assert "Ctrl+O         Expand or fold details" in panel.description_text
         await pilot.press("escape")
         await pilot.press("q", "question_mark")
         assert composer.text == "q?"
@@ -1768,7 +1772,9 @@ async def test_streamed_reasoning_renders_as_a_think_block_through_completion() 
             block for block in app.query(ClampedBlock) if block.label == "Think"
         ]
         assert len(think_blocks) == 1
-        assert "deliberating" in think_blocks[0].body_widget.content.plain
+        assert think_blocks[0].shown_text == ""
+        await pilot.click(think_blocks[0].head_widget)
+        assert "deliberating" in think_blocks[0].shown_text
         assert "the answer" in transcript_text(app)
 
 
@@ -1842,6 +1848,7 @@ async def test_scrolled_thinking_can_be_closed_by_its_heading(navigation) -> Non
     reasoning = "\n".join(f"thought {index}" for index in range(45))
     async with app.run_test(size=(90, 24)) as pilot:
         await settle(pilot)
+        app.view.transcript.set_live_reasoning(True)
         history = "\n".join(f"previous answer row {index}" for index in range(35))
         app.controller.dispatch(AssistantTextDelta(text=history))
         app.controller.dispatch(AssistantRecord.model_validate(assistant_record("previous", history)))
@@ -1898,6 +1905,7 @@ async def test_short_terminal_keeps_the_active_thinking_heading_in_view() -> Non
     app = app_for(ScriptedBackend())
     async with app.run_test(size=(80, 12)) as pilot:
         await settle(pilot)
+        app.view.transcript.set_live_reasoning(True)
         app.controller.dispatch(AssistantReasoningDelta(text="one thought\n" * 40))
         await settle(pilot)
         block = app.query_one(".reasoning", ClampedBlock)
@@ -1930,7 +1938,8 @@ async def test_detail_off_only_shows_the_streaming_think_heading() -> None:
     app = app_for(backend)
     async with app.run_test(size=(100, 24)) as pilot:
         await settle(pilot)
-        assert "⎿ visible preview" in transcript_text(app)
+        app.view.transcript.set_live_reasoning(True)
+        assert "visible preview" in transcript_text(app)
         assert "SECRET-OUTPUT" not in transcript_text(app)
         await pilot.press("ctrl+o")
         await settle(pilot)
@@ -1944,13 +1953,13 @@ async def test_detail_off_only_shows_the_streaming_think_heading() -> None:
         composer.load_text("/detail off")
         await pilot.press("enter")
         await settle(pilot)
-        assert think.head_text == "▸ Think · 1 line streaming"
+        assert think.head_text == "▸ Think · 1 line · ≈5 tokens streaming"
         assert think.shown_text == ""
         assert "SECRET-OUTPUT" in transcript_text(app)
 
         app.controller.dispatch(AssistantReasoningDelta(text="\nsecond thought"))
         await settle(pilot)
-        assert think.head_text == "▸ Think · 2 lines streaming"
+        assert think.head_text == "▸ Think · 2 lines · ≈10 tokens streaming"
         assert think.shown_text == ""
         assert think.head_widget.tooltip is None
 
@@ -1972,7 +1981,7 @@ async def test_a_nonsense_block_argument_reports_usage_and_changes_nothing() -> 
         await pilot.press("enter")
         await settle(pilot)
         assert "Usage: /detail [on|off|toggle]" in transcript_text(app)
-        assert "deliberating" in transcript_text(app), "nothing was hidden"
+        assert "▸ Think" in transcript_text(app) and "deliberating" not in transcript_text(app)
 
 
 # --- the queued follow-ups panel ------------------------------------------
@@ -2408,9 +2417,10 @@ async def test_status_uses_the_tui_report_with_the_server_catalog_present() -> N
         assert transcript.region == previous_region
         assert app._active_panel is None
         report = transcript_text(app)
-        assert "Context and thread usage" in report
-        assert "Cache hit rate" in report
-        assert "Input rate" in report and "Output rate" in report
+        assert "Model" in report and "0% used" in report
+        assert "Unavailable" not in report and "Last turn" not in report
+        assert "Thread usage" not in report
+        assert not app.query_one("#jump-to-bottom").display
         assert backend.command_calls == []
         await pilot.press("x")
         assert app.query_one("#composer", Composer).text == "x"
@@ -2701,7 +2711,7 @@ async def test_shell_stdout_artifact_pages_inside_one_disclosure() -> None:
         block.toggle()
         await settle(pilot)
         assert calls == [("tool-output", "artifact:tool_results/output", 0)]
-        assert block.shown_text.startswith("IN\n{}\n\nSTDOUT / STDERR\nshell body")
+        assert block.shown_text.startswith("shell body")
         assert block.action_next_body_page()
         await settle(pilot)
         assert len(calls) == 2 and calls[1][2] > 0
@@ -2772,7 +2782,8 @@ async def test_panels_share_controls_and_preserve_the_composer_draft(opening: st
         assert panel.region.height > 0
         if opening in {"permission", "question"}:
             assert transcript.region.bottom <= panel.region.y
-            assert panel.region.bottom <= composer.region.y
+            assert not composer.display
+            assert panel.region.bottom <= app.query_one("#bottom-bar").region.y
         else:
             assert panel.parent.id == "overlay-panel"
             assert transcript.region == transcript_region
@@ -2825,3 +2836,52 @@ async def test_statusline_changes_order_previews_and_persists(tmp_path) -> None:
         await settle(pilot)
         assert read_status_line(path, ()) == ("session-id", "model")
         assert status_text(app).startswith(SESSION)
+
+
+async def test_session_scope_uses_the_workspace_for_each_page_and_all_can_leave_it(monkeypatch):
+    backend = ScriptedBackend(session_catalog=[summary("one")])
+    original = backend.list_sessions
+    roots = []
+
+    async def load(**kwargs):
+        roots.append(kwargs["workspace_root"])
+        return await original(**kwargs)
+
+    monkeypatch.setattr(backend, "list_sessions", load)
+    app = app_for(backend, workspace="/work")
+    async with app.run_test(size=(70, 22)) as pilot:
+        await settle(pilot)
+        await app._cmd_session("")
+        await settle(pilot)
+        assert roots == [app.workspace] and roots[0]
+        await pilot.press("escape")
+        await settle(pilot)
+        await app._cmd_session("all")
+        await settle(pilot)
+        assert roots[-1] is None
+
+
+async def test_full_page_session_navigation_keeps_scope_links_and_draft():
+    backend = ScriptedBackend(session_catalog=[summary(str(i), title=f"Task {i}") for i in range(45)])
+    app = app_for(backend, workspace="/work")
+    async with app.run_test(size=(88, 30)) as pilot:
+        await settle(pilot)
+        composer = app.query_one(Composer)
+        composer.load_text("draft")
+        await app._cmd_session("")
+        await settle(pilot)
+        panel = app.query_one(SelectionPanel)
+        assert panel.query_one("#selection-list").size.height > 12
+        await pilot.press("pagedown")
+        await settle(pilot)
+        assert panel.model.index > 12
+        await pilot.resize_terminal(39, 18)
+        await settle(pilot)
+        assert panel.query_one(".selection-row.selected").is_on_screen
+        assert panel.query_one("#selection-hint").is_on_screen
+        assert await pilot.click("#selection-links Button")
+        await settle(pilot)
+        assert app.query_one(SelectionPanel).links[0].label == "Current workspace"
+        await pilot.press("escape")
+        await settle(pilot)
+        assert composer.text == "draft" and composer.input.has_focus

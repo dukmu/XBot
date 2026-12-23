@@ -1,6 +1,6 @@
 # Compatibility and supported environments
 
-The Python release line starts with the 0.0.2 candidate. Each interface has
+Python XBot 0.0.3 uses the contracts below. Each interface has
 its own version. An application version alone cannot select a wire format.
 
 | Surface | Supported contract | Verification |
@@ -9,7 +9,7 @@ its own version. An application version alone cannot select a wire format.
 | Configuration | YAML declaration list in `xcore.yaml` and overlays keyed by plugin ID | `tests/core/test_plugin_config_catalog.py` checks coverage, templates and revision conflicts |
 | HTTP and SSE | `xbot.v4` for shared operations and `xbotv2.v3` for Python resources | Negotiate through `POST /hello`. See [HTTP API](http-api.md) for routes and stream envelopes |
 | ACP | Protocol 1 over stdio | Inspect the capabilities in the initialization response. [ACP](../acp_plugin/doc/design.md) and `tests/acp` cover the editor flow |
-| Persistence | SQLite user version 4, thread Rollout batch version 2 | [Upgrade and recovery](releases.md) and `scripts.verify_upgrade` |
+| Persistence | SQLite user version 5, thread Rollout batch version 2 | [Upgrade and recovery](releases.md) and `scripts.verify_upgrade` |
 | Extensions | `xbot.plugins.v1` package entry points, public owner APIs and XCore declarations | Build and run the [independent sample](../.agents/skills/xbot-plugin-development/references/first-plugin.md) |
 
 ## Compatibility rules
@@ -46,15 +46,20 @@ public store has no in-place DDL migration interface for external plugins.
 
 ## Platform boundary
 
-The tested release environment is Linux x86-64 with CPython 3.13. File
-storage requires POSIX locking, atomic replacement, directory synchronization
-and a local filesystem suitable for SQLite WAL. The sandbox also requires
-a functioning bubblewrap installation. Browser tools require the optional
-Playwright package and a matching Chromium. The built Web client ships in
-the wheel. Node and npm are needed only to rebuild it.
+Use a local filesystem suitable for SQLite WAL and atomic replacement.
+POSIX hosts use flock and synchronize directories after publication. On
+Windows, separate open handles compete for a byte-range lock. File data is
+flushed before replacement, but Windows has no equivalent directory fsync
+in this implementation. Keep independent backups for power-loss recovery.
 
-Termux, macOS and native Windows have no release certification for this
-candidate. Native Windows lacks the current POSIX locking implementation.
-Test the server, TUI, restart, migration and sandbox on each target before
-adding it to the supported matrix. A mobile browser viewport test exercises
-the Web client and says nothing about an Android terminal installation.
+The [platform workflow](releases.md#platform-and-client-acceptance) checks
+one wheel on Ubuntu 24.04 with Python 3.11, macOS and Windows with Python
+3.13. Its scope covers installation, bundled Web assets, opening the session
+catalog twice, storage access and migration rollback. Linux x86-64 with
+Python 3.13 also runs the local terminal and browser suites.
+
+Sandboxed commands require bubblewrap. Browser tools need Playwright and a
+matching Chromium. Node and npm are needed only to rebuild the Web client.
+Validate terminal interaction, server restart, tools and sandbox behavior
+on each target before promising full platform support. Termux still needs
+a device run.

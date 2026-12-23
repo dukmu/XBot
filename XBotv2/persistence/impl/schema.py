@@ -4,7 +4,7 @@ import re
 
 
 APPLICATION_ID = 0x58424442
-FORMAT_VERSION = 4
+FORMAT_VERSION = 5
 
 _NAME = re.compile(r"[a-z][a-z0-9_]{0,63}\Z")
 

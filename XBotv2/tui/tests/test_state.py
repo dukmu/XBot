@@ -1079,9 +1079,9 @@ def test_turn_summary_uses_server_totals_when_some_events_were_missed() -> None:
     )
     first = state.timeline.get("local:turn-summary:1").text
     second = state.timeline.get("local:turn-summary:2").text
-    assert "100 in / 12 out" in first and "1 model request" in first
-    assert "300 in / 7 out" in second and "3 model requests" in second
-    assert "5 cache-miss in" in second
+    assert "100 in / 12 out" in first and "requests" not in first
+    assert "300 in / 7 out" in second and "3 requests" in second
+    assert "98% cache hit" in second
     assert state.last_turn_metrics.tokens.input == 5
 
 
@@ -1092,20 +1092,14 @@ def test_permission_request_blocks_the_turn_visibly() -> None:
     state = session(connected(), turn_started(), InteractionOpened(permission_request()))
     assert derive(state.facts) is Status.APPROVAL_REQUIRED
     assert state.pending_interactions == {"r1": permission_request()}
-    entry = next(iter(state.timeline))
-    assert isinstance(entry, NoticeEntry)
-    assert "ID: r1" in entry.text
-    assert "bash" in entry.text
+    assert not list(state.timeline)  # The pending prompt is in the approval panel.
 
 
 def test_user_input_request_blocks_the_turn_visibly() -> None:
     state = session(connected(), turn_started(), InteractionOpened(user_input_request()))
     assert derive(state.facts) is Status.WAITING_USER
-    entry = next(iter(state.timeline))
-    assert isinstance(entry, NoticeEntry)
-    assert "ID: q1" in entry.text
-    assert "Which one?" in entry.text
-    assert "A — the first" in entry.text
+    assert state.pending_interactions == {"q1": user_input_request()}
+    assert not list(state.timeline)
 
 
 def test_a_permission_prompt_outranks_a_question() -> None:

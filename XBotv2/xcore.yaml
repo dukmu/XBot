@@ -186,7 +186,7 @@
             input_modalities: [text, image]
             extra_body: {}
             mock_responses: []
-          - model: gpt-6.2-astra
+          - model: gpt-6.3-astra
             temperature: null
             max_context_tokens: 480000
             max_output_tokens: 128000

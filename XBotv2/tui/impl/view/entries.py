@@ -46,7 +46,7 @@ from XBotv2.tui.impl.view.blocks import (
     ClampedBlock,
     LazyBodyBlock,
 )
-from XBotv2.tui.impl.view.display import clip_cells, terminal_body, terminal_label
+from XBotv2.tui.impl.view.display import diff_style, terminal_body, terminal_label
 from XBotv2.tui.impl.timeline import (
     OPEN_TOOL_STATUSES,
     AssistantEntry,
@@ -79,6 +79,12 @@ EntryWidget > .attachments {
     color: $text-muted;
 }
 EntryWidget > .turn-footer { height: auto; }
+EntryWidget.report {
+    border-left: solid ansi_bright_black;
+    padding-left: 1;
+}
+EntryWidget.report > .report-summary { height: auto; }
+EntryWidget.report > .report-section-first { margin-top: 1; }
 EntryWidget > .body, EntryWidget > .reasoning {
     height: auto;
     width: 1fr;
@@ -86,6 +92,7 @@ EntryWidget > .body, EntryWidget > .reasoning {
 EntryWidget.error > .body, EntryWidget.notice > .body {
     padding-left: 2;
 }
+EntryWidget.notice > ClampedBlock.body { padding-left: 0; }
 EntryWidget > .attachments { padding-left: 2; }
 EntryWidget ClampedBlock:focus {
     border-left: none;
@@ -319,10 +326,8 @@ _DELIVERY_NOTES: dict[Delivery, str] = {
 
 #: Notices the user explicitly asked for: reference output, not chatter.
 _REQUESTED_REPORTS = frozenset({"help", "status", "jobs", "client", "provider"})
-_NOTICE_HEADERS = {
-    "interaction:permission": "? Permission required",
-    "interaction:user_input": "? Question",
-}
+_INTERACTIONS = frozenset({"interaction:permission", "interaction:user_input"})
+
 
 _MARKDOWN_INLINE_MARKERS: tuple[str, ...] = ("```", "##", "**")
 _MARKDOWN_INLINE = re.compile(r"`[^`\n]+`|\*[^*\n]+\*|_[^_\n]+_|\[[^\]\n]+\]\([^)]+\)")
@@ -344,17 +349,19 @@ def entry_header(entry: Entry, *, assistant_label: str = "Assistant") -> str:
             return entry.text
         if entry.notice_kind == "status" and not _inline_notice(entry):
             return "/status"
-        if entry.notice_kind in _NOTICE_HEADERS:
-            return _interaction_summary(entry)
+        if entry.notice_kind in _INTERACTIONS:
+            return entry.text
         if entry.notice_kind in {"completion_notice", "turn_summary", "permission_review"}:
             return entry.text
         if entry.level in {"warning", "error", "debug"}:
-            return f"{entry.level}({entry.source or entry.notice_kind})"
+            if entry.level == "debug":
+                return f"debug({entry.source or entry.notice_kind})"
+            return (entry.source or entry.notice_kind).replace("_", " ").capitalize()
         if entry.notice_kind == "client_message":
             return entry.source or "Notice"
-        return _NOTICE_HEADERS.get(entry.notice_kind, entry.notice_kind)
+        return entry.notice_kind
     if isinstance(entry, ErrorEntry):
-        return f"error({entry.source})"
+        return f"{entry.source.replace('_', ' ').capitalize()} error"
     raise TypeError(f"Unsupported entry: {entry!r}")
 
 
@@ -374,9 +381,9 @@ def entry_body(entry: Entry) -> str:
             parts.append(f"result: {format_payload(entry.result)}")
         return "\n".join(parts)
     if isinstance(entry, NoticeEntry):
-        if entry.notice_kind in {"context", "permission_review"} or entry.body_field == "summary":
+        if _folded_notice(entry) or entry.notice_kind == "permission_review":
             return entry.detail
-        if entry.notice_kind in _NOTICE_HEADERS or _inline_notice(entry):
+        if entry.notice_kind in _INTERACTIONS or _inline_notice(entry):
             return ""
         return f"{entry.text}\n{entry.detail}".strip() if entry.detail else entry.text
     if isinstance(entry, ErrorEntry):
@@ -388,24 +395,10 @@ def _inline_notice(entry: NoticeEntry) -> bool:
     return entry.body_ref is None and not entry.detail and "\n" not in entry.text
 
 
-def _interaction_summary(entry: NoticeEntry) -> str:
-    """Keep the prompt details in the interaction panel, then retain its outcome."""
-    title = _NOTICE_HEADERS[entry.notice_kind]
-    lines = entry.text.splitlines()
-    if lines and lines[0].startswith("ID: "):
-        lines = lines[1:]
-    else:
-        return title
-    resolution = lines.pop() if lines and lines[-1].startswith("→ ") else ""
-    if entry.notice_kind == "interaction:permission" and lines:
-        subject, separator, _reason = lines[0].partition(": ")
-        description = " ".join(lines) if resolution or not separator else subject
-    elif resolution:
-        description = " ".join(line for line in lines if not re.match(r"^\d+\. ", line))
-    else:
-        description = ""
-    parts = [title, description, resolution, entry.detail]
-    return " · ".join(part for part in parts if part)
+def _folded_notice(entry: NoticeEntry) -> bool:
+    return entry.notice_kind == "context" or entry.body_field == "summary" or (
+        entry.notice_kind == "goal" and entry.level == "info" and bool(entry.detail)
+    )
 
 
 def block_label(entry: Entry) -> str:
@@ -413,7 +406,7 @@ def block_label(entry: Entry) -> str:
     if isinstance(entry, ToolEntry):
         return "Output"
     if isinstance(entry, NoticeEntry):
-        return entry.text if entry.notice_kind == "context" else entry.notice_kind
+        return entry.text if _folded_notice(entry) else entry.notice_kind
     return "output"
 
 
@@ -433,6 +426,8 @@ def clamped(entry: Entry) -> bool:
 
 
 def entry_classes(entry: Entry) -> str:
+    if isinstance(entry, NoticeEntry) and entry.notice_kind == "status" and not _inline_notice(entry):
+        return "entry notice report"
     return f"entry {entry.kind.value}"
 
 
@@ -594,12 +589,26 @@ def entry_widget(
     of length; folding it would make the final response look like diagnostics.
     """
     children: list[Widget] = []
-    if isinstance(entry, ToolEntry):
+    if isinstance(entry, NoticeEntry) and entry.notice_kind == "status" and not _inline_notice(entry):
+        summary = Text()
+        for line in entry.text.splitlines():
+            if summary:
+                summary.append("\n")
+            summary.append(line[:13], style="dim")
+            summary.append(line[13:])
+        children.append(Static(summary, classes="report-summary"))
+        children.extend(
+            ClampedBlock(body, label=label, always_collapsible=True, preview_lines=0,
+                         classes="report-section-first" if index == 0 else "",
+                         max_lines=expanded_block_lines, limit_expanded=True)
+            for index, (label, body) in enumerate(entry.sections)
+        )
+    elif isinstance(entry, ToolEntry):
         children.append(_tool_block(
             entry, body_reader=body_reader, expanded_block_lines=expanded_block_lines,
         ))
         children.extend(_tool_artifact_blocks(entry, expanded_block_lines, body_reader))
-    elif isinstance(entry, NoticeEntry) and entry.notice_kind == "context":
+    elif isinstance(entry, NoticeEntry) and _folded_notice(entry):
         children.append(_body_block(
             entry, entry.detail, renderable=body_renderable,
             max_lines=expanded_block_lines, body_reader=body_reader,
@@ -673,9 +682,9 @@ def _body_block(
         return LazyBodyBlock(
             body_ref.preview, length=body_ref.length,
             reader=lambda offset: body_reader(entry.id, entry.body_field, offset),
-            label=block_label(entry), classes="body", max_lines=max_lines, limit_expanded=True,
+            label=block_label(entry), classes="body", max_lines=max_lines, limit_expanded=True, preview_lines=0,
         )
-    if isinstance(entry, NoticeEntry) and entry.notice_kind == "context":
+    if isinstance(entry, NoticeEntry) and _folded_notice(entry):
         return ClampedBlock(
             body, label=block_label(entry), classes="body",
             always_collapsible=True, preview_lines=0, max_lines=max_lines, limit_expanded=True,
@@ -796,7 +805,7 @@ def _reasoning_block(
         return LazyBodyBlock(
             entry.reasoning.strip(), length=ref.length,
             reader=lambda offset: body_reader(entry.id, "reasoning", offset),
-            label="Think", classes="reasoning", always_show_label=True,
+            label="Think", classes="reasoning", always_show_label=True, preview_lines=0,
             max_lines=max_lines, limit_expanded=True, expanded=expanded,
         )
     return ClampedBlock(
@@ -809,7 +818,7 @@ def _reasoning_block(
         expanded=expanded,
         streaming=entry.streaming,
         auto_expand_streaming=live_reasoning,
-        preview_lines=0 if entry.streaming and not live_reasoning else BLOCK_PREVIEW_LINES,
+        preview_lines=0,
         max_lines=max_lines, limit_expanded=True,
     )
 
@@ -832,7 +841,7 @@ async def _sync_reasoning(
         return
     if isinstance(existing, ClampedBlock) and not isinstance(existing, LazyBodyBlock) and ref is None:
         existing.auto_expand_streaming = live_reasoning
-        existing.preview_lines = 0 if entry.streaming and not live_reasoning else BLOCK_PREVIEW_LINES
+        existing.preview_lines = 0
         existing.show(entry.reasoning.strip(), streaming=entry.streaming)
         return
     expanded = False
@@ -917,28 +926,47 @@ def _header(entry: Entry, assistant_label: str) -> Text:
     if isinstance(entry, ErrorEntry):
         return Text(f"× {terminal_label(label)}", style="red")
     if isinstance(entry, NoticeEntry):
-        if entry.notice_kind in _NOTICE_HEADERS:
-            return Text(terminal_label(label))
+        if entry.notice_kind in _INTERACTIONS:
+            return Text(terminal_label(label), style="dim not bold")
         markers = {"warning": ("!", "yellow"), "error": ("×", "red"), "debug": ("·", "dim")}
         marker, style = markers.get(entry.level, ("•", "dim not bold"))
         if _inline_notice(entry) and entry.text and label != entry.text:
-            label = f"{label} · {entry.text}" if entry.level in markers or entry.source else entry.text
+            label = f"{entry.source} · {entry.text}" if entry.source else entry.text
         return Text(f"{marker} {terminal_label(label)}", style=style)
     return Text(terminal_label(label))
+
+
+_TOOL_SUBJECTS = {
+    "read": ("Reading", "Read", "Read", ("path", "url")),
+    "edit": ("Editing", "Edited", "Edit", ("path",)),
+    "web_search": ("Searching", "Searched", "Search", ("query",)),
+    "web_fetch": ("Fetching", "Fetched", "Fetch", ("url",)),
+    "subagent": ("Agent", "Agent", "Agent", ("action", "agent", "thread_id")),
+    "interact": ("Agent", "Agent", "Agent", ("action", "thread_id")),
+}
+
+
+def _shell_verb(entry: ToolEntry) -> str:
+    if entry.status in OPEN_TOOL_STATUSES:
+        return "Running" if entry.status == "running" else "Preparing"
+    return "Started" if entry.name == "start_shell" and entry.status == "success" else "Ran"
 
 
 def _tool_call_label(entry: ToolEntry) -> str:
     command = entry.args.get("command") or _archived_command(entry)
     if entry.name in {"shell", "start_shell"} and isinstance(command, str) and command.strip():
-        if entry.status in OPEN_TOOL_STATUSES:
-            verb = "Running" if entry.status == "running" else "Preparing"
-        else:
-            verb = "Started" if entry.name == "start_shell" and entry.status == "success" else "Ran"
         first, separator, _ = command.lstrip().partition("\n")
         preview = terminal_label(first).strip() + (" …" if separator else "")
-        return f"● {verb} {clip_cells(preview, 48)}"
+        return f"● {_shell_verb(entry)} {preview}"
+    if spec := _TOOL_SUBJECTS.get(entry.name):
+        running, done, action, fields = spec
+        args = _tool_args(entry)
+        subject = " · ".join(terminal_label(args[key]) for key in fields if isinstance(args.get(key), str) and args[key])
+        if subject:
+            verb = running if entry.status in OPEN_TOOL_STATUSES else done if entry.status == "success" else action
+            return f"● {verb} {subject}"
     call = terminal_label(entry.name)
-    arguments = _tool_arguments(entry.args)
+    arguments = _tool_arguments(_tool_args(entry))
     if arguments:
         call = f"{call}({arguments})"
     elif entry.args_ref is not None and entry.args_ref.length > 2:
@@ -963,21 +991,29 @@ def _archived_command(entry: ToolEntry) -> str:
         return matched[1]
 
 
-def _tool_outcome_label(entry: ToolEntry, result: str) -> str:
+def _tool_outcome_label(entry: ToolEntry, result: str, presentation: tuple[str, str] | None) -> str:
     if entry.status in OPEN_TOOL_STATUSES:
         return ""
     if entry.name == "edit" and entry.status == "success":
         try:
             edit = json.loads(result)
-        except ValueError:
+        except (ValueError, RecursionError):
             edit = None
+        if isinstance(edit, dict) and edit.get("changed") is False:
+            return "  ⎿ No changes"
+        if presentation and (presentation[0] == "Patch" or presentation[0].startswith("Changes · ")):
+            lines = presentation[1].splitlines()
+            if presentation[0] == "Patch":
+                lines = lines[2:]
+            added = sum(line.startswith("+") for line in lines)
+            removed = sum(line.startswith("-") for line in lines)
+            if added or removed:
+                return f"  ⎿ +{added} −{removed} lines"
         if isinstance(edit, dict):
-            if edit.get("changed") is False:
-                return "  ⎿ No changes"
             if count := edit.get("replacements"):
                 return f"  ⎿ {count} {'replacement' if count == 1 else 'replacements'}"
         return "  ⎿ Done"
-    preview = clip_cells(terminal_label(result.lstrip().partition("\n")[0]), 36)
+    preview = terminal_label(result.lstrip().partition("\n")[0])
     if entry.status == "success":
         summary = preview or "Done"
     else:
@@ -992,36 +1028,40 @@ def _tool_marker_style(entry: ToolEntry) -> str:
 
 
 def _tool_arguments(args: Mapping[str, Any]) -> str:
-    """One bounded call summary; the complete payload remains in details."""
+    """Compose the summary before clipping to the current terminal width."""
     if not args:
         return ""
     summary = ", ".join(f"{key}: {format_payload(value)}" for key, value in args.items())
     summary = " ".join(summary.split())
-    return clip_cells(terminal_label(summary), 34)
+    return terminal_label(summary)
 
 
 _BODY_PAGE_SIZE = 4096
 
 
-def _tool_input(entry: ToolEntry) -> tuple[str, str] | None:
+def _tool_args(entry: ToolEntry) -> Mapping[str, Any]:
     args = entry.args
     ref = entry.args_ref
     if not args and ref is not None and ref.length == len(ref.preview):
         try:
             decoded = json.loads(ref.preview)
-        except ValueError:
-            return None
+        except (ValueError, RecursionError):
+            return {}
         if isinstance(decoded, dict):
-            args = decoded
+            return decoded
+    return args
+
+
+def _tool_input(name: str, args: Mapping[str, Any]) -> tuple[str, str] | None:
     command = args.get("command")
-    if entry.name in {"shell", "start_shell"} and isinstance(command, str):
+    if name in {"shell", "start_shell"} and isinstance(command, str):
         metadata = [f"{key}: {format_payload(value)}" for key, value in args.items() if key != "command" and value is not None]
         return "Command", command + ("\n\n" + "\n".join(metadata) if metadata else "")
-    if entry.name == "edit" and isinstance(args.get("path"), str):
+    if name == "edit" and isinstance(args.get("path"), str):
         path = args["path"]
-        if args.get("mode") == "patch" and isinstance(args.get("patch"), str):
+        if isinstance(args.get("patch"), str):
             return "Patch", args["patch"]
-        if args.get("mode") == "replace" and all(isinstance(args.get(key), str) for key in ("old_text", "new_text")):
+        if all(isinstance(args.get(key), str) for key in ("old_text", "new_text")):
             diff = list(unified_diff(
                 args["old_text"].splitlines(keepends=True),
                 args["new_text"].splitlines(keepends=True),
@@ -1030,6 +1070,8 @@ def _tool_input(entry: ToolEntry) -> tuple[str, str] | None:
             return f"Changes · {path}", "\n".join(line.removesuffix("\n") for line in diff[2:] if not line.startswith("@@ "))
         if isinstance(args.get("content"), str):
             return f"Contents · {path}", args["content"]
+    if args:
+        return "IN", format_payload(args).rstrip()
     return None
 
 
@@ -1040,12 +1082,8 @@ def _tool_renderable(text: str, *, diff: bool) -> Text:
             rendered.append("\n")
         if line in {"Command", "Patch"} or line.startswith(("Changes · ", "Contents · ")):
             style = "bold"
-        elif line.startswith(("@@", "--- ", "+++ ")) and diff:
-            style = "dim"
-        elif line.startswith(("+", "-")) and diff:
-            style = "green" if line.startswith("+") else "red"
         else:
-            style = ""
+            style = diff_style(line) if diff else ""
         rendered.append(line, style=style)
     return rendered
 
@@ -1074,6 +1112,27 @@ def _tool_artifact_blocks(entry: ToolEntry, max_lines: int, body_reader) -> list
     ]
 
 
+def _tool_result(entry: ToolEntry, raw: str) -> str:
+    """Format a whole result once. Shell output is always literal."""
+    if entry.name in {"shell", "start_shell"} or not raw.lstrip().startswith(("{", "[")):
+        return raw
+    try:
+        payload = json.loads(raw)
+        if entry.name == "edit" and entry.status == "success" and isinstance(payload, dict):
+            # Keep actual diagnostics. File details and changes already appear in the diff.
+            if payload.get("changed") is False:
+                return "No changes"
+            payload = {key: value for key, value in payload.items() if key not in {
+                "ok", "changed", "created", "mtime", "size_bytes", "line_count",
+                "replacements", "sha256", "path", "resolved_path",
+            }}
+            if not payload:
+                return ""
+        return format_payload(payload).rstrip()
+    except (ValueError, RecursionError):
+        return raw
+
+
 def _tool_block(
     entry: ToolEntry,
     *,
@@ -1097,35 +1156,43 @@ def _tool_block(
         if entry.result not in ("", None)
         else ""
     )
-    shell = entry.name == "shell"
+    raw_result = result
+    shell = entry.name in {"shell", "start_shell"}
+    if entry.result_ref is None or entry.result_ref.length == len(result):
+        result = _tool_result(entry, result)
     artifact = _shell_output_artifact(entry) if body_reader else None
     sections = []
-    presentation = _tool_input(entry)
+    inputs = _tool_args(entry)
+    presentation = _tool_input(entry.name, inputs)
+    title = _tool_call_label(entry)
+    expanded_title = title
+    if entry.name != "edit" and (inputs or args or entry.text_args):
+        expanded_title = f"● {_shell_verb(entry) if shell else entry.name}"
     if presentation is not None:
         label, value = presentation
-        heading = f"{label}\n"
+        heading = f"{label}\n" if label == "Patch" else ""
         sections.extend(((heading, None, len(heading)), (value, None, len(value))))
     elif entry.text_args:
         key, ref = next(iter(entry.text_args.items()))
-        heading = f"{key.title()}\n"
+        heading = "" if key == "command" else f"{key.title()}\n"
         value = entry.live_args if entry.live_args is not None else ref.preview
         sections.extend(((heading, None, len(heading)), (value, f"argument:{key}", ref.length)))
-    elif args:
-        sections.append(("IN\n", None, 3))
+    elif args and args.strip() != "{}":
         sections.append((args, "args", entry.args_ref.length if entry.args_ref else len(args)))
     if result or artifact:
-        label = ("\n\n" if sections else "") + ("STDOUT / STDERR\n" if shell else "OUTPUT\n")
+        label = ("\n\nSTDOUT / STDERR\n" if shell else "\n\nOUTPUT\n") if sections else ""
         sections.append((label, None, len(label)))
         if artifact is not None:
             sections.append(("", f"artifact:{artifact.id}", artifact.size))
         else:
-            sections.append((result, "result", entry.result_ref.length if entry.result_ref else len(result)))
+            sections.append((result, "result", entry.result_ref.length if entry.result_ref and raw_result == result else len(result)))
 
     options = dict(
-        label=_tool_call_label(entry),
+        label=title,
+        expanded_label=expanded_title,
         classes="tool-call",
         always_show_label=True,
-        collapsed_preview=_tool_outcome_label(entry, result),
+        collapsed_preview=_tool_outcome_label(entry, raw_result if entry.name == "edit" else result, presentation),
         preview_lines=0,
         inline_label=True,
         max_lines=expanded_block_lines,
@@ -1140,8 +1207,21 @@ def _tool_block(
         renderable = None if presentation is None else _tool_renderable(
             text, diff=presentation[0] == "Patch" or presentation[0].startswith("Changes · "),
         )
+        # A one-line result can replace the disclosure only if the title
+        # already accounts for every input and no hidden body is needed.
+        summary = None
+        spec = _TOOL_SUBJECTS.get(entry.name)
+        visible = ("command",) if shell else spec[3] if spec else inputs
+        complete = not entry.live_args and (inputs or not entry.text_args and args.strip() in {"", "{}"})
+        single = all("\n" not in format_payload(v).rstrip() for v in inputs.values())
+        if complete and single and inputs.keys() <= set(visible) and "\n" not in result.rstrip():
+            outcome = options["collapsed_preview"].removeprefix("  ⎿ ")
+            summary = f"{title}  ·  {outcome}" if outcome and outcome != "Done" else title
+        options["inline_summary"] = summary
         if type(existing) is ClampedBlock:
-            existing.label = options["label"]
+            existing.label = title
+            existing.inline_summary = summary
+            existing.expanded_label = expanded_title
             existing.always_collapsible = bool(text)
             existing.collapsed_preview = options["collapsed_preview"]
             existing.show(text, renderable=renderable, marker_style=options["marker_style"])
@@ -1159,12 +1239,27 @@ def _tool_block(
             if start >= stop:
                 continue
             if stop <= len(value):
-                pieces.append(value[start:stop])
+                piece = value[start:stop]
             else:
                 page = await body_reader(entry.id, field, start, limit=stop - start)
                 if page.offset != start or (page.next_offset or page.total) != stop:
                     raise ValueError("Tool body range is no longer available")
-                pieces.append(page.content)
+                piece = page.content
+            # Decode only complete fields. Keep paging in the original character offsets.
+            if field == "args" and start == 0 and stop == length:
+                try:
+                    decoded = json.loads(piece)
+                except (ValueError, RecursionError):
+                    decoded = None
+                if isinstance(decoded, dict) and (formatted := _tool_input(entry.name, decoded)):
+                    heading, piece = formatted
+                    if entry.name == "edit":
+                        piece = heading + "\n" + piece
+            elif field == "result" and start == 0 and stop == length and length > len(value):
+                piece = _tool_result(entry, piece)
+                if not piece and pieces:
+                    pieces.pop()  # Also omit the empty OUTPUT heading.
+            pieces.append(piece)
         return DisplayBodyPage(
             content="".join(pieces),
             offset=offset,
@@ -1173,13 +1268,16 @@ def _tool_block(
         )
 
     preview = "".join(value[:512] for value, _, _ in sections)
-    unit = "" if artifact else "chars"
     if isinstance(existing, LazyBodyBlock):
-        existing.label = options["label"]
+        existing.label = title
+        existing.expanded_label = expanded_title
         existing.collapsed_preview = options["collapsed_preview"]
-        existing.update_source(preview, length=total, reader=read, unit=unit, marker_style=options["marker_style"])
+        existing.update_source(preview, length=total, reader=read, unit="", marker_style=options["marker_style"])
         return existing
-    return LazyBodyBlock(preview, length=total, reader=read, unit=unit, **options)
+    return LazyBodyBlock(
+        preview, length=total, reader=read,
+        render_page=partial(_tool_renderable, diff=entry.name == "edit"), **options,
+    )
 
 
 async def _sync_tool_block(

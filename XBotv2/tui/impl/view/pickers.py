@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+from pathlib import PurePath
 from typing import Sequence
 from XBotv2.session.api.contracts import SessionSummary, ThreadSummary
 from XBotv2.tui.impl.view.selection import Option
@@ -33,11 +35,17 @@ def session_options(
     items: Sequence[SessionSummary], *, current: str = ""
 ) -> tuple[Option, ...]:
     """Rows for ``/session``: one per stored session."""
-    return tuple(
-        Option(
+    today = datetime.now().date()
+
+    def row(item: SessionSummary) -> Option:
+        when = datetime.fromisoformat(item.last_interaction_at).astimezone() if item.last_interaction_at else None
+        return Option(
             value=item.session_id,
+            time_label=when.strftime("%H:%M" if when.date() == today else "%Y-%m-%d") if when else "",
+            column=PurePath(item.workspace_root).name,
             label=item.title or item.session_id,
             detail=_detail(
+                when.strftime("%Y-%m-%d %H:%M") if when else "",
                 item.session_id,
                 "current" if item.session_id == current else "",
                 "damaged" if item.unreadable else item.status,
@@ -56,8 +64,8 @@ def session_options(
                 else ""
             ),
         )
-        for item in items
-    )
+
+    return tuple(row(item) for item in items)
 
 
 def thread_options(

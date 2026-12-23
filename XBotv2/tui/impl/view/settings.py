@@ -20,10 +20,11 @@ from textual.widget import Widget
 from textual.widgets import Button, Checkbox, DataTable, Input, OptionList, Select, Static, TextArea
 
 from XBotv2.client import XBotClientError
+from XBotv2.core.api.domain import merge_json_objects
 from XBotv2.config.api.outline import OutlineEdit, OutlineNode, document_outline, edit_outline_value
 from XBotv2.config.api.protocol import ListEditRequest, MappingEditRequest
 from XBotv2.config.api.collection_edit import edit_outline_list, edit_outline_mapping
-from XBotv2.tui.impl.view.display import terminal_body, terminal_label
+from XBotv2.tui.impl.view.display import diff_style, terminal_body, terminal_label
 from XBotv2.tui.impl.view.panel import Panel, panel_heading
 from XBotv2.tui.impl.view.plugin_config import FieldKey, SchemaField, collection_item, schema_field, schema_fields
 
@@ -60,8 +61,9 @@ SettingsPanel { width: 100%; height: 1fr; }
 .settings-field-value { height: 1; color: $text-muted; }
 .settings-field-action { height: 1; min-width: 5; border: none !important; }
 .settings-field-open { height: 1; width: auto; border: none !important; }
-#settings-add-row { height: 3; }
-#settings-add-key { width: 1fr; }
+#settings-add-row { height: 1; margin: 1 0; }
+#settings-add-row Button { height: 1; min-width: 9; border: none !important; }
+#settings-add-key { width: 1fr; height: 1; border: none !important; padding: 0 1; }
 #settings-message { height: auto; }
 #settings-actions { height: 1; align-horizontal: right; }
 #settings-actions Button { height: 1; min-width: 5; margin-left: 1; border: none !important; }
@@ -70,9 +72,17 @@ SettingsPanel.narrow #settings-body { layout: vertical; }
 SettingsPanel.narrow #settings-resources { width: 100%; max-width: 100%; height: 4; }
 SettingsPanel.narrow #settings-filter { margin: 0; }
 SettingsPanel.narrow #settings-content { width: 100%; padding-left: 0; }
+SettingsPanel.narrow #settings-toolbar { margin: 0; }
+SettingsPanel.narrow.nested #settings-resources { display: none; }
+SettingsPanel.narrow.nested #settings-scope { width: 13; }
+SettingsPanel.narrow #settings-help { height: auto; max-height: 2; }
+.settings-field-label { text-wrap: nowrap; text-overflow: ellipsis; }
+#settings-message { color: ansi_cyan; }
+SettingsPanel.narrow #settings-actions Button { width: 100%; margin: 0; padding: 0; }
+SettingsPanel.narrow #settings-actions.with-inherit { grid-size: 3; }
 SettingsPanel.narrow #settings-actions {
     layout: grid;
-    grid-size: 3;
+    grid-size: 4;
     grid-columns: 1fr;
     grid-rows: 1;
     height: auto;
@@ -80,12 +90,20 @@ SettingsPanel.narrow #settings-actions {
 """
 
 
+class SettingsDiff(TextArea):
+    def get_line(self, line_index: int) -> Text:
+        line = super().get_line(line_index)
+        if style := diff_style(line.plain):
+            line.stylize(style)
+        return line
+
+
 class SettingsPanel(Panel[None]):
     """Browse and edit server-described configuration without resource-specific logic."""
 
     DEFAULT_CSS = SETTINGS_CSS
     BINDINGS: ClassVar[list[BindingType]] = [
-        ("ctrl+s", "save", "Save"),
+        Binding("ctrl+s", "save", "Save", priority=True),
         Binding("ctrl+d", "discard", "Discard", priority=True),
         ("ctrl+o", "outline", "Nodes"),
         Binding("ctrl+f", "find", "Find in source", priority=True),
@@ -167,6 +185,13 @@ class SettingsPanel(Panel[None]):
 
     def on_resize(self, event: Resize) -> None:
         self.set_class(event.size.width < 60, "narrow")
+        if self._form_path:
+            self._update_heading()
+
+    def _update_heading(self) -> None:
+        parts = [self.resource.title, *(part.label for part in self._form_path)]
+        title = parts[-1] if self.has_class("narrow") else " / ".join(parts)
+        self.query_one("#settings-heading", Static).update(terminal_label(title))
 
     def _refresh_list(self) -> None:
         query = self.query_one("#settings-filter", Input).value.casefold().strip()
@@ -256,10 +281,11 @@ class SettingsPanel(Panel[None]):
         self._find_index = None
         if self.document is None:
             return
+        self.set_class(bool(self._form_path), "nested")
         heading = self.query_one("#settings-heading", Static)
         field = self._form_path[-1] if self._form_path else None
-        title = " / ".join([self.resource.title, *(part.label for part in self._form_path)])
-        heading.update(terminal_label(title))
+        self._update_heading()
+        # Keep the full source available on demand, outside the editable document.
         heading.tooltip = Text(terminal_label(self.document.source)) if self.document.source else None
         description = str(field.schema.get("description") or "") if field else self.resource.description
         if self.resource.read_only:
@@ -341,10 +367,18 @@ class SettingsPanel(Panel[None]):
         title = Static(terminal_label(field.label), classes="settings-field-label", markup=False)
         action_id = f"settings-field-action-{index}"
         self._actions[action_id] = field
-        label = ("Reset" if declared else "Remove") if present else "Override"
+        inherited = field.name in self._form_inherited()
+        if present:
+            label = "Inherit" if inherited else "Reset" if declared else "Remove"
+        else:
+            label = "Customize" if inherited else "Set"
         action = Button(label, id=action_id, classes="settings-field-action",
                         disabled=disabled, compact=True)
-        children: list[Widget] = [Horizontal(title, action, classes="settings-field-header")]
+        header = [title]
+        if not declared and not disabled and collection_item(self._form_schema()) is not None:
+            header.append(Button("Copy", id=f"settings-copy-{index}", classes="settings-field-action", compact=True))
+        header.append(action)
+        children: list[Widget] = [Horizontal(*header, classes="settings-field-header")]
         if description := field.schema.get("description"):
             children.append(Static(terminal_body(str(description)), classes="settings-field-help", markup=False))
         if present:
@@ -361,7 +395,8 @@ class SettingsPanel(Panel[None]):
                 children.append(_field_control(field, value, control_id, disabled=disabled))
         else:
             value = _inherited_label(field, self._inherited(field))
-            children.append(Static(f"Inherited  {terminal_label(value)}", classes="settings-field-value", markup=False))
+            source = "Inherited" if inherited else "Default" if "default" in field.schema else ""
+            children.append(Static(f"{source}  {terminal_label(value)}" if source else "Not set", classes="settings-field-value", markup=False))
         return Vertical(*children, classes="settings-field")
 
     def _focus_source(self) -> None:
@@ -395,6 +430,8 @@ class SettingsPanel(Panel[None]):
                 self._focus_source()
         elif name == "settings-add":
             await self._add_form_entry()
+        elif name.startswith("settings-copy-"):
+            await self._add_form_entry(source=self._actions[name.replace("-copy-", "-field-action-")])
         elif name in self._actions:
             field = self._actions[name]
             if self._invalid - {field.name}:
@@ -410,6 +447,9 @@ class SettingsPanel(Panel[None]):
                     values[field.name] = _default_value(field)
             self._invalid.discard(field.name)
             self._message("")
+            if not present and field.kind in {"object", "array"}:
+                await self._open_field(field)
+                return
             await self._render_editor()
             target = name if present else name.replace("-action", "")
             if control := self.query_one_optional(f"#{target}", Widget):
@@ -424,17 +464,21 @@ class SettingsPanel(Panel[None]):
                 if self._form_read_only() or field.schema.get("readOnly") is True:
                     return
                 values[field.name] = _default_value(field)
-            self._form_path.append(field)
-            await self._render_editor()
-            self._focus_source()
-            if not self.query_one_optional("#settings-text", TextArea):
-                self.query_one("#settings-mode", Button).focus()
+            await self._open_field(field)
+
+    async def _open_field(self, field: SchemaField) -> None:
+        self._form_path.append(field)
+        await self._render_editor()
+        source = self.query_one_optional("#settings-text", TextArea)
+        if source is None:
+            source = self.query_one_optional("#settings-add-key", Input)
+        (source or self.query_one("#settings-mode", Button)).focus()
 
     @on(Input.Submitted, "#settings-add-key")
     async def add_key_submitted(self) -> None:
         await self._add_form_entry()
 
-    async def _add_form_entry(self) -> None:
+    async def _add_form_entry(self, *, source: SchemaField | None = None) -> None:
         if self._invalid:
             self._message("Correct the invalid value before adding an entry.")
             return
@@ -447,11 +491,27 @@ class SettingsPanel(Panel[None]):
             key = len(values)
         else:
             key = self.query_one("#settings-add-key", Input).value.strip()
-            if not key or key in values or key in self._form_inherited() or key in (schema.get("properties") or {}):
+            reserved = set(values) | set(self._form_inherited()) | set(schema.get("properties") or {})
+            if source is not None and not key:
+                key = f"{source.name}-copy"
+                suffix = 2
+                while key in reserved:
+                    key = f"{source.name}-copy-{suffix}"
+                    suffix += 1
+            if not key or key in reserved:
                 self._message("Enter a new, unique key.")
                 return
         field = schema_field(key, item, self.document.config_schema)
-        value = copy.deepcopy(field.schema.get("default", _default_value(field)))
+        if source is None:
+            value = copy.deepcopy(field.schema.get("default", _default_value(field)))
+        elif isinstance(values, list):
+            value = copy.deepcopy(values[source.name])
+        else:
+            inherited = self._inherited(source)
+            current = values.get(source.name, inherited)
+            if isinstance(inherited, dict) and isinstance(current, dict) and current is not inherited:
+                current = merge_json_objects(inherited, current)
+            value = copy.deepcopy(current)
         if isinstance(values, list):
             values.append(value)
         else:
@@ -563,10 +623,10 @@ class SettingsPanel(Panel[None]):
         self._preview_focus = self.app.focused or self.query_one("#settings-review", Button)
         for child in editor.children:
             child.display = False
-        preview = TextArea(difference, id="settings-preview", read_only=True)
+        preview = SettingsDiff(difference, id="settings-preview", read_only=True)
         await editor.mount(preview)
         preview.focus()
-        self._message("Ctrl+G returns to the draft · Ctrl+S saves")
+        self._message("")
         self._refresh_actions()
 
     async def _close_preview(self) -> None:
@@ -633,16 +693,21 @@ class SettingsPanel(Panel[None]):
             self.query_one(f"#settings-{name}", Button).display = not table_view
         help_line = self.query_one("#settings-help", Static)
         help_line.display = not table_view
-        help_line.update(
-            "Ctrl+F find · Ctrl+G review · Ctrl+S save" if self.query_one_optional("#settings-text")
-            else "Ctrl+G review · Ctrl+S save"
-        )
+        if self._preview_focus is not None:
+            hint = "Ctrl+G Edit · Ctrl+S Save"
+        else:
+            hint = "Ctrl+G Review · Ctrl+S Save"
+            if self.query_one_optional("#settings-text"):
+                hint = "Ctrl+F Find · " + hint
+        help_line.update(hint)
         save = self.query_one("#settings-save", Button)
+        dirty = self._dirty()
+        save.label = "Save •" if dirty else "Save"
         save.disabled = (
             self.read_only
             or self._busy
             or self.document is None
-            or not self._dirty()
+            or not dirty
             or bool(self._invalid)
             or self._conflict
             or bool(self._outline)
@@ -652,6 +717,7 @@ class SettingsPanel(Panel[None]):
         )
         inherit = self.query_one("#settings-inherit", Button)
         inherit.display = self.document is not None and self.document.inherited is False
+        self.query_one("#settings-actions").set_class(inherit.display, "with-inherit")
         inherit.disabled = not self._can_inherit()
         review = self.query_one("#settings-review", Button)
         review.disabled = (

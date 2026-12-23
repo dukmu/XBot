@@ -51,6 +51,13 @@ _AUTHENTICATION_ERRORS = (
 )
 
 
+# Some gateways send a typed failure inside a successful SSE response.
+TRANSIENT_STREAM_CODES = frozenset({
+    "server_error", "internal_server_error", "overloaded_error", "rate_limit_error",
+    "rate_limit_exceeded", "service_unavailable", "timeout", "502001",
+})
+
+
 def normalize_sdk_provider_error(error: Exception) -> ProviderError:
     """Convert an SDK exception into the provider-neutral Core error value."""
     status_code = _status_code(error)
@@ -74,7 +81,9 @@ def normalize_sdk_provider_error(error: Exception) -> ProviderError:
     return ProviderError(
         code=code,
         message=str(error) or type(error).__name__,
-        retryable=retryable_provider_error(error, status_code),
+        retryable=retryable_provider_error(error, status_code) or (
+            status_code in (None, 200) and code in TRANSIENT_STREAM_CODES
+        ),
         category=category,
         provider_details=_provider_details(payload, status_code),
     )
@@ -169,6 +178,8 @@ def _payload_text(payload: Mapping[str, JsonValue] | None, field: str) -> str:
     value = payload.get(field)
     if value is None:
         return ""
+    if field == "code" and type(value) is int:
+        return str(value)
     if not isinstance(value, str):
         raise TypeError(f"Provider SDK error {field} must be text or None")
     return value

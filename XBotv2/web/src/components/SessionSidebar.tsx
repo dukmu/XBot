@@ -262,6 +262,11 @@ function SessionItem({
                     <b>{session.title}</b>
                     {session.workspace_root && <small>{session.workspace_root}</small>}
                   </span>
+                  {session.last_interaction_at && (
+                    <time dateTime={session.last_interaction_at} title={new Date(session.last_interaction_at).toLocaleString()}>
+                      {new Date(session.last_interaction_at).toLocaleDateString(undefined, {month: "short", day: "numeric"})}
+                    </time>
+                  )}
                   <small>{session.thread_count}</small>
                   <ChevronRight size={13} />
                 </button>

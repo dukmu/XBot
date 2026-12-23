@@ -16,6 +16,7 @@ scroll container, which is the only thing that actually knows.
 from __future__ import annotations
 
 import asyncio
+from itertools import groupby
 from weakref import ReferenceType, ref
 
 from rich.markdown import Markdown
@@ -309,6 +310,33 @@ def older_history_label(older: OlderHistory) -> str | None:
     return None
 
 
+class ToolGroup(ClampedBlock):
+    """Fold consecutive completed calls without copying their bodies or changing history."""
+
+    def __init__(self, label: str, members: tuple[Widget, ...]) -> None:
+        super().__init__("", label=label, always_collapsible=True, inline_label=True, classes="tool-group")
+        self.members = members
+
+    def reveal(self, visible: bool) -> None:
+        # The group title lives inside the first row, above its own call.
+        for block in self.members[0].query(".tool-call"):
+            block.display = visible
+        for row in self.members[1:]:
+            row.display = visible
+
+    def toggle(self) -> None:
+        super().toggle()
+        self.reveal(self.expanded)
+
+
+_GROUP_LABELS = {
+    "read": "Read {n} files",
+    "shell": "Ran {n} commands",
+    "web_search": "Searched {n} times",
+    "web_fetch": "Fetched {n} pages",
+}
+
+
 class TranscriptView:
     """Owns the mounted window over one timeline."""
 
@@ -330,8 +358,9 @@ class TranscriptView:
         self.limit = limit
         self.expanded_block_lines = expanded_block_lines
         self.assistant_label = assistant_label
-        self.live_reasoning = True
+        self.live_reasoning = False
         self._widgets: dict[str, Widget] = {}
+        self._groups: dict[str, ToolGroup] = {}
         self._mounted: tuple[str, ...] = ()
         # The reader's only view of what the client does not hold. It is mounted
         # only while there is something to say, and always ahead of the first
@@ -401,6 +430,7 @@ class TranscriptView:
         retired = ()
         if switching:
             retired = tuple(widget for widget in self._widgets.values() if widget.parent is self.container)
+            self._groups.clear()
             self._widgets.clear()
             self._rendered.clear()
             self._mounted = ()
@@ -472,6 +502,8 @@ class TranscriptView:
             changed = await self._render_older_notice(state)
             changed = await self._apply(plan, prepared) or changed
             changed = await self._refresh_changed(plan, prepared) or changed
+            if plan.mount or plan.remove or any(isinstance(entry, ToolEntry) for entry, _ in prepared.values()):
+                await self._group_tools()
             if thinking:
                 stream = state.timeline.get(state.stream_entry_id)
                 if isinstance(stream, AssistantEntry) and stream.reasoning:
@@ -558,6 +590,42 @@ class TranscriptView:
                 )
         self._mounted = plan.mounted
         return bool(removals or mounted)
+
+    async def _group_tools(self) -> None:
+        def category(identity):
+            entry = self._rendered.get(identity)
+            if (isinstance(entry, ToolEntry) and entry.status == "success" and not entry.turn_footer
+                    and not entry.media and not entry.artifacts):
+                return _GROUP_LABELS.get(entry.name)
+            return None
+
+        groups = {}
+        for label, ids in groupby(self._mounted, key=category):
+            if label:
+                members = tuple(ids)
+                if len(members) > 1:
+                    groups[members[0]] = ("● " + label.format(n=len(members)), tuple(self._widgets[i] for i in members))
+        for key, group in tuple(self._groups.items()):
+            if key not in groups or group.members[0] is not groups[key][1][0]:
+                group.reveal(True)
+                await group.remove()
+                del self._groups[key]
+        for key, (label, members) in groups.items():
+            group = self._groups.get(key)
+            if group is None:
+                group = self._groups[key] = ToolGroup(label, members)
+                await members[0].mount(group, before=0)
+            elif group.members == members:
+                continue
+            else:
+                group.reveal(True)
+                group.members = members
+                group.label = label
+                group.show("")
+            if not group.expanded and any(b.expanded for row in members for b in row.query(".tool-call")):
+                group.toggle()
+            else:
+                group.reveal(group.expanded)
 
     def _display_reader(self):
         if self.body_reader is not None:

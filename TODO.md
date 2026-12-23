@@ -1,6 +1,6 @@
 # Python XBot 路线图
 
-当前基线为 0.0.2。后续版本按实际兼容性和发布验收决定。旧清单记录的 JSON 快照、已合并的模块和阶段性结论可用 `git show a748894b:TODO.md` 查阅。当前接口以[用户和开发手册](XBotv2/docs/README.md)及[支持范围](XBotv2/docs/compatibility.md)为准。
+当前基线为 0.0.3。后续版本按实际兼容性和发布验收决定。旧清单记录的 JSON 快照、已合并的模块和阶段性结论可用 `git show a748894b:TODO.md` 查阅。当前接口以[用户和开发手册](XBotv2/docs/README.md)及[支持范围](XBotv2/docs/compatibility.md)为准。
 
 ## 一　版本基线
 
@@ -26,7 +26,8 @@
 
 - [x] Textual 命令列表显示选中项的用法。展开工具后保留标题，滚动时按当前视口加载历史正文。
 - [x] Web 按需加载公式渲染器。手机与桌面视口覆盖重连、审批、长历史和队列。
-- [ ] 分别在 Termux、macOS、Windows 验证安装、浏览器、终端、会话恢复和沙箱。原生 Windows 需要先补齐 POSIX 锁与文件操作的替代实现。
+- [x] [跨平台验收](https://github.com/dukmu/XBot/actions/runs/49113902717)用同一份 wheel 检查 Ubuntu、macOS、Windows 的安装、Web 资源、会话列表、存储与迁移回滚。
+- [ ] 完成 Termux 实机验收，并验证 macOS、Windows 上的浏览器、终端交互、会话恢复和沙箱能力。
 - [ ] C++ 恢复开发时再验证跨运行时会话接续、工作区工具和配置差异。本轮仅发布 Python。
 
 ## 五　长期兼容性

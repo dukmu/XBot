@@ -6,10 +6,9 @@ The task directories in this folder are copied from:
 - Revision: `1025086a446653702b80cfb48babbeec35db6b2c`
 - Intended use: research evaluation of the XBot harness
 
-All 106 official task directories are included. Their prompts, fixtures, hooks,
-ground truth, rubrics, and deterministic oracle files are retained together.
-Inspect uses the prompts, fixtures, lifecycle hooks, and oracle directly; the
-copied HarnessBench runner and LLM process grader are not used.
+This snapshot contains 106 tasks, including image tasks 008 and 013.
+Inspect runs the tasks and calls the official HarnessBench process grader.
+`../grading/default_rubric.py` is copied from the same revision.
 
 `xbot-background-shell` is an XBot-specific task stored alongside the imported
 subset. It evaluates the session-owned background shell and notification flow

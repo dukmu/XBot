@@ -57,8 +57,6 @@ from XBotv2.goal.api.models import (
     GoalSnapshot,
     GoalState,
     GoalStats,
-    MAX_GOAL_CHECKPOINT_CHARS,
-    MAX_GOAL_OBJECTIVE_CHARS,
     MAX_GOAL_ROUNDS,
     NoGoal,
     PausedGoal,
@@ -171,8 +169,6 @@ class GoalService:
         progress, next_action = progress.strip(), next_action.strip()
         if not progress or not next_action:
             return failed_text("invalid_checkpoint", "A checkpoint needs concrete progress and a next action")
-        if max(len(progress), len(next_action)) > MAX_GOAL_CHECKPOINT_CHARS:
-            return failed_text("invalid_checkpoint", f"Each checkpoint field must fit within {MAX_GOAL_CHECKPOINT_CHARS} characters")
         async with self._lock:
             current = await self._read_state()
             if not isinstance(current, ActiveGoal) or not self._armed:
@@ -298,11 +294,6 @@ class GoalService:
             return failed_text("invalid_objective", "Goal objective must not be empty")
         if round_limit is not None and not 1 <= round_limit <= MAX_GOAL_ROUNDS:
             return failed_text("invalid_round_limit", "Round limit must be a positive integer")
-        if len(text) > MAX_GOAL_OBJECTIVE_CHARS:
-            return failed_text(
-                "objective_too_long",
-                f"Goal objective must not exceed {MAX_GOAL_OBJECTIVE_CHARS} characters",
-            )
         async with self._lock:
             previous = await self._read_state()
             if isinstance(previous, (ActiveGoal, PausedGoal, BlockedGoal)) and not allow_replace:
@@ -345,10 +336,11 @@ class GoalService:
             if limit is not None and limit <= current.stats.rounds_started:
                 return failed_text("goal_budget_exhausted", "The round budget is exhausted. Set a higher limit with /goal resume --rounds N.")
             if isinstance(current, ActiveGoal):
-                if self._armed:
-                    return failed_text(
-                        "goal_active", "Goal continuation is already armed"
-                    )
+                if self._armed and (
+                    self._turn_goal_id == current.goal_id or current.pending_input_id
+                    or current.seed_pending or self._background_running()
+                ):
+                    return failed_text("goal_active", "Goal work is already running or queued.")
                 updated = current.model_copy(
                     update={
                         "revision": current.revision + 1,
@@ -681,7 +673,7 @@ class GoalService:
             message = "Goal cleared"
         else:
             status = "paused" if isinstance(state, ActiveGoal) and not self._armed else state.kind
-            message = f"Goal {status} · {state.objective}"
+            message = f"Goal {status} · {_short(state.objective, 80)}"
             if reason := getattr(state, "reason", ""):
                 message += f" — {reason}"
         await self._events.emit(

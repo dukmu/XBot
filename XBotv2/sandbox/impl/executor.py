@@ -115,7 +115,9 @@ class SandboxExecutor(SandboxPort):
             return _intersect_mounts(mounts, self._parent._mount_specs())
         return mounts
 
-    def _local_mount_specs(self, *, once: tuple[PathResource, ...] = ()) -> list[SandboxMountSpec]:
+    def _local_mount_specs(
+        self, *, once: tuple[PathResource, ...] = (), filesystem_worker: bool = False,
+    ) -> list[SandboxMountSpec]:
         external_access = self._configured_mount_access(self.paths.config.external_read, self.paths.config.external_write)
         mounts = [
             SandboxMountSpec(
@@ -128,14 +130,16 @@ class SandboxExecutor(SandboxPort):
             SandboxMountSpec(self._scratch.path, SANDBOX_TMP, "readwrite", "dir"),
         ]
         if external_access is None:
-            # A hidden host root still needs the interpreter, shell and shared libraries.
+            # Only the trusted worker needs XBot's interpreter prefix. On Android
+            # the prefix also supplies the platform shell and shared libraries.
+            runtime_paths = (sys.base_prefix,) if filesystem_worker or sys.platform == "android" else ()
             for path in (
                 "/usr",
                 "/bin",
                 "/sbin",
                 "/lib",
                 "/lib64",
-                sys.base_prefix,
+                *runtime_paths,
                 "/etc/ld.so.cache",
                 "/etc/alternatives",
                 "/etc/ssl",
@@ -210,9 +214,8 @@ class SandboxExecutor(SandboxPort):
                 path, path, "readwrite" if writable else "readonly", _path_kind(rule.path),
             ))
 
-        worker = WORKER_PATH
-        if not worker.is_relative_to(self.paths.workspace_root):
-            mounts.append(SandboxMountSpec(worker, worker, "readonly", "file"))
+        if filesystem_worker and not WORKER_PATH.is_relative_to(self.paths.workspace_root):
+            mounts.append(SandboxMountSpec(WORKER_PATH, WORKER_PATH, "readonly", "file"))
 
         # Runtime policy files stay immutable even when the workspace is writable.
         overlay = Path(self.variables["custom_config_dir"])
@@ -243,7 +246,7 @@ class SandboxExecutor(SandboxPort):
         delete operate on directory entries. These mounts exist only for the
         trusted filesystem worker and do not expand shell access.
         """
-        mounts = self._local_mount_specs(once=once)
+        mounts = self._local_mount_specs(once=once, filesystem_worker=True)
         for field, access in PATH_ACCESS.get(operation, ()):
             value = args.get(field)
             if not isinstance(value, str):

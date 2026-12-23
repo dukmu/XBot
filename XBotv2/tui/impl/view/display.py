@@ -38,3 +38,14 @@ def clip_cells(text: str, width: int) -> str:
             break
         end = match.end()
     return text[:end] + "…"
+
+
+def diff_style(line: str) -> str:
+    """Use the same palette for tool edits and configuration previews."""
+    if line.startswith(("@@", "--- ", "+++ ")):
+        return "dim"
+    if line.startswith("+"):
+        return "green"
+    if line.startswith("-"):
+        return "red"
+    return ""

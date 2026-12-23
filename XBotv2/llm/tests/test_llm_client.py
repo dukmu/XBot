@@ -258,7 +258,7 @@ async def test_responses_stream_preserves_failure_code(event_type, code, categor
         event["response"] = {"status": "failed", "error": error}
     else:
         event.update(error)
-    provider = OpenAIResponsesProvider(api_key="test", base_url="https://api.example/v1")
+    provider = OpenAIResponsesProvider(api_key="test", base_url="https://api.example/v1", max_retries=0)
     await provider.client.close()
     provider.client = AsyncOpenAI(
         api_key="test", base_url="https://api.example/v1",

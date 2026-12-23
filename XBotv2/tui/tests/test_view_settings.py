@@ -344,6 +344,8 @@ async def test_review_shows_form_changes_and_saves_only_on_request():
         await pilot.press("ctrl+g")
         preview = app.query_one("#settings-preview", TextArea)
         assert preview.read_only
+        added = next(i for i, line in enumerate(preview.text.splitlines()) if line.startswith("+ "))
+        assert any(str(span.style) == "green" for span in preview.get_line(added).spans)
         assert '-  "count": 2,' in preview.text
         assert '+  "count": 8,' in preview.text
         assert backend.calls == [("read", "new:one", "global")]
@@ -378,11 +380,10 @@ async def test_complex_field_uses_the_entire_right_editor_and_keeps_its_draft():
             await pilot.press("enter")
 
         await press_button("settings-field-action-2")
-        await press_button("settings-field-2")
+        assert "providers" in str(app.query_one("#settings-heading").content).casefold()
         await press_button("settings-field-action-0")
-        await press_button("settings-field-0")
+        assert "example" in str(app.query_one("#settings-heading").content).casefold()
         await press_button("settings-field-action-0")
-        await press_button("settings-field-0")
         pane = app.query_one("#settings-editor")
         assert pane.region.height >= 24
         assert app.query_one("#settings-list", OptionList).region.width > 0
@@ -479,3 +480,28 @@ async def test_narrow_view_can_edit_and_save_by_keyboard():
         await pilot.pause()
         assert backend.calls[-1][0] == "save"
         assert backend.calls[-1][3]["count"] == 8
+
+
+async def test_copy_uses_inherited_fields_and_keeps_list_items_independent():
+    backend = Backend()
+    doc = backend.documents[("new:one", "global")]
+    doc.config_schema = {"type": "object", "additionalProperties": {
+        "type": "array", "items": {"type": "object", "properties": {"name": {"type": "string"}}},
+    }}
+    doc.content = {}
+    doc.inherited_config = {"models": [{"name": "first"}]}
+    app = Harness(backend)
+    async with app.run_test(size=(84, 24)) as pilot:
+        await pilot.pause()
+        assert await pilot.click("#settings-copy-0")
+        await pilot.pause()
+        assert app.panel.content == {"models-copy": [{"name": "first"}]}
+        assert await pilot.click("#settings-field-1")
+        await pilot.pause()
+        assert await pilot.click("#settings-copy-0")
+        await pilot.pause()
+        items = app.panel.content["models-copy"]
+        assert items == [{"name": "first"}, {"name": "first"}]
+        assert items[0] is not items[1]
+        await pilot.press("ctrl+s")
+        assert backend.documents[("new:one", "global")].content["models-copy"] == items

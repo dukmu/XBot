@@ -85,6 +85,8 @@ class BaseProvider(ABC):
                                 retryable=False,
                                 category="contract",
                             ))
+                        if self.max_retries != 0 and not emitted and isinstance(chunk, ModelFailed) and chunk.error.retryable:
+                            raise ProviderFailure(chunk.error)
                         if not emitted and retry_deadline is not None:
                             budget.reschedule(None)
                         emitted = True
@@ -101,10 +103,13 @@ class BaseProvider(ABC):
                         category="contract",
                     ))
                 return
-            except ProviderFailure:
-                raise
             except Exception as exc:
-                normalized = self.normalize_provider_error(exc)
+                if isinstance(exc, ProviderFailure):
+                    if not exc.error.retryable:
+                        raise
+                    normalized = exc.error
+                else:
+                    normalized = self.normalize_provider_error(exc)
                 if emitted or not normalized.retryable:
                     logger.error(
                         "provider.request.failed model=%s error_type=%s "

@@ -16,7 +16,7 @@ Tree `permissions` binds its process grant domain and a required child policy fa
 
 ### Model context and cache
 
-Approvals and policy status are client facts. Review uses a separate, tool-free auxiliary request. Its usage is emitted as `AUXILIARY_USAGE_OBSERVED`. Only the ordinary tool outcome enters model history, so the stable prompt prefix and normal tool schemas need no review-specific injection.
+Approvals and policy status are client facts. Review forks the active main request on the same model route, preserving its messages and tool definitions. The auxiliary call appends the policy and the proposed action. It only accepts a verdict and never executes tools. Without a live prefix or on another route it sends recent user instructions and the proposed action with no tools. Its usage is emitted as `AUXILIARY_USAGE_OBSERVED`. Only the ordinary tool outcome enters model history, so the stable prompt prefix and normal tool schemas need no review-specific injection.
 
 ### State and lifecycle
 

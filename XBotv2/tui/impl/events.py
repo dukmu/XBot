@@ -133,6 +133,7 @@ class LocalNotice:
 
     notice_kind: str = "info"
     text: str = ""
+    sections: tuple[tuple[str, str], ...] = ()
     level: str = "info"
 
 

@@ -35,7 +35,8 @@ def queue_row(
     and a panel that grows with its content would take the screen from the
     transcript it is waiting behind.
     """
-    head = f"{position:>2}  [{item.target.value}]  {terminal_label(item.content).strip()}"
+    target = item.target.value.replace("-", " ").capitalize()
+    head = f"{position:>2}  {target} · {terminal_label(item.content).strip()}"
     extras = []
     if item.media_count:
         noun = "media item" if item.media_count == 1 else "media items"

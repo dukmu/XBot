@@ -61,6 +61,7 @@ export interface SessionStatsData {
 }
 
 export interface SessionSummary {
+  last_interaction_at?: string | null;
   session_id: string;
   status: "active" | "inactive";
   active_threads: number;

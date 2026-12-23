@@ -300,3 +300,26 @@ class TestSandboxExecutorSerialisation:
         assert policy.paths.config.external_write == "deny"
         assert policy.paths.config.workspace_read == "allow"
         assert policy.paths.config.workspace_write == "allow"
+
+
+@pytest.mark.skipif(sys.platform == "android", reason="The Android shell lives in the runtime prefix")
+async def test_hidden_root_keeps_interpreter_cache_private_to_worker(tmp_path, monkeypatch):
+    prefix = tmp_path / "interpreter"
+    prefix.mkdir()
+    marker = prefix / "cache"
+    marker.write_text("private")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "source").write_text("visible")
+    policy = sandbox_executor(
+        workspace_root=workspace,
+        data_root=tmp_path / "data",
+        path_config=FilesystemPolicy(external_read="deny"),
+    )
+    monkeypatch.setattr(sys, "base_prefix", str(prefix))
+    assert prefix not in {spec.target for spec in policy._mount_specs()}
+    if policy.backend_available:
+        command = f"test ! -e {shlex.quote(str(marker))} && printf hidden"
+        assert await policy.run_shell(command, shell="/bin/sh") == "hidden"
+        result = json.loads(await policy.filesystem("read", {"path": "source"}))
+        assert result["content"] == "visible"

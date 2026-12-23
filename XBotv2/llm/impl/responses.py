@@ -8,6 +8,7 @@ from collections.abc import AsyncIterator
 from httpx import TransportError
 from openai import APITimeoutError
 
+from XBotv2.llm.impl.provider_errors import TRANSIENT_STREAM_CODES
 from XBotv2.core.api.domain import (
     CompletedStop,
     LengthLimitedStop,
@@ -194,7 +195,7 @@ class OpenAIResponsesProvider(OpenAICompatibleProvider):
         return ModelFailed(error=ProviderError(
             code=code or "provider_error",
             message=message,
-            retryable=False,
+            retryable=code in TRANSIENT_STREAM_CODES,
             category="context_overflow" if code in self._OVERFLOW_CODES else "provider",
         ))
 

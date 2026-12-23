@@ -11,27 +11,80 @@ from contextlib import contextmanager
 from contextvars import copy_context
 from pathlib import Path
 
-try:
+if os.name == "nt":
+    import _winapi
+    import msvcrt
+    import stat
+    import time
+
+    def open_data_file(path: Path, flags: int) -> int:
+        """Open for reading or updating without following a final reparse point."""
+        share_read_write_delete = 0x7
+        open_always = 4
+        open_reparse_point = 0x00200000
+        access = _winapi.GENERIC_READ
+        if flags & os.O_RDWR:
+            access |= _winapi.GENERIC_WRITE
+        handle = _winapi.CreateFile(
+            str(path), access, share_read_write_delete, 0,
+            open_always if flags & os.O_CREAT else _winapi.OPEN_EXISTING,
+            open_reparse_point, 0,
+        )
+        try:
+            fd = msvcrt.open_osfhandle(handle, os.O_BINARY | (flags & os.O_RDWR))
+        except BaseException:
+            _winapi.CloseHandle(handle)
+            raise
+        try:
+            if os.fstat(fd).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                raise OSError(errno.ELOOP, "Refusing reparse point", str(path))
+            return fd
+        except BaseException:
+            os.close(fd)
+            raise
+
+    def _lock(fd: int, blocking: bool) -> None:
+        while True:
+            try:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                return
+            except PermissionError as exc:
+                if not blocking:
+                    raise BlockingIOError from exc
+                time.sleep(0.05)
+
+else:
     import fcntl
-except ImportError:
-    fcntl = None
+
+    def open_data_file(path: Path, flags: int) -> int:
+        return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+
+    def _lock(fd: int, blocking: bool) -> None:
+        fcntl.flock(fd, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def acquire_file_lock(path: Path, *, blocking: bool) -> int:
+    """Return a locked descriptor. Closing it releases the lock."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = open_data_file(path, os.O_CREAT | os.O_RDWR)
+    try:
+        _lock(fd, blocking)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
 
 
 @contextmanager
 def lock_file(path: Path, *, conflict: str | None = None):
     """Hold a local exclusive file lock, optionally failing on contention."""
-    if fcntl is None:
-        raise ValueError("Exclusive file locks require POSIX file locking")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
-        try:
-            flags = fcntl.LOCK_EX if conflict is None else fcntl.LOCK_EX | fcntl.LOCK_NB
-            fcntl.flock(descriptor, flags)
-        except BlockingIOError as exc:
-            if conflict is None:
-                raise
-            raise FileExistsError(conflict) from exc
+        descriptor = acquire_file_lock(path, blocking=conflict is None)
+    except BlockingIOError as exc:
+        if conflict is None:
+            raise
+        raise FileExistsError(conflict) from exc
+    try:
         yield
     finally:
         os.close(descriptor)
@@ -42,6 +95,8 @@ def lock_text_document(path: Path):
 
 
 def sync_directory(path: Path) -> None:
+    if os.name == "nt":  # Windows cannot fsync directory descriptors.
+        return
     descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     try:
         os.fsync(descriptor)

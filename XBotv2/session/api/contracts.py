@@ -120,6 +120,7 @@ class OpenedThread(BaseModel):
 
 
 class SessionSummary(BaseModel):
+    last_interaction_at: str | None = None
     session_id: str
     status: Literal["active", "inactive"]
     active_threads: int = 0

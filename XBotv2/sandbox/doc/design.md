@@ -6,7 +6,7 @@
 
 Tree `sandbox` mounts one process-owned scratch directory and a thread-scoped
 `SandboxExecutor`. The executor reads the required `PATH_PERMISSIONS` port and
-the live parent executor. Shell and filesystem tools share these mounts.
+the live parent executor. Both paths apply the same workspace and resource policy.
 
 ### Public surfaces and ownership
 
@@ -31,8 +31,13 @@ Permissions service and enter the conversation as ordinary tool results.
 
 The private scratch directory survives until runtime shutdown. Existing shell
 processes retain their launch mounts. New operations see updated Permissions
-rules. A hidden host root still mounts the interpreter, selected system
-libraries and DNS/TLS files needed to run tools.
+rules. With a hidden host root, both execution paths retain system programs,
+shared libraries and DNS/TLS files. The filesystem worker also gets its
+implementation and the Python installation prefix. A separate user-installed
+Python tree is hidden from shell commands unless the path policy grants it.
+Android needs the runtime prefix for its system shell. For a project that
+requires a particular virtual environment, grant only its directory read
+access through Permissions.
 
 ### Verification
 

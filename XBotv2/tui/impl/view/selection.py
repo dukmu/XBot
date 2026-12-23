@@ -14,10 +14,10 @@ from rich.cells import cell_len
 from rich.text import Text
 from textual.app import ComposeResult
 from textual.binding import BindingType
-from textual.containers import VerticalScroll
+from textual.containers import Horizontal, VerticalScroll
 from textual.events import Click, Key, MouseScrollDown, MouseScrollUp, Resize
 from textual.widget import Widget
-from textual.widgets import Input, Static
+from textual.widgets import Button, Input, Static
 
 from XBotv2.tui.impl.view.display import clip_cells, terminal_body, terminal_label
 from XBotv2.tui.impl.view.panel import Panel, panel_heading
@@ -43,7 +43,7 @@ SelectionPanel {
 }
 #selection-context {
     height: auto;
-    max-height: 45%;
+    max-height: 48%;
 }
 #selection-input, #selection-input:focus {
     height: 1;
@@ -58,6 +58,8 @@ SelectionPanel {
     max-height: 12;
 }
 .selection-row {
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
     height: 1;
     width: 1fr;
 }
@@ -65,7 +67,22 @@ SelectionPanel {
     color: ansi_default;
     text-style: bold;
 }
-.selection-row:hover { text-style: underline; }
+SelectionPanel.page #selection { height: 1fr; padding: 0; }
+SelectionPanel.page #selection-list { height: 1fr; max-height: 100%; scrollbar-gutter: stable; }
+SelectionPanel.page #selection-input { margin: 1 0; padding: 0; }
+#selection-links { height: 1; }
+#selection-links Button {
+    width: auto; min-width: 0; margin-right: 2;
+    border: none !important; padding: 0; color: ansi_cyan;
+    background: ansi_default;
+}
+#selection-links Button:focus { text-style: reverse; }
+SelectionPanel.page.narrow #selection-input { margin: 0; }
+SelectionPanel.page.narrow #selection-metadata { max-height: 1; text-wrap: nowrap; text-overflow: ellipsis; }
+SelectionPanel.page.narrow #selection-hint { margin-top: 0; }
+SelectionPanel.page #selection-metadata { padding: 0; }
+SelectionPanel.page .selection-row.selected { color: ansi_cyan; }
+#selection-list { scrollbar-size: 1 1; }
 #selection-metadata {
     height: auto;
     max-height: 2;
@@ -75,7 +92,7 @@ SelectionPanel {
 }
 #selection-empty { height: 1; padding-left: 2; color: $text-muted; }
 #selection-hint {
-    height: 1;
+    height: auto;
     color: ansi_default;
     text-style: dim;
     margin-top: 1;
@@ -92,6 +109,8 @@ class Option:
     label: str
     detail: str = ""
     badge: str = ""
+    column: str = ""
+    time_label: str = ""
 
 
 @dataclass(frozen=True)
@@ -167,8 +186,13 @@ class SelectionPanel(Panel[str]):
         initial_value: str | None = None,
         show_selected_detail: bool = False,
         option_action: tuple[str, Callable[[str], None]] | None = None,
+        page: bool = False,
+        links: Sequence[Option] = (),
     ) -> None:
         super().__init__()
+        self.set_class(page, "page")
+        self.page = page
+        self.links = links
         self.title_text = title
         choices = tuple(options)
         initial_index = next(
@@ -200,6 +224,10 @@ class SelectionPanel(Panel[str]):
                 self.title_text, title_id="selection-title",
                 close=self.cancel_value is None, close_label=self.close_label,
             )
+            if self.links:
+                with Horizontal(id="selection-links"):
+                    for link in self.links:
+                        yield Button(link.label, name=link.value, compact=True)
             if self.compact and (self.description_text or self.details is not None):
                 with VerticalScroll(id="selection-context", can_focus=False):
                     yield from self._context_widgets()
@@ -211,7 +239,7 @@ class SelectionPanel(Panel[str]):
                     id="selection-input",
                 )
             with VerticalScroll(id="selection-list"):
-                for _ in range(min(len(self.model.options), MAX_ROWS)):
+                for _ in range(len(self.model.options) if self.page else min(len(self.model.options), MAX_ROWS)):
                     yield Static("", classes="selection-row")
             if self.search is not None:
                 yield Static("No matches", id="selection-empty")
@@ -235,20 +263,21 @@ class SelectionPanel(Panel[str]):
             self.focus()
 
     def on_resize(self, _event: Resize) -> None:
+        self.set_class(self.page and (_event.size.width < 48 or _event.size.height < 18), "narrow")
         if self._rows:
             self.call_after_refresh(self._render_options)
 
     # --- input --------------------------------------------------------
 
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.name and any(link.value == event.button.name for link in self.links):
+            event.stop()
+            self._finish(event.button.name)
+
     def on_key(self, event: Key) -> None:
-        if event.key == "up":
+        if event.key in {"up", "down"}:
             event.stop()
-            self.model = self.model.move(-1)
-            self._render_options()
-        elif event.key == "down":
-            event.stop()
-            self.model = self.model.move(1)
-            self._render_options()
+            self._move_to(self.model.move(-1 if event.key == "up" else 1).index)
         elif event.key == "enter" and self.has_focus:
             event.stop()
             self._choose()
@@ -297,8 +326,7 @@ class SelectionPanel(Panel[str]):
         event.stop()
         event.prevent_default()
         index = max(0, min(self.model.index + delta, len(self.model.options) - 1))
-        self.model = replace(self.model, index=index)
-        self._render_options()
+        self._move_to(index)
 
     def action_cancel(self) -> None:
         if self.option_action is not None and self.search is not None:
@@ -309,6 +337,11 @@ class SelectionPanel(Panel[str]):
         self._finish(self.cancel_value)
 
     def action_page_body(self, direction: int) -> None:
+        if self.page and self.model.options:
+            stride = max(1, self.query_one("#selection-list").size.height - 1)
+            index = max(0, min(len(self.model.options) - 1, self.model.index + direction * stride))
+            self._move_to(index)
+            return
         scroll = self.query_one_optional("#selection-context", VerticalScroll)
         if scroll is None or scroll.max_scroll_y == 0:
             scroll = self.query_one("#selection", VerticalScroll)
@@ -320,17 +353,30 @@ class SelectionPanel(Panel[str]):
         current = self.model.current
         self._finish(current.value if current is not None else None)
 
-    def _render_options(self) -> None:
+    def _move_to(self, index: int) -> None:
+        previous = self.model.index
+        if previous != index:
+            self.model = replace(self.model, index=index)
+            self._render_options(previous)
+
+    def _render_options(self, previous: int | None = None) -> None:
+        old_start = self._window_start
+        capacity = max(1, len(self._rows))
         if self.model.index < self._window_start:
             self._window_start = self.model.index
-        elif self.model.index >= self._window_start + MAX_ROWS:
-            self._window_start = self.model.index - MAX_ROWS + 1
-        maximum_start = max(0, len(self.model.options) - MAX_ROWS)
+        elif self.model.index >= self._window_start + capacity:
+            self._window_start = self.model.index - capacity + 1
+        maximum_start = max(0, len(self.model.options) - capacity)
         self._window_start = min(self._window_start, maximum_start)
         visible = self.model.options[
-            self._window_start : self._window_start + MAX_ROWS
+            self._window_start : self._window_start + capacity
         ]
-        for position, row in enumerate(self._rows):
+        # Within the same window only the old and new highlights change.
+        positions = range(len(self._rows)) if previous is None or old_start != self._window_start else (
+            previous - old_start, self.model.index - old_start,
+        )
+        for position in positions:
+            row = self._rows[position]
             if position >= len(visible):
                 row.display = False
                 continue
@@ -354,6 +400,14 @@ class SelectionPanel(Panel[str]):
         marker = Text("▸ " if selected else "  ", style="cyan" if selected else "")
         label = terminal_label(option.label)
         detail = terminal_label(option.badge if self.show_selected_detail else option.detail)
+        if self.page and option.column and width >= 48:
+            column = clip_cells(terminal_label(option.column), min(width // 4, 28))
+            detail = f"{detail}  {column}" if detail else column
+        if option.time_label and width >= 22:
+            if cell_len(detail) + len(option.time_label) + 14 > width:
+                detail = ""
+            stamp = option.time_label.rjust(10) if width >= 48 else option.time_label
+            detail = f"{detail}  {stamp}" if detail else stamp
         if width:
             budget = max(0, width - 2)
             if self.show_selected_detail and detail:
@@ -364,7 +418,8 @@ class SelectionPanel(Panel[str]):
             if width and not self.show_selected_detail:
                 detail = clip_cells(detail, max(0, width - cell_len(marker.plain) - 2))
             if detail:
-                marker.append(f"  {detail}", style="dim")
+                gap = max(2, width - cell_len(marker.plain) - cell_len(detail)) if self.page else 2
+                marker.append(" " * gap + detail, style="dim")
         return marker
 
     @property

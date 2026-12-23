@@ -121,3 +121,14 @@ def test_failure_restores_a_streamed_rollout_before_retry(installation):
 
     second.upgrade = upgrade
     runner.migrate_startup(paths, "1.1.0")
+
+
+def test_cyclic_upgrade_path_stops_before_creating_backups(installation):
+    paths, state, config, second = installation
+    second.STORAGE_TO = 10
+    with pytest.raises(OperationError, match="No XBot release migration"):
+        runner.migrate_startup(paths, "1.1.0")
+    assert not (paths.data_dir / "migration-backups").exists()
+    assert config.read_bytes() == b"original\n"
+    with closing(database.connect(state, "ro")) as connection:
+        assert database.format_version(connection) == 10

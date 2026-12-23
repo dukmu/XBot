@@ -39,7 +39,7 @@ from XBotv2.tui.impl.events import (
     UserInputSubmitted,
 )
 from XBotv2.tui.impl.state import SessionState, reduce
-from XBotv2.tui.impl.status import Connection, ServerTurn, Status, derive
+from XBotv2.tui.impl.status import Connection, Status, derive
 from XBotv2.tui.impl.transport import TransportConfig, TransportSession
 from XBotv2.tui.tests.factories import (
     SESSION,
@@ -1091,3 +1091,19 @@ async def test_concurrent_submission_confirmation_tracks_each_input(backend: Scr
         for event in release.values():
             event.set()
         await asyncio.gather(first, second, return_exceptions=True)
+
+
+@pytest.mark.parametrize("status", [None, 503])
+async def test_stream_reconnects_after_short_retry_delays_run_out(backend, status):
+    error = XBotClientError(status, ErrorResponse(code="busy", message="busy")) if status else None
+    backend.streams = [
+        StreamScript(fail_with=error), StreamScript(fail_with=error),
+        stream(frame("assistant_text_delta", {"text": "back"}, sequence=1)),
+    ]
+    recorder = Recorder()
+    transport = await connected(backend, recorder)
+    stop_on(recorder, transport, AssistantTextDelta)
+    await transport.run()
+    assert len(recorder.of(AssistantTextDelta)) == 1
+    assert not recorder.of(LoopError)
+    assert recorder.of(ConnectionChanged)[-1].connection is Connection.CONNECTED

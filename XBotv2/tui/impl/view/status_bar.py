@@ -13,6 +13,7 @@ from textual.events import Resize
 from textual.widgets import Static
 from XBotv2.core.api.domain import ProviderMeasured, UsageSnapshot
 from XBotv2.tui.impl.config import DEFAULT_STATUS_LINE, StatusLineItem
+from XBotv2.tui.impl.events import LocalNotice
 from XBotv2.tui.impl.state import SUBAGENT_THREAD_KIND, SessionState
 from XBotv2.tui.impl.status import ServerTurn, Status, StatusFacts, derive, status_label
 from XBotv2.tui.impl.turn_metrics import TurnMetrics, cache_hit_rate, elapsed_label, input_total
@@ -206,9 +207,9 @@ def _item_values(model: StatusLine) -> dict[str, str]:
     }
 
 
-def status_report(model: StatusLine, state: SessionState) -> str:
+def status_report(model: StatusLine, state: SessionState) -> LocalNotice:
     """Describe the attached thread and label the measurement boundaries."""
-    sections: list[str] = []
+    sections: list[tuple[str, str]] = []
     values = _item_values(model)
     counters = model.usage.total_counters
     turn = model.last_turn
@@ -223,70 +224,43 @@ def status_report(model: StatusLine, state: SessionState) -> str:
     current_step = request.step if request is not None and request.turn == state.turn else None
 
     def group(title: str, rows: tuple[tuple[str, str], ...]) -> None:
-        if sections:
-            sections.append("")
-        sections.append(title)
-        sections.extend(f"  {name}: {terminal_label(value)}" for name, value in rows if value)
+        body = "\n".join(f"{name:<17} {terminal_label(value)}" for name, value in rows if value)
+        if body:
+            sections.append((title, body))
 
-    group(
-        "Runtime",
-        (
-            ("Model", values["model-with-reasoning"] or "Unavailable"),
-            ("Agent", model.agent_name),
-            ("Workspace", model.workspace),
-            ("Branch", model.git_branch),
-            ("Permissions", values["permissions"]),
-            (
-                "Session",
-                " · ".join(
-                    dict.fromkeys(part for part in (model.session_label, model.session_id) if part)
-                ),
-            ),
-            ("Thread", " · ".join(part for part in (model.thread_id, model.thread_kind) if part)),
-            ("State", values["run-state"]),
-            ("Turn", f"{state.turn} · {'running' if running else 'latest'}" if state.turn else "—"),
-            ("Step", str(current_step) if current_step is not None else "—"),
-            (
-                "Pending",
-                " · ".join(
-                    f"{count} {label}"
-                    for count, label in (
-                        (model.queue_depth, "queued"),
-                        (len(state.pending_interactions), "interactions"),
-                        (len(state.delegated_approvals), "delegated approvals"),
-                    )
-                    if count
-                ),
-            ),
-        ),
-    )
-    total = input_total(counters)
-    hit = cache_hit_rate(counters)
-    context = "Unavailable"
+    summary = []
+
+    def row(label: str, *parts: str) -> None:
+        value = " · ".join(terminal_label(part) for part in parts if part)
+        if value:
+            summary.append(f"{label:<12} {value}")
+
+    row("Model", values["model-with-reasoning"], model.agent_name)
+    row("Workspace", model.workspace, model.git_branch)
+    row("Permissions", values["permissions"])
+    row("Session", *dict.fromkeys((model.session_label, model.session_id)))
+    row("Thread", *dict.fromkeys((model.thread_id, model.thread_kind)),
+        f"Turn {state.turn}" if state.turn else "", f"Step {current_step}" if current_step else "",
+        "running" if running else values["run-state"])
+    row("Pending", *(f"{count} {label}" for count, label in (
+        (model.queue_depth, "queued"), (len(state.pending_interactions), "interactions"),
+        (len(state.delegated_approvals), "delegated approvals"),
+    ) if count))
     if model.context_window:
-        used = model.context_input_tokens
-        basis = "estimate" if model.context_input_estimated else "provider"
-        context = f"{used:,} / {model.context_window:,} tokens · {max(0, model.context_window - used):,} remaining"
-        if model.usage.latest_turn_observation is not None:
-            context += f" · {basis}"
-    group(
-        "Context and thread usage",
-        (
-            ("Context", context),
-            (
-                "Input",
-                f"{total:,} tokens · {counters.input:,} uncached · {counters.cache_read:,} cache read · {counters.cache_create:,} cache creation",
-            ),
-            ("Output", f"{counters.output:,} tokens"),
-            ("Cache hit rate", f"{hit:.1%} of input tokens" if hit is not None else "Unavailable"),
-            (
-                "Cache writes",
-                f"{counters.prompt_cache_write:,} provider-reported tokens"
-                if counters.prompt_cache_write
-                else "",
-            ),
-        ),
-    )
+        used, limit = model.context_input_tokens, model.context_window
+        filled = min(10, max(0, round(10 * used / limit)))
+        meter = "█" * filled + "░" * (10 - filled)
+        marker = "≈" if model.context_input_estimated else ""
+        ratio = f"{marker}{used / limit:.0%} used" if used <= limit else f"{marker}{used - limit:,} over limit"
+        row("Context", f"{meter} {ratio}", f"{used:,} / {limit:,} tokens")
+    if turn:
+        row("Last turn", elapsed_label(turn.elapsed) if turn.elapsed is not None else "",
+            f"{input_total(turn.tokens):,} in · {turn.tokens.output:,} out" if turn.usage_observed else "")
+        hit = cache_hit_rate(turn.tokens) if turn.usage_observed else None
+        if hit is not None:
+            row("Cache hit", f"{hit:.1%}", f"{turn.tokens.cache_read:,} tokens read")
+        row("Throughput", values["input-rate"], values["output-rate"])
+
     if request is not None:
         labels = (
             ("instructions", "Instructions"), ("injections", "Context injections"),
@@ -302,44 +276,21 @@ def status_report(model: StatusLine, state: SessionState) -> str:
             ("Prompt sources", ", ".join(request.prompt_sources or ())),
             ("Tools in request", str(len(request.tools))),
         ))
-    group(
-        "Last turn",
-        (
-            (
-                "Elapsed",
-                elapsed_label(turn.elapsed) if turn and turn.elapsed is not None else "Unavailable",
-            ),
-            (
-                "Tokens",
-                f"{input_total(turn.tokens):,} input · {turn.tokens.output:,} output"
-                if turn and turn.usage_observed
-                else "Unavailable",
-            ),
-            ("Model requests", str(turn.model_requests) if turn and turn.model_requests else ""),
-            (
-                "Uncached input",
-                f"{turn.tokens.input:,} tokens" if turn and turn.usage_observed else "",
-            ),
-            (
-                "Cache hit rate",
-                f"{rate:.1%} of input tokens"
-                if turn and (rate := cache_hit_rate(turn.tokens)) is not None
-                else "Unavailable",
-            ),
-            (
-                "Input rate",
-                f"{values['input-rate']} · time to first delta"
-                if values["input-rate"]
-                else "Unavailable",
-            ),
-            (
-                "Output rate",
-                f"{values['output-rate']} · decode time"
-                if values["output-rate"]
-                else "Unavailable",
-            ),
-        ),
-    )
+    total = input_total(counters)
+    hit = cache_hit_rate(counters)
+    group("Thread usage", (
+        ("Input", f"{total:,} tokens" if total else ""),
+        ("Uncached input", f"{counters.input:,}" if total else ""),
+        ("Cache reads", f"{counters.cache_read:,}" if counters.cache_read else ""),
+        ("Cache creation", f"{counters.cache_create:,}" if counters.cache_create else ""),
+        ("Cache writes", f"{counters.prompt_cache_write:,}" if counters.prompt_cache_write else ""),
+        ("Cache hit rate", f"{hit:.1%}" if hit is not None else ""),
+        ("Output", f"{counters.output:,} tokens" if counters.output else ""),
+        ("Last turn calls", str(turn.model_requests) if turn and turn.model_requests else ""),
+        ("Last uncached", f"{turn.tokens.input:,}" if turn and turn.usage_observed else ""),
+        ("Input rate", f"{values['input-rate']} · time to first delta" if values["input-rate"] else ""),
+        ("Output rate", f"{values['output-rate']} · decode time" if values["output-rate"] else ""),
+    ))
     if stats and stats.steps:
         group(
             "Thread timing",
@@ -361,7 +312,7 @@ def status_report(model: StatusLine, state: SessionState) -> str:
                 ),
             ),
         )
-    return "\n".join(sections)
+    return LocalNotice(notice_kind="status", text="\n".join(summary), sections=tuple(sections))
 
 
 def _compact_count(value: int) -> str:

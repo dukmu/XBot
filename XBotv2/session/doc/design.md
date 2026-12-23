@@ -66,6 +66,12 @@ its ancestors owned for retry while the manager drains independent branches.
 The catalog projection updates on the first durable conversation state, on
 history rewrites, and on changes to session identity or live thread membership.
 
+The main thread records `last_interaction_at` in UTC on turn start and end.
+Renaming or moving a session leaves this timestamp unchanged. `GET /sessions`
+orders by interaction time, then session ID, both descending. Each page
+cursor stores both values. Undated sessions follow dated ones. Workspace
+membership lists retain the manual order chosen by the user.
+
 Agentloop owns the live history working set and history mutations. Persistence
 owns physical records and locks. Stateless `project_message`,
 `project_human_input` and `conversation_replay` are defined in `api/records.py`

@@ -1,11 +1,17 @@
 # XBot releases and upgrades
 
-## Install or upgrade to 0.0.2
+## Install or upgrade to 0.0.3
 
 Stop the running XBot process before upgrading and start the new executable
 with the same data directory. For a new installation, startup creates a
-current database. Startup upgrades a 0.0.1 database to storage format 4 before
-mounting plugins. A format-2 database runs both release migrations in order.
+current database. Startup upgrades older databases to storage format 5 before
+mounting plugins, applying each pending release in order.
+
+The 0.0.3 migration adds the last interaction time to the session catalog.
+It reads one indexed main-thread batch per dated session and leaves Rollout
+v2 files intact. A missing or damaged log leaves the date blank and produces
+a warning. Sessions with no recorded interaction sort last.
+
 Storage layouts older than format 2 need their original version to export or
 upgrade the sessions first.
 
@@ -80,6 +86,30 @@ existing verified installation of the preceding release. Run the
 from the installed package. Keep the raw reports outside Git.
 
 Merge the verified candidate into `main` and tag that commit with the version,
-for example `v0.0.2`. Create a GitHub release draft manually and attach the
+for example `v0.0.3`. Create a GitHub release draft manually and attach the
 verified wheel and source distribution. Review the artifacts and release notes
 before publishing.
+
+## Platform and client acceptance
+
+Once the workflow is on the default branch, manually run **Platform acceptance**
+from GitHub Actions for the candidate branch or tag. One Linux job
+builds the wheel and all three hosts install that artifact. Check each host's
+test count and CLI exit status. See [platform scope](compatibility.md#platform-boundary)
+for filesystem and sandbox requirements.
+
+Before a release, ask a user to work in a disposable repository with a
+failing test and an unrelated uncommitted change. Use the installed package
+and a working model. Record the commit, OS, terminal or browser, task outcome,
+where help was needed and whether an interrupted task was recoverable.
+Keep sessions and credentials private.
+
+| Client | User task | Evidence to collect |
+| --- | --- | --- |
+| CLI | Run the repair with `xbot once`, find it with `xbot session list`, and verify the result independently. | The test passes, the unrelated change survives, and exit status and the final report agree with the files. |
+| TUI | Resume the task. Type a multiline follow-up, inspect a tool result while output streams, scroll back, steer the task, decline a request, then quit and reopen. | The user can find the controls, read without losing position, tell what is pending and resume without duplicate work. |
+| Web | Open the session at desktop and phone widths. Attach a file, reload during streaming, answer a pending question and inspect the result after reconnecting. | Text remains readable, the attachment opens, each answer is applied once and the transcript agrees with the terminal. |
+
+Track human feedback separately from scripted PTY and browser results. Treat
+lost edits, unexpected writes, duplicate submissions and a stuck approval as
+release blockers. Repeat the affected task after a fix.

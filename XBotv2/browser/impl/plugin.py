@@ -67,7 +67,7 @@ class BrowserPlugin:
 
         Args:
             query: Focused search query, including site: filters when useful.
-            max_results: Number of results from 1 to 10; defaults to 5.
+            max_results: Maximum number of results. Defaults to 5.
             freshness: Optional day, week, month, or year recency filter.
             source: Select a source for this query. bing uses Yahoo's Bing-powered results and does not apply a locale.
             region: Optional DDGS locale code, such as cn-zh or us-en.

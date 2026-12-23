@@ -259,6 +259,7 @@ async def mount_thread(ctx: Context, config: PermissionConfig) -> None:
         reviewer = parent_scope.require(_REVIEWER)
     else:
         reviewer = PermissionReviewer(ctx, config.review)
+        ctx.on(Events.MODEL_REQUEST_READY, reviewer.observe_request)
     ctx.set(_REVIEWER, reviewer)
     client = ctx.get(CLIENT_EVENTS, strict=False)
     interactions = ctx.get(INTERACTIONS, strict=False)

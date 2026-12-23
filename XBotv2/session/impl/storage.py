@@ -7,7 +7,7 @@ from collections.abc import Collection
 from datetime import datetime, timezone
 from pathlib import Path
 
-from peewee import CompositeKey, IntegerField, JOIN, TextField, fn
+from peewee import CompositeKey, IntegerField, JOIN, TextField, Tuple, fn
 
 from XBotv2.core.api.errors import OperationError
 from XBotv2.persistence.api.contracts import Global, PageRequest, SessionScope, Store
@@ -24,13 +24,14 @@ class SessionRecord(Record):
     created_at = TextField()
     updated_at = TextField()
     thread_count = IntegerField()
+    last_interaction_at = TextField()
 
     class Meta:
         table_name = "data:session:sessions"
         scope_level = "session"
         without_rowid = True
         primary_key = CompositeKey("scope")
-        indexes = ((("workspace",), False),)
+        indexes = ((("workspace", "last_interaction_at"), False), (("last_interaction_at",), False))
 
 
 class ThreadRecord(Record):
@@ -71,7 +72,7 @@ def _catalog_view(tx):
     sessions, catalog = tx.catalog(SessionRecord), tx.relation(CatalogRecord)
     query = sessions.select_from(
         sessions.c._session.alias("id"), sessions.c.title, sessions.c.workspace, sessions.c.created_at, sessions.c.updated_at,
-        sessions.c.thread_count, (catalog.c.phase == "published").alias("published"),
+        sessions.c.last_interaction_at, sessions.c.thread_count, (catalog.c.phase == "published").alias("published"),
     ).join(catalog, on=(catalog.c.id == sessions.c._session))
     return sessions, catalog, query
 
@@ -142,10 +143,19 @@ class SessionRepository:
     async def catalog(self, boundary, limit, backwards=False, inclusive=False, workspace=None):
         def read(tx):
             sessions, catalog, query = _catalog_view(tx)
-            query = query.where((catalog.c.phase == "published") & _bound(sessions.c._session, boundary, backwards, inclusive))
+            query = query.where(catalog.c.phase == "published")
+            if boundary:
+                stamp, sep, identity = boundary.partition("\0")
+                if not sep or not identity:
+                    raise ValueError("Invalid session page cursor")
+                key = Tuple(sessions.c.last_interaction_at, sessions.c._session)
+                query = query.where(_bound(key, Tuple(stamp, identity), not backwards, inclusive))
             if workspace is not None:
                 query = query.where(sessions.c.workspace == workspace)
-            return tx.page(query, PageRequest(limit, 1024 * 1024), order=("id",), descending=backwards).rows
+            return tx.page(
+                query, PageRequest(limit, 1024 * 1024),
+                order=("last_interaction_at", "id"), descending=not backwards,
+            ).rows
 
         return await run_file_io(self._catalog.read, read)
 
@@ -328,6 +338,7 @@ class SessionRepository:
                     "created_at": now,
                     "updated_at": now,
                     "thread_count": 1,
+                    "last_interaction_at": "",
                 },
             )
             tx.insert(
@@ -354,6 +365,13 @@ class SessionRepository:
             })
 
         await run_file_io(data.write, write)
+
+    async def record_interaction(self, session_id: str) -> None:
+        stamp = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+        await run_file_io(
+            self.domain(session_id).write,
+            lambda tx: tx.update(SessionRecord, (), {"last_interaction_at": stamp}),
+        )
 
     async def rename(self, session_id, title):
         lease = self.lease(session_id)
@@ -482,6 +500,7 @@ class ThreadRepository:
                         "created_at": now,
                         "updated_at": now,
                         "thread_count": 0,
+                        "last_interaction_at": "",
                     },
                 )
             added = 0
