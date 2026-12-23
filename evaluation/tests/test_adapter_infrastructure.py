@@ -8,15 +8,20 @@ from types import SimpleNamespace
 
 import yaml
 from acp.schema import PermissionOption
-
-from xbot_eval.adapters.acp import InspectACPClient
 from xbot_eval.adapters import common
+from xbot_eval.adapters.acp import InspectACPClient
 from xbot_eval.adapters.common import local_agent_bridge
 from xbot_eval.adapters.opencode import (
     _opencode_environment,
     _write_opencode_config,
 )
-from xbot_eval.adapters.xbot import _configure_bridge_provider
+from xbot_eval.adapters.xbot import (
+    EVALUATION_TOOLS,
+    _configure_bridge_provider,
+    _configure_evaluation_agent,
+)
+
+from evaluation.run_harnessbench import _provider_config
 
 
 def test_bridge_provider_uses_selected_provider_config(tmp_path: Path) -> None:
@@ -29,7 +34,7 @@ def test_bridge_provider_uses_selected_provider_config(tmp_path: Path) -> None:
                 "id": "llm",
                 "name": "llm",
                 "config": {
-                    "default": "minimax",
+                    "default_provider": "minimax",
                     "providers": {
                         "minimax": {
                             "protocol": "anthropic",
@@ -51,7 +56,7 @@ def test_bridge_provider_uses_selected_provider_config(tmp_path: Path) -> None:
         ]),
         encoding="utf-8",
     )
-    _configure_bridge_provider(source, provider_name="minimax")
+    _configure_bridge_provider(source, _provider_config(source, "minimax"))
 
     generated = yaml.safe_load(
         (source / "config" / "plugins.yaml").read_text(encoding="utf-8")
@@ -145,7 +150,7 @@ def test_opencode_environment_only_sets_bridge_configuration(
             "input_modalities": ["text", "image"],
         },
     )
-    env = _opencode_environment(config_path, port=12345)
+    env = _opencode_environment(config_path, "http://127.0.0.1:12345")
 
     config = json.loads(config_path.read_text(encoding="utf-8"))
     model = config["provider"]["anthropic"]["models"]["inspect"]
@@ -160,3 +165,16 @@ def test_opencode_environment_only_sets_bridge_configuration(
     assert env["ANTHROPIC_API_KEY"] == "inspect"
     assert env["OPENCODE_CONFIG"] == str(config_path)
     assert env["XBOT_EVAL_BRIDGE_URL"] == "http://127.0.0.1:12345/v1"
+
+
+def test_xbot_accepts_evaluation_agent_and_bundled_provider(tmp_path):
+    from XBotv2.agents.impl.loader import load_definition
+
+    _configure_evaluation_agent(tmp_path)
+    agent = load_definition(tmp_path / ".agents/harnessbench.md")
+    assert tuple(agent.tool_policy.enabled) == EVALUATION_TOOLS
+    assert "job" in agent.tool_policy.enabled
+    provider = _provider_config(tmp_path, "opencode-go")
+    assert provider["provider"] == "openai"
+    _configure_bridge_provider(tmp_path, provider)
+    assert _provider_config(tmp_path, "inspect")["model"] == "inspect"

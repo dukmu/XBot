@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import json
+import os
 from functools import cache
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
 
+from harnessbench.grading.process_grade import compute_scoring
 from harnessbench.models import TaskSpec
 from harnessbench.tasks import load_hooks, load_tasks
 from inspect_ai.dataset import Sample
@@ -63,7 +66,7 @@ def _sample(task: TaskSpec) -> Sample:
 
 @scorer(metrics=[mean(), stderr()])
 def workspace_oracle() -> Scorer:
-    """Run the task's deterministic HarnessBench workspace oracle."""
+    """Grade the workspace and, for recorded samples, the official process trace."""
 
     async def score(state: TaskState, _target: Target) -> Score:
         if any(
@@ -83,14 +86,29 @@ def workspace_oracle() -> Scorer:
             workspace,
         )
         value = float(outcome.get("outcome_score", outcome.get("score", 0)))
-        if case_dir.name == "xbot-background-shell":
+        metadata = {"oracle": outcome}
+        if state.metadata.get("process_grading"):
+            task = _tasks(case_dir.parent.resolve())[case_dir.name]
+            grading = await asyncio.to_thread(compute_scoring, task, workspace.parent, outcome)
+            trace = Path(os.environ["XBOT_EVAL_RESULTS"]) / state.metadata["trace_dir"]
+            metadata["scoring"] = grading
+            (trace / "score.json").write_text(json.dumps(metadata, ensure_ascii=False, indent=2))
+            if grading["process_score"] is None:
+                rubric = grading["rubric"]
+                reason = grading["proxy_trace_error"] or rubric.get("reason") or rubric.get("parse_error")
+                raise RuntimeError(f"HarnessBench process grading failed ({reason or 'missing scores'}). See {trace}/score.json")
+            if ("quality_rubric_meta" in outcome and grading["oracle_quality"] is None
+                and not outcome["quality_rubric_meta"].get("skipped")):
+                raise RuntimeError(f"HarnessBench quality grading failed. See {trace}/score.json")
+            value = grading["combined_score"]
+        elif case_dir.name == "xbot-background-shell":
             process = _background_process_checks(state)
             value = value * 0.8 + process["score"] * 0.2
             outcome["process_checks"] = process["checks"]
         return Score(
             value=value,
             explanation=str(outcome.get("grade") or outcome.get("level") or ""),
-            metadata={"oracle": outcome},
+            metadata=metadata,
         )
 
     return score

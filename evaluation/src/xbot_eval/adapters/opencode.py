@@ -11,8 +11,6 @@ from .acp import InspectACPClient, run_acp_session
 from .base import AdapterContext, AdapterSetup
 from .common import (
     PreparedSample,
-    allocate_bridge_port,
-    local_agent_bridge,
     resolve_command,
 )
 
@@ -76,14 +74,11 @@ def opencode_bridge_agent(
         client = InspectACPClient()
         session_id = ""
         try:
-            async with local_agent_bridge(
-                bridge_state,
-                port=allocate_bridge_port(),
-            ) as bridge:
+            async with sample.recorded_bridge(state, bridge_state) as (bridge, url):
                 config = root / "opencode.json"
                 child_env = {
                     **sample.environment,
-                    **_opencode_environment(config, bridge.port),
+                    **_opencode_environment(config, url),
                 }
                 session_id, responses = await run_acp_session(
                     client=client,
@@ -172,11 +167,11 @@ def _write_opencode_config(
     )
 
 
-def _opencode_environment(config: Path, port: int) -> dict[str, str]:
+def _opencode_environment(config: Path, url: str) -> dict[str, str]:
     return {
         "ANTHROPIC_API_KEY": "inspect",
         "OPENCODE_CONFIG": str(config),
-        "XBOT_EVAL_BRIDGE_URL": f"http://127.0.0.1:{port}/v1",
+        "XBOT_EVAL_BRIDGE_URL": f"{url}/v1",
     }
 
 

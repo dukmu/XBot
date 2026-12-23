@@ -1,9 +1,14 @@
-# XBot Inspect Evaluation
+# XBot evaluation
 
-This is an independent Inspect AI project. It evaluates Agent frameworks through
-their public ACP commands and does not import XBot runtime internals.
+Inspect AI runs the 106 bundled HarnessBench tasks through ACP. The official
+HarnessBench usage proxy records each sample between the agent and Inspect's
+model bridge. Inspect displays the combined score returned by HarnessBench
+and saves the underlying workspace, process and security scores in the log.
 
-## Setup
+## Inspect AI setup
+
+Inspect runs the agents via ACP. The launcher reads XBot provider settings
+through its plugin tree loader.
 
 Install Docker and make sure the current user can run it. Install the small
 host-side runner environment from the repository root:
@@ -21,6 +26,9 @@ docker build \
   --build-arg GROUP_ID="$(id -g)" .
 ```
 
+Both the classic Docker builder and BuildKit support this Dockerfile.
+To pull Ubuntu from Huawei Cloud on amd64, add
+`--build-arg BASE_IMAGE=swr.cn-north-4.myhuaweicloud.com/ddn-k8s/docker.io/ubuntu:22.04`.
 `APT_MIRROR` overrides the Ubuntu package mirror. `PIP_MIRROR` configures
 both pip and uv for package installation inside the evaluation container.
 The runner never builds or pulls an image implicitly. The image installs XBot
@@ -56,14 +64,20 @@ The image installs the XBot package through its Python package entry point and
 installs the pinned OpenCode release. Host XBot and OpenCode installations are
 not used.
 
-## Full HarnessBench
+## Bundled HarnessBench tasks via Inspect
 
-Run all 106 tasks with four concurrent samples:
+Set `RUBRIC_API_KEY`, `RUBRIC_BASE_URL` and `RUBRIC_MODEL` for the judge.
+Use an endpoint reachable from inside Docker. For a service listening on the
+Docker host's bridge interface at port 8080, set
+`RUBRIC_BASE_URL=http://host.docker.internal:8080/v1`. Container loopback
+points to the container itself. Tasks 008 and 013 require image support.
+Set `RUBRIC_VISION_MODEL` if the same endpoint offers a separate vision model.
+
+With `OPENCODEGO_API_KEY` set, start the interactive display from the repository root.
 
 ```bash
 uv run --project evaluation python evaluation/run_harnessbench.py \
-  --name harnessbench-$(date +%Y%m%d-%H%M%S) \
-  -j 4
+  --name harnessbench-dsv41f --provider opencode-go --display full -j 4
 ```
 
 The runner uses Inspect's `eval-set` workflow. Provider requests are retried up
@@ -120,27 +134,27 @@ and `memory/` inputs into:
 evaluation/results/<name>/data/xbot/
 ```
 
-Only `evaluation/results/<name>/` is mounted writable from the host. Source is
-copied into the image, and the manifest records the Git revision and image ID.
+The runner mounts the source checkout and the result directory. The manifest
+records the Git revision and image ID.
 The shared provider configuration resolves each process's Agent Bridge URL from
 `XBOT_EVAL_BRIDGE_URL`, so concurrent cases do not rewrite configuration. The
-evaluation runs from the XBot data snapshot. Because HarnessBench mock services
-are trusted loopback endpoints, the runner explicitly enables the Browser
-plugin's existing `network.allow_private` option in the snapshot. The product
-default remains disabled. Inspect `.eval` files and input snapshots are local
+evaluation runs from the XBot data snapshot. Inspect `.eval` files and input snapshots are local
 evidence and are ignored by Git.
 
 The evaluation depends on the official HarnessBench package, pinned from
 `Qihoo360/harness-bench` at commit `1025086a446653702b80cfb48babbeec35db6b2c`.
 Task manifests and lifecycle hooks are loaded through the package's public
 `load_tasks()` and `load_hooks()` functions.
-The task oracles import `harnessbench.grading` directly; there is no XBot-side
-compatibility shim. The official package honors `RUBRIC_API_KEY`,
-`RUBRIC_BASE_URL`, and `RUBRIC_MODEL` for quality grading, and
-`HARNESSBENCH_SKIP_ORACLE_QUALITY_LLM=1` / `HARNESSBENCH_SKIP_PROCESS_GRADE=1`
-to skip LLM scoring cleanly. Without those credentials, quality metadata is
-recorded as skipped and the deterministic workspace oracle remains
-authoritative.
+HarnessBench `compute_scoring` combines the outcome, process and security gate.
+The image includes the upstream default rubric from `evaluation/cases/grading/`,
+which the pinned upstream wheel omits. Rebuild older images before use.
+Each attempt has a separate directory under
+`evaluation/results/<name>/traces/<task>/<attempt>/`. It contains the
+`usage-proxy/` records and `score.json` when grading returns. These files
+can contain prompts and tool output. Keep them private. A missing process
+score raises a grading error so incomplete grades cannot inflate the mean.
+For workspace-only checks set both `HARNESSBENCH_SKIP_PROCESS_GRADE=1` and
+`HARNESSBENCH_SKIP_ORACLE_QUALITY_LLM=1`. Use a distinct run name for that mode.
 
 ## Results
 
@@ -186,7 +200,7 @@ container drops all capabilities and keeps `no-new-privileges`; its seccomp
 filter is disabled so the unprivileged inner bwrap process can create its own
 user and mount namespaces.
 
-The container root filesystem is read-only. One anonymous volume backs the
+One anonymous volume backs the
 runtime user's complete home directory, so package caches and tool state never
 write through the container overlay. Each sample workspace and `/tmp` use
 tmpfs, while evaluation logs and Agent data remain bind-mounted under the
@@ -247,11 +261,10 @@ Inspect process; OpenCode receives only the local bridge address and the dummy
 key `inspect`. The host user's OpenCode configuration and data are neither
 mounted nor modified.
 
-The deterministic workspace oracle is the primary quality measure. The report
-also includes paired deltas, retries, time, provider usage, and standard ACP Tool
-terminal states. A completed Tool call is not proof that the task was completed
-correctly. LLM process grading can be applied offline to both result sets later,
-but is not mixed into the primary score.
+Compare runs with the same grading mode, task revision and judge. By default,
+Inspect reports the combined HarnessBench score. The raw workspace checks
+and judge output are available in each sample's score metadata. Earlier
+workspace-only runs measure a different quantity.
 
 ## SWE-bench Lite and Verified samples
 

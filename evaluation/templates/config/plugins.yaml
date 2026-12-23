@@ -5,7 +5,7 @@
 - id: llm
   name: llm
   config:
-    default: minimax
+    default_provider: minimax
     providers:
       minimax:
         protocol: anthropic

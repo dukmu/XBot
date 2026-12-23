@@ -1,19 +1,22 @@
 from __future__ import annotations
 
+import os
 import shutil
 import socket
+import tempfile
 from collections.abc import AsyncIterator, Mapping
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, ExitStack, asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import anyio
+from harnessbench.usage_proxy import UsageProxy, register_routes
 from inspect_ai.agent import AgentState, SandboxAgentBridge, sandbox_agent_bridge
 from inspect_ai.solver import TaskState
 from inspect_ai.util import sandbox
 
 from ..harnessbench import HarnessBenchRuntime
-
 
 _BRIDGE_PORTS: set[int] = set()
 _BRIDGE_START_LOCK = anyio.Lock()
@@ -32,9 +35,7 @@ class PreparedSample:
         if not result.success:
             raise RuntimeError(f"Cannot resolve Inspect workspace: {result.stderr}")
         sandbox_root = Path(result.stdout.strip()).resolve()
-        workspace = (
-            sandbox_root / state.metadata.get("workspace_dir", "")
-        ).resolve()
+        workspace = (sandbox_root / state.metadata.get("workspace_dir", "")).resolve()
         runtime = None
         if case_dir := state.metadata.get("case_dir"):
             runtime = HarnessBenchRuntime(Path(case_dir), sandbox_root, workspace)
@@ -55,6 +56,47 @@ class PreparedSample:
             "WORKSPACE": str(self.workspace),
             **(self.runtime.variables if self.runtime else {}),
         }
+
+    @asynccontextmanager
+    async def recorded_bridge(
+        self, state: TaskState, agent: AgentState
+    ) -> AsyncIterator[tuple[SandboxAgentBridge, str]]:
+        async with local_agent_bridge(agent, port=allocate_bridge_port()) as bridge:
+            upstream = f"http://127.0.0.1:{bridge.port}"
+            if not self.runtime or not state.metadata.get("process_grading"):
+                yield bridge, upstream
+                return
+            task = self.runtime.task.task_id
+            results = Path(os.environ["XBOT_EVAL_RESULTS"])
+            root = results / "traces" / task
+            root.mkdir(parents=True, exist_ok=True)
+            attempt = Path(tempfile.mkdtemp(dir=root))
+            state.metadata["trace_dir"] = str(attempt.relative_to(results))
+            trace = attempt / "usage-proxy"
+            (self.sandbox_root / "usage-proxy").symlink_to(trace, target_is_directory=True)
+            routes = trace / "routes.json"
+            adapter = os.environ["XBOT_EVAL_ADAPTER"]
+            register_routes(
+                routes,
+                {"/inspect": {"framework": adapter, "provider": "inspect", "upstream": upstream}},
+            )
+            proxy = UsageProxy(
+                routes,
+                trace / "requests.jsonl",
+                trace / "responses",
+                task,
+                attempt.name,
+                adapter,
+            )
+            # Only the bridge's placeholder credential crosses this recorder.
+            # Server shutdown waits for its poll loop. Keep Inspect's UI responsive.
+            stack = ExitStack()
+            stack.enter_context(proxy)
+            try:
+                yield bridge, proxy.base_url + "/inspect"
+            finally:
+                with anyio.CancelScope(shield=True):
+                    await anyio.to_thread.run_sync(stack.close)
 
     def cleanup(self) -> None:
         if self.runtime:
@@ -104,9 +146,7 @@ def resolve_provider(provider: Mapping[str, Any]) -> dict[str, Any]:
             selected = dict(candidate)
             break
     if selected is None:
-        raise ValueError(
-            f"Provider has no default model {default_model!r} in its models catalog"
-        )
+        raise ValueError(f"Provider has no default model {default_model!r} in its models catalog")
     resolved = {
         "provider": protocol,
         "model": selected["model"],

@@ -13,6 +13,6 @@ build
 **/*.pyc
 **/test-results
 
-XBotv2/data/logs
-XBotv2/data/sessions
-XBotv2/data/tmp
+XBotv2/data
+XBotv2/web
+XBotv2/tests

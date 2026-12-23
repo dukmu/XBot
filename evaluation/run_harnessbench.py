@@ -6,11 +6,9 @@ import os
 import subprocess
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-
-import yaml
 
 from xbot_eval.adapters import (
     AdapterContext,
@@ -19,7 +17,6 @@ from xbot_eval.adapters import (
     get_adapter,
     resolve_provider,
 )
-
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 EVALUATION_ROOT = Path(__file__).resolve().parent
@@ -92,6 +89,10 @@ def main() -> int:
     if args.retry_wait < 0:
         parser.error("--retry-wait cannot be negative")
 
+    if os.getenv("HARNESSBENCH_SKIP_PROCESS_GRADE", "").lower() not in {"1", "true", "yes"}:
+        missing = [key for key in ("RUBRIC_API_KEY", "RUBRIC_BASE_URL", "RUBRIC_MODEL") if not os.getenv(key)]
+        if missing:
+            parser.error("Configure the HarnessBench judge before starting: " + ", ".join(missing))
     data_dir = args.data_dir.resolve()
     provider = _provider_config(data_dir, args.provider)
     args.name = args.name or time.strftime(
@@ -134,6 +135,7 @@ def _run_evaluation(
     env = os.environ.copy()
     env.update(setup.environment)
     env["XBOT_EVAL_ADAPTER"] = adapter.name
+    env["XBOT_EVAL_RESULTS"] = str(run_root)
     env.setdefault("HARNESSBENCH_PUBLIC_URL_TEMPLATE", "{local_url}")
     _provider_credentials(env, provider_type, provider)
 
@@ -174,7 +176,7 @@ def _run_evaluation(
     if args.limit:
         command.extend(["--limit", args.limit])
     command.extend(inspect_args)
-    started_at = datetime.now(timezone.utc).isoformat()
+    started_at = datetime.now(UTC).isoformat()
     _write_run_manifest(
         run_root,
         args=args,
@@ -188,7 +190,7 @@ def _run_evaluation(
         status="running",
         started_at=started_at,
     )
-    returncode = subprocess.run(command, env=env, cwd=REPO_ROOT).returncode
+    returncode = subprocess.run(command, env=env, cwd=REPO_ROOT, check=False).returncode
     _write_run_manifest(
         run_root,
         args=args,
@@ -201,7 +203,7 @@ def _run_evaluation(
         inspect_args=inspect_args,
         status="completed" if returncode == 0 else f"failed:{returncode}",
         started_at=started_at,
-        completed_at=datetime.now(timezone.utc).isoformat(),
+        completed_at=datetime.now(UTC).isoformat(),
     )
     return returncode
 
@@ -220,6 +222,7 @@ def _run_in_container(
     image = DEFAULT_IMAGE
     inspected = subprocess.run(
         ["docker", "image", "inspect", "--format", "{{.Id}}", image],
+        check=False,
         text=True,
         capture_output=True,
     )
@@ -243,6 +246,7 @@ def _run_in_container(
         "--init",
         "--name",
         _container_name(args.name),
+        "--add-host", "host.docker.internal:host-gateway",
         "--cap-drop",
         "ALL",
         "--security-opt",
@@ -285,6 +289,7 @@ def _run_in_container(
         "RUBRIC_API_KEY",
         "RUBRIC_BASE_URL",
         "RUBRIC_MODEL",
+        "RUBRIC_VISION_MODEL",
         "HARNESSBENCH_SKIP_ORACLE_QUALITY_LLM",
         "HARNESSBENCH_SKIP_PROCESS_GRADE",
         "HARNESSBENCH_PUBLIC_URL_TEMPLATE",
@@ -296,8 +301,7 @@ def _run_in_container(
         opencode_runtime.mkdir(parents=True, exist_ok=True)
         command.extend([
             "--mount",
-            "type=bind,"
-            f"src={opencode_runtime},dst=/home/xbot/.local/share/opencode",
+            f"type=bind,src={opencode_runtime},dst=/home/xbot/.local/share/opencode",
         ])
     command.extend([
         image,
@@ -308,7 +312,7 @@ def _run_in_container(
             agent_command=container_command,
         ),
     ])
-    return subprocess.run(command, cwd=REPO_ROOT).returncode
+    return subprocess.run(command, cwd=REPO_ROOT, check=False).returncode
 
 
 def _inner_arguments(
@@ -445,23 +449,21 @@ def _provider_config(data_dir: Path, name: str) -> dict[str, Any]:
     ``xcore.yaml`` merged with the data dir's ``plugins.yaml`` overlay) —
     there is no separate ``providers.yaml`` document.
     """
-    sys.path.insert(0, "/home/shefrin/repo/XBot")
-    from XBotv2.loader.api.contracts import PluginTree
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+    from XBotv2.loader.api.contracts import PluginOverlay, PluginTree
 
-    tree = PluginTree.from_yaml(REPO_ROOT / "XBotv2" / "xcore.yaml")
+    tree = PluginTree.from_yaml(REPO_ROOT / "XBotv2" / "xcore.yaml", expand_env=False)
     overlay_path = data_dir / "config" / "plugins.yaml"
-    # if overlay_path.is_file():
-    #     tree = tree.patched_with(PluginOverlay.from_yaml(overlay_path))
-    llm_entry = next(
-        (entry for entry in tree.entries if entry.id == "llm"),
-        None,
-    )
+    if overlay_path.is_file():
+        tree = tree.patched_with(PluginOverlay.from_yaml(overlay_path))
+    llm_entry = tree.entry("llm")
     if llm_entry is None:
         raise ValueError("no llm plugin entry in merged plugin tree")
     providers = (llm_entry.config or {}).get("providers") or {}
     provider = providers.get(name)
     if not isinstance(provider, dict):
-        raise ValueError(f"Unknown provider {name!r} in {data_dir}")
+        raise ValueError(f"Unknown provider {name!r} in {data_dir}")  # noqa: TRY004 - invalid provider name
     return resolve_provider(provider)
 
 

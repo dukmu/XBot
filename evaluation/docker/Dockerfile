@@ -1,4 +1,5 @@
-FROM ubuntu:22.04
+ARG BASE_IMAGE=ubuntu:22.04
+FROM ${BASE_IMAGE}
 
 ARG DEBIAN_FRONTEND=noninteractive
 ARG USER_ID=1000
@@ -57,12 +58,19 @@ RUN uv python install 3.12 \
 WORKDIR /opt/xbot
 
 USER root
-RUN --mount=type=bind,target=/opt/xbot,rw \
-    --mount=type=cache,target=/home/xbot/.cache/pip \
-    /opt/venv/bin/pip install \
+COPY pyproject.toml ./
+COPY XCore/pyproject.toml XCore/
+COPY XCore/xcore/ XCore/xcore/
+COPY XBotv2/ XBotv2/
+COPY evaluation/pyproject.toml evaluation/
+COPY evaluation/src/ evaluation/src/
+COPY evaluation/cases/grading/default_rubric.py evaluation/cases/grading/
+RUN /opt/venv/bin/pip install --no-cache-dir \
         --index-url "${PIP_MIRROR}" \
         -e /opt/xbot/XCore -e /opt/xbot -e /opt/xbot/evaluation \
-        numpy Pillow opencv-python-headless
+        numpy Pillow opencv-python-headless \
+    && hb_root=$(/opt/venv/bin/python -c 'from harnessbench.config import resolve_project_root; print(resolve_project_root())') \
+    && install -Dm644 evaluation/cases/grading/default_rubric.py "$hb_root/grading/default_rubric.py"
 USER xbot
 
 ENV PATH=/opt/venv/bin:$PATH

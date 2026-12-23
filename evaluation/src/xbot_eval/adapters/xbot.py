@@ -13,14 +13,10 @@ from inspect_ai.solver import Generate, Solver, TaskState, solver
 
 from .acp import InspectACPClient, run_acp_session
 from .base import AdapterContext, AdapterSetup
-from .common import resolve_provider
 from .common import (
     PreparedSample,
-    allocate_bridge_port,
-    local_agent_bridge,
     resolve_command,
 )
-
 
 EVALUATION_AGENT = "harnessbench"
 EVALUATION_TOOLS = (
@@ -29,11 +25,9 @@ EVALUATION_TOOLS = (
     "path",
     "search",
     "shell",
-    "list_shells",
-    "wait_shell",
-    "read_shell",
-    "cancel_shell",
-    "update_todos",
+    "job",
+    "todo",
+    "discover_tools",
 )
 
 
@@ -52,8 +46,7 @@ class XBotAdapter:
                 source = context.source_data / name
                 if source.exists():
                     shutil.copytree(source, data_dir / name)
-        _configure_bridge_provider(data_dir, context.provider_name)
-        _configure_evaluation_sandbox(data_dir)
+        _configure_bridge_provider(data_dir, context.provider)
         _configure_evaluation_agent(data_dir)
         executable = resolve_command(
             command or os.environ.get("XBOT_EVAL_COMMAND"),
@@ -165,11 +158,7 @@ def xbot_bridge_agent(
         client = InspectACPClient()
         session_id = ""
         try:
-            port = allocate_bridge_port()
-            async with local_agent_bridge(
-                bridge_state,
-                port=port,
-            ) as bridge:
+            async with sample.recorded_bridge(state, bridge_state) as (bridge, url):
                 args = [
                     "acp",
                     "--data-dir",
@@ -187,7 +176,7 @@ def xbot_bridge_agent(
                     env={
                         **sample.environment,
                         "PYTHONUTF8": "1",
-                        "XBOT_EVAL_BRIDGE_URL": f"http://127.0.0.1:{bridge.port}",
+                        "XBOT_EVAL_BRIDGE_URL": url,
                     },
                     prompts=sample.prompts,
                     runtime=sample.runtime,
@@ -214,9 +203,8 @@ def xbot_bridge_agent(
 
 def _configure_bridge_provider(
     data_dir: Path,
-    provider_name: str | None = None,
+    provider: Mapping[str, Any],
 ) -> None:
-    provider = _load_provider(data_dir, provider_name)
     provider_type = str(provider.get("provider", "anthropic"))
     max_output_tokens = provider.get("max_output_tokens")
     if max_output_tokens is None and provider_type == "anthropic":
@@ -252,29 +240,6 @@ def _bridge_base_url(provider_type: str) -> str:
     return f"{base}/v1" if provider_type == "openai" else base
 
 
-def _load_provider(source: Path, provider_name: str | None) -> dict[str, Any]:
-    """Read one provider definition from the llm plugin tree entry.
-
-    Providers live in the ``llm`` plugin's tree config (``plugins.yaml``
-    entry config, merged over the bundled ``xcore.yaml``) — there is no
-    separate ``providers.yaml`` document.
-    """
-    path = source / "config" / "plugins.yaml"
-    document = yaml.safe_load(path.read_text(encoding="utf-8")) or []
-    llm_entry = _find_entry(document, "llm")
-    config = dict(llm_entry.get("config") or {})
-    providers = config.get("providers") or {}
-    selected = provider_name or str(config.get("default") or "")
-    provider = providers.get(selected)
-    if not isinstance(provider, dict):
-        available = ", ".join(sorted(str(name) for name in providers))
-        raise RuntimeError(
-            f"Unknown evaluation bridge provider {selected!r}; "
-            f"available providers: {available or '(none)'}"
-        )
-    return resolve_provider(provider)
-
-
 def _load_plugins(path: Path) -> list[dict[str, Any]]:
     """Read a plugins.yaml tree; a missing file is an empty tree."""
     if not path.is_file():
@@ -283,7 +248,7 @@ def _load_plugins(path: Path) -> list[dict[str, Any]]:
     if document is None:
         return []
     if not isinstance(document, list):
-        raise ValueError(f"{path} must contain a plugin entry list")
+        raise ValueError(f"{path} must contain a plugin entry list")  # noqa: TRY004 - malformed YAML input
     return document
 
 
@@ -324,36 +289,15 @@ def _metadata(
     }
 
 
-def _configure_evaluation_sandbox(data_dir: Path) -> None:
-    path = data_dir / "config" / "config.yaml"
-    if not path.is_file():
-        return
-    config = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    network = (
-        config.setdefault("plugins", {})
-        .setdefault("browser", {})
-        .setdefault("config", {})
-        .setdefault("network", {})
-    )
-    network["allow_private"] = True
-    configured_cache = os.environ.get("XDG_CACHE_HOME")
-    cache_dir = Path(configured_cache) if configured_cache else Path.home() / ".cache"
-    resources = config.setdefault("sandbox", {}).setdefault("resources", [])
-    cache_resource = {"path": str(cache_dir), "access": "readwrite"}
-    if cache_dir.is_dir() and cache_resource not in resources:
-        resources.append(cache_resource)
-    path.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
-
-
 def _configure_evaluation_agent(data_dir: Path) -> None:
     agents_dir = data_dir / ".agents"
     agents_dir.mkdir(parents=True, exist_ok=True)
-    tools = "\n".join(f"  - {name}" for name in EVALUATION_TOOLS)
+    tools = "\n".join(f"    - {name}" for name in EVALUATION_TOOLS)
     (agents_dir / f"{EVALUATION_AGENT}.md").write_text(
         "---\n"
         "description: HarnessBench coding and artifact evaluation\n"
         "mode: primary\n"
-        "tools:\n"
+        "tool_policy:\n  enabled:\n"
         f"{tools}\n"
         "---\n"
         "Complete the requested workspace task using only observed evidence.\n",
