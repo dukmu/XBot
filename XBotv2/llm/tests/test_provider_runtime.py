@@ -252,6 +252,10 @@ async def streaming_provider(adapter, mode, *, timeout):
             writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")
             await writer.drain()
             stream_mode = ("live" if len(calls) > 1 else "idle") if mode == "recover" else mode
+            if mode == "empty_then_live":
+                if len(calls) == 1:
+                    return
+                stream_mode = "live"
             if stream_mode in ("live", "partial"):
                 for _ in range(12 if stream_mode == "live" else 1):
                     delta = {"reasoning_content": "thinking"} if stream_mode == "live" else {"content": "partial"}
@@ -288,3 +292,30 @@ async def streaming_provider(adapter, mode, *, timeout):
         for task in pending:
             task.cancel()
         await asyncio.gather(*pending, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_empty_sse_recovers_without_exposing_an_empty_turn():
+    async with streaming_provider("openai", "empty_then_live", timeout=0.5) as (provider, calls):
+        events = [event async for event in provider.astream(request())]
+    assert len(calls) == 2
+    assert isinstance(events[-1], ModelCompleted)
+
+
+@pytest.mark.asyncio
+async def test_typed_stream_failure_obeys_shared_retry_budget():
+    from XBotv2.core.api.domain import ProviderError
+
+    class RetryOnce(TransientFailureThenSuccess):
+        async def _astream_once(self, request):
+            self.calls += 1
+            if self.calls == 1:
+                yield ModelFailed(error=ProviderError(
+                    code="server_error", message="unavailable", retryable=True, category="provider",
+                ))
+            else:
+                yield completed()
+
+    provider = RetryOnce()
+    assert [event async for event in provider.astream(request())] == [completed()]
+    assert provider.calls == 2

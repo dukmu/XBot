@@ -173,11 +173,14 @@ defaults to 30.
 
 Only requests that pass the configured permission checks qualify.
 The judge can approve the exact action or resource once, or deny it with a
-reason. Broad requests, sensitive evidence, invalid responses, busy
-reviewers, provider failures, and timeouts are denied with an explanation. A
+reason. Broad requests, sensitive evidence, invalid responses,
+provider failures, and timeouts are denied with an explanation. A
 one-use resource grant applies to a matching filesystem tool in the requesting
-thread. The judge receives recent main-thread user instructions and the
-bounded action. The TUI displays the requesting thread, outcome, and reason.
+thread. Concurrent requests wait for the active review. If the review settings
+change while a request waits, it is denied. On the same model route, the judge
+receives the live main request with the review instructions and action appended.
+For a separate route or when no live request remains, the judge receives recent
+user instructions and the action without the conversation or tool definitions. The TUI displays the requesting thread, outcome, and reason.
 
 At the bottom of the TUI transcript, press `Esc` during an active review to
 stop the judge and move that request to the standard manual approval prompt.

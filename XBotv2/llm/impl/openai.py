@@ -210,6 +210,8 @@ class OpenAICompatibleProvider(BaseProvider):
         finally:
             await response.close()
 
+        if not stop_reason and not (content_parts or reasoning_parts or tool_call_buffers):
+            raise ConnectionError("Chat stream closed before returning any output")
         content = "".join(content_parts)
         reasoning = "".join(reasoning_parts)
         tool_calls = []

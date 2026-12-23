@@ -336,10 +336,11 @@ class GoalService:
             if limit is not None and limit <= current.stats.rounds_started:
                 return failed_text("goal_budget_exhausted", "The round budget is exhausted. Set a higher limit with /goal resume --rounds N.")
             if isinstance(current, ActiveGoal):
-                if self._armed:
-                    return failed_text(
-                        "goal_active", "Goal continuation is already armed"
-                    )
+                if self._armed and (
+                    self._turn_goal_id == current.goal_id or current.pending_input_id
+                    or current.seed_pending or self._background_running()
+                ):
+                    return failed_text("goal_active", "Goal work is already running or queued.")
                 updated = current.model_copy(
                     update={
                         "revision": current.revision + 1,
@@ -672,7 +673,7 @@ class GoalService:
             message = "Goal cleared"
         else:
             status = "paused" if isinstance(state, ActiveGoal) and not self._armed else state.kind
-            message = f"Goal {status} · {state.objective}"
+            message = f"Goal {status} · {_short(state.objective, 80)}"
             if reason := getattr(state, "reason", ""):
                 message += f" — {reason}"
         await self._events.emit(

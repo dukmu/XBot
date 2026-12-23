@@ -75,9 +75,14 @@ async def test_main_turn_executes_only_the_approved_escalated_call(tmp_path, mon
         reviews = _observe(scope)
         await _run_turn(scope, "Run pwd outside the sandbox in this workspace once.")
         assert len(model.request_history) == 3
-        assert model.request_history[1].tools == ()
+        original, review, resumed = model.request_history
+        assert review.tools == original.tools
+        assert review.messages[:-1] == original.messages
+        assert "approve_once" in review.messages[-1].parts[0].text
+        assert "Run pwd outside" not in review.messages[-1].parts[0].text
+        assert review.messages[-1] not in resumed.messages
         assert model.request_history[1].selection == model.request_history[0].selection
-        assert str(scope.thread_info.workspace_root) in model.request_history[1].messages[1].parts[0].text
+        assert str(scope.thread_info.workspace_root) in model.request_history[1].messages[-1].parts[0].text
         assert [item.status for item in reviews] == ["reviewing", "approved"]
         assert scope.require(CLIENT_EVENTS).pending_interactions() == []
         result = model.request_history[2].messages[-1]
@@ -159,7 +164,7 @@ async def test_timeout_denies_with_a_reason_and_keeps_the_turn_running(tmp_path,
 async def test_failed_review_denies_with_a_safe_reason(tmp_path, failure, reason):
     class FailingReview(MockLLM):
         async def _astream_once(self, request):
-            if not request.tools and '"request_explanation":' in request.messages[-1].parts[0].text:
+            if 'Pending action:' in getattr(request.messages[-1].parts[0], 'text', ''):
                 if failure == "http_error":
                     yield ModelFailed(error=ProviderError(
                         code="http_503", message="Raw upstream diagnostic may contain credentials",

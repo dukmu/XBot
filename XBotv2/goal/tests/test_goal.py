@@ -529,3 +529,16 @@ async def test_detailed_goal_and_checkpoint_survive_reload(goal_storage):
     saved = (await restored.snapshot()).state
     assert saved.objective == objective.strip()
     assert saved.checkpoint == progress.strip()
+
+
+async def test_explicit_resume_after_turn_without_checkpoint_queues_exactly_once(goal_storage):
+    service, engine = _service(goal_storage)
+    await service.command("inspect the repository")
+    assert (await service.command("resume")).status == "error"
+    await service.on_turn_input(OnTurnInput(engine.pending_inputs.pop(), ()))
+    assert (await service.command("resume")).status == "error"
+    await service.on_turn_end(TurnEnded(history=(), stop_reason="completed"))
+    assert not engine.pending_inputs
+    assert (await service.command("resume")).status == "ok"
+    assert (await service.command("resume")).status == "error"
+    assert len(engine.pending_inputs) == 1

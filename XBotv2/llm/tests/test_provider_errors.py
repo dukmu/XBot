@@ -151,3 +151,14 @@ async def test_anthropic_only_compacts_on_context_limits(status, kind, message, 
         assert provider.normalize_provider_error(error).category == category
     finally:
         await provider.close()
+
+
+@pytest.mark.parametrize(("status", "code", "retry"), [
+    (200, 502001, True), (200, "overloaded_error", True), (403, "server_error", False),
+    (200, "invalid_request_error", False),
+])
+def test_sse_gateway_error(status, code, retry):
+    error = _sdk_error(status_code=status, body={"error": {"code": code}})
+    result = normalize_sdk_provider_error(error)
+    assert result.code == str(code)
+    assert result.retryable is retry

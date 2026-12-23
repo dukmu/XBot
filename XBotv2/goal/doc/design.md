@@ -28,7 +28,7 @@ Use `goal/tests/test_goal.py` for cancellation, retries and checkpoint behavior.
 
 An optional objective owned by the current conversation thread. Use `/goal start <objective>` to save and arm it, then send the first work instruction in chat. The shorthand `/goal <objective>` starts an initial turn immediately. Use `/goal status`, `/goal pause [reason]`, `/goal resume`, `/goal complete [reason]`, and `/goal clear` to control it. Reopening a thread restores the objective and checkpoint with continuation disarmed.
 
-Use `/goal start --rounds N <objective>` to cap the total rounds. The goal pauses after round N even when its last turn records a new checkpoint. `/goal resume --rounds N` can authorize a higher total. Without a round limit, continuation still depends on new checkpoints.
+Use `/goal start --rounds N <objective>` to cap the total rounds. The goal pauses after round N even when its last turn records a new checkpoint. `/goal resume --rounds N` can authorize a higher total. Without a round limit, continuation still depends on new checkpoints. If a turn finishes without one, use `/goal resume` to start another round when idle. The command refuses to duplicate running or queued goal work.
 
 An Agent step or tool-call limit pauses the goal, preserving its checkpoint and next action. The runtime saves the final progress reply from that turn. `/goal status` shows the reason and the applicable resume command. Cancelling the current goal turn also records a pause.
 
