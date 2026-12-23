@@ -1,6 +1,6 @@
 # Python XBot 路线图
 
-当前基线为 0.0.2。后续版本按实际兼容性和发布验收决定。旧清单记录的 JSON 快照、已合并的模块和阶段性结论可用 `git show a748894b:TODO.md` 查阅。当前接口以[用户和开发手册](XBotv2/docs/README.md)及[支持范围](XBotv2/docs/compatibility.md)为准。
+当前基线为 0.0.3。后续版本按实际兼容性和发布验收决定。旧清单记录的 JSON 快照、已合并的模块和阶段性结论可用 `git show a748894b:TODO.md` 查阅。当前接口以[用户和开发手册](XBotv2/docs/README.md)及[支持范围](XBotv2/docs/compatibility.md)为准。
 
 ## 一　版本基线
 

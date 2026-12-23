@@ -51,4 +51,4 @@ Tool display records expose bounded previews for command and patch arguments.
 The display body endpoint accepts `argument:<name>` to page a string argument
 with its original line breaks and whitespace.
 
-On startup, the 0.0.2 release migration upgrades a 0.0.1 data root to this format.
+Startup upgrades older data roots to SQLite format 5. See [release migrations](releases.md) for backup and recovery.

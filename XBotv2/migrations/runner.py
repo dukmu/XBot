@@ -10,11 +10,11 @@ from tempfile import NamedTemporaryFile, mkdtemp
 
 from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.file_io import lock_text_document, read_text_document, sync_directory, write_bytes_atomic
-from XBotv2.migrations import v0_0_1, v0_0_2
+from XBotv2.migrations import v0_0_1, v0_0_2, v0_0_3
 from XBotv2.persistence.impl import database
 
 
-_RELEASES = (v0_0_1, v0_0_2)
+_RELEASES = (v0_0_1, v0_0_2, v0_0_3)
 _log = logging.getLogger("xbotv2.migrations")
 
 

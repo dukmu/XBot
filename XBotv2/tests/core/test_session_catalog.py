@@ -156,7 +156,7 @@ async def test_session_pages_move_both_directions_and_filter(tmp_path, manager):
     for session_id in ("a", "b", "c"):
         await _session(tmp_path, manager, session_id)
     first = await manager.list_sessions(limit=1, workspace_root=str(tmp_path))
-    assert [item.session_id for item in first.items] == ["a"]
+    assert [item.session_id for item in first.items] == ["c"]
     second = await manager.list_sessions(
         limit=1, cursor=first.next_cursor, workspace_root=str(tmp_path)
     )
@@ -168,7 +168,7 @@ async def test_session_pages_move_both_directions_and_filter(tmp_path, manager):
     last = await manager.list_sessions(
         limit=1, cursor=second.next_cursor, workspace_root=str(tmp_path)
     )
-    assert [item.session_id for item in last.items] == ["c"]
+    assert [item.session_id for item in last.items] == ["a"]
     assert last.next_cursor is None
     assert not (await manager.list_sessions(workspace_root="/missing")).items
 
@@ -290,8 +290,8 @@ async def test_session_catalog_pages_past_500(tmp_path, manager):
     page = await manager.list_sessions()
     while page.next_cursor:
         page = await manager.list_sessions(cursor=page.next_cursor)
-    assert page.items[-1].session_id == "s0549"
+    assert page.items[-1].session_id == "s0000"
     assert len(page.items) == 50
     assert (await manager.list_sessions(cursor=page.previous_cursor)).items[
         -1
-    ].session_id == "s0499"
+    ].session_id == "s0050"

@@ -1,11 +1,17 @@
 # XBot releases and upgrades
 
-## Install or upgrade to 0.0.2
+## Install or upgrade to 0.0.3
 
 Stop the running XBot process before upgrading and start the new executable
 with the same data directory. For a new installation, startup creates a
-current database. Startup upgrades a 0.0.1 database to storage format 4 before
-mounting plugins. A format-2 database runs both release migrations in order.
+current database. Startup upgrades older databases to storage format 5 before
+mounting plugins, applying each pending release in order.
+
+The 0.0.3 migration adds the last interaction time to the session catalog.
+It reads one indexed main-thread batch per dated session and leaves Rollout
+v2 files intact. A missing or damaged log leaves the date blank and produces
+a warning. Sessions with no recorded interaction sort last.
+
 Storage layouts older than format 2 need their original version to export or
 upgrade the sessions first.
 
@@ -80,7 +86,7 @@ existing verified installation of the preceding release. Run the
 from the installed package. Keep the raw reports outside Git.
 
 Merge the verified candidate into `main` and tag that commit with the version,
-for example `v0.0.2`. Create a GitHub release draft manually and attach the
+for example `v0.0.3`. Create a GitHub release draft manually and attach the
 verified wheel and source distribution. Review the artifacts and release notes
 before publishing.
 

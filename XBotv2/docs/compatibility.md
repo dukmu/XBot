@@ -1,6 +1,6 @@
 # Compatibility and supported environments
 
-The Python release line starts with the 0.0.2 candidate. Each interface has
+Python XBot 0.0.3 uses the contracts below. Each interface has
 its own version. An application version alone cannot select a wire format.
 
 | Surface | Supported contract | Verification |
@@ -9,7 +9,7 @@ its own version. An application version alone cannot select a wire format.
 | Configuration | YAML declaration list in `xcore.yaml` and overlays keyed by plugin ID | `tests/core/test_plugin_config_catalog.py` checks coverage, templates and revision conflicts |
 | HTTP and SSE | `xbot.v4` for shared operations and `xbotv2.v3` for Python resources | Negotiate through `POST /hello`. See [HTTP API](http-api.md) for routes and stream envelopes |
 | ACP | Protocol 1 over stdio | Inspect the capabilities in the initialization response. [ACP](../acp_plugin/doc/design.md) and `tests/acp` cover the editor flow |
-| Persistence | SQLite user version 4, thread Rollout batch version 2 | [Upgrade and recovery](releases.md) and `scripts.verify_upgrade` |
+| Persistence | SQLite user version 5, thread Rollout batch version 2 | [Upgrade and recovery](releases.md) and `scripts.verify_upgrade` |
 | Extensions | `xbot.plugins.v1` package entry points, public owner APIs and XCore declarations | Build and run the [independent sample](../.agents/skills/xbot-plugin-development/references/first-plugin.md) |
 
 ## Compatibility rules

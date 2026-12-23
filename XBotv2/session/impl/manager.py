@@ -373,7 +373,8 @@ class SessionManager(SessionsPort):
     def _subscribe_state_changes(self, runtime: Context) -> None:
         """Follow the first durable input and subsequent history rewrites."""
 
-        session_id = runtime.require(THREAD_INFO).session_id
+        info = runtime.require(THREAD_INFO)
+        session_id = info.session_id
 
         async def _on_changed(_: StateChanged) -> None:
             if not runtime.is_active:
@@ -382,12 +383,20 @@ class SessionManager(SessionsPort):
             if summary is None or summary.blank:
                 await self._publish_session_change(session_id)
 
-        async def _on_rewritten(_event) -> None:
+        async def refresh_catalog(_event) -> None:
             if runtime.is_active:
                 await self._publish_session_change(session_id)
 
         runtime.on(Events.STATE_CHANGED, _on_changed)
-        runtime.on(HISTORY_CHANGED, _on_rewritten)
+        runtime.on(HISTORY_CHANGED, refresh_catalog)
+
+        if info.thread_id == "main":
+            async def record_interaction(_event):
+                await self._repository.record_interaction(session_id)
+
+            runtime.on(Events.TURN_START, record_interaction)
+            runtime.on(Events.TURN_END, record_interaction)
+            runtime.on(Events.TURN_END, refresh_catalog)
 
     async def _publish_session_change(self, session_id: str) -> None:
         if self._closing or not self._root.is_active:
@@ -997,7 +1006,8 @@ class SessionManager(SessionsPort):
             summaries.reverse()
 
         previous, next_cursor = _catalog_cursors(
-            [item.session_id for item in summaries], cursor, boundary, backwards, more,
+            [f"{row['last_interaction_at']}\0{row['id']}" for row in (reversed(rows) if backwards else rows)],
+            cursor, boundary, backwards, more,
         )
         return SessionPage(
             items=tuple(summaries), next_cursor=next_cursor, previous_cursor=previous,
@@ -1487,6 +1497,7 @@ async def _build_session_summary(
     metadata = main.require(LOOP_STATE).metadata.value if main is not None else None
     return SessionSummary(
         session_id=session_id,
+        last_interaction_at=(row["last_interaction_at"] or None) if row else None,
         status="active" if active_by_thread else "inactive",
         active_threads=len(active_by_thread),
         thread_count=thread_count,

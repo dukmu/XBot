@@ -110,6 +110,7 @@ class Option:
     detail: str = ""
     badge: str = ""
     column: str = ""
+    time_label: str = ""
 
 
 @dataclass(frozen=True)
@@ -402,6 +403,11 @@ class SelectionPanel(Panel[str]):
         if self.page and option.column and width >= 48:
             column = clip_cells(terminal_label(option.column), min(width // 4, 28))
             detail = f"{detail}  {column}" if detail else column
+        if option.time_label and width >= 22:
+            if cell_len(detail) + len(option.time_label) + 14 > width:
+                detail = ""
+            stamp = option.time_label.rjust(10) if width >= 48 else option.time_label
+            detail = f"{detail}  {stamp}" if detail else stamp
         if width:
             budget = max(0, width - 2)
             if self.show_selected_detail and detail:

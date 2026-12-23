@@ -257,6 +257,7 @@ class XBotACPAgent:
                     session_id=snapshot.session_id,
                     cwd=workspace,
                     title=snapshot.title,
+                    updated_at=snapshot.last_interaction_at,
                 )
             )
         self._log.debug("acp.sessions.listed", sessions=len(sessions))

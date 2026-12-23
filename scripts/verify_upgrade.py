@@ -106,6 +106,26 @@ async def _child_reply(client):
     return history
 
 
+async def _parent_reply(client, cursor, parent_history):
+    async with asyncio.timeout(15), aclosing(
+        client.stream_events(SESSION_ID, THREAD_ID, after=cursor)
+    ) as events:
+        async for event in events:
+            if event.kind == "turn_ended":
+                assert event.payload["outcome"]["kind"] == "finished", event.payload
+                break
+        else:
+            raise AssertionError("The child's completion did not wake the parent")
+    final = (await client.list_messages(SESSION_ID, THREAD_ID)).items
+    assert final[:len(parent_history)] == parent_history
+    notice, reply = final[len(parent_history):]
+    assert notice.kind == "runtime_notice" and (notice.source, notice.event) == (
+        _CHILD, "subagent/completed",
+    )
+    assert reply.kind == "assistant" and reply.content == _PARENT_ACKNOWLEDGEMENT
+    return final
+
+
 async def verify(root: Path, previous_executable: Path | None = None) -> None:
     root.mkdir(parents=True, exist_ok=True)
     if any(root.iterdir()):
@@ -175,6 +195,7 @@ async def verify(root: Path, previous_executable: Path | None = None) -> None:
             attachment = human.artifacts[0].id
             assert await client.read_artifact(SESSION_ID, THREAD_ID, attachment) == ATTACHMENT
             provider.shell_command = denied_command
+            parent = (await client.open_session(**_PARENT, mode="resume", include_history=False)).data
             started = await _operation(
                 client, "subagent.spawn", session_id=SESSION_ID, parent_thread_id=THREAD_ID,
                 thread_id=_CHILD, agent=_CHILD, prompt="Review the original fixture.",
@@ -182,6 +203,7 @@ async def verify(root: Path, previous_executable: Path | None = None) -> None:
             )
             assert started["thread_id"] == _CHILD
             child_history = await _child_reply(client)
+            history = await _parent_reply(client, parent.event_cursor, history)
             assert not denied_file.exists()
             await _operation(
                 client, "subagent.interact", sender=_PARENT, action="send",
@@ -200,8 +222,9 @@ async def verify(root: Path, previous_executable: Path | None = None) -> None:
             marker = connection.execute("PRAGMA user_version").fetchone()
         # Recover an independent copy before admitting any post-upgrade
         # turns. Immutable objects remain in the stopped installation.
-        async with _server(root, candidate, "migrate"):
-            pass
+        async with _server(root, candidate, "migrate") as (client, _):
+            sessions = (await client.list_sessions()).sessions
+            assert next(item for item in sessions if item.session_id == SESSION_ID).last_interaction_at
         [backup] = (data / "migration-backups").iterdir()
         recovered = root / "recovery"
         shutil.copytree(data, recovered / "data", ignore=shutil.ignore_patterns(
@@ -248,7 +271,7 @@ async def verify(root: Path, previous_executable: Path | None = None) -> None:
                 artifacts = ArtifactStore(thread, repository, thread_store)
                 events = (event for line in stream for event in RolloutBatch.model_validate_json(line).events)
                 requests = list(replay_requests(events, artifacts=artifacts))
-            assert len(requests) == 2
+            assert len(requests) == 3
             assert all(request.messages and request.tools for _, request in requests)
             assert any("acceptance input 1" in message.model_dump_json() for message in requests[0][1].messages)
             parent_history, _ = await _turn(client, cursor=opened.event_cursor, number=2)
@@ -269,22 +292,7 @@ async def verify(root: Path, previous_executable: Path | None = None) -> None:
             ) == 1
             assert not (await client.list_pending_inputs(SESSION_ID, _CHILD)).items
 
-            async with asyncio.timeout(15), aclosing(
-                client.stream_events(SESSION_ID, THREAD_ID, after=parent.event_cursor)
-            ) as events:
-                async for event in events:
-                    if event.kind == "turn_ended":
-                        assert event.payload["outcome"]["kind"] == "finished", event.payload
-                        break
-                else:
-                    raise AssertionError("The child's completion did not wake the parent")
-            final = (await client.list_messages(SESSION_ID, THREAD_ID)).items
-            assert final[:len(parent_history)] == parent_history
-            notice, reply = final[len(parent_history):]
-            assert notice.kind == "runtime_notice" and (notice.source, notice.event) == (
-                _CHILD, "subagent/completed",
-            )
-            assert reply.kind == "assistant" and reply.content == _PARENT_ACKNOWLEDGEMENT
+            final = await _parent_reply(client, parent.event_cursor, parent_history)
             assert not denied_file.exists()
 
         requests_before_reopen = provider.request_count

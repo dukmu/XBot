@@ -420,6 +420,8 @@ summary:focus-visible {
   white-space: nowrap;
 }
 
+.session-row time { font-size: 11px; white-space: nowrap; }
+.session-row time,
 .session-row small {
   color: var(--faint);
 }
