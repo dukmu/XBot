@@ -16,6 +16,7 @@ scroll container, which is the only thing that actually knows.
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 from weakref import ReferenceType, WeakSet, ref
 
 from rich.markdown import Markdown
@@ -30,6 +31,7 @@ from textual.scrollbar import ScrollDown, ScrollTo, ScrollUp
 from textual.widget import Widget
 from textual.widgets import Static
 
+from XBotv2.session.api.records import DisplayBodyPage
 from XBotv2.tui.impl.state import (
     HistoryAvailable,
     OlderHistory,
@@ -161,7 +163,9 @@ class TranscriptScroll(VerticalScroll):
         block = self._reading_block() if self._reading_block is not None else None
         if block is not None and block.is_attached and block.expanded:
             return False
-        return self._tail_follow_pending or self.is_vertical_scroll_end
+        # During arrange(), asking Textual for widget.size can recursively
+        # build the entire compositor map, including offscreen history.
+        return self._tail_follow_pending or self.scroll_offset.y == self.max_scroll_y or not self.container_size
 
     @on(ClampedBlock.Reading)
     def _pause_for_block_reader(self, event: ClampedBlock.Reading) -> None:
@@ -197,8 +201,10 @@ class TranscriptScroll(VerticalScroll):
         super().watch_scroll_y(old_value, new_value)
         if old_value == new_value:
             return
-        self.load_visible_archive_after_refresh()
         self.clear_reader_anchor()
+        # The indexed placements already reflect the new scroll offset. Open
+        # entering rows before painting, avoiding a frame of folded headings.
+        self._schedule_archive(before_paint=bool(self._pending_open))
 
     def arrange(self, size: Size, optimal: bool = False) -> DockArrangeResult:
         arrangement = super().arrange(size, optimal)
@@ -238,9 +244,13 @@ class TranscriptScroll(VerticalScroll):
             block.fit_height(height)
 
     def load_visible_archive_after_refresh(self) -> None:
+        self._schedule_archive(before_paint=False)
+
+    def _schedule_archive(self, *, before_paint: bool) -> None:
         if not self._archive_refresh_pending:
             self._archive_refresh_pending = True
-            self.call_after_refresh(self._load_visible_archive)
+            schedule = self.call_later if before_paint else self.call_after_refresh
+            schedule(self._load_visible_archive)
 
     async def toggle_blocks(self) -> None:
         """Apply Ctrl+O to this window without laying out hidden bodies."""
@@ -285,11 +295,10 @@ class TranscriptScroll(VerticalScroll):
         tail = upward or self.following_tail
         remaining = height
         changed = False
-        for row, y in sorted(rows.items(), key=lambda pair: pair[1], reverse=tail):
-            if y >= height or y + row.size.height <= 0:
-                continue
+        for row in sorted(rows, key=rows.__getitem__, reverse=tail):
             if row not in self._pending_open:
                 continue
+            read_now = self._expanding and not changed
             changed = True
             self._pending_open.discard(row)
             group = next((child for child in row.children if isinstance(child, ToolGroup)), None)
@@ -300,7 +309,11 @@ class TranscriptScroll(VerticalScroll):
                 await mount
             for block in row.children:
                 if isinstance(block, ClampedBlock) and block.collapsible and not block.expanded:
-                    _expand_block(block)
+                    # Only the leading row is certain to stay visible after reflow.
+                    if isinstance(block, LazyBodyBlock):
+                        block.toggle(defer_read=not read_now)
+                    else:
+                        block.toggle()
                     remaining -= min(block.max_lines, block.lines + 1)
             if remaining <= 0:
                 break
@@ -335,9 +348,12 @@ class TranscriptScroll(VerticalScroll):
                 self.load_visible_archive_after_refresh()
                 return
         for entry, y in rows.items():
-            if not any(isinstance(child, (ArchivedMessageBody, LazyBodyBlock)) for child in entry.children):
+            if not any(
+                isinstance(child, (ArchivedMessageBody, LazyBodyBlock)) and child.preview_pending
+                for child in entry.children
+            ):
                 continue
-            for item in entry.arrange(entry.content_size).placements:
+            for item in entry.arrange(entry.container_size).placements:
                 if (isinstance(item.widget, (ArchivedMessageBody, LazyBodyBlock))
                         and y + item.region.y < height and y + item.region.bottom > 0):
                     item.widget.load_preview()
@@ -465,13 +481,6 @@ def _tool_runs(timeline: Timeline, ids: tuple[str, ...]) -> dict[str, list[str]]
     return groups
 
 
-def _expand_block(block: ClampedBlock) -> None:
-    if isinstance(block, LazyBodyBlock):
-        block.toggle(defer_read=True)
-    else:
-        block.toggle()
-
-
 class ToolGroup(ClampedBlock):
     """Fold consecutive completed calls without copying their bodies or changing history."""
 
@@ -518,6 +527,7 @@ class TranscriptView:
         self.container = container
         self.body_reader = body_reader
         self._body_reads = asyncio.Semaphore(4)
+        self._first_pages: OrderedDict[tuple, DisplayBodyPage] = OrderedDict()
         self._identity = None
         self.limit = limit
         self.expanded_block_lines = expanded_block_lines
@@ -618,6 +628,7 @@ class TranscriptView:
         switching = self._identity != identity
         retired = ()
         if switching:
+            self._first_pages.clear()
             self.container.reset_wheel()
             self.container._pending_open.clear()
             retired = tuple(widget for widget in self._widgets.values() if widget.parent is self.container)
@@ -846,12 +857,30 @@ class TranscriptView:
     def _display_reader(self):
         if self.body_reader is not None:
             identity = self._identity
+            # Each mounted entry or source update gets a new token. Reopening
+            # unchanged details can reuse the first range without pinning widgets.
+            source = object()
 
             async def read(entry_id, field, offset, *, limit=None):
+                cacheable = offset == 0 and (
+                    field in {"reasoning", "args", "result"} or field.startswith("argument:")
+                )
+                key = source, entry_id, field, limit
+                if cacheable and key in self._first_pages:
+                    self._first_pages.move_to_end(key)
+                    return self._first_pages[key]
                 async with self._body_reads:
-                    if limit is None:
-                        return await self.body_reader(*identity, entry_id, field, offset)
-                    return await self.body_reader(*identity, entry_id, field, offset, limit=limit)
+                    options = {} if limit is None else {"limit": limit}
+                    page = await self.body_reader(*identity, entry_id, field, offset, **options)
+                if (
+                    cacheable and identity == self._identity and page.offset == 0
+                    and 0 < len(page.content) <= 4096
+                    and (page.next_offset or page.total) == len(page.content)
+                ):
+                    self._first_pages[key] = page
+                    if len(self._first_pages) > 8:
+                        self._first_pages.popitem(last=False)
+                return page
 
             return read
         return None

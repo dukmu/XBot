@@ -542,6 +542,10 @@ class LazyBodyBlock(ClampedBlock):
             self._loading = False
             self.show(self.preview)
 
+    @property
+    def preview_pending(self) -> bool:
+        return self._preview_pending
+
     def load_preview(self) -> None:
         if self._preview_pending:
             self._preview_pending = False

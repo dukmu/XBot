@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 from pathlib import Path
 
 from textual._xterm_parser import XTermParser
@@ -134,9 +135,17 @@ async def _run_app(app: App, **options) -> None:
         return parse_mouse_code(parser, code)
 
     XTermParser.parse_mouse_code = parse_mouse
+    thresholds = gc.get_threshold()
+    # One Textual layout can create thousands of short-lived geometry objects.
+    # Let them die within a frame before the collector promotes them.
+    tune_gc = 0 < thresholds[0] < 12_000 and gc.isenabled()
     try:
+        if tune_gc:
+            gc.set_threshold(12_000, *thresholds[1:])
         await app.run_async(**options)
     finally:
+        if tune_gc:
+            gc.set_threshold(*thresholds)
         XTermParser.parse_mouse_code = parse_mouse_code
         # Textual changes the task factory while it owns the event loop.
         loop.set_task_factory(task_factory)

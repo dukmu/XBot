@@ -732,7 +732,49 @@ async def test_first_frame_of_a_shorter_window_keeps_messages_visible() -> None:
         assert painted and all(painted)
 
 
-async def test_bulk_expansion_loads_archived_bodies_only_when_visible() -> None:
+async def test_tail_check_does_not_query_compositor_during_layout(monkeypatch) -> None:
+    state = build_state(*[user(f"m{i}", "a\nb\nc") for i in range(12)])
+    async with harness(limit=12) as (app, pilot):
+        await app.view.render(state)
+        await settle(pilot)
+        scroll = app.view.container
+        scroll.scroll_home(animate=False, immediate=True)
+        await settle(pilot)
+        assert scroll.max_scroll_y > 0
+        with monkeypatch.context() as patch:
+            def unexpected_lookup(*args):
+                pytest.fail("Checking scroll position during layout queried widget geometry")
+
+            patch.setattr(app.screen, "find_widget", unexpected_lookup)
+            assert not scroll.following_tail
+
+
+async def test_reopened_details_reuse_only_recent_unchanged_first_pages() -> None:
+    calls = []
+
+    async def read(_session, _thread, entry_id, field, offset, **kwargs):
+        calls.append((entry_id, field, offset))
+        return DisplayBodyPage(content="AB", offset=offset, total=2, next_offset=None)
+
+    async with harness() as (app, pilot):
+        view = app.view
+        view.body_reader = read
+        await view.render(build_state(user("m0", "hello")))
+        await settle(pilot)
+        reader = view._display_reader()
+        await reader("m0", "reasoning", 0)
+        await reader("m0", "reasoning", 0)
+        assert len(calls) == 1
+        await view._display_reader()("m0", "reasoning", 0)
+        assert len(calls) == 2
+        for i in range(10):
+            await reader(f"m{i}", "result", 0)
+        await reader("m0", "reasoning", 0)
+        assert len(calls) == 13
+        assert len(view._first_pages) == 8
+
+
+async def test_bulk_expansion_loads_archived_bodies_only_when_visible(monkeypatch) -> None:
     from XBotv2.tui.impl.view.blocks import LazyBodyBlock
 
     state = build_state()
@@ -762,6 +804,12 @@ async def test_bulk_expansion_loads_archived_bodies_only_when_visible() -> None:
         scroll.scroll_home(animate=False, immediate=True)
         await settle(pilot)
         assert reads == [("last", "reasoning"), ("first", "reasoning")]
+        with monkeypatch.context() as patch:
+            def unexpected_layout(*args):
+                pytest.fail("An already loaded preview was laid out again")
+
+            patch.setattr(app.view.widget_for("first"), "arrange", unexpected_layout)
+            await scroll._load_visible_archive()
 
 
 async def test_paging_newer_returns_towards_the_tail() -> None:
