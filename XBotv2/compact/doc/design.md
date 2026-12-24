@@ -41,7 +41,14 @@ inputs. Original content remains available through the archive.
 
 On resume, the first request checks the last main-model measurement from
 the thread's usage snapshot. Rewriting history clears this measurement while
-preserving cumulative usage.
+preserving cumulative usage. The terminal displays the completed event's
+estimate with `~` until a main response supplies usage. An unknown count
+appears as `ctx —`. Only the stored summary carries historical user excerpts.
+The completion event exposes the summary text and identity without the quotes.
+
+Transcript pages place the active summary immediately before the first message
+committed after the rewrite. Only a summary with no subsequent messages appears
+as the trailing `active_compaction` preview. Paging uses transcript IDs as anchors.
 
 The idle command reports how many messages were replaced, the summary length and the token usage returned by the provider for that summary request. On a reopened thread, it can reuse the leading system message and tool schemas from the last committed model request on the same route. Cache reads depend on the provider and are reported from its response.
 
@@ -88,7 +95,8 @@ For OpenCode Go's default preset the trigger is 384,000 measured input tokens.
 The summary request uses its own model's context and output budget.
 
 Below the configured window, a temporary transport or rate-limit failure
-allows the original request to continue. An unusable summary or permanent
+allows the original request to continue. The next step can retry the same
+range if the provider still reports usage above the threshold. An unusable summary or permanent
 model error ends the turn with `compaction_failed`. The failed attempt
 preserves the working history and can be retried manually.
 If the last measured input reaches the configured window and no summary

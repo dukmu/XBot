@@ -409,7 +409,8 @@ class CompactService:
                 reason=proposal.reason,
                 metrics=metrics,
                 automatic=is_automatic_compaction(proposal.reason),
-                summary=proposal.summary,
+                # Historical user quotes belong to model history, not the display event.
+                summary=proposal.summary.model_copy(update={"user_excerpts": ()}),
             ))),
         ):
             try:
@@ -536,6 +537,9 @@ class CompactService:
             temporary = isinstance(exc, ProviderFailure) and (
                 exc.error.retryable or exc.error.category in {"transport", "rate_limit"}
             )
+            if reason == "automatic" and temporary:
+                # The next main request may still need exactly this range.
+                self._automatic_prefix = None
             if reason == "automatic" and not temporary:
                 exhausted = context_tokens_before is not None and context_tokens_before >= selection.context_window
                 raise OperationError(
@@ -590,6 +594,7 @@ class CompactService:
         self._log.info(
             "compaction.completed", compaction_id=proposal.id, reason=reason, turn=int(session.turn_count or 0),
             messages_before=metrics.messages_before, messages_after=metrics.messages_after,
+            context_tokens_after_estimate=metrics.context_tokens_after_estimate,
             summary_chars=metrics.summary_chars, user_excerpts=len(proposal.summary.user_excerpts),
             input_tokens=usage.input, output_tokens=usage.output,
             cache_read_input_tokens=usage.cache_read,

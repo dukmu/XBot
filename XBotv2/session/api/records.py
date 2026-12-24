@@ -162,7 +162,7 @@ class DisplayRecord(BaseModel):
 
 
 class DisplayHistoryPage(BaseModel):
-    """A page of transcript records with the active summary on the tail view."""
+    """Place the summary in rollout order. Only a trailing summary uses active_compaction."""
 
     items: tuple[DisplayRecord, ...]
     older_cursor: Cursor | None = None

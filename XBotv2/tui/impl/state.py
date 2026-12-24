@@ -166,6 +166,7 @@ class SessionState:
     timeline: Timeline = field(default_factory=Timeline)
     turn: int = 0
     latest_context: RequestContext | None = None
+    compacted_tokens: int | None = None
     stream_entry_id: str | None = None
     queue: tuple[PendingInputData, ...] = ()
     jobs: dict[str, JobView] = field(default_factory=dict)
@@ -328,6 +329,8 @@ def reduce(state: SessionState, event: UiEvent, *, now: float | None = None) -> 
 
     elif isinstance(event, UsageUpdated):
         state.usage = event.snapshot
+        if event.snapshot.latest_turn_observation is not None:
+            state.compacted_tokens = None
 
     elif isinstance(event, (CompactionStarted, CompactionCompleted, CompactionFailed)):
         _apply_compaction(state, event)
@@ -526,6 +529,8 @@ def reduce(state: SessionState, event: UiEvent, *, now: float | None = None) -> 
             state.active_turn_metrics.add_usage(event.usage.counters)
 
     elif isinstance(event, HistoryUpdatedEvent):
+        state.compacted_tokens = None
+        state.latest_context = None
         mutation = event.mutation
         _rebuild_from_items(state, mutation.history.items)
         state.older = _older_from_cursor(mutation.history.older_cursor)
@@ -637,6 +642,10 @@ def _apply_compaction(state: SessionState, payload: CompactionStarted | Compacti
         return
     if not isinstance(payload, CompactionCompleted):  # pragma: no cover - union
         raise TypeError(f"Unsupported compaction payload: {payload!r}")
+    if state.timeline.get(payload.summary.id) is not None:
+        return
+    state.latest_context = None
+    state.compacted_tokens = payload.metrics.context_tokens_after_estimate
     state.timeline.upsert(_compaction_notice(payload.summary.id, _preview(payload.summary.summary)))
 
 
@@ -797,6 +806,10 @@ def _user_entry(record: HumanInputRecord) -> UserEntry:
 
 def _publish_user_message(state: SessionState, event: HumanInputRecord) -> None:
     _close_stream(state)
+    existing = state.timeline.get(event.id)
+    if isinstance(existing, UserEntry) and existing.delivery is Delivery.PENDING:
+        # Other messages may have been committed since the local echo.
+        state.timeline.remove(event.id)
     state.timeline.upsert(_user_entry(event))
     state.pending_submissions.discard(event.id)
 
@@ -833,6 +846,7 @@ def _adopt_snapshot(state: SessionState, snapshot: OpenSessionResponse) -> None:
 def _reset_thread(state: SessionState, session_id: str, thread_id: str) -> None:
     changed = (state.session_id, state.thread_id) != (session_id, thread_id)
     switched = changed and bool(state.session_id)
+    state.compacted_tokens = None
     state.session_id = session_id
     state.thread_id = thread_id
     state.pending_submissions.clear()

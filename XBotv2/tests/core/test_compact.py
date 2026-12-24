@@ -1484,14 +1484,17 @@ async def test_provider_context_overflow_recovery_retries_at_most_once(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("another_step", [False, True])
 async def test_automatic_summary_provider_failure_continues_with_original_request(
-    temp_data_dir, temp_workspace
+    temp_data_dir, temp_workspace, another_step
 ):
     class SummaryFailureMock(MeasuredMockLLM):
         def __init__(self):
             super().__init__(responses=[
                 {"content": "First answer"},
                 {"content": "Second answer", "context_tokens": 7_000},
+                *([{"tool_calls": [{"name": "discover_tools", "args": {}}], "context_tokens": 7000},
+                   {"content": "Summary after recovery"}] if another_step else []),
                 {"content": "Original request continued after failure"},
             ])
             self.probe = {"fail_next_summary": False, "summary_failure": None}
@@ -1568,6 +1571,11 @@ async def test_automatic_summary_provider_failure_continues_with_original_reques
         live = tuple(engine_of(application).messages)
         durable = await _surface(application)
         assert provider.probe["summary_failure"] is not None
+        if another_step:
+            assert isinstance(live[0], CompactionSummaryMessage)
+            assert "Summary after recovery" in live[0].summary
+            assert live == durable
+            return
         assert live[:-2] == before
         assert durable[:-2] == durable_before
         assert isinstance(live[-2], HumanInputMessage)
@@ -2124,7 +2132,11 @@ async def test_single_long_turn_compacts_between_complete_parallel_groups(temp_d
     )
     app = await thread_scope(**options, llm_override=provider)
     try:
+        events = []
+        app.on(RUNTIME_EVENT, lambda event: events.append(event.event))
         await _run_turn(engine_of(app), "Write a report. " * 100)
+        completed, = (event for event in events if isinstance(event, CompactionCompleted))
+        assert "user_excerpts" not in completed.model_dump()["summary"]
         assert [_is_summary_request(r) for r in provider.request_history] == [False, False, True, False]
         summary, continuation = provider.request_history[-2:]
         assert sum(isinstance(m, ProviderTool) for m in summary.messages) == 2

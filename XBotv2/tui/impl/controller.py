@@ -46,7 +46,7 @@ from XBotv2.tui.impl.state import (
 )
 from XBotv2.tui.impl.status import ServerTurn, Status, derive
 from XBotv2.tui.impl.timeline import (
-    OPEN_TOOL_STATUSES, AssistantEntry, Delivery, ToolEntry, UserEntry, estimate_text_bytes,
+    OPEN_TOOL_STATUSES, AssistantEntry, Delivery, NoticeEntry, ToolEntry, UserEntry, estimate_text_bytes,
 )
 from XBotv2.tui.impl.transport import WorkspaceChoice
 from XBotv2.tui.impl.transport import TransportConfig, TransportSession
@@ -442,16 +442,21 @@ class TuiController:
             view.before_id = old_window.before_id
             view.after_id = old_window.after_id
             view.newer_cursor = old_window.newer_cursor
+        # Summary notices have rollout IDs, not transcript cursor IDs.
+        def anchor(entries):
+            return next((e.id for e in entries if not isinstance(e, NoticeEntry)
+                         or e.notice_kind != "compaction"), None)
+
         if newer:
             if removed_before:
-                view.before_id = timeline.head_id()
-            view.after_id = timeline.tail_id() if removed_after or truncated else None
+                view.before_id = anchor(timeline)
+            view.after_id = anchor(reversed(timeline)) if removed_after or truncated else None
             view.newer_cursor = page.newer_cursor
         else:
             view.older = _older_from_cursor(page.older_cursor)
-            view.before_id = timeline.head_id() if removed_before or truncated else None
+            view.before_id = anchor(timeline) if removed_before or truncated else None
             if removed_after:
-                view.after_id = timeline.tail_id()
+                view.after_id = anchor(reversed(timeline))
         self._history_state = view
         moved = await (self._view.page_newer(view) if newer else self._view.page_older(view))
         if generation != self._history_generation:

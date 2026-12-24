@@ -57,7 +57,7 @@ class StatusLine:
     status_slots: Mapping[str, str] = field(default_factory=dict, hash=False)
     context_window: int = 0
     usage: UsageSnapshot = field(default_factory=UsageSnapshot)
-    context_input_tokens: int = 0
+    context_input_tokens: int | None = None
     context_input_estimated: bool = False
     queue_depth: int = 0
     workspace: str = ""
@@ -76,7 +76,7 @@ def status_line_for(
     workspace: str = "",
 ) -> StatusLine:
     """Build the model from the session state; the view adds no facts of its own."""
-    context_input_tokens, context_input_estimated = _context_usage(state.usage)
+    context_input_tokens, context_input_estimated = _context_usage(state)
     return StatusLine(
         facts=state.facts,
         session_label=session_label or state.title or state.session_id,
@@ -158,10 +158,12 @@ def _item_values(model: StatusLine) -> dict[str, str]:
     total_input = input_total(tokens)
     hit = cache_hit_rate(tokens)
     window, used = model.context_window, model.context_input_tokens
-    remaining = max(0, window - used)
+    remaining = max(0, window - used) if used is not None else None
     marker = "~" if model.context_input_estimated else ""
-    context = f"ctx {marker}{remaining * 100 // window}% left" if window else ""
-    if window and used > window:
+    context = "ctx —" if window else ""
+    if window and remaining is not None:
+        context = f"ctx {marker}{remaining * 100 // window}% left"
+    if window and used is not None and used > window:
         context = f"ctx {marker}over limit"
     name = "/".join(part for part in (model.provider, model.model) if part)
     model_and_reasoning = f"{name} ({model.model_mode})" if name and model.model_mode else name
@@ -180,10 +182,10 @@ def _item_values(model: StatusLine) -> dict[str, str]:
         or model.status_slots.get("permissions", ""),
         "context": context,
         "context-remaining": context,
-        "context-used": f"ctx {marker}{used * 100 // window}% used" if window else "",
+        "context-used": f"ctx {marker}{used * 100 // window}% used" if window and used is not None else context,
         "context-window-size": f"{_compact_count(window)} ctx" if window else "",
         "tokens": f"{_compact_count(total_input)} in / {_compact_count(tokens.output)} out",
-        "used-tokens": f"{marker}{_compact_count(used)} ctx tokens" if window else "",
+        "used-tokens": f"{marker}{_compact_count(used)} ctx tokens" if window and used is not None else context,
         "total-input-tokens": f"{_compact_count(total_input)} in",
         "total-output-tokens": f"{_compact_count(tokens.output)} out",
         "cache-hit-rate": f"{hit:.0%} cache hit" if hit is not None else "",
@@ -215,7 +217,7 @@ def status_report(model: StatusLine, state: SessionState) -> LocalNotice:
     turn = model.last_turn
     stats = state.thread.session_stats if state.thread else None
     request = state.latest_context
-    snapshot = state.thread.latest_context if state.thread else None
+    snapshot = state.thread.latest_context if state.thread and state.compacted_tokens is None else None
     if snapshot is not None and (
         request is None or (snapshot.turn, snapshot.step) > (request.turn, request.step)
     ):
@@ -246,7 +248,9 @@ def status_report(model: StatusLine, state: SessionState) -> LocalNotice:
         (model.queue_depth, "queued"), (len(state.pending_interactions), "interactions"),
         (len(state.delegated_approvals), "delegated approvals"),
     ) if count))
-    if model.context_window:
+    if model.context_window and model.context_input_tokens is None:
+        row("Context", f"Unknown / {model.context_window:,} tokens")
+    elif model.context_window:
         used, limit = model.context_input_tokens, model.context_window
         filled = min(10, max(0, round(10 * used / limit)))
         meter = "█" * filled + "░" * (10 - filled)
@@ -323,10 +327,14 @@ def _compact_count(value: int) -> str:
     return f"{value / 1_000_000:.1f}M"
 
 
-def _context_usage(snapshot: UsageSnapshot) -> tuple[int, bool]:
-    observation = snapshot.latest_turn_observation
+def _context_usage(state: SessionState) -> tuple[int | None, bool]:
+    if state.compacted_tokens is not None:
+        return state.compacted_tokens, True
+    observation = state.usage.latest_turn_observation
     if observation is None:
-        return 0, False
+        if state.latest_context is not None:
+            return state.latest_context.estimated_tokens, True
+        return None, False
     if isinstance(observation.observed_context, ProviderMeasured):
         return observation.observed_context.tokens, False
     return observation.estimated_input_tokens, True
