@@ -345,6 +345,13 @@ session's review mode unchanged.
 
 ## Commands and Tools
 
+The Python client sends a fresh UUID in `X-Command-Receipt` with each command.
+If the connection drops before a reply arrives, it retrieves the result with
+`GET /sessions/{session_id}/threads/{thread_id}/commands/results/{receipt}`.
+This read waits for a running command and never executes it again. The server
+holds up to 32 receipts in memory and expires each 30 seconds after completion.
+A missing receipt returns 404. Check the thread before submitting again.
+
 The command plane exposes server command discovery and execution. The catalogue
 shape is stable, while entries vary by active thread and loaded plugins. Client
 commands may also appear in the catalogue, but they are local affordances and

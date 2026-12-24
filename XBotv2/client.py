@@ -8,6 +8,7 @@ from pathlib import Path
 from tempfile import mkstemp
 from typing import Any, AsyncIterator, Literal, TypeVar
 from urllib.parse import quote
+from uuid import uuid4
 import httpx
 from pydantic import JsonValue, TypeAdapter
 from XBotv2.agents.api.protocol import AgentListResponse, AgentSelectionRequest, AgentSelectionResponse
@@ -501,13 +502,19 @@ class XBotClient:
         raw: str,
     ) -> CommandResponse:
         """Run one server command, given the line exactly as the user typed it."""
-        return await self._request(
-            "POST",
-            f"{thread_path(session_id, thread_id)}/commands",
-            CommandResponse,
-            CommandRequest(raw=raw),
-            timeout=httpx.Timeout(self._timeout, read=None),
-        )
+        path = f"{thread_path(session_id, thread_id)}/commands"
+        receipt = uuid4().hex
+        timeout = httpx.Timeout(self._timeout, read=None)
+        try:
+            return await self._request(
+                "POST", path, CommandResponse, CommandRequest(raw=raw),
+                timeout=timeout, headers={"X-Command-Receipt": receipt},
+            )
+        except (httpx.RemoteProtocolError, httpx.ReadError):
+            # A disconnect does not establish whether a mutating command ran.
+            return await self._request(
+                "GET", f"{path}/results/{receipt}", CommandResponse, timeout=timeout,
+            )
 
     async def list_agents(
         self, session_id: str, thread_id: str
@@ -809,6 +816,7 @@ class XBotClient:
         *,
         params: Mapping[str, JsonValue] | None = None,
         timeout: httpx.Timeout | None = None,
+        headers: Mapping[str, str] | None = None,
     ) -> ResponseModel:
         if params is not None:
             params = {key: value for key, value in params.items() if value is not None}
@@ -818,6 +826,7 @@ class XBotClient:
             json=payload.model_dump(mode="json") if payload is not None else None,
             params=params,
             timeout=timeout if timeout is not None else httpx.USE_CLIENT_DEFAULT,
+            headers=headers,
         )
         await _raise_for_status(response)
         if response_model is not None:

@@ -3473,8 +3473,9 @@ async def test_http_server_commands_include_kind(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("drop_response", [False, True])
 async def test_http_compact_command_commits_history_and_streams_typed_events(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch, drop_response,
 ) -> None:
     """The command, durable history, and real SSE event wire stay aligned."""
     llm = MockLLM(responses=(
@@ -3522,7 +3523,25 @@ async def test_http_compact_command_commits_history_and_streams_typed_events(
             await submitted
             assert any(event.kind == "assistant_completed" for event in turn_events)
 
-        result = await client.run_command(session_id, thread_id, raw="/compact")
+        requests = []
+        send = client._http.request
+
+        async def lose_reply(method, path, **kwargs):
+            response = await send(method, path, **kwargs)
+            requests.append(response.request)
+            if drop_response and method == "POST":
+                raise httpx.RemoteProtocolError("Server disconnected without sending a response.")
+            return response
+
+        with monkeypatch.context() as patch:
+            patch.setattr(client._http, "request", lose_reply)
+            result = await client.run_command(session_id, thread_id, raw="/compact")
+        assert [r.method for r in requests] == (["POST", "GET"] if drop_response else ["POST"])
+        if drop_response:
+            receipt = requests[0].headers["X-Command-Receipt"]
+            assert requests[1].url.path.endswith("/results/" + receipt)
+            wrong_thread = requests[1].url.path.replace(f"/threads/{thread_id}/", "/threads/other/")
+            assert (await client._http.get(wrong_thread)).status_code == 404
         assert result.data.status == "ok", result.data.message
         assert result.data.effects == ("history", "thread")
         assert result.data.message.startswith("Replaced 2 messages")

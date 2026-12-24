@@ -1,8 +1,12 @@
 """Command HTTP routes."""
 
+import asyncio
 import re
+from collections import OrderedDict
+from dataclasses import dataclass
+from uuid import UUID
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Header
 from xcore.api.context import Context
 from XBotv2.agentloop.api.contracts import AGENT_LOOP
 from XBotv2.commands.api.contracts import (
@@ -22,6 +26,12 @@ from XBotv2.protocol.api.http_util import HttpServerError
 from XBotv2.core.api.operations import EmptyRequest
 from XBotv2.server.api.contracts import contribute_operations, contribute_router, operation
 from XBotv2.session.api.contracts import SessionsPort
+
+
+@dataclass(slots=True)
+class _Receipt:
+    result: asyncio.Future[CommandResponse | None]
+    expiry: asyncio.TimerHandle | None = None
 
 
 async def _execute_raw(
@@ -49,6 +59,20 @@ def build_commands_router(*, sessions: SessionsPort) -> APIRouter:
     """Command discovery and execution routes (the command plane)."""
 
     router = APIRouter()
+    # A lost HTTP response must not cause a second invocation. Only retain
+    # bounded, short-lived results for clients opting in with a random key.
+    receipts: OrderedDict[tuple[str, str, UUID], _Receipt] = OrderedDict()
+
+    @router.get(
+        "/sessions/{session_id}/threads/{thread_id}/commands/results/{receipt}",
+        operation_id="read_command_result",
+    )
+    async def read_result(session_id: str, thread_id: str, receipt: UUID) -> CommandResponse:
+        entry = receipts.get((session_id, thread_id, receipt))
+        result = await asyncio.shield(entry.result) if entry is not None else None
+        if result is None:
+            raise HttpServerError("result_unavailable", "Command outcome is unknown. Check the thread before retrying.", 404)
+        return result
 
     @router.get(
         "/sessions/{session_id}/threads/{thread_id}/commands",
@@ -70,10 +94,30 @@ def build_commands_router(*, sessions: SessionsPort) -> APIRouter:
         session_id: str,
         thread_id: str,
         payload: CommandRequest,
+        x_command_receipt: UUID | None = Header(default=None),
     ) -> CommandResponse:
-        return CommandResponse(
-            data=await _execute_raw(sessions, session_id, thread_id, payload.raw)
-        )
+        async def execute() -> CommandResponse:
+            return CommandResponse(data=await _execute_raw(sessions, session_id, thread_id, payload.raw))
+
+        if x_command_receipt is None:
+            return await execute()
+        key = (session_id, thread_id, x_command_receipt)
+        if key in receipts:
+            raise HttpServerError("duplicate_request", "Command receipt already in use.", 409)
+        if len(receipts) >= 32:
+            _, oldest = receipts.popitem(last=False)
+            if oldest.expiry is not None:
+                oldest.expiry.cancel()
+        loop = asyncio.get_running_loop()
+        entry = receipts[key] = _Receipt(loop.create_future())
+        result = None
+        try:
+            result = await execute()
+            return result
+        finally:
+            entry.result.set_result(result)
+            if receipts.get(key) is entry:
+                entry.expiry = loop.call_later(30, receipts.pop, key, None)
 
     return router
 
