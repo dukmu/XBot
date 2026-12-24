@@ -303,6 +303,14 @@ are intentionally maintained in the skill rather than duplicated here.
 }
 ```
 
+A `model_stream_restarted` frame marks replacement of unfinished output in
+the current model step. The payload contains `retry` (one-based retry count)
+and `discarded_call_ids` (an array of provisional tool call IDs). Clear the
+current draft and those provisional calls before applying subsequent deltas.
+Text and reasoning offsets restart at zero. Keep committed entries and the SSE
+cursor. The server retries the provider request, so clients must not resubmit
+the user input. Reconnecting an SSE subscription alone does not reset a draft.
+
 Loop outputs are owned by `agentloop/outputs.py`, live session events by
 `session/events.py`, and capability events by their producing plugin. HTTP
 modules own transport envelopes and routes, not runtime event definitions.

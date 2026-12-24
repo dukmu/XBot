@@ -44,6 +44,21 @@ function event(type: string, data: Record<string, unknown>): ViewEvent {
 }
 
 describe("runtimeReducer", () => {
+  it("discards only the failed model attempt on stream recovery", () => {
+    const state = runtimeReducer(initialRuntimeState, { type: "opened", session: opened });
+    const result = runtimeReducer(state, { type: "events", events: [
+      event("assistant_message", { content: "saved", id: "prev" }),
+      event("assistant_message_delta", { reasoning: "stale", content: "cut off" }),
+      event("tool_call_delta", { tool_calls: [{ tool_call_id: "old", name: "shell" }] }),
+      event("model_stream_restarted", { retry: 1, discarded_call_ids: ["old"] }),
+      event("assistant_message_delta", { content: "recovered" }),
+    ] });
+    expect(result.entries).toMatchObject([
+      { kind: "message", content: "saved" },
+      { kind: "message", content: "recovered", reasoning: "" },
+    ]);
+  });
+
   it("replaces session timing from authoritative terminal events", () => {
     const state = runtimeReducer(
       runtimeReducer(initialRuntimeState, { type: "opened", session: opened }),

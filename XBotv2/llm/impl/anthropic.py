@@ -199,15 +199,15 @@ class AnthropicProvider(BaseProvider):
         response_model = selection.route.model
         stop_reason = ""
 
-        received_event = False
+        message_stopped = False
         stream = await self.client.messages.create(
             stream=True, extra_headers=self._extra_headers, **api_kwargs,
         )
         try:
             async for event in stream:
-                received_event = True
                 event_type = event.type
                 if event_type == "message_stop":
+                    message_stopped = True
                     break
                 if event_type == "message_start":
                     message = event.message
@@ -311,8 +311,8 @@ class AnthropicProvider(BaseProvider):
         finally:
             await stream.close()
 
-        if not received_event:
-            raise ConnectionError("Anthropic stream closed before returning any event")
+        if not (message_stopped or stop_reason):
+            raise ConnectionError("Anthropic stream closed before message completion")
         if usage_values.input_tokens is None:
             raise ValueError("Anthropic stream ended without message_start usage")
         input_tokens = usage_values.input_tokens

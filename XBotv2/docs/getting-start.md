@@ -120,14 +120,17 @@ keep arriving may keep a request alive for longer. A provider that sends nothing
 while thinking can still hit the read timeout; increase the value for that
 endpoint, or set it to `null` to disable transport timeouts.
 
-Before the first output, temporary connection failures and timeouts retry the
-same model request. Set `XBOT_PROVIDER_MAX_RETRIES` on the server to change
+Temporary connection failures and timeouts retry the current model request,
+including interruptions during streaming. Set `XBOT_PROVIDER_MAX_RETRIES` on the server to change
 the default of 16 retries after the initial attempt. Use `0` to disable retries
 or `none` or `infinite` for unlimited retries. Each attempt gets its own
 transport timeout. A prolonged outage can therefore take several minutes.
 Cancel the turn to stop waiting, including during backoff.
 
-After text, reasoning or tool arguments start streaming, an interruption leaves
-the partial output visible and ends that request to prevent duplicate output.
+While reconnecting, XBot keeps the last draft visible. As soon as the model
+starts a replacement response, the TUI and Web UI replace that draft.
+The model may choose different wording. Append-only ACP clients show a boundary
+between attempts. Completed tool calls stay in history and are not executed
+again. If retries run out, the last partial reply remains visible.
 If Chat already sent its finish reason, a missing usage trailer leaves the
 answer intact. Token measurements may be unavailable for that request.

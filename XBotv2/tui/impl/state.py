@@ -38,6 +38,7 @@ from XBotv2.agentloop.api.outputs import (
     LoopError,
     LoopTurnStarted,
     ModelStepStarted,
+    ModelStreamRestarted,
     UsageObserved,
     ToolCallsStarted,
     TurnCancelled as CancelledOutcome,
@@ -447,6 +448,11 @@ def reduce(state: SessionState, event: UiEvent, *, now: float | None = None) -> 
             interrupt=Interrupt.NONE,
             last_error=None,
         )
+
+    elif isinstance(event, ModelStreamRestarted):
+        if state.stream_entry_id is not None:
+            state.timeline.remove(state.stream_entry_id)
+            state.stream_entry_id = None
 
     elif isinstance(event, ModelStepStarted):
         state.latest_context = event.context

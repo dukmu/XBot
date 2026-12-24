@@ -38,6 +38,15 @@ class ToolCallDelta(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
+class ModelStreamRestarted(BaseModel):
+    """A replacement attempt is ready. Discard the preceding uncommitted deltas."""
+
+    kind: Literal["model_stream_restarted"] = "model_stream_restarted"
+    retry: int = Field(ge=1)
+    discarded_call_ids: tuple[str, ...] = ()
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
 class ModelCompleted(BaseModel):
     kind: Literal["completed"] = "completed"
     response: ModelResponse
@@ -60,6 +69,7 @@ ModelStreamEvent: TypeAlias = (
     TextDelta
     | ReasoningDelta
     | ToolCallDelta
+    | ModelStreamRestarted
     | ModelCompleted
     | ModelFailed
     | ModelCancelled

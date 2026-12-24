@@ -21,6 +21,7 @@ from XBotv2.agentloop.api.outputs import (
     LoopError,
     LoopTurnEnded,
     LoopTurnStarted,
+    ModelStreamRestarted,
     ToolCallsStarted,
     ToolCompleted,
     TurnCancelled,
@@ -65,6 +66,11 @@ class ACPEventMapper:
         *,
         fallback_context_size: int | None = None,
     ) -> list[Any]:
+        if isinstance(event, ModelStreamRestarted):
+            # ACP text chunks are append-only. Delimit the abandoned attempt.
+            visible = self._streamed_message or self._streamed_reasoning
+            self._streamed_message = self._streamed_reasoning = False
+            return [update_agent_message_text("\n\n[Connection restored. Restarting this reply.]\n\n")] if visible else []
         if isinstance(event, LoopTurnStarted):
             self._streamed_message = False
             self._streamed_reasoning = False

@@ -84,7 +84,7 @@ async def base_url(
         "minimax_thinking", "transcript_product", "catalog_effort",
         "unicode_tool",
         "unicode_compact", "turn_metrics",
-        "partial_failure",
+        "partial_failure", "partial_retry",
         "tool_failure",
     }
     upstream_http: uvicorn.Server | None = None
@@ -429,7 +429,7 @@ async def base_url(
                 "chunk_delay_ms": 2500,
             },
         ]
-    elif scenario == "partial_failure":
+    elif scenario in {"partial_failure", "partial_retry"}:
         model_responses = [answer]
 
         class PartialFailureMockLLM(MockLLM):
@@ -443,7 +443,7 @@ async def base_url(
                     yield ModelFailed(error=ProviderError(
                         code="partial_stream_failed",
                         message="provider stream broke after partial output",
-                        retryable=False,
+                        retryable=scenario == "partial_retry",
                         category="provider",
                     ))
                     return
@@ -2339,6 +2339,21 @@ async def test_real_goal_runs_two_executions_and_completes_on_screen(
         history = await real_client.list_messages(SESSION_ID, THREAD_ID, limit=50)
         tools = [item.call.name for item in history.items if isinstance(item, ToolRecord)]
         assert tools == ["goal", "goal"]
+
+
+@pytest.mark.parametrize("base_url", ["partial_retry"], indirect=True)
+async def test_recovered_turn_replaces_failed_stream_over_sse(real_client: XBotClient) -> None:
+    app = tui(real_client)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await wait_for(pilot, lambda: connected_and_idle(app), description="Ready")
+        app.query_one("#composer", Composer).load_text("recover automatically")
+        await pilot.press("enter")
+        await wait_for(pilot, lambda: REPLY in transcript_text(app) and connected_and_idle(app),
+                       description="replacement response")
+        assert "survived the failure" not in transcript_text(app)
+        history = await real_client.list_messages(SESSION_ID, THREAD_ID, limit=50)
+        assert [item.kind for item in history.items] == ["human_input", "assistant"]
+        assert history.items[-1].content == REPLY
 
 
 @pytest.mark.parametrize("base_url", ["partial_failure"], indirect=True)

@@ -322,6 +322,19 @@ def _agent(tmp_path, events: list[dict[str, Any]]) -> tuple[XBotACPAgent, FakeCo
     return agent, connection
 
 
+def test_stream_restart_marks_the_acp_boundary_and_resets_completion_tracking() -> None:
+    from XBotv2.core.api.stream import ModelStreamRestarted
+
+    mapper = ACPEventMapper()
+    mapper.updates(AssistantTextDelta(text="cut off"))
+    notice, = mapper.updates(ModelStreamRestarted(retry=1))
+    assert "Restarting" in notice.content.text
+    reply, = mapper.updates(AssistantCompleted(message=AssistantMessage(
+        id=MessageId("assistant-1"), parts=(TextPart(text="recovered"),), exchange=_exchange(),
+    )))
+    assert reply.content.text == "recovered"
+
+
 def test_event_mapper_preserves_stream_and_structured_updates() -> None:
     mapper = ACPEventMapper(context_size=200_000)
     updates = []

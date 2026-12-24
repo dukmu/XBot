@@ -737,6 +737,15 @@ def test_history_replaced_swaps_the_timeline_and_drops_the_stream_target() -> No
 # --- I2: streaming integrity ---------------------------------------------
 
 
+def test_stream_restart_preserves_previous_steps_and_discards_only_the_draft() -> None:
+    from XBotv2.agentloop.api.outputs import ModelStreamRestarted
+
+    state = session(connected(), turn_started(), completed("a1", "saved"), delta(content="stale"))
+    reduce(state, ModelStreamRestarted(retry=1))
+    reduce(state, delta(content="replacement"))
+    assert contents(state) == ["saved", "replacement"]
+
+
 def test_deltas_grow_one_assistant_entry_in_place() -> None:
     state = session(connected(), turn_started(), delta(content="Hel"), delta(content="lo"))
     assert kinds(state) == [EntryKind.ASSISTANT]

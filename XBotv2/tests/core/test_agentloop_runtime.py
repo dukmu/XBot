@@ -28,7 +28,7 @@ from XBotv2.core.api.messages import AssistantMessage
 from XBotv2.core.api.paths import RuntimePaths
 from XBotv2.core.api.parts import ReasoningPart, TextPart
 from XBotv2.core.api.provider import ProviderAssistant, ProviderTool, ProviderUser
-from XBotv2.core.api.stream import ModelCompleted, TextDelta
+from XBotv2.core.api.stream import ModelCompleted, ModelStreamRestarted, ReasoningDelta, TextDelta, ToolCallDelta
 from XBotv2.core.api.tools import Tool, ToolCall, ToolFailed, ToolSucceeded
 from XBotv2.llm.impl.mock import MockLLM
 from XBotv2.llm.impl.provider_errors import normalize_sdk_provider_error
@@ -212,6 +212,10 @@ async def test_tool_turn_executes_and_persists_the_complete_conversation(
             if self.call_count == 1:
                 attempts.append(request)
                 if len(attempts) <= disconnects:
+                    if len(attempts) == 1:
+                        yield ReasoningDelta(text="stale reasoning")
+                        yield TextDelta(text="discard me")
+                        yield ToolCallDelta(call_id="unfinished", name_delta="lookup", arguments_delta="{")
                     raise TimeoutError("lost connection after tool result")
             async for event in super()._astream_once(request):
                 yield event
@@ -255,6 +259,13 @@ async def test_tool_turn_executes_and_persists_the_complete_conversation(
         )]
 
         assert calls == ["runtime"]
+        restarts = [event for event in events if isinstance(event, ModelStreamRestarted)]
+        if disconnects:
+            assert restarts == [ModelStreamRestarted(retry=disconnects, discarded_call_ids=("unfinished",))]
+            delta = next(event for event in events[events.index(restarts[0]) + 1:] if isinstance(event, AssistantTextDelta))
+            assert delta.text == "The result is found:runtime." and delta.offset == 0
+        else:
+            assert not restarts
         assert len(attempts) == disconnects + 1
         assert all(request is attempts[0] for request in attempts)
         assert sum(isinstance(event, ToolCompleted) for event in events) == 1
