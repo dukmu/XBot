@@ -4113,6 +4113,121 @@ async def test_goal_identity_survives_compaction_and_explicit_resume(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("trigger", ["manual", "automatic"])
+async def test_goal_restates_identity_after_compaction_during_continuation(
+    skills_client: httpx.AsyncClient,
+    skills_app,
+    trigger: str,
+) -> None:
+    from XBotv2.core.api.domain import ProviderMeasured
+    from XBotv2.core.api.stream import ModelCompleted
+    from XBotv2.goal.api.models import CompleteGoal
+
+    class CompactionGoalLLM(MockLLM):
+        def __init__(self) -> None:
+            super().__init__(responses=[])
+            self.goal_step = 0
+
+        async def _astream_once(self, request):
+            self._state.request_history.append(request)
+            text = _goal_request_text(request)
+            is_summary = "<summary_request>" in text
+            if is_summary:
+                response = {
+                    "content": "Earlier goal work was summarized.",
+                    "usage_metadata": {"input_tokens": 2, "output_tokens": 1},
+                }
+            elif self.goal_step == 0:
+                self.goal_step += 1
+                response = {
+                    "tool_calls": [{
+                        "id": "snapshot-1",
+                        "name": "goal",
+                        "args": {"action": "snapshot"},
+                    }],
+                    "usage_metadata": {"input_tokens": 2, "output_tokens": 1},
+                }
+            elif self.goal_step == 1:
+                self.goal_step += 1
+                if trigger == "manual":
+                    tool_call = {
+                        "id": "compact",
+                        "name": "compact",
+                        "args": {},
+                    }
+                else:
+                    tool_call = {
+                        "id": "snapshot-2",
+                        "name": "goal",
+                        "args": {"action": "snapshot"},
+                    }
+                response = {
+                    "tool_calls": [tool_call],
+                    "usage_metadata": {"input_tokens": 2, "output_tokens": 1},
+                }
+            elif self.goal_step == 2:
+                self.goal_step += 1
+                assert "Earlier goal work was summarized." in text
+                identity = re.search(
+                    r'goal_id="([a-f0-9]+)", revision=(\d+)', text,
+                )
+                if identity is None:
+                    response = {"content": "Missing goal identity after compaction."}
+                else:
+                    response = {
+                        "tool_calls": [{
+                            "id": "complete-after-compaction",
+                            "name": "goal",
+                            "args": {
+                                "goal_id": identity.group(1),
+                                "revision": int(identity.group(2)),
+                                "action": "complete",
+                                "reason": "Completed after compaction.",
+                            },
+                        }],
+                        "usage_metadata": {"input_tokens": 2, "output_tokens": 1},
+                    }
+            else:
+                response = {
+                    "content": "Goal completed after compaction.",
+                    "usage_metadata": {"input_tokens": 2, "output_tokens": 1},
+                }
+            completed = self.to_response(response)
+            if trigger == "automatic" and not is_summary:
+                completed = completed.model_copy(
+                    update={"observed_context": ProviderMeasured(tokens=4000)}
+                )
+            yield ModelCompleted(response=completed)
+
+    llm = CompactionGoalLLM()
+    session_id = f"goal-compaction-continuation-{trigger}"
+    runtime = await skills_app.state.manager.open_session(
+        session_id=session_id, thread_id="t",
+        provider_name="default", workspace_root=skills_app.state.workspace_root,
+        no_plugins=False, llm_override=llm,
+    )
+    goal_service = runtime.require("goal")
+    loop = runtime.require(AGENT_LOOP)
+    try:
+        await skills_client.post(
+            f"/sessions/{session_id}/threads/t/commands",
+            json={"raw": "/goal verify the API"},
+        )
+        async with asyncio.timeout(10):
+            while llm.goal_step < 3 or loop.busy or loop.pending_input_count:
+                await asyncio.sleep(0.001)
+        snapshot = await goal_service.snapshot()
+        assert isinstance(snapshot.state, CompleteGoal), snapshot.state
+        assert snapshot.state.reason == "Completed after compaction."
+        assert not loop.busy
+        assert loop.pending_input_count == 0
+    finally:
+        await skills_app.state.manager.close_session(
+            session_id, reason="test_cleanup"
+        )
+
+
+@pytest.mark.asyncio
 async def test_goal_waits_for_background_job_and_running_steer_then_continues_once(
     skills_client: httpx.AsyncClient,
     skills_app,

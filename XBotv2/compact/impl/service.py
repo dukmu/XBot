@@ -54,7 +54,11 @@ from XBotv2.session.api.events import COLLECT_USAGE, CollectUsage
 from XBotv2.session.api.events import StatusSlots
 from XBotv2.compact.impl.compactor import build_compaction_plan
 from XBotv2.compact.impl.history import compact_prefix_ends, compaction_cuts
-from XBotv2.compact.api.contracts import CompactConfig, CompactionPlan
+from XBotv2.compact.api.contracts import (
+    COMPACTION_OPERATION_PREFIX,
+    CompactConfig,
+    CompactionPlan,
+)
 from XBotv2.compact.api.protocol import (
     COMPACTION_STATUS_SLOT,
     CompactionMetrics,
@@ -387,7 +391,7 @@ class CompactService:
             0,
             prefix_end,
             [proposal.summary],
-            operation=f"compact:{proposal.id}",
+            operation=f"{COMPACTION_OPERATION_PREFIX}{proposal.id}",
             preserve_transcript=True,
             complete_transaction=TransactionRef(kind="compaction", id=proposal.id),
         )
@@ -403,7 +407,9 @@ class CompactService:
                 current_message_count=len(current_messages),
             )),
             (HISTORY_CHANGED, HistoryChanged(
-                current_messages, operation=f"compact:{proposal.reason}", transcript_changed=False,
+                current_messages,
+                operation=f"{COMPACTION_OPERATION_PREFIX}{proposal.reason}",
+                transcript_changed=False,
             )),
             (RUNTIME_EVENT, RuntimeEvent(event=CompactionCompleted(
                 reason=proposal.reason,
