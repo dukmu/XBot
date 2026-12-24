@@ -39,6 +39,7 @@ class TextualTerminalClient:
         config: TextualTuiConfig,
         launch: TerminalLaunch | None = None,
         local_navigation: LocalSessionNavigation | None = None,
+        history_path: Path | None = None,
         status_line_path: Path | None = None,
     ) -> None:
         session_id = config.session_id
@@ -61,6 +62,7 @@ class TextualTerminalClient:
             workspace=launch.workspace or "",
             status_line=read_status_line(status_line_path, config.status_line) if status_line_path else config.status_line,
             status_line_path=status_line_path,
+            history_path=history_path,
             transcript_limit=config.transcript_limit,
             expanded_block_lines=config.expanded_block_lines,
             render_interval=config.render_interval,
