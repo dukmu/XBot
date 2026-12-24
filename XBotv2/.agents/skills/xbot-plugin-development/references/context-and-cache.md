@@ -5,7 +5,7 @@
 | Need | Contract | Where it appears |
 |---|---|---|
 | Stable rules for an enabled capability | `InlinePromptComponent(stage, source, text)` or `FilePromptComponent(stage, source, logical_path, text)` | System message before conversation history |
-| Bounded state that matters to the current request | `RequestNote(source, text)` from `CONTEXT_COMPONENTS_BUILT` | Attributed `<runtime_context source="…">` after history. The note is rebuilt on each request |
+| Changing state that must survive later steps | `context.append(source, text)` in `CONTEXT_COMPONENTS_BUILT` | An attributed runtime notice appended once per change |
 | A fact that the model should receive once through normal conversation processing | `AGENT_LOOP.submit_input(InboxItem(target=…, input=RuntimeInput(source=…, event=…, content=…)), wake=…)` | Durable inbox, then attributed conversation record when consumed |
 | An approval, warning, progress update, or diagnostic for the client | Owner interaction or runtime presentation event | Client event stream. This does not write a model message |
 | A large result the model may need to inspect | Owner artifact referenced in a Tool result or runtime input | Bounded inline content plus a reference resolved and pinned for the request |
@@ -40,7 +40,7 @@ dumps and filesystem paths outside the effective access boundary out of both.
    `system_instructions`, `system_rules`, then `context_suffix`, retaining
    insertion order within a stage. **All four stages become one system
    message before history.** The name `context_suffix` does not move the
-   component after conversation history. `RequestNote` is the tail surface.
+   component after conversation history. Use `context.append` for dynamic facts.
 5. `Events.AFTER_CONTEXT_BUILD` can replace compiled messages.
    `Events.BEFORE_MODEL_REQUEST` can replace the `ModelRequest` and its
    read-only Tool schemas. `Events.MODEL_REQUEST_READY` observes the
@@ -64,17 +64,17 @@ payload fields. Never cache the per-request list or exit stack on a service.
   capability. Use a stable source, wording and component order. Timestamps,
   counters, request IDs, status and mutable rule summaries in any system
   stage can invalidate the prefix before the first history message.
-- A tail note protects the earlier system and history portion of a request.
-  It still consumes input tokens. Because it is absent from durable history,
-  a previous request's note may stop the reusable prefix where new canonical
-  history replaces it. For a fact that occurred once, use a single durable
-  notification or keep it in the original Tool result.
-- Group specialist tools with `Tool.disclosure_group`. `discover_tools`
-  advertises families and adds up to three matching schemas for a query on
-  the next step. Revealed schemas follow the base schemas in the live
-  thread. Discovery changes the wire request once and is subject to the
-  configured role and parent. Changing schema descriptions, parameter
-  defaults, ordering or exposure on every request can reduce provider hits.
+- Use a stable, plugin-qualified key for each fact, for example
+  `context.append("release.status", "Review complete")`. A new value appends
+  one record. Empty text withdraws the fact. Omission leaves prior history in
+  place. The last value per key in a build wins. Use the inbox for a new event
+  that should wake an idle thread. Client-only progress needs neither.
+- Group specialist tools with `Tool.disclosure_group`. The registry filters
+  the full catalog by role and parent. `discover_tools` returns matching
+  definitions inline. Portable models use `call_tool`, native adapters use
+  provider search or references, and static routes receive all definitions.
+  Register and guard the real tool once. Never grant permissions to the
+  wrapper. Compare `request.tools` and `request.deferred_tools` separately.
 - Avoid rewriting old messages in a request hook to remove a transient UI
   completion or repeat a reminder. Compaction, explicit history edits,
   role/model changes and capability changes are legitimate ways to shorten
@@ -114,7 +114,7 @@ Each line identifies one turn and model step. The first request is the baseline.
 Later rows flag route, settings, tool schema and system changes, history edits,
 compaction and changes to the ordering of existing message references. An empty
 list means the recorded references were preserved and possibly extended.
-A tool discovery can legitimately change the schema list. Check unexpected
+Discovery alone should preserve both lists. Check `deferred_catalog` for registration or scope changes. Check unexpected
 system changes for a plugin rebuilding its instructions with changing data.
 
 The reader processes one batch at a time, never dereferences attachments and

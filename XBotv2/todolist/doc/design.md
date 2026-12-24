@@ -16,7 +16,7 @@ Mutations persist before publishing `TaskChanged`. `TURN_START` updates stale-re
 
 ### Model context and cache
 
-Stale and compaction reminders enter the inbox as attributed `NEXT_STEP` inputs with `wake=False`. State is not serialized into the system prefix on every request. The grouped tool schemas appear after discovery.
+Stale and compaction reminders enter the inbox as attributed `NEXT_STEP` inputs with `wake=False`. State is not serialized into the system prefix on every request. Search returns grouped tools inline without changing the base schemas.
 
 ### State and lifecycle
 

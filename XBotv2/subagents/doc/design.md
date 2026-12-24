@@ -16,7 +16,7 @@ Owner lifecycle and child completion facts use the client/runtime event path. Wa
 
 ### Model context and cache
 
-A child builds a separate model request under the parent's capability ceiling. In the invoking thread, `CONTEXT_COMPONENTS_BUILT` contributes `xbot.subagents` at system stage `context_suffix` only when a launch Tool and a non-hidden eligible role exist. Editing the visible catalog or removing the launch Tool can change the system prefix. Client transcript inspection contributes nothing. Reads, waits and deliveries reach the requesting model through their own results.
+A child builds a separate model request under the parent's capability ceiling. In the invoking thread, `CONTEXT_COMPONENTS_BUILT` contributes `xbot.subagents` at system stage `context_suffix` only when a launch Tool and a non-hidden eligible role exist. Use `subagent(action='agents')` to read current role names and descriptions. Editing a description leaves system instructions stable. Removing the capability can change them. Client transcript inspection contributes nothing. Reads, waits and deliveries reach the requesting model through their own results.
 
 ### State and lifecycle
 

@@ -1,5 +1,6 @@
 """Present a compact model tool set while keeping all authorization in the registry."""
 
+import json
 import re
 from heapq import nlargest
 
@@ -27,64 +28,49 @@ def _match(entry: ToolRegistration, query: str, terms: set[str]) -> tuple[bool, 
 class ToolPresentation:
     def __init__(self, registry: ToolRegistry) -> None:
         self._registry = registry
-        self._revealed: dict[str, ToolRegistration] = {}
         self._available: tuple[ToolSchema, ...] | None = None
         self._groups: dict[str, list[ToolRegistration]] = {}
         self._schema_by_name: dict[str, ToolSchema] = {}
-        self._base: tuple[ToolSchema, ...] = ()
-        self._presented: tuple[ToolSchema, ...] | None = None
+        self._presented: tuple[ToolSchema, ...] = ()
+        self.deferred: tuple[ToolSchema, ...] = ()
 
     def _refresh(self) -> None:
         schemas = self._registry.schemas()
         if schemas is self._available:
             return
+        self.deferred = ()
         self._available = schemas
         self._schema_by_name = available = {schema.name: schema for schema in schemas}
         self._groups = groups = {}
-        self._presented = None
         for entry in self._registry.registered_entries():
             if (group := entry.tool.disclosure_group) and entry.tool.name in available:
                 groups.setdefault(group, []).append(entry)
         discovery = available.get(DISCOVERY_TOOL)
         if discovery is None:
-            self._revealed.clear()
-            self._base = schemas
+            self._presented = schemas
             return
-        optional = {
-            entry.registered_name: entry for entries in groups.values() for entry in entries
-        }
-        self._revealed = {
-            name: entry for name, entry in self._revealed.items() if optional.get(name) is entry
-        }
         if not groups:
-            self._base = tuple(schema for schema in schemas if schema is not discovery)
+            self._presented = tuple(schema for schema in schemas if schema is not discovery)
             return
-        names = {entry.tool.name for entry in optional.values()}
+        optional = {entry.tool.name for entries in groups.values() for entry in entries}
         families = ", ".join(sorted(groups))
-        discovery_with_families = discovery.model_copy(update={
+        available[DISCOVERY_TOOL] = discovery.model_copy(update={
             "description": f"{discovery.description}\n\nAvailable families: {families}.",
         })
-        self._base = tuple(
-            discovery_with_families if schema is discovery else schema
-            for schema in schemas if schema.name not in names
-        )
+        self._presented = tuple(schema for name, schema in available.items() if name not in optional)
+        self.deferred = tuple(schema for name, schema in available.items() if name in optional)
 
     def schemas(self) -> tuple[ToolSchema, ...]:
         self._refresh()
-        if self._presented is None:
-            self._presented = self._base + tuple(
-                self._schema_by_name[entry.tool.name] for entry in self._revealed.values()
-            )
         return self._presented
 
     def discover_tools(self, group: str = "", query: str = "") -> str:
-        """Find optional tools by a name or brief task, then load matching schemas.
+        """Find optional tools by a name or brief task, return matching schemas.
 
         Leave both blank to list families. A query searches all families unless
         a group is given.
         Give exact tool names in query, separated by spaces or
-        commas, to load them together. Loaded schemas are visible on the next
-        step.
+        commas, to load them together. Use the returned parameter schemas on the next step.
         """
         self._refresh()
         groups = self._groups
@@ -139,10 +125,6 @@ class ToolPresentation:
         if not phrase and len(matches) > _AUTO_LOAD_LIMIT:
             names = ", ".join(entry.tool.name for entry in matches)
             return f"Choose {group} tools by exact name: {names}"
-        for entry in matches:
-            if DISCOVERY_TOOL in self._schema_by_name and self._revealed.get(entry.registered_name) is not entry:
-                self._revealed.pop(entry.registered_name, None)
-                self._revealed[entry.registered_name] = entry
-                self._presented = None
-        names = ", ".join(entry.tool.name for entry in matches)
-        return f"Schemas available on the next model step: {names}"
+        return json.dumps({
+            "tools": [self._schema_by_name[entry.tool.name].model_dump(mode="json") for entry in matches],
+        }, ensure_ascii=False, separators=(",", ":"))

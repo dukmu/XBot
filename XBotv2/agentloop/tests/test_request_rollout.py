@@ -68,7 +68,8 @@ async def test_request_rollout_records_changes_and_replays_actual_requests(tmp_p
 
         await send(scope, "Find the rollout probe")
         assert "skill" not in {tool.name for tool in model.request_history[4].tools}
-        assert "skill" in {tool.name for tool in model.request_history[5].tools}
+        assert model.request_history[4].tools == model.request_history[5].tools
+        assert '"name":"skill"' in model.request_history[5].messages[-1].parts[0].text
 
         async def replace_request(event):
             request = event.request
@@ -127,9 +128,53 @@ async def test_request_rollout_records_changes_and_replays_actual_requests(tmp_p
     assert all(row["status"] == "completed" for row in reports)
     assert reports[0]["changes"] == ["initial"]
     assert all(not row["changes"] for row in reports[1:5])
-    assert "tool_schemas" in reports[5]["changes"]
+    assert not reports[5]["changes"]
     assert {"model_route", "system", "body_reordered_or_replaced"} <= set(reports[6]["changes"])
     assert not reports[7]["changes"]
     assert "compaction" in reports[8]["changes"]
     assert not reports[-1]["changes"]
     assert "One request note" not in str(reports)
+
+
+async def test_context_updates_append_once_across_steps_turns_and_reopen(tmp_path):
+    from XBotv2.agentloop.api.context_events import CONTEXT_COMPONENTS_BUILT
+
+    paths = RuntimePaths.from_data_dir(tmp_path / "data")
+    model = MockLLM([
+        {"tool_calls": [{"id": "search", "name": "discover_tools", "args": {}}]},
+        *({"content": "ok"} for _ in range(6)),
+    ])
+    current = "version one"
+
+    def contribute(context):
+        context.append("example.status", current)
+
+    for mode in ("new", "resume"):
+        scope = await thread_scope(
+            paths=paths, session_id="updates", mode=mode, llm_override=model,
+            extra_plugins=[{"id": "caption", "config": {"auto": False}}],
+        )
+        try:
+            scope.on(CONTEXT_COMPONENTS_BUILT, contribute)
+            await send(scope, "Check")
+            if mode == "resume":
+                current = "version two"
+                await send(scope, "Update")
+                current = ""
+                await send(scope, "Clear")
+                await send(scope, "Check again")
+        finally:
+            await scope.root.close()
+
+    requests = model.request_history
+    assert len(requests) == 6
+    for before, after in zip(requests, requests[1:]):
+        assert before.tools == after.tools
+        assert after.messages[:len(before.messages)] == before.messages
+    notes = [p.text for m in requests[-1].messages for p in m.parts
+             if isinstance(p, TextPart) and "example.status" in p.text]
+    assert len(notes) == 3
+    assert "version one" in notes[0] and "version two" in notes[1] and "no longer" in notes[2]
+    log = paths.session("updates").thread("main").rollout_file
+    assert log.read_bytes().count(b"version one") == 1
+    assert tuple(req for _, req in replay_requests(read_events(log))) == requests

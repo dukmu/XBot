@@ -1,3 +1,4 @@
+import json
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -6,8 +7,12 @@ from XBotv2.agentloop.impl.engine import Engine
 from XBotv2.agentloop.impl.tool_registry import ToolRegistry
 from XBotv2.agentloop.impl.tools import ToolsService
 from XBotv2.core.api.domain import (
-    GenerationSettings, ModelRoute, ResolvedModelSelection, StandardGenerationMode,
+    GenerationSettings,
+    ModelRoute,
+    ResolvedModelSelection,
+    StandardGenerationMode,
 )
+from XBotv2.core.api.providers import ProviderCapabilities
 from XBotv2.core.api.tools import Tool
 
 
@@ -35,7 +40,7 @@ async def test_requests_reuse_schemas_and_follow_tool_changes():
         return None
 
     engine = Engine(
-        model_client=object(), tools=tools,
+        model_client=SimpleNamespace(capabilities=ProviderCapabilities()), tools=tools,
         events=SimpleNamespace(serial=dispatch, emit=dispatch), state=state,
         user_identity=object(), memory="", inbox=object(),
     )
@@ -87,21 +92,20 @@ def test_discovery_keeps_core_schemas_stable_and_respects_tool_selection():
     assert initial[0].description.endswith("Available families: browser.")
     assert tools.resolve("browser_open") is not None
     assert "browser (2)" in tools.presentation.discover_tools()
-    assert tools.presentation.discover_tools(query="browser_open") == (
-        "Schemas available on the next model step: browser_open"
-    )
-    revealed = tools.schemas()
-    assert [schema.name for schema in revealed] == ["discover_tools", "read", "browser_open"]
-    assert revealed[1] is initial[1]
+    result = json.loads(tools.presentation.discover_tools(query="browser_open"))
+    assert [tool["name"] for tool in result["tools"]] == ["browser_open"]
+    assert "url" in result["tools"][0]["parameters"]["properties"]
+    assert tools.schemas() is initial
 
     tools.restrict(("discover_tools", "read", "browser_close"))
-    assert "browser_open" not in tools.presentation.discover_tools("browser")
-    assert [schema.name for schema in tools.schemas()] == ["discover_tools", "read", "browser_close"]
+    matches = json.loads(tools.presentation.discover_tools("browser"))["tools"]
+    assert [item["name"] for item in matches] == ["browser_close"]
+    assert [schema.name for schema in tools.schemas()] == ["discover_tools", "read"]
     tools.restrict(("read", "browser_open"))
     assert [schema.name for schema in tools.schemas()] == ["browser_open", "read"]
 
 
-def test_discovery_browses_larger_groups_without_loading_and_appends_ranked_schemas():
+def test_discovery_browses_larger_groups_and_returns_ranked_schemas_without_mutation():
     def helper() -> None:
         pass
 
@@ -127,31 +131,15 @@ def test_discovery_browses_larger_groups_without_loading_and_appends_ranked_sche
     listing = tools.presentation.discover_tools(group="browser")
     assert all(name in listing for name in definitions)
     assert tools.schemas() == before
-    assert tools.presentation.discover_tools(query="browser_screenshot").endswith(
-        "browser_screenshot"
-    )
-    after = tools.schemas()
-    result = tools.presentation.discover_tools(query="Click a button on a page")
-    assert result == "Schemas available on the next model step: browser_click"
-    final = tools.schemas()
-    assert final[: len(after)] == after
-    assert len(final) == len(after) + 1
 
-    assert (
-        tools.presentation.discover_tools(
-            group="browser", query="browser_open browser_read, browser_close browser_click"
-        )
-        == "Schemas available on the next model step: browser_open, browser_read, browser_close, browser_click"
-    )
-    expanded = tools.schemas()
-    assert expanded[: len(final)] == final
-    assert [schema.name for schema in expanded[len(final):]] == [
-        "browser_open", "browser_read", "browser_close",
+    def names(query):
+        result = json.loads(tools.presentation.discover_tools(group="browser", query=query))
+        return [item["name"] for item in result["tools"]]
+
+    assert names("browser_screenshot") == ["browser_screenshot"]
+    assert names("Click a button on a page") == ["browser_click"]
+    assert names("browser_open browser_read, browser_close browser_click") == [
+        "browser_open", "browser_read", "browser_close", "browser_click",
     ]
-    assert (
-        tools.presentation.discover_tools(
-            group="browser", query="browser_close browser_open, browser_read"
-        )
-        == "Schemas available on the next model step: browser_close, browser_open, browser_read"
-    )
-    assert tools.schemas() == expanded
+    assert names("browser_close browser_open, browser_read") == ["browser_close", "browser_open", "browser_read"]
+    assert tools.schemas() is before

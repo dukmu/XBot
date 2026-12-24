@@ -40,6 +40,8 @@ def diagnose(events: Iterable[RolloutEvent]) -> Iterator[dict]:
                     changes.add("model_settings")
                 if header.tools != event.tools:
                     changes.add("tool_schemas")
+                if header.deferred_tools != event.deferred_tools:
+                    changes.add("deferred_catalog")
             header = event
         elif isinstance(event, SystemPromptChanged):
             changes.add("system")

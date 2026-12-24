@@ -79,5 +79,5 @@ def replay_requests(
                             raise ValueError("Rollout request refers to an invalid literal span")
                         body.extend(literals[component.start:component.stop])
                 yield event, ModelRequest(
-                    messages=tuple(body), tools=header.tools, selection=header.selection,
+                    messages=tuple(body), tools=header.tools, deferred_tools=header.deferred_tools, selection=header.selection,
                 )

@@ -213,9 +213,9 @@ class PermissionReviewer:
             if fork:
                 prompt = ProviderUser(parts=(TextPart(text=f"{_POLICY}\nPending action:\n{evidence}"),))
                 estimated = observed[1] + estimate_message_tokens(prompt)
-                model_request = ModelRequest(
-                    messages=(*prefix.messages, prompt), tools=prefix.tools, selection=selection,
-                )
+                model_request = prefix.model_copy(update={
+                    "messages": (*prefix.messages, prompt), "selection": selection,
+                })
             else:
                 model_request = ModelRequest(
                     messages=(

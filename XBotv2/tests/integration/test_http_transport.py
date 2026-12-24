@@ -6451,7 +6451,7 @@ async def test_subagent_message_and_followup_share_one_hosted_child_thread(
             if "discover_tools" not in names:
                 yield ModelCompleted(response=self.to_response({"content": "Collaboration session"}))
                 return
-            if needed is not None and needed not in names:
+            if needed is not None and needed not in names and f'"name":"{needed}"' not in text:
                 yield ModelCompleted(response=self.to_response({"tool_calls": [{
                     "id": f"discover-subagents-{self.parent_step}",
                     "name": "discover_tools",

@@ -47,7 +47,7 @@ from XBotv2.core.api.domain import InboxTarget, TokenCounters
 from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.parts import TextPart
 from XBotv2.core.api.providers import ProviderFailure
-from XBotv2.agentloop.api.context import BuiltContext, RequestNote
+from XBotv2.agentloop.api.context import BuiltContext
 from XBotv2.agentloop.api.context_events import CONTEXT_COMPONENTS_BUILT
 from XBotv2.interactions.api.models import ClientNotice
 from XBotv2.goal.api.models import (
@@ -426,7 +426,10 @@ class GoalService:
         return None
 
     async def contribute_context(self, context: BuiltContext) -> None:
-        if not self._human_goal_turn or not self._armed:
+        if not self._armed:
+            context.append("goal", "")
+            return
+        if not self._human_goal_turn:
             return
         state = await self._read_state()
         if not isinstance(state, ActiveGoal) or state.goal_id != self._turn_goal_id:
@@ -436,7 +439,7 @@ class GoalService:
             "Follow the user's immediate direction. Verify the current checkpoint before "
             "recording progress or changing the phase."
         )
-        context.components.append(RequestNote(source="goal", text=text))
+        context.append("goal", text)
 
     async def on_tool_message(self, _event: ToolMessageObserved) -> None:
         async with self._lock:

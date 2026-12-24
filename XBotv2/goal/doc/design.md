@@ -16,7 +16,7 @@ Listens to `ON_TURN_INPUT`, `TURN_END`, `JOB_COMPLETED` and session lifecycle ho
 
 ### Model context and cache
 
-While a human goal turn is armed, `CONTEXT_COMPONENTS_BUILT` appends a sourced `RequestNote` after history. Autonomous progress uses explicit inbox delivery and can wake another turn. Evaluator calls have distinct auxiliary usage.
+While a human goal turn is armed, `CONTEXT_COMPONENTS_BUILT` uses `context.append("goal", text)` to record a changed objective once. Disarming withdraws the reminder on the next context build. Autonomous progress uses explicit inbox delivery and can wake another turn. Evaluator calls have distinct auxiliary usage.
 
 ### State and lifecycle
 

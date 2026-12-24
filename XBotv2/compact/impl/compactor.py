@@ -153,6 +153,7 @@ async def build_compaction_plan(
     model_request = ModelRequest(
         messages=tuple(candidate),
         tools=request_prefix.tools if request_prefix is not None else (),
+        deferred_tools=request_prefix.deferred_tools if request_prefix is not None else (),
         selection=selection,
     )
     for attempt in range(3):

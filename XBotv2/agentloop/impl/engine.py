@@ -108,7 +108,7 @@ from XBotv2.core.api.parts import ReasoningPart, TextPart
 from XBotv2.core.api.provider import (
     ModelRequest,
     ProviderMessage,
-    ProviderSystem,
+    ProviderUser,
     ToolSchema,
 )
 from XBotv2.core.api.providers import ProviderFailure
@@ -137,6 +137,7 @@ from XBotv2.agentloop.api.context_events import (
 from XBotv2.agentloop.api.context import CompiledContext, RequestContext
 from XBotv2.core.api.tokens import estimate_request_tokens
 from XBotv2.llm.api.contracts import ModelPort
+from XBotv2.llm.api.discovery import bind_tools
 from XBotv2.core.api.tools import (
     ToolCall,
     ToolCallRef,
@@ -499,7 +500,7 @@ class Engine:
             if retry_request is not None:
                 request, retry_request = retry_request, None
                 if finalizing and request.tools:
-                    request = request.model_copy(update={"tools": ()})
+                    request = request.model_copy(update={"tools": (), "deferred_tools": ()})
                 if prepared is None or request is not prepared.request:
                     candidate = await self._observe_model_request(request)
                     if candidate is None:
@@ -516,14 +517,8 @@ class Engine:
                     context = built
                     context_messages = context.messages
                     if finishing_for is not None:
-                        notice_at = int(bool(context_messages) and context_messages[0].role == "system")
-                        notice = ProviderSystem(
-                            parts=(TextPart(text=self._limit_notice(finishing_for)),)
-                        )
-                        context_messages = (
-                            *context_messages[:notice_at], notice,
-                            *context_messages[notice_at:],
-                        )
+                        notice = ProviderUser(parts=(TextPart(text=self._limit_notice(finishing_for)),))
+                        context_messages = (*context_messages, notice)
                     candidate = await self._prepare_model_request(
                         context_messages, finalizing=finalizing
                     )
@@ -854,6 +849,9 @@ class Engine:
             raise RuntimeError(f"No context builder handled {BUILD_CONTEXT}")
         if not isinstance(compiled, CompiledContext):
             raise TypeError(f"{BUILD_CONTEXT} must return CompiledContext")
+        if compiled.additions:
+            await self.messages.extend(compiled.additions)
+            revision = self.messages.surface_revision
         if build_request.history is not history:
             compiled = replace(compiled, canonical_history_count=0)
         context_messages = compiled.messages
@@ -882,9 +880,11 @@ class Engine:
         *,
         finalizing: bool,
     ) -> _ModelRequestReady | LoopEvent | None:
+        tools, deferred = bind_tools(
+            *self.tools.schema_groups(), self.model_client.capabilities.tool_discovery,
+        )
         model_request = ModelRequest(
-            messages=tuple(context_messages),
-            tools=self.tools.schemas(),
+            messages=tuple(context_messages), tools=tools, deferred_tools=deferred,
             selection=self.state.metadata.value.runtime_selection.model,
         )
         history_revision = self.state.history.surface_revision
@@ -906,7 +906,7 @@ class Engine:
         if self.state.history.surface_revision != history_revision:
             return None
         if finalizing:
-            model_request = model_request.model_copy(update={"tools": ()})
+            model_request = model_request.model_copy(update={"tools": (), "deferred_tools": ()})
         return await self._observe_model_request(model_request)
 
     async def _observe_model_request(

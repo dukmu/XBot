@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from contextlib import AsyncExitStack
+from dataclasses import dataclass, field
 from typing import Literal, Protocol, TypeAlias
+
 from pydantic import BaseModel, ConfigDict, Field
 from xcore.api.services import ServiceKey
-from XBotv2.core.api.messages import ConversationMessage
+
 from XBotv2.core.api.artifacts import ArtifactStorePort
+from XBotv2.core.api.messages import ConversationMessage, RuntimeNoticeMessage
 from XBotv2.core.api.provider import ProviderMessage
 
 PromptStage = Literal[
@@ -59,7 +61,7 @@ class HistoryComponent:
 
 @dataclass(frozen=True, slots=True)
 class RequestNote:
-    """Attributed context for this request, appended after durable history."""
+    """Attributed update appended to the working history when its value changes."""
 
     source: str
     text: str
@@ -72,6 +74,13 @@ ContextComponent: TypeAlias = PromptComponent | HistoryComponent | RequestNote
 @dataclass(slots=True)
 class BuiltContext:
     components: list[ContextComponent]
+    _latest: dict[str, str] = field(default_factory=dict)
+
+    def append(self, source: str, text: str) -> None:
+        """Append changed context once. An empty value withdraws an earlier contribution."""
+        if not source.strip():
+            raise ValueError("Context updates require a source")
+        self.components.append(RequestNote(source, text))
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,6 +91,7 @@ class CompiledContext:
     canonical_history_count: int = 0
     # Source messages for the compiled history block, in provider message order.
     history_sources: tuple[ConversationMessage, ...] = ()
+    additions: tuple[RuntimeNoticeMessage, ...] = ()
 
 
 class ContextCompiler(Protocol):

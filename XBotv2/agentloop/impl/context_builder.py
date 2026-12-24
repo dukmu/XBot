@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from uuid import uuid4
 from typing import Callable, Sequence
 from xcore.api.context import Context
 
@@ -149,7 +150,6 @@ class ContextBuilder:
         for stage, source, content in (
             ("system_instructions", "agent_identity", f"Name: {runtime_selection.agent_name}"),
             ("system_instructions", "agent_instructions", runtime_selection.prompt),
-            ("context_suffix", "memory", memory),
         ):
             if content.strip():
                 components.append(InlinePromptComponent(
@@ -158,7 +158,13 @@ class ContextBuilder:
                     text=content.strip(),
                 ))
         current = {}
+        latest = {}
         for message in history:
+            if (
+                isinstance(message, RuntimeNoticeMessage) and message.event == "context_update"
+                and message.parts and isinstance(message.parts[0], TextPart)
+            ):
+                latest[message.source] = message.parts[0].text
             identity = id(message)
             projection = self._history.get(identity)
             if projection is None:
@@ -166,7 +172,10 @@ class ContextBuilder:
             current[identity] = projection
             components.append(projection.component)
         self._history = current
-        return BuiltContext(components)
+        context = BuiltContext(components, latest)
+        if memory or "memory" in latest:
+            context.append("memory", memory.strip())
+        return context
 
     @staticmethod
     async def pin_components(built_context, resources, *, artifacts=None):
@@ -222,6 +231,32 @@ class ContextBuilder:
         )
         return result
 
+def _append_updates(context: BuiltContext) -> tuple[RuntimeNoticeMessage, ...]:
+    """Materialize the last contribution per source, after all owner hooks ran."""
+    updates = {item.source: item.text for item in context.components if isinstance(item, RequestNote)}
+    if not updates:
+        return ()
+    context.components[:] = [item for item in context.components if not isinstance(item, RequestNote)]
+    additions = []
+    for source, text in updates.items():
+        previous = context._latest.get(source)
+        if not text and not previous:
+            continue
+        rendered = prompt_element(
+            "runtime_context", text or "The previous update from this source no longer applies.",
+            attributes={"source": source},
+        )
+        if previous == rendered:
+            continue
+        notice = RuntimeNoticeMessage(
+            id=f"context-{uuid4().hex}", source=source, event="context_update",
+            parts=(TextPart(text=rendered),),
+        )
+        additions.append(notice)
+        context.components.append(HistoryComponent(notice))
+    return tuple(additions)
+
+
 def mount_context(ctx: Context) -> None:
     builder = ContextBuilder(ctx.artifacts)
     ctx.provide(CONTEXT_BUILDER, builder)
@@ -238,6 +273,7 @@ def mount_context(ctx: Context) -> None:
             turn=event.turn,
         )
         await ctx.emit(CONTEXT_COMPONENTS_BUILT, context)
+        additions = _append_updates(context)
         await builder.pin_components(context, event.resources, artifacts=builder.artifacts)
         messages = builder.compile_components(context)
         sources: dict[str, int] = {}
@@ -245,15 +281,18 @@ def mount_context(ctx: Context) -> None:
         plugin_sources: list[str] = []
         history = []
         summaries = 0
+        original = event.history + additions
         canonical = True
         for item in context.components:
             if isinstance(item, HistoryComponent):
                 message = item.message
                 index = len(history)
-                canonical = canonical and index < len(event.history) and message is event.history[index]
+                canonical = canonical and index < len(original) and message is original[index]
                 history.append(message)
                 summaries += isinstance(message, CompactionSummaryMessage)
                 source = "history"
+                if isinstance(message, RuntimeNoticeMessage) and message.event == "context_update":
+                    prompt_sources[message.source] = None
             else:
                 source = item.source
                 prompt_sources[source] = None
@@ -272,11 +311,12 @@ def mount_context(ctx: Context) -> None:
             if messages and messages[0].role == "system" else 0,
         )
         history_count = len(history)
-        canonical = canonical and history_count == len(event.history)
+        canonical = canonical and history_count == len(original)
         return CompiledContext(
             tuple(messages), tuple(prompt_sources), summaries,
             history_count if canonical else 0,
-            event.history if canonical else tuple(history),
+            original if canonical else tuple(history),
+            additions=additions,
         )
 
     ctx.on(BUILD_CONTEXT, compile_context)

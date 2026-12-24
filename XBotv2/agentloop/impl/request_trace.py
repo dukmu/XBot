@@ -145,7 +145,7 @@ def trace_request(
         system = None
     sources = provenance if revision is not None else None
     return RequestTrace(
-        RequestHeaderChanged(selection=request.selection, tools=request.tools),
+        RequestHeaderChanged(selection=request.selection, tools=request.tools, deferred_tools=request.deferred_tools),
         SystemPromptChanged(message=system),
         RequestStarted(
             turn=turn,

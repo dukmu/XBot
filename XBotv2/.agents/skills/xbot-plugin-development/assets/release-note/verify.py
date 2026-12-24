@@ -86,7 +86,8 @@ async def verify(base: Path) -> None:
             event.request for event in requests
         ]
         assert "save_release_note" not in {tool.name for tool in initial.tools}
-        assert "save_release_note" in {tool.name for tool in discovered.tools}
+        assert initial.tools == discovered.tools
+        assert '"name":"save_release_note"' in discovered.messages[-1].parts[0].text
         assert discovered.tools == after_save.tools == next_turn.tools == after_duplicate.tools
         assert all(
             isinstance(request.request.messages[0], ProviderSystem)
@@ -99,7 +100,7 @@ async def verify(base: Path) -> None:
         assert f'Saved release note: {len(SAVED_TEXT)} characters.' in note.parts[0].text
         assert SOURCE in note.parts[0].text
         assert SAVED_TEXT not in note.parts[0].text
-        history_prefix = after_save.messages[:-1]
+        history_prefix = after_save.messages
         assert next_turn.messages[:len(history_prefix)] == history_prefix
 
         child = await root.require(SESSIONS).open_thread(OpenThread(

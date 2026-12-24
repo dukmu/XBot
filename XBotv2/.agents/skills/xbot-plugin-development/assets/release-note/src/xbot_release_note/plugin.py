@@ -8,7 +8,7 @@ from xcore.api.events import EventEmitter
 from xcore.api.services import ServiceKey
 
 from XBotv2.agentloop.api.contracts import TOOLS
-from XBotv2.agentloop.api.context import BuiltContext, InlinePromptComponent, RequestNote
+from XBotv2.agentloop.api.context import BuiltContext, InlinePromptComponent
 from XBotv2.agentloop.api.context_events import CONTEXT_COMPONENTS_BUILT
 from XBotv2.commands.api.contracts import COMMANDS, Command, CommandResult, command_usage
 from XBotv2.core.api.file_io import run_file_io
@@ -96,7 +96,7 @@ class ReleaseNotes:
         ))
         note = await self._current()
         if note:
-            context.components.append(RequestNote(SOURCE, f"Saved release note: {len(note)} characters."))
+            context.append(SOURCE, f"Saved release note: {len(note)} characters.")
 
 
 async def _copy_session(event: CopySession, *, domain: Models) -> None:

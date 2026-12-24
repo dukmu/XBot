@@ -40,8 +40,8 @@ The default Agent receives these tools directly. `discover_tools` loads
 task-board operations from `planning`, explicit access requests from
 `access`, and archive, caption and compaction operations from `session`.
 Use exact names separated by spaces or commas in one `query` to
-load their schemas on the next model step. New schemas follow the current
-ones in query order. The owning plugin applies its authorization checks
+receive their schemas in query order in the result. On portable routes,
+invoke the selected function with `call_tool(name, arguments)`. The owning plugin applies its authorization checks
 when the tool runs.
 
 `read(path, mode="auto", ...)` reads text files and lists directories within

@@ -16,7 +16,7 @@ The registry awaits `JOB_UPDATED` and `JOB_COMPLETED` in the owner scope. The ha
 
 ### Model context and cache
 
-Completion adds one attributed `RuntimeInput` keyed by the job ID. An ongoing turn reads it at the next step. An idle thread starts a turn to read it. The notice stays in conversation history after consumption. Job progress is a client event. Tool discovery can change the model schema set.
+Completion adds one attributed `RuntimeInput` keyed by the job ID. An ongoing turn reads it at the next step. An idle thread starts a turn to read it. The notice stays in conversation history after consumption. Job progress is a client event. Discovery leaves the base schemas unchanged.
 
 ### State and lifecycle
 
