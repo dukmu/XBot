@@ -213,8 +213,9 @@ async def test_sdk_idle_timeout_uses_shared_retry_policy(adapter, mode, last_cod
 
 
 @pytest.mark.asyncio
-async def test_sdk_timeout_retry_can_recover_and_complete():
-    async with streaming_provider("openai", "recover", timeout=0.15) as (provider, calls):
+@pytest.mark.parametrize("mode", ["recover", "gateway_400"])
+async def test_sdk_retry_can_recover_and_complete(mode):
+    async with streaming_provider("openai", mode, timeout=0.15) as (provider, calls):
         events = [event async for event in provider.astream(request())]
 
     assert len(calls) == 2
@@ -276,13 +277,22 @@ async def streaming_provider(adapter, mode, *, timeout):
             if mode == "two_timeouts" and len(calls) <= 2:
                 await reader.read()
                 return
+            if mode == "gateway_400" and len(calls) == 1:
+                body = {"error": {
+                    "type": "server_error",
+                    "message": "Upstream request failed: [503001] invalid request error trace_id: fixture",
+                }}
+                writer.write(b"HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n")
+                writer.write(json.dumps(body).encode())
+                await writer.drain()
+                return
             if mode == "headers":
                 await reader.read()
                 return
             writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")
             await writer.drain()
             stream_mode = ("live" if len(calls) > 1 else "idle") if mode == "recover" else mode
-            if mode == "two_timeouts":
+            if mode in {"two_timeouts", "gateway_400"}:
                 stream_mode = "live"
             if mode == "empty":
                 return
