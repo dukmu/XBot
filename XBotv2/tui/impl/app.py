@@ -62,7 +62,7 @@ from XBotv2.tui.impl.view.settings import SettingsPanel
 from XBotv2.tui.impl.status import Connection, ServerTurn, derive, status_label
 from XBotv2.tui.api.service import LocalSessionNavigation, TerminalDraft, resolve_local_workspace
 from XBotv2.tui.impl.view.composer import Composer, ComposerModel, composer_can_submit
-from XBotv2.tui.impl.view.blocks import ClampedBlock, LazyBodyBlock
+from XBotv2.tui.impl.view.blocks import ClampedBlock
 from XBotv2.tui.impl.view.entries import block_choice, format_payload
 from XBotv2.tui.impl.view.jobs import JobPanel
 from XBotv2.tui.impl.view.interaction import InteractionInputPanel
@@ -1963,41 +1963,14 @@ class TuiApp(App[None]):
         Close open blocks first when the transcript has mixed disclosure
         states. The next press opens every block from the composer.
         """
-        blocks = [item for item in self.query(ClampedBlock) if item.collapsible]
-        if not blocks:
-            return
-        transcript = self.view.transcript if self.view is not None else None
-        container = transcript.container if transcript is not None else None
-        following = transcript is not None and transcript.reader_at_end
-        opening = not any(item.expanded for item in blocks)
-        tool = None
-        if container is not None:
-            if not following:
-                container.preserve_reader_position()
-            elif opening:
-                viewport = container.scrollable_content_region
-                tool = next(
-                    (block for block in reversed(blocks)
-                     if block.has_class("tool-call") and block.region.overlaps(viewport)),
-                    None,
-                )
-        with self.batch_update():
-            if opening and transcript is not None:
-                await transcript.prepare_group_details()
-                blocks = [item for item in self.query(ClampedBlock) if item.collapsible]
-            for item in blocks:
-                if item.expanded != opening:
-                    if opening and container is not None and isinstance(item, LazyBodyBlock):
-                        item.toggle(defer_read=True)
-                    else:
-                        item.toggle()
-        if opening and container is not None:
-            container.load_visible_archive_after_refresh()
-        if following and container is not None:
-            if tool is None:
-                container.follow_tail_after_refresh()
-            else:
-                container.reveal_block(tool)
+        if self._active_panel is not None:
+            blocks = [block for block in self._active_panel.query(ClampedBlock) if block.collapsible]
+            close = any(block.expanded for block in blocks)
+            for block in blocks:
+                if block.expanded == close:
+                    block.toggle()
+        elif self.view is not None:
+            await self.view.transcript.container.toggle_blocks()
 
     async def action_palette(self) -> None:
         await self._show_panel(CommandPalette(self.commands), callback=self._command_chosen)
