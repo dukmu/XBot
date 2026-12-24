@@ -10,10 +10,11 @@ from typing import AsyncIterator
 from XBotv2.core.api.domain import ProviderError
 from XBotv2.core.api.provider import ModelRequest, ProviderUser, ProviderTool, ResolvedMediaPart
 from XBotv2.core.api.providers import InputModality, ProviderCapabilities, ProviderFailure
-from XBotv2.core.api.stream import ModelCancelled, ModelCompleted, ModelFailed, ModelStreamEvent
+from XBotv2.core.api.stream import (
+    ModelCancelled, ModelCompleted, ModelFailed, ModelStreamEvent, ModelStreamRestarted, ToolCallDelta,
+)
 logger = logging.getLogger("xbotv2.llm")
 _MAX_RETRY_DELAY = 8.0
-_RETRY_WINDOW = 60.0
 
 class BaseProvider(ABC):
     """Provider-neutral configuration and Tool binding behavior."""
@@ -66,17 +67,17 @@ class BaseProvider(ABC):
         self,
         request: ModelRequest,
     ) -> AsyncIterator[ModelStreamEvent]:
-        """Retry transient failures until output begins or the limit is reached."""
+        """Retry only an unfinished model request, sharing a budget across attempts."""
         model = request.selection.route.model
         retries = 0
-        retry_deadline = None
+        replace_draft = False
+        call_ids: dict[str, None] = {}
         backoff = min(self.retry_backoff_factor, _MAX_RETRY_DELAY)
-        clock = asyncio.get_running_loop().time
         while True:
             emitted = False
             terminal_seen = False
             try:
-                async with asyncio.timeout_at(retry_deadline) as budget, aclosing(self._astream_once(request)) as stream:
+                async with aclosing(self._astream_once(request)) as stream:
                     async for chunk in stream:
                         if terminal_seen:
                             raise ProviderFailure(ProviderError(
@@ -85,10 +86,17 @@ class BaseProvider(ABC):
                                 retryable=False,
                                 category="contract",
                             ))
-                        if self.max_retries != 0 and not emitted and isinstance(chunk, ModelFailed) and chunk.error.retryable:
+                        if self.max_retries != 0 and isinstance(chunk, ModelFailed) and chunk.error.retryable:
                             raise ProviderFailure(chunk.error)
-                        if not emitted and retry_deadline is not None:
-                            budget.reschedule(None)
+                        if not emitted and retries and not isinstance(chunk, (ModelFailed, ModelCancelled)):
+                            logger.info("provider.retry.recovered model=%s retries=%d", model, retries)
+                            # Keep the last draft through backoff and failed connection attempts.
+                            if replace_draft:
+                                yield ModelStreamRestarted(retry=retries, discarded_call_ids=tuple(call_ids))
+                                call_ids.clear()
+                                replace_draft = False
+                        if isinstance(chunk, ToolCallDelta):
+                            call_ids[chunk.call_id] = None
                         emitted = True
                         terminal_seen = isinstance(
                             chunk,
@@ -110,7 +118,9 @@ class BaseProvider(ABC):
                     normalized = exc.error
                 else:
                     normalized = self.normalize_provider_error(exc)
-                if emitted or not normalized.retryable:
+                if terminal_seen:
+                    raise
+                if not normalized.retryable:
                     logger.error(
                         "provider.request.failed model=%s error_type=%s "
                         "error_code=%s error_category=%s emitted=%s "
@@ -125,13 +135,9 @@ class BaseProvider(ABC):
                     )
                     yield ModelFailed(error=normalized)
                     return
-                delay = random.uniform(backoff / 2, backoff) if backoff else 0.0
-                if self.max_retries is not None and retry_deadline is None:
-                    retry_deadline = clock() + _RETRY_WINDOW
-                if (
-                    (self.max_retries is not None and retries >= self.max_retries)
-                    or (retry_deadline is not None and clock() + delay >= retry_deadline)
-                ):
+                # SDK timeouts apply per attempt. A shared wall clock deadline
+                # would consume the retry budget on a single slow connection.
+                if self.max_retries is not None and retries >= self.max_retries:
                     logger.error(
                         "provider.retry.exhausted model=%s error_type=%s "
                         "error_code=%s retries=%d",
@@ -156,19 +162,21 @@ class BaseProvider(ABC):
                         },
                     ))
                     return
+                delay = random.uniform(backoff / 2, backoff) if backoff else 0.0
                 backoff = min(backoff * 2, _MAX_RETRY_DELAY)
+                replace_draft |= emitted
                 retries += 1
                 logger.warning(
                     "provider request failed; retrying model=%s retry=%d "
-                    "delay=%.1fs error_type=%s error_code=%s",
+                    "delay=%.1fs error_type=%s error_code=%s partial=%s",
                     model,
                     retries,
                     delay,
                     type(exc).__name__,
                     normalized.code,
+                    replace_draft,
                 )
-                if delay:
-                    await asyncio.sleep(delay)
+                await asyncio.sleep(delay)
 
     @abstractmethod
     def normalize_provider_error(self, error: Exception) -> ProviderError:

@@ -170,6 +170,7 @@ class OpenAIResponsesProvider(OpenAICompatibleProvider):
                             )
                     case "response.completed" | "response.incomplete":
                         terminal = event.response
+                        break
                     case "response.failed":
                         error = event.response.error
                         yield self._stream_failure(

@@ -22,6 +22,7 @@ from XBotv2.agentloop.api.outputs import (
     AssistantReasoningDelta,
     LoopError,
     ModelStepStarted,
+    ModelStreamRestarted,
     ToolCallsStarted as DomainToolCallsStarted,
 )
 from XBotv2.compact.api.protocol import CompactionStarted, CompactionCompleted, CompactionFailed
@@ -80,6 +81,7 @@ SERVER_SHAPED = {
     AgentConfiguredEvent,
     LoopTurnStarted,
     ModelStepStarted,
+    ModelStreamRestarted,
     TurnFinished,
     TurnCancelled,
     AssistantTextDelta,

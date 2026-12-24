@@ -601,6 +601,16 @@ function applyEvent(state: RuntimeState, event: ViewEvent): RuntimeState {
           : state.sessionStats,
       };
     }
+    case "model_stream_restarted": {
+      const discarded = new Set(arrayValue(data.discarded_call_ids));
+      return {
+        ...state,
+        entries: state.entries.filter((entry) =>
+          !(entry.kind === "message" && entry.streaming) &&
+          !(entry.kind === "tool" && entry.status === "running" && discarded.has(entry.toolCallId))
+        ),
+      };
+    }
     case "assistant_message_delta":
       return {
         ...state,
@@ -917,6 +927,9 @@ export function applyViewEvent(
 ): TimelineEntry[] {
   const data = event.data;
   switch (event.type) {
+    case "model_stream_restarted":
+      rolling.reasoning = rolling.content = "";
+      return entries;
     case "assistant_message_delta":
       rolling.reasoning += stringValue(data.reasoning);
       rolling.content += stringValue(data.content);
@@ -941,9 +954,11 @@ export function applyViewEvent(
           : `Turn ${numberValue(data.turn) || "?"} finished`;
       return [...flushed, runtimeEntry("turn", event.type, label, eventIdentity(event))];
     }
+    case "tool_call_delta":
+      // The read-only mirror shows committed tools, never an abandoned argument fragment.
+      return entries;
     case "tool_result":
     case "tool_started":
-    case "tool_call_delta":
       return [
         ...flushViewRolling(entries, rolling),
         runtimeEntry("tool", event.type, viewToolLine(data, event.type), eventIdentity(event)),

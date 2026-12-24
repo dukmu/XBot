@@ -116,6 +116,7 @@ from XBotv2.core.api.stream import (
     ModelCancelled,
     ModelCompleted,
     ModelFailed,
+    ModelStreamRestarted,
     ModelResponse,
     ToolCallDelta,
     ReasoningDelta,
@@ -1028,6 +1029,13 @@ class Engine:
                 chunk_count += 1
                 if terminal_seen:
                     raise RuntimeError("Model stream produced an event after its terminal event")
+                if isinstance(chunk, ModelStreamRestarted):
+                    text_offset = reasoning_offset = 0
+                    text, reasoning = StringIO(), StringIO()
+                    first_delta_at = None
+                    chunk_count = 0
+                    yield chunk
+                    continue
                 if isinstance(chunk, (TextDelta, ReasoningDelta, ToolCallDelta)):
                     if first_delta_at is None:
                         first_delta_at = time.perf_counter()

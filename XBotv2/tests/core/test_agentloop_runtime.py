@@ -1,6 +1,5 @@
 from XBotv2.agentloop.api.storage import ARCHIVE
 from XBotv2.session.api.contracts import THREAD_INFO
-from XBotv2.tests.runtime import engine_of
 """Behavioral checks for the composed Agent loop runtime."""
 
 import asyncio
@@ -29,7 +28,7 @@ from XBotv2.core.api.messages import AssistantMessage
 from XBotv2.core.api.paths import RuntimePaths
 from XBotv2.core.api.parts import ReasoningPart, TextPart
 from XBotv2.core.api.provider import ProviderAssistant, ProviderTool, ProviderUser
-from XBotv2.core.api.stream import ModelCompleted, TextDelta
+from XBotv2.core.api.stream import ModelCompleted, ModelStreamRestarted, ReasoningDelta, TextDelta, ToolCallDelta
 from XBotv2.core.api.tools import Tool, ToolCall, ToolFailed, ToolSucceeded
 from XBotv2.llm.impl.mock import MockLLM
 from XBotv2.llm.impl.provider_errors import normalize_sdk_provider_error
@@ -193,8 +192,9 @@ async def test_hook_can_complete_a_turn_without_sending_a_model_request(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("disconnects", [0, 2])
 async def test_tool_turn_executes_and_persists_the_complete_conversation(
-    temp_data_dir, temp_workspace
+    temp_data_dir, temp_workspace, disconnects
 ):
     calls = []
 
@@ -202,7 +202,25 @@ async def test_tool_turn_executes_and_persists_the_complete_conversation(
         calls.append(term)
         return f"found:{term}"
 
-    provider = MockLLM(responses=[
+    attempts = []
+
+    class ToolTurnProvider(MockLLM):
+        def normalize_provider_error(self, error):
+            return normalize_sdk_provider_error(error)
+
+        async def _astream_once(self, request):
+            if self.call_count == 1:
+                attempts.append(request)
+                if len(attempts) <= disconnects:
+                    if len(attempts) == 1:
+                        yield ReasoningDelta(text="stale reasoning")
+                        yield TextDelta(text="discard me")
+                        yield ToolCallDelta(call_id="unfinished", name_delta="lookup", arguments_delta="{")
+                    raise TimeoutError("lost connection after tool result")
+            async for event in super()._astream_once(request):
+                yield event
+
+    provider = ToolTurnProvider(responses=[
         {
             "tool_calls": [{
                 "id": "lookup-1",
@@ -216,6 +234,8 @@ async def test_tool_turn_executes_and_persists_the_complete_conversation(
             "usage_metadata": {"input_tokens": 20, "output_tokens": 8},
         },
     ])
+    provider.max_retries = disconnects
+    provider.retry_backoff_factor = 0
     services = await thread_scope(
         paths=RuntimePaths.from_data_dir(temp_data_dir),
         session_id="runtime-tool-turn",
@@ -239,7 +259,16 @@ async def test_tool_turn_executes_and_persists_the_complete_conversation(
         )]
 
         assert calls == ["runtime"]
-        assert any(isinstance(event, ToolCompleted) for event in events)
+        restarts = [event for event in events if isinstance(event, ModelStreamRestarted)]
+        if disconnects:
+            assert restarts == [ModelStreamRestarted(retry=disconnects, discarded_call_ids=("unfinished",))]
+            delta = next(event for event in events[events.index(restarts[0]) + 1:] if isinstance(event, AssistantTextDelta))
+            assert delta.text == "The result is found:runtime." and delta.offset == 0
+        else:
+            assert not restarts
+        assert len(attempts) == disconnects + 1
+        assert all(request is attempts[0] for request in attempts)
+        assert sum(isinstance(event, ToolCompleted) for event in events) == 1
         assert sum(isinstance(event, AssistantCompleted) for event in events) == 2
         assert sum(isinstance(event, UsageObserved) for event in events) == 2
         assert isinstance(events[-1], LoopTurnEnded)

@@ -8,7 +8,7 @@ from XBotv2.core.api.domain import ModelRoute, ResolvedModelSelection
 from XBotv2.core.api.provider import ModelRequest
 from XBotv2.core.api.providers import ProviderFailure
 from XBotv2.core.api.stream import (
-    ModelCancelled, ModelCompleted, ModelFailed, ModelResponse,
+    ModelCancelled, ModelCompleted, ModelFailed, ModelResponse, ModelStreamRestarted,
     ReasoningDelta, TextDelta, ToolCallDelta,
 )
 from XBotv2.llm.api.contracts import LlmServicePort, ModelPort, ProviderUse
@@ -60,7 +60,7 @@ async def invoke_llm(
             raise ProviderFailure(event.error)
         elif isinstance(event, ModelCancelled):
             raise RuntimeError(event.reason)
-        elif not isinstance(event, (TextDelta, ReasoningDelta, ToolCallDelta)):
+        elif not isinstance(event, (TextDelta, ReasoningDelta, ToolCallDelta, ModelStreamRestarted)):
             raise TypeError(f"Unsupported model stream event: {event!r}")
     if aggregate is None:
         raise RuntimeError("Auxiliary model call produced no response")

@@ -37,10 +37,18 @@ system prompt. Delegation applies its own explicit route policy.
 
 It depends on core provider and stream contracts and on Agent runtime selection for commands. Provider adapters in `impl/` own vendor request formatting, streaming, errors and SDK connections. Scopes with identical provider catalogs share one directory. A process-wide pool shares clients with matching selected provider and model config, including expanded request headers. Each thread and active model stream holds its own use. The last use closes the client, and root shutdown drains the remaining streams before closing their clients. `LlmConfig` defaults to provider name `default` and an empty provider mapping. Each configured provider needs a default model listed in its models; its protocol defaults to `openai` and transport inactivity timeout to 60 seconds. Each model defaults to a 32,000-token context, no output limit and text input. The tree is resolved before plugin configuration is applied; selecting a provider or model changes the active thread binding.
 
-Before the first output, transient network and provider errors can retry within
-the configured retry count and time budget. An empty OpenAI chat stream is a
-connection failure. Once output begins, a failure ends the stream so a retry
-cannot duplicate text or tool calls.
+Transient failures before or during output share one retry count per model
+request. Each attempt has its own transport inactivity timeout. Chat requires
+a finish reason, Anthropic requires a stop reason or message_stop, and Responses
+requires a terminal event. A lost Chat usage trailer preserves a finished choice.
+
+After partial output the adapter keeps the existing draft until a replacement
+attempt yields its first delta or completed response. It emits
+`model_stream_restarted` immediately before that event. The loop discards only
+uncommitted deltas, restarts text and reasoning offsets at zero, and preserves
+the turn, step and previously committed tools. Cancellation, permanent failures
+and exhausted retries leave the last draft intact. Auxiliary calls consume only
+the final aggregate. A retry can incur additional provider charges.
 
 `LLM.acquire(provider_config, model_config)` returns a caller-owned `ProviderUse`; release it with `await use.close()`, or transfer it with `await MODEL.replace(use)`. Replacement consumes the supplied use even when it fails. Once the new binding has been installed, a failure while releasing the old client leaves the new binding in place; Agent selection records that choice before propagating the error or cancellation. `await MODEL.replace_override(provider)` binds an external provider whose cleanup remains the caller's responsibility. Partially consumed streams must be closed; their cleanup completes before the request's use is released.
 

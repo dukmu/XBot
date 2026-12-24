@@ -22,7 +22,7 @@ from XBotv2.core.api.provider import ModelRequest, ProviderUser, ResolvedMediaPa
 from XBotv2.llm.impl.base import BaseProvider
 from XBotv2.llm.impl.helpers import resolved_image_data
 from XBotv2.llm.impl.provider_errors import normalize_sdk_provider_error
-from XBotv2.core.api.stream import ModelCompleted, ModelFailed, ModelResponse, TextDelta
+from XBotv2.core.api.stream import ModelCompleted, ModelFailed, ModelResponse, ModelStreamRestarted, TextDelta
 
 
 def test_media_encoding_reuses_a_file_and_detects_replacement(tmp_path, monkeypatch):
@@ -124,17 +124,18 @@ async def test_transient_failure_before_output_retries_and_completes():
 
 
 @pytest.mark.asyncio
-async def test_failure_after_partial_output_is_not_retried():
+async def test_partial_failure_exhausts_one_shared_retry_count():
     provider = PartialThenFailure()
 
     events = [event async for event in provider.astream(request())]
 
-    assert provider.calls == 1
-    assert isinstance(events[0], TextDelta)
-    assert events[0].text == "partial"
+    assert provider.calls == 4
+    assert [e.retry for e in events if isinstance(e, ModelStreamRestarted)] == [1, 2, 3]
+    assert events[-2] == TextDelta(text="partial")
     assert isinstance(events[-1], ModelFailed)
+    assert events[-1].error.code == "retry_exhausted"
     assert events[-1].error.category == "transport"
-    assert events[-1].error.retryable is True
+    assert not events[-1].error.retryable
 
 
 @pytest.mark.asyncio
@@ -151,24 +152,49 @@ async def test_retry_exhaustion_is_reported_as_non_retryable_failure():
     assert events[0].error.provider_details["retries"] == 1
 
 
-async def test_retry_budget_covers_wait_for_first_output_on_retry(monkeypatch):
-    monkeypatch.setattr("XBotv2.llm.impl.base._RETRY_WINDOW", 0.025)
+async def test_configured_attempts_survive_multiple_slow_requests(monkeypatch):
+    # Simulate the observed connection loss followed by two 60s idle timeouts.
+    loop = asyncio.get_running_loop()
+    now = loop.time()
 
-    class NoOutputOnRetry(TransientFailureThenSuccess):
+    class SlowRecovery(_RetryTestProvider):
+        calls = 0
+
         async def _astream_once(self, _request):
+            nonlocal now
             self.calls += 1
             if self.calls == 1:
                 raise ConnectionError("temporary disconnect")
-            await asyncio.Future()
+            if self.calls < 4:
+                now += 60
+                raise TimeoutError("read timed out")
             yield completed()
 
-    provider = NoOutputOnRetry()
-    async with asyncio.timeout(1):
+    provider = SlowRecovery(max_retries=3, retry_backoff_factor=0)
+    with monkeypatch.context() as patch:
+        patch.setattr(loop, "time", lambda: now)
         events = [event async for event in provider.astream(request())]
-    assert provider.calls == 2
-    assert len(events) == 1
-    assert isinstance(events[0], ModelFailed)
-    assert events[0].error.code == "retry_exhausted"
+    assert provider.calls == 4
+    assert events == [completed()]
+
+
+async def test_cancellation_stops_unlimited_retries_during_backoff(monkeypatch):
+    sleeping = asyncio.Event()
+
+    async def wait(_delay):
+        sleeping.set()
+        await asyncio.Future()
+
+    provider = AlwaysTransientFailure()
+    provider.max_retries = None
+    provider.retry_backoff_factor = 1
+    monkeypatch.setattr(asyncio, "sleep", wait)
+    task = asyncio.create_task(anext(provider.astream(request())))
+    await asyncio.wait_for(sleeping.wait(), timeout=1)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert provider.calls == 1
 
 
 @pytest.mark.asyncio
@@ -209,8 +235,9 @@ async def test_live_reasoning_stream_can_outlast_transport_timeout():
 
 
 @pytest.mark.asyncio
-async def test_sdk_timeout_after_output_does_not_replay_partial_response():
+async def test_sdk_timeout_after_output_respects_disabled_retries():
     async with streaming_provider("openai", "partial", timeout=0.05) as (provider, calls):
+        provider.max_retries = 0
         events = [event async for event in provider.astream(request())]
 
     assert len(calls) == 1
@@ -246,16 +273,31 @@ async def streaming_provider(adapter, mode, *, timeout):
                 if line.lower().startswith(b"content-length:")
             )
             calls.append(json.loads(await reader.readexactly(length)))
+            if mode == "two_timeouts" and len(calls) <= 2:
+                await reader.read()
+                return
             if mode == "headers":
                 await reader.read()
                 return
             writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")
             await writer.drain()
             stream_mode = ("live" if len(calls) > 1 else "idle") if mode == "recover" else mode
+            if mode == "two_timeouts":
+                stream_mode = "live"
+            if mode == "empty":
+                return
             if mode == "empty_then_live":
                 if len(calls) == 1:
                     return
                 stream_mode = "live"
+            if mode in {"partial_timeout", "partial_eof"}:
+                stream_mode = "partial" if len(calls) == 1 else "live"
+            if mode == "lost_trailer":
+                chunk = {"id": "test", "model": "test-model", "created": 0,
+                         "object": "chat.completion.chunk",
+                         "choices": [{"index": 0, "delta": {"content": "answer"}, "finish_reason": "stop"}]}
+                writer.write(f"data: {json.dumps(chunk)}\n\n".encode())
+                await writer.drain()
             if stream_mode in ("live", "partial"):
                 for _ in range(12 if stream_mode == "live" else 1):
                     delta = {"reasoning_content": "thinking"} if stream_mode == "live" else {"content": "partial"}
@@ -265,7 +307,11 @@ async def streaming_provider(adapter, mode, *, timeout):
                     writer.write(f"data: {json.dumps(chunk)}\n\n".encode())
                     await writer.drain()
                     await asyncio.sleep(0.03)
+            if mode == "partial_eof" and len(calls) == 1:
+                return
             if stream_mode == "live":
+                chunk["choices"] = [{"index": 0, "delta": {"content": "new reply"}, "finish_reason": "stop"}]
+                writer.write(f"data: {json.dumps(chunk)}\n\n".encode())
                 writer.write(b"data: [DONE]\n\n")
                 await writer.drain()
             else:
@@ -319,3 +365,60 @@ async def test_typed_stream_failure_obeys_shared_retry_budget():
     provider = RetryOnce()
     assert [event async for event in provider.astream(request())] == [completed()]
     assert provider.calls == 2
+
+
+async def test_sdk_recovers_after_two_consecutive_header_timeouts():
+    async with streaming_provider("openai", "two_timeouts", timeout=0.15) as (provider, calls):
+        provider.max_retries = 2
+        events = [event async for event in provider.astream(request())]
+    assert len(calls) == 3 and calls[0] == calls[1] == calls[2]
+    assert isinstance(events[-1], ModelCompleted)
+    assert not any(isinstance(event, ModelFailed) for event in events)
+
+
+async def test_anthropic_empty_stream_retries_as_disconnect():
+    async with streaming_provider("anthropic", "empty", timeout=0.5) as (provider, calls):
+        events = [event async for event in provider.astream(request())]
+    assert len(calls) == 2
+    assert events[0].error.code == "retry_exhausted"
+    assert events[0].error.category == "transport"
+
+
+async def test_timeout_after_finish_reason_keeps_completed_answer():
+    async with streaming_provider("openai", "lost_trailer", timeout=0.1) as (provider, calls):
+        events = [event async for event in provider.astream(request())]
+    assert len(calls) == 1
+    assert len(events) == 2
+    assert events[0] == TextDelta(text="answer")
+    assert isinstance(events[-1], ModelCompleted)
+    assert events[-1].response.parts == (TextPart(text="answer"),)
+    assert isinstance(events[-1].response.observed_context, MeasurementUnavailable)
+
+@pytest.mark.parametrize("mode", ["partial_timeout", "partial_eof"])
+async def test_sdk_restarts_after_partial_output(mode):
+    async with streaming_provider("openai", mode, timeout=0.15) as (provider, calls):
+        events = [event async for event in provider.astream(request())]
+    assert len(calls) == 2 and calls[0] == calls[1]
+    assert events[:2] == [TextDelta(text="partial"), ModelStreamRestarted(retry=1)]
+    assert isinstance(events[-1], ModelCompleted)
+    assert events[-1].response.parts[-1] == TextPart(text="new reply")
+
+
+async def test_partial_tool_arguments_are_discarded_only_when_replacement_arrives():
+    from XBotv2.core.api.stream import ToolCallDelta
+
+    class Retry(_RetryTestProvider):
+        calls = 0
+
+        async def _astream_once(self, request):
+            self.calls += 1
+            if self.calls == 1:
+                yield ToolCallDelta(call_id="abandoned", name_delta="write", arguments_delta="{")
+                raise ConnectionError("cut off")
+            if self.calls == 2:
+                raise TimeoutError("still down")
+            yield completed()
+
+    provider = Retry(max_retries=2, retry_backoff_factor=0)
+    events = [event async for event in provider.astream(request())]
+    assert events[1:] == [ModelStreamRestarted(retry=2, discarded_call_ids=("abandoned",)), completed()]
