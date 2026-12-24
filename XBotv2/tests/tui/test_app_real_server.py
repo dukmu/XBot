@@ -2987,7 +2987,7 @@ async def test_real_cli_compaction_survives_process_resume_and_continues(
     captures.mkdir()
 
     def command(session_id: str | None = None) -> str:
-        values = [str(xbot), "tui", "--server", base_url, "--no-plugins"]
+        values = [str(xbot), "tui", "--server", base_url, "--no-plugins", "--data-dir", str(tmp_path / "client")]
         if session_id is not None:
             values.extend(("--session", session_id, "--thread", THREAD_ID))
         return shlex.join(values)
@@ -3047,6 +3047,17 @@ async def test_real_cli_compaction_survives_process_resume_and_continues(
             description="the preserved transcript and compaction summary after resume",
         )
         assert resumed.count("Compacted") == 1
+        _tmux("send-keys", "-t", resumed_name, "Up")
+        await _wait_for_tmux_screen(
+            resumed_name, lambda screen: "/compact" in screen,
+            description="the last slash command after restart",
+        )
+        _tmux("send-keys", "-t", resumed_name, "Up")
+        await _wait_for_tmux_screen(
+            resumed_name, lambda screen: screen.count("question 4") == 2,
+            description="the previous user input in the composer after restart",
+        )
+        _tmux("send-keys", "-t", resumed_name, "Down", "Down")
         _tmux("send-keys", "-t", resumed_name, "C-o")
         await _wait_for_tmux_screen(
             resumed_name, lambda screen: "summary of the earlier discussion" in screen,

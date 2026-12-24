@@ -39,12 +39,12 @@ from XBotv2.core.api.artifacts import ArtifactKind
 from XBotv2.tui.impl.attachments import load_image
 from XBotv2.tui.impl.commands import CommandRegistry, ParsedCommand, format_command_help
 from XBotv2.tui.impl.controller import TuiController
-from XBotv2.core.api.domain import InputDelivery
+from XBotv2.core.api.domain import Cursor, InputDelivery
 from XBotv2.core.api.file_io import run_file_io
-from XBotv2.tui.impl.preferences import save_status_line
+from XBotv2.tui.impl.preferences import Submission, read_submissions, save_status_line, save_submissions
 from XBotv2.tui.impl.events import ConnectionChanged, InteractionRequest, LocalNotice
 from XBotv2.tui.impl.theme import TUI_CSS
-from XBotv2.tui.impl.state import HistoryWindow, SessionState
+from XBotv2.tui.impl.state import HistoryKnown, HistoryWindow, SessionState, display_timeline
 from XBotv2.tui.impl.timeline import Delivery, UserEntry
 from XBotv2.tui.impl.transport import (
     SessionBackend,
@@ -85,8 +85,21 @@ class _InputHistory:
     draft: str
     literal: bool
     cursor: tuple[int, int]
+    older: Cursor | None
+    seen: set[str]
+    preceding: dict[str, list[tuple[str, bool]]]
     recalled_text: str | None = None
     recalled_cursor: tuple[int, int] | None = None
+
+    def prepend(self, timeline) -> None:
+        older = []
+        for entry in timeline:
+            if isinstance(entry, UserEntry) and entry.delivery is Delivery.ACCEPTED and entry.id not in self.seen:
+                older.extend(self.preceding.pop(entry.id, ()))
+                older.append((entry, True))
+                self.seen.add(entry.id)
+        self.entries[:0] = older
+        self.position += len(older)
 
 
 class TextualViewAdapter:
@@ -224,6 +237,7 @@ class TuiApp(App[None]):
         startup_notice: str = "",
         model_warning: str = "",
         status_line: tuple[StatusLineItem, ...] = DEFAULT_STATUS_LINE,
+        history_path: Path | None = None,
         status_line_path: Path | None = None,
         assistant_label: str = "Assistant",
         transcript_limit: int = 100,
@@ -260,8 +274,9 @@ class TuiApp(App[None]):
         ) = None
         self._queue_edit: tuple[str, str, str, str] | None = None
         self._recalled_input_is_text = False
-        self._submissions: deque[tuple[tuple[str, str], str, bool, str | None]] = deque()
-        self._submission_chars = 0
+        self._history_path = history_path
+        self._submissions: deque[Submission] = deque(read_submissions(history_path) if history_path else ())
+        self._submission_chars = sum(len(text) for _, text, _, _ in self._submissions)
         self._input_history: _InputHistory | None = None
         self._active_panel = None
         self._suspended_settings: tuple[SettingsPanel, Widget | None] | None = None
@@ -537,12 +552,12 @@ class TuiApp(App[None]):
                 return
             self._recalled_input_is_text = False
             identity = await self.controller.submit(text, delivery=delivery)
-            self._remember_submission(scope, text, literal, identity)
+            await self._remember_submission(scope, text, literal, identity)
             return
         identity = await self._run_command(parsed, delivery=delivery)
-        self._remember_submission(scope, text, False, identity)
+        await self._remember_submission(scope, text, False, identity)
 
-    def _remember_submission(
+    async def _remember_submission(
         self, scope: tuple[str, str], text: str, literal: bool, identity: str | None,
     ) -> None:
         size = len(text)
@@ -555,6 +570,14 @@ class TuiApp(App[None]):
             self._submission_chars -= len(evicted)
         self._submissions.append((scope, text, literal, identity))
         self._submission_chars += size
+        await self._save_history()
+
+    async def _save_history(self) -> None:
+        if self._history_path:
+            try:
+                await run_file_io(save_submissions, self._history_path, tuple(self._submissions))
+            except OSError as exc:
+                self._notify("history", f"Could not save command history: {exc}", level="warning")
 
     def composer_refusal_kind(self) -> str:
         return "thread" if self.controller is not None and self.controller.state.read_only else "composer"
@@ -1172,6 +1195,9 @@ class TuiApp(App[None]):
             return
         for key in [key for key in self._native_drafts if key[0] == session_id]:
             del self._native_drafts[key]
+        self._submissions = deque(item for item in self._submissions if item[0][0] != session_id)
+        self._submission_chars = sum(len(text) for _, text, _, _ in self._submissions)
+        await self._save_history()
         self._notify("session", f"Deleted {session_id}")
 
     async def _choose_resume_workspace(self, current: Path, summary: ThreadSummary) -> str:
@@ -1822,29 +1848,46 @@ class TuiApp(App[None]):
         if history is None or history.scope != scope:
             if direction > 0:
                 return False
-            recent = [
-                (text, literal, identity)
-                for owner, text, literal, identity in self._submissions if owner == scope
-            ]
-            seen = {identity for _, _, identity in recent}
-            queued = {item.message_id for item in state.queue}
-            timeline = self.controller.transcript
-            entries = [
-                (entry, True)
-                for entry in timeline.timeline
-                if isinstance(entry, UserEntry) and entry.delivery is Delivery.ACCEPTED
-                and entry.id not in seen and entry.id not in queued and not state.read_only
-            ]
-            entries.extend((text, literal) for text, literal, _ in recent)
-            if not entries:
-                return False
+            older = state.older
             history = _InputHistory(
-                scope, entries, len(entries), editor.text,
-                self._recalled_input_is_text, editor.cursor_location,
+                scope, [], 0, editor.text, self._recalled_input_is_text, editor.cursor_location,
+                older.cursor if isinstance(older, HistoryKnown) and not state.read_only else None,
+                {item.message_id for item in state.queue}, {},
             )
+            pending = []
+            for owner, text, literal, identity in self._submissions:
+                if owner != scope:
+                    continue
+                if identity is None:
+                    pending.append((text, False))
+                elif text:
+                    history.seen.add(identity)
+                    history.entries.extend(pending)
+                    history.entries.append((text, literal))
+                    pending = []
+                elif pending:
+                    history.preceding[identity] = pending
+                    pending = []
+            history.entries.extend(pending)
+            history.position = len(history.entries)
+            if not state.read_only:
+                history.prepend(state.timeline)
             self._input_history = history
+        while history.position == 0 and direction < 0 and history.older is not None:
+            try:
+                page = await self._backend.list_display_messages(*scope, cursor=history.older, limit=100)
+            except Exception as exc:
+                self._notify("history", f"Could not read earlier inputs: {exc}")
+                return True
+            if self._input_history is not history or editor.text != (history.recalled_text or history.draft):
+                return True
+            history.older = page.older_cursor if page.older_cursor != history.older else None
+            history.prepend(display_timeline([item for item in page.items if item.kind == "human_input"]))
         position = history.position + direction
         if position < 0:
+            if not history.entries:
+                self._input_history = None
+                return False
             return True
         if position == len(history.entries):
             self._input_history = None

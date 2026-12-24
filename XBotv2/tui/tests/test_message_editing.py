@@ -2,7 +2,7 @@ from XBotv2.agentloop.api.models import PendingInputData
 from XBotv2.core.api.domain import InboxTarget
 from XBotv2.session.api.records import DisplayBodyPage
 from XBotv2.tui.impl.view.composer import Composer
-from XBotv2.tui.tests.factories import ScriptedBackend, human_record, snapshot, tui_app
+from XBotv2.tui.tests.factories import ScriptedBackend, history_page, human_record, snapshot, tui_app
 
 
 async def pause(pilot):
@@ -189,3 +189,34 @@ async def test_editing_hint_is_persistent_and_preserves_attached_draft_image():
         assert "Editing queued input" not in composer.hint_text
 
 
+
+
+async def test_up_after_restart_loads_earlier_inputs_and_commands_without_scrolling(tmp_path):
+    path = tmp_path / "history.json"
+    app = tui_app(ScriptedBackend(), history_path=path, new_input_id=lambda: "u1")
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pause(pilot)
+        for text in ("/help status", "the original request", "/help"):
+            app.query_one(Composer).load_text(text)
+            await pilot.press("enter")
+            await pause(pilot)
+    assert "the original request" not in path.read_text()
+    backend = ScriptedBackend(
+        session=snapshot(history_cursor="older"),
+        pages=[history_page(older_cursor="first"), history_page(human_record("u1", "the original request"))],
+    )
+    reopened = tui_app(backend, history_path=path)
+    async with reopened.run_test(size=(100, 30)) as pilot:
+        await pause(pilot)
+        composer = reopened.query_one(Composer)
+        composer.load_text("draft")
+        before = reopened.controller.state.timeline.ids()
+        for key, expected in (
+            ("up", "/help"), ("up", "the original request"), ("up", "/help status"),
+            ("down", "the original request"), ("down", "/help"), ("down", "draft"),
+        ):
+            await pilot.press(key)
+            await pause(pilot)
+            assert composer.text == expected
+        assert reopened.controller.state.timeline.ids() == before
+        assert not backend.sent

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Sequence
+from XBotv2.core.api.domain import ModelRoute, ProviderMeasured
 from XBotv2.core.api.messages import (
     AssistantMessage,
     CompactionSummaryMessage,
@@ -43,13 +44,53 @@ def compact_prefix_ends(
     return frozenset(i for i, message in enumerate(messages) if message.id in eligible and boundaries[i])
 
 
+def measured_prefix(
+    messages: Sequence[ConversationMessage], end: int, route: ModelRoute, *, start: int = 0,
+) -> int | None:
+    for i in range(end - 1, start - 1, -1):
+        message = messages[i]
+        if isinstance(message, AssistantMessage):
+            observation = message.exchange.observation
+            measured = observation.observed_context
+            if observation.selection.route == route and isinstance(measured, ProviderMeasured):
+                return measured.tokens or None
+            break
+    return None
+
+
 def compaction_cuts(
     messages: Sequence[ConversationMessage], turn_starts: Sequence[str], keep_recent_turns: int,
+    *, route: ModelRoute, excess: int = 0,
 ) -> frozenset[int]:
     """Prefer whole turns. Under pressure the retention target must allow progress."""
     if len(turn_starts) >= 2:
         keep = keep_recent_turns if len(turn_starts) > keep_recent_turns else 1
-        return compact_prefix_ends(messages, turn_starts, keep)
+        cuts = compact_prefix_ends(messages, turn_starts, keep)
+        if not cuts or excess <= 0:
+            return cuts
+        # Prefer the earliest whole-turn cut that covers the measured excess.
+        split = max(cuts)
+        if (measured_prefix(messages, split, route) or 0) > excess:
+            return cuts
+        boundaries = tool_pairing_boundaries(messages)
+        starts = set(turn_starts)
+        for i in range(split + 1, len(messages)):
+            if messages[i].id in starts and boundaries[i]:
+                measured = measured_prefix(messages, i, route, start=split)
+                split = i
+                if measured is not None and measured > excess:
+                    break
+        if (measured_prefix(messages, split, route) or 0) > excess:
+            return frozenset({split})
+        # Even the newest turn alone may exceed the window.
+        groups = [i for i in range(split + 1, len(messages) + 1)
+                  if isinstance(messages[i - 1], ToolMessage) and boundaries[i]]
+        for end in groups[:-1]:
+            measured = measured_prefix(messages, end, route, start=split)
+            split = end
+            if measured is not None and measured > excess:
+                break
+        return frozenset({split})
 
     # An earlier partial compaction can leave a summary and a turn fragment
     # before the next recorded turn. Finish that fragment first.

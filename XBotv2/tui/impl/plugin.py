@@ -27,6 +27,7 @@ def mount_process(ctx: Context, config: TextualTuiConfig) -> None:
         config=config,
         launch=ctx.get(TERMINAL_LAUNCH, strict=False),
         local_navigation=ctx.get(LOCAL_SESSION_NAVIGATION, strict=False),
+        history_path=paths.data_dir / "tui" / "history.json" if paths else None,
         status_line_path=paths.config_dir / "textual-statusline.json" if paths else None,
     )
     register_client_commands(commands, terminal.app)

@@ -13,7 +13,7 @@ from XBotv2.agentloop.api.events import Events, ModelRequestReady
 from XBotv2.tests.runtime import thread_scope
 from XBotv2.agentloop.api.events import RUNTIME_EVENT
 from XBotv2.commands.api.contracts import EXECUTE_COMMAND, ExecuteCommand
-from XBotv2.compact.impl.history import compact_prefix_ends, history_chars
+from XBotv2.compact.impl.history import compact_prefix_ends, compaction_cuts, history_chars
 from XBotv2.compact.api.events import PRE_COMPACT
 from XBotv2.compact.api.protocol import COMPACTION_STATUS_SLOT, CompactionCompleted, CompactionFailed
 from XBotv2.compact.impl.summary import compacted_message, normalize_summary, strip_summary_heading, summary_request
@@ -2214,3 +2214,23 @@ async def test_exhausted_context_stops_after_failed_summary_and_allows_manual_re
         assert [_is_summary_request(r) for r in provider.request_history] == [False, True, True, False]
     finally:
         await app.root.close()
+
+
+def test_compaction_relaxes_retention_only_as_far_as_measured_pressure_requires():
+    from types import SimpleNamespace
+
+    route = object()
+    history, starts = [], []
+    for i, tokens in enumerate((33_906, 405_697, 629_066, 656_662)):
+        user = _human(i, "turn")
+        starts.append(user.id)
+        observation = SimpleNamespace(
+            selection=SimpleNamespace(route=route), observed_context=ProviderMeasured(tokens=tokens),
+        )
+        history.extend((user, AssistantMessage.model_construct(
+            id=MessageId(f"reply-{i}"), parts=(), exchange=SimpleNamespace(observation=observation),
+        )))
+    history.append(_human(4, "continue"))
+    starts.append(history[-1].id)
+    assert compaction_cuts(history, starts, 4, route=route, excess=656_662 - 384_000) == {4}
+    assert compaction_cuts(history, starts, 4, route=route, excess=100) == {2}

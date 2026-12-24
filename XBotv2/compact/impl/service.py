@@ -52,7 +52,7 @@ from XBotv2.session.api.contracts import HISTORY_CHANGED, HistoryChanged
 from XBotv2.session.api.events import COLLECT_USAGE, CollectUsage
 from XBotv2.session.api.events import StatusSlots
 from XBotv2.compact.impl.compactor import build_compaction_plan
-from XBotv2.compact.impl.history import compaction_cuts
+from XBotv2.compact.impl.history import compaction_cuts, measured_prefix
 from XBotv2.compact.api.contracts import CompactConfig, CompactionPlan
 from XBotv2.compact.api.protocol import (
     COMPACTION_STATUS_SLOT,
@@ -218,7 +218,10 @@ class CompactService:
             return
         exhausted = context_tokens >= selection.context_window
         history = self.state.messages
-        cuts = compaction_cuts(history, self.state.history.turn_starts(), self._keep_recent_turns)
+        cuts = compaction_cuts(
+            history, self.state.history.turn_starts(), self._keep_recent_turns,
+            route=selection.route, excess=context_tokens - context_limit,
+        )
         if not cuts:
             self._log.info("compaction.no_safe_boundary", reason="automatic",
                            provider_context_tokens=context_tokens, context_limit=context_limit,
@@ -429,9 +432,15 @@ class CompactService:
                 messages = list(self.state.messages)
                 history_revision = self.state.history.surface_revision
             if cuts is None:
+                measured = measured_prefix(messages, len(messages), selection.route)
+                limit = context_token_limit(
+                    selection.context_window, trigger_ratio=self._trigger_ratio,
+                    output_reservation=self._output_reservation or 0,
+                )
                 cuts = compaction_cuts(
                     messages, self.state.history.turn_starts(),
                     1 if reason == "context-overflow" else self._keep_recent_turns,
+                    route=selection.route, excess=(measured or 0) - limit,
                 )
             if not cuts:
                 self._log.info("compaction.no_safe_boundary", compaction_id=compaction_id,
