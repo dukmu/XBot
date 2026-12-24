@@ -274,6 +274,10 @@ class ArchivedMessageBody(Vertical):
         yield self._error
         yield self._actions
 
+    @property
+    def preview_pending(self) -> bool:
+        return not self._started
+
     def load_preview(self) -> None:
         if not self._started:
             self._started = True

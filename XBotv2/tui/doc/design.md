@@ -90,7 +90,10 @@ Archived user and assistant messages display as normal chat. The TUI fetches
 the first body page when a message reaches the viewport and keeps at most one
 8,192-character page per mounted message. Longer messages offer Previous and
 Continue controls. Archived reasoning, tool fields, and text artifacts load on
-expansion and release their pages on collapse. When Ctrl+O opens all mounted
+expansion and release their rendered bodies on collapse. For quick reopening,
+the transcript keeps up to eight first ranges of reasoning, arguments or results
+(up to 4,096 characters each). Updating a source bypasses its old range.
+Switching threads clears the cache. When Ctrl+O opens all mounted
 blocks, the TUI lays out details as they enter view, including individual calls
 in a group. Pressing Ctrl+O again cancels pending expansions. A saved preview stays
 visible while the first expanded page loads. Live assistant text and reasoning

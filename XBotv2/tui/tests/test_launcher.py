@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import os
 import re
 import select
@@ -99,6 +100,7 @@ class FakeApp:
 
     async def run_async(self, **kwargs) -> None:
         self.run_kwargs = kwargs
+        self.gc_thresholds = gc.get_threshold()
         loop = asyncio.get_running_loop()
         loop.set_task_factory(lambda _loop, coro, **kwargs: asyncio.Task(coro, **kwargs))
         if self.run_error:
@@ -191,6 +193,7 @@ async def test_adapter_restores_event_loop_factory_after_textual_run(
     )
     marker = lambda _loop, coro, **kwargs: asyncio.Task(coro, **kwargs)
     loop = asyncio.get_running_loop()
+    thresholds = gc.get_threshold()
     loop.set_task_factory(marker)
     if fails:
         fake_app[0].run_error = RuntimeError("render failed")
@@ -202,6 +205,9 @@ async def test_adapter_restores_event_loop_factory_after_textual_run(
         else:
             await adapter.run()
         assert loop.get_task_factory() is marker
+        assert gc.get_threshold() == thresholds
+        assert fake_app[0].gc_thresholds[1:] == thresholds[1:]
+        assert fake_app[0].gc_thresholds[0] >= thresholds[0]
     finally:
         loop.set_task_factory(None)
 
