@@ -21,7 +21,7 @@ class CompactConfig(BaseModel):
     trigger_ratio: float = Field(
         default=0.8, gt=0.0, le=1.0, description="Fraction of the context window that triggers compaction. 0.8 means 80%.",
     )
-    keep_recent_turns: int = Field(default=4, ge=1, description="Number of recent turns kept verbatim.")
+    keep_recent_turns: int = Field(default=4, ge=1, description="Preferred number of recent turns to keep when older turns are available.")
     summary_max_chars: int = Field(default=8_000, ge=1, description="Target summary length in characters.")
 
 

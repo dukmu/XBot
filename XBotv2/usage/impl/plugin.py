@@ -10,7 +10,7 @@ from XBotv2.agentloop.api.events import Events, ModelResponseObserved, RUNTIME_E
 from XBotv2.core.api.domain import RequestObservation, UsageDelta, UsageSnapshot
 from XBotv2.llm.api.contracts import AUXILIARY_USAGE_OBSERVED, AuxiliaryUsageObserved
 from XBotv2.persistence.api.contracts import PERSISTENCE, ThreadScope
-from XBotv2.session.api.contracts import THREAD_INFO
+from XBotv2.session.api.contracts import HISTORY_CHANGED, THREAD_INFO
 from XBotv2.session.api.events import COLLECT_USAGE, CollectUsage
 from XBotv2.session.api.storage import COPY_SESSION, SESSION_LEASE, THREAD_REPOSITORY
 from XBotv2.usage.api.events import UsageUpdated
@@ -36,6 +36,15 @@ class UsageService:
                 RUNTIME_EVENT, RuntimeEvent(UsageUpdated(snapshot=self._snapshot))
             )
             return self._snapshot
+
+    async def invalidate_context(self, _event) -> None:
+        async with self._lock:
+            if self._snapshot.latest_turn_observation is None:
+                return
+            self._snapshot = await self._store.clear_context()
+            await self._events.emit(
+                RUNTIME_EVENT, RuntimeEvent(UsageUpdated(snapshot=self._snapshot))
+            )
 
     async def observe_response(self, event: ModelResponseObserved) -> None:
         await self.record(event.exchange.observation, event.exchange.usage)
@@ -64,6 +73,7 @@ async def mount_thread(ctx: Context, config) -> None:
     service = UsageService(store, ctx, await store.read())
     ctx.provide(USAGE, service)
     ctx.on(COLLECT_USAGE, service.collect)
+    ctx.on(HISTORY_CHANGED, service.invalidate_context)
     ctx.on(Events.MODEL_RESPONSE_OBSERVED, service.observe_response)
     ctx.on(AUXILIARY_USAGE_OBSERVED, service.observe_auxiliary_usage)
 

@@ -10,9 +10,10 @@ from XBotv2.core.api.tokens import (
     estimate_model_request_tokens,
 )
 from XBotv2.core.api.artifacts import ArtifactStorePort
-from XBotv2.core.api.messages import ConversationMessage
+from XBotv2.core.api.messages import AssistantMessage, ConversationMessage
 from XBotv2.core.api.domain import (
     AuxiliaryRequest,
+    ProviderMeasured,
     RequestObservation,
     ResolvedModelSelection,
     TransactionAborted,
@@ -84,11 +85,19 @@ async def build_compaction_plan(
 ) -> CompactionPlan | None:
     if len(source_ids) != len(messages):
         raise ValueError("Compaction source identities must match the input history")
-    # An overflow recovery must keep only the newest turn; that also relaxes the
-    # "must shrink" guards below, so the reason alone drives both decisions.
     split = max(cuts)
     prefix_size = len(request_prefix.messages) if request_prefix is not None else 0
     input_budget = selection.context_window - selection.generation.max_output_tokens
+    # A measured prefix on this route takes precedence over a local estimate.
+    # The final answer and summary instruction can still overflow the provider.
+    for i in range(split - 1, -1, -1):
+        if isinstance(messages[i], AssistantMessage):
+            observation = messages[i].exchange.observation
+            measured = observation.observed_context
+            if (observation.selection.route == selection.route
+                    and isinstance(measured, ProviderMeasured) and 0 < measured.tokens <= input_budget):
+                input_budget = None
+            break
     candidate = summary_request(
         messages[:split], summary_max_chars, compiler=compiler, prefix=request_prefix,
         max_input_tokens=input_budget, cuts=cuts,
