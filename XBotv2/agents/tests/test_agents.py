@@ -266,12 +266,44 @@ async def test_process_close_releases_source_cache(tmp_path):
     from XBotv2.agents.impl.plugin import _AGENT_SOURCES, mount_process
 
     root = Context()
+    root.set("runtime_paths", RuntimePaths(tmp_path))
     root.plugin(mount_process.definition)
     await root.start()
     sources = root.require(_AGENT_SOURCES)
+    for expected in BUILTIN_AGENT_DEFINITIONS:
+        assert load_definition(tmp_path / ".agents" / f"{expected.name}.md") == expected
     path = tmp_path / "worker.md"
     path.write_text('---\ndescription: Worker\n---\nPrompt', encoding="utf-8")
     load_definition(path, sources=sources)
     assert sources._entries
     await root.close()
     assert not sources._entries
+
+
+async def test_global_roles_install_once_and_allow_workspace_override(tmp_path):
+    settings = tmp_path / "shared"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    paths = RuntimePaths(tmp_path / "data", settings_root=settings)
+
+    async def role(session):
+        scope = await thread_scope(paths=paths, workspace_root=workspace, session_id=session, llm_override=MockLLM())
+        try:
+            return scope.require(AGENT_CATALOG).get("default").prompt
+        finally:
+            await scope.root.close()
+
+    assert await role("fresh")
+    directory = settings / ".agents"
+    default = directory / "default.md"
+    explorer = directory / "Explorer.md"
+    assert explorer.is_file()
+    explorer.unlink()
+    original = "---\ndescription: My default\nmode: all\n---\nGlobal preference."
+    default.write_text(original)
+    assert await role("custom") == "Global preference."
+    assert explorer.is_file()
+    (workspace / ".agents").mkdir()
+    (workspace / ".agents/default.md").write_text(original.replace("Global", "Workspace"))
+    assert await role("project") == "Workspace preference."
+    assert default.read_text() == original

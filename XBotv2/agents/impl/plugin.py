@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict
 from XBotv2.agentloop.api.context_events import CONTEXT_COMPONENTS_BUILT
 from xcore.api.context import Context
 from xcore.api.services import ServiceKey
-from XBotv2.agents.impl.builtins import BUILTIN_AGENT_DEFINITIONS
+from XBotv2.agents.impl.builtins import install_agents
 from XBotv2.agents.impl.catalog import AgentCatalog
 from XBotv2.agents.api.contracts import (
     AGENT_CATALOG,
@@ -79,20 +79,8 @@ def mount_catalog(ctx: Context) -> None:
     sources = ctx.require(_AGENT_SOURCES)
     paths = ctx.require("runtime_paths")
     catalog = AgentCatalog(sources=sources)
-    definitions = {
-        definition.name: definition for definition in BUILTIN_AGENT_DEFINITIONS
-    }
-    definitions.update(
-        {
-            definition.name: definition
-            for definition in load_definitions(
-                (paths.settings_root or paths.data_dir) / ".agents",
-                ctx.variables,
-                sources=sources,
-            )
-        }
-    )
-    for definition in definitions.values():
+    directory = (paths.settings_root or paths.data_dir) / ".agents"
+    for definition in load_definitions(directory, ctx.variables, sources=sources):
         catalog.register(definition)
     catalog.register_markdown(
         Path(ctx.workspace_root) / ".agents",
@@ -187,8 +175,10 @@ def mount_resources(ctx: Context) -> None:
     )
 
 
-@facet(provide=(_AGENT_SOURCES,))
+@facet(inject=("runtime_paths",), provide=(_AGENT_SOURCES,))
 def mount_process(ctx, config):
+    paths = ctx.require("runtime_paths")
+    install_agents((paths.settings_root or paths.data_dir) / ".agents")
     sources = AgentSources()
     ctx.set(_AGENT_SOURCES, sources)
     ctx.dispose(sources.close)

@@ -1,20 +1,15 @@
-"""Built-in Agent definitions shipped with XBot.
+"""Install editable default roles into the global Agent directory."""
 
-These two definitions (``default`` and ``Explorer``) are registered by the
-``agents`` plugin before any file-based ``.agents/*.md`` definitions, so a
-same-named data-root or workspace Markdown file replaces the built-in (data
-root wins over the built-in, workspace wins over the data root).  They keep a
-fresh install usable out of the box without shipping Markdown templates.
-"""
+from pathlib import Path
 
-from __future__ import annotations
+import yaml
 
 from XBotv2.agents.api.contracts import (
     AgentDefinition,
     AgentModelPolicy,
     AgentToolPolicy,
 )
-
+from XBotv2.core.api.file_io import write_text_atomic
 
 BUILTIN_AGENT_DEFINITIONS: tuple[AgentDefinition, ...] = (
     AgentDefinition(
@@ -51,4 +46,18 @@ Run the checks that demonstrate the changed behavior. For UI, streaming, or life
     ),
 )
 
-__all__ = ["BUILTIN_AGENT_DEFINITIONS"]
+def agent_markdown(definition: AgentDefinition) -> str:
+    metadata = definition.model_dump(mode="json", exclude={"name", "prompt"}, exclude_defaults=True)
+    header = yaml.safe_dump(metadata, allow_unicode=True, sort_keys=False)
+    return f"---\n{header}---\n{definition.prompt}\n"
+
+
+def install_agents(directory: Path) -> None:
+    for definition in BUILTIN_AGENT_DEFINITIONS:
+        path = directory / f"{definition.name}.md"
+        if path.exists():
+            continue
+        try:
+            write_text_atomic(path, agent_markdown(definition), create_only=True)
+        except FileExistsError:
+            pass  # Another process installed this role concurrently.
