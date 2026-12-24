@@ -3011,7 +3011,7 @@ async def test_real_cli_compaction_survives_process_resume_and_continues(
             await _wait_for_tmux_screen(
                 first,
                 lambda screen, index=index: (
-                    f"answer {index}" in screen
+                    "Worked for" in screen.partition(f"answer {index}")[2]
                 ),
                 description=f"turn {index + 1} before compaction",
             )
