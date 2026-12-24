@@ -4,13 +4,24 @@
 
 ### Loading and configuration
 
-Tree `compact` is optional and thread scoped. `CompactConfig` enables automatic compaction at 0.8, keeps four recent turns, and reserves the selected model's output budget by default.
+Tree `compact` is optional and thread scoped. `CompactConfig` enables automatic compaction at 0.8, prefers to keep four recent turns, and applies no extra output reservation by default.
 
 ### Public surfaces and ownership
 
 The `compact` Tool schedules compaction at a build boundary. `/compact` runs the idle operation. The owner reuses the context compiler for summarization.
 
-AgentLoop records the beginning of each turn. Compaction keeps the configured number of recent turns and selects the older prefix at a recorded boundary. Inputs delivered within a turn and intermediate tool steps stay together. The boundary is restored with the working history when the thread reopens.
+AgentLoop records the beginning of each turn. Compaction prefers to retain
+the configured number of whole turns. If that would exclude all history, it
+keeps the newest turn and summarizes older turns. Within a single long turn,
+it keeps the latest complete tool group and summarizes earlier work. Parallel
+calls and their results stay together. Steering never creates a turn. Manual,
+automatic and overflow requests use the same safe boundaries. Without a safe
+cut, no summary is requested and the reason is logged.
+
+On resume, the first request checks the last main-model measurement collected
+from the thread's usage snapshot. Rewriting history clears this measurement
+while preserving cumulative usage. The summary request can reuse a prefix
+that the same model measured within budget even if the local estimate is higher.
 
 The idle command reports how many messages were replaced, the summary length and the token usage returned by the provider for that summary request. On a reopened thread, it can reuse the leading system message and tool schemas from the last committed model request on the same route. Cache reads depend on the provider and are reported from its response.
 
@@ -49,15 +60,20 @@ and the same bounded body reader as other archived transcript blocks.
 
 The plugin observes context-build, model-request-ready, model-request-error, model-response-observed and turn-end events. It emits before/after compact hooks and started/completed/failed runtime events. The `compact` Agent tool schedules compaction at the next context build; the human `/compact` command runs it immediately while idle. Neither path synthesizes a tool call. A provider-classified context overflow can trigger a bounded retry.
 
-The bundled `xcore.yaml` sets `trigger_ratio: 0.8` and keeps four recent
+The bundled `xcore.yaml` sets `trigger_ratio: 0.8` and prefers to keep four recent
 turns. Before each request, the trigger checks the last input count confirmed
 by the active provider. With `output_reservation: null`, the trigger is 80%
 of the configured window. Stating a reservation can lower that threshold.
 For OpenCode Go's default preset the trigger is 384,000 measured input tokens.
 The summary request uses its own model's context and output budget.
 
-Automatic compaction tries a selected history prefix once. A different prefix
-or a manual request can start another attempt. A confirmed context overflow
+While below the configured window, a failed automatic summary leaves the
+original request usable. The same prefix can be tried again next turn.
+If the last measured input reaches the configured window and no summary
+can be committed, the turn ends with `context_exhausted` before another
+main-model request. The user can repair the route, run `/compact` while
+idle and send a follow-up, or select a larger window. No automatic replay
+of a user input or completed tool is performed. A confirmed context overflow
 before the model starts emitting output can trigger one compaction and retry,
 including when threshold compaction is off. The model adapters preserve the
 overflow classification for HTTP errors and streaming failures. A request byte
@@ -93,7 +109,7 @@ Paste this overlay into the applicable [configuration file](../../loader/doc/des
 
 `automatic` controls threshold compaction. `trigger_ratio` applies to
 the model's context window. Set `output_reservation` to also cap the input
-threshold at the window minus that reservation. `keep_recent_turns` keeps that suffix and
+threshold at the window minus that reservation. `keep_recent_turns` sets the preferred suffix and
 `summary_max_chars` bounds the resulting summary. A null `model_route`
 uses the active thread's model. Set `model_route` to a configured
 `{provider, model}` pair to pin the compaction request.

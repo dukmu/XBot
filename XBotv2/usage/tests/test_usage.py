@@ -117,6 +117,10 @@ async def test_usage_persists_a_bounded_cold_snapshot(usage_storage):
 
     restored = UsageService(store, Context(), await store.read())
     assert restored.snapshot() == snapshot
+    await restored.invalidate_context(None)
+    assert restored.snapshot().latest_turn_observation is None
+    assert restored.snapshot().total_counters == snapshot.total_counters
+    assert await store.read() == restored.snapshot()
 
 
 @pytest.mark.asyncio

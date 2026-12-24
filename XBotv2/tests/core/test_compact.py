@@ -338,7 +338,7 @@ async def test_resumed_compact_reuses_the_committed_request_prefix(temp_data_dir
     options = dict(
         paths=RuntimePaths.from_data_dir(temp_data_dir), session_id="compact-reopened",
         workspace_root=temp_workspace, extra_plugins=[
-            {"id": "compact", "config": {"automatic": False, "keep_recent_turns": 1}},
+            {"id": "compact", "config": {"automatic": False, "keep_recent_turns": 4}},
         ],
     )
     provider = MockLLM(responses=[{"content": "First"}, {"content": "Second"}])
@@ -2115,3 +2115,102 @@ async def test_compaction_releases_context_and_the_session_continues(
         )
     finally:
         await application.root.close()
+
+
+@pytest.mark.asyncio
+async def test_single_long_turn_compacts_between_complete_parallel_groups(temp_data_dir, temp_workspace):
+    call = {"name": "discover_tools", "args": {}}
+    provider = MeasuredMockLLM(responses=[
+        {"tool_calls": [call, call], "context_tokens": 100},
+        {"tool_calls": [call], "context_tokens": 647_223},
+        {"content": "Keep working on the report."},
+        {"content": "Done"},
+    ])
+    options = dict(
+        paths=RuntimePaths.from_data_dir(temp_data_dir), session_id="long-single-turn",
+        workspace_root=temp_workspace, extra_plugins=[
+            {"id": "compact", "config": {"automatic": True, "keep_recent_turns": 4}},
+            {"id": "caption", "config": {"auto": False}},
+        ],
+    )
+    app = await thread_scope(**options, llm_override=provider)
+    try:
+        await _run_turn(engine_of(app), "Write a report. " * 100)
+        assert [_is_summary_request(r) for r in provider.request_history] == [False, False, True, False]
+        summary, continuation = provider.request_history[-2:]
+        assert sum(isinstance(m, ProviderTool) for m in summary.messages) == 2
+        assert sum(isinstance(m, ProviderTool) for m in continuation.messages) == 1
+        live = tuple(engine_of(app).messages)
+        assert isinstance(live[0], CompactionSummaryMessage)
+        assert live == await _surface(app)
+    finally:
+        await app.root.close()
+    reopened = await thread_scope(**options, llm_override=MockLLM(responses=[]), mode="resume")
+    try:
+        assert tuple(engine_of(reopened).messages) == live
+    finally:
+        await reopened.root.close()
+
+
+@pytest.mark.asyncio
+async def test_reopened_thread_uses_last_measurement_once(temp_data_dir, temp_workspace):
+    options = dict(
+        paths=RuntimePaths.from_data_dir(temp_data_dir), session_id="compact-resume-measured",
+        workspace_root=temp_workspace, extra_plugins=[
+            {"id": "compact", "config": {"automatic": True, "keep_recent_turns": 4}},
+            {"id": "caption", "config": {"auto": False}},
+        ],
+    )
+    first = MeasuredMockLLM(responses=[{"content": "First", "context_tokens": 405_697}])
+    app = await thread_scope(**options, llm_override=first)
+    try:
+        await _run_turn(engine_of(app), "Long history " * 100)
+    finally:
+        await app.root.close()
+    provider = MeasuredMockLLM(responses=[{"content": "Prior work"}, {"content": "Second"}])
+    app = await thread_scope(**options, llm_override=provider, mode="resume")
+    try:
+        await _run_turn(engine_of(app), "Next turn")
+        assert [_is_summary_request(r) for r in provider.request_history] == [True, False]
+        assert isinstance(engine_of(app).messages[0], CompactionSummaryMessage)
+    finally:
+        await app.root.close()
+
+
+@pytest.mark.asyncio
+async def test_exhausted_context_stops_after_failed_summary_and_allows_manual_recovery(
+    temp_data_dir, temp_workspace,
+):
+    provider = MeasuredMockLLM(responses=[
+        {"content": "First", "context_tokens": 647_223},
+        {"content": ""},
+        {"content": "Prior work"},
+        {"content": "Resumed"},
+    ])
+    app = await thread_scope(
+        paths=RuntimePaths.from_data_dir(temp_data_dir), session_id="exhausted-context",
+        workspace_root=temp_workspace, llm_override=provider, extra_plugins=[
+            {"id": "compact", "config": {"automatic": True}},
+            {"id": "caption", "config": {"auto": False}},
+        ],
+    )
+    try:
+        engine = engine_of(app)
+        assert app.loop_state.metadata.value.runtime_selection.model.context_window < 647_223
+        await _run_turn(engine, "Prior evidence " * 100)
+        original = tuple(engine.messages)
+        item = InboxItem(target=InboxTarget.NEXT_TURN, input=HumanInput(content="Continue"))
+        events = [e async for e in engine.run_turn(item)]
+        error = next(e for e in events if isinstance(e, LoopError))
+        assert error.code == "context_exhausted" and "/compact" in error.message
+        assert provider.call_count == 2
+        assert tuple(engine.messages)[:-1] == original
+        assert await _surface(app) == tuple(engine.messages)
+        result = await app.serial(
+            EXECUTE_COMMAND.name, ExecuteCommand(command="compact", kind="server", raw_args=""),
+        )
+        assert result.status == "ok" and isinstance(engine.messages[0], CompactionSummaryMessage)
+        await _run_turn(engine, "Resume")
+        assert [_is_summary_request(r) for r in provider.request_history] == [False, True, True, False]
+    finally:
+        await app.root.close()

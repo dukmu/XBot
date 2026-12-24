@@ -66,7 +66,9 @@ def summary_request(
         "prior <historical_context source=\"compaction\"> summary and merge it with the "
         "newer supplied history. Omit repetition, "
         "superseded discussion, raw logs, and recoverable detail. Do not continue the "
-        "task or call tools. Return only concise Markdown using no more than "
+        "task or call tools. If the turn is still in progress, preserve the user's "
+        "request, constraints and pending actions so work can resume after the latest tools. "
+        "Return only concise Markdown using no more than "
         f"{max_chars} characters."
     )
     system = prefix.messages if prefix is not None else ()

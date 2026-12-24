@@ -11,6 +11,7 @@ from pydantic import JsonValue
 from XBotv2.agentloop.api.events import RUNTIME_EVENT
 from XBotv2.agentloop.api.events import RuntimeEvent
 from XBotv2.core.api.providers import ProviderFailure
+from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.tokens import (
     context_token_limit,
     estimate_messages_tokens,
@@ -48,9 +49,10 @@ from XBotv2.llm.api.contracts import (
 )
 from XBotv2.llm.api.invoke import auxiliary_model
 from XBotv2.session.api.contracts import HISTORY_CHANGED, HistoryChanged
+from XBotv2.session.api.events import COLLECT_USAGE, CollectUsage
 from XBotv2.session.api.events import StatusSlots
 from XBotv2.compact.impl.compactor import build_compaction_plan
-from XBotv2.compact.impl.history import compact_prefix_ends
+from XBotv2.compact.impl.history import compaction_cuts
 from XBotv2.compact.api.contracts import CompactConfig, CompactionPlan
 from XBotv2.compact.api.protocol import (
     COMPACTION_STATUS_SLOT,
@@ -148,7 +150,7 @@ class CompactService:
         except Exception as error:
             return CommandResult(f"Conversation compaction failed: {error}", status="error")
         if proposal is None:
-            return CommandResult("Conversation history is too short to compact.")
+            return CommandResult("No older turn or completed tool group can be summarized while keeping the latest work intact.")
         metrics = proposal.metrics
         usage = metrics.model_usage
         usage_text = "Summary request token usage was unavailable."
@@ -187,7 +189,11 @@ class CompactService:
 
     async def _on_model_request_ready(self, event: ModelRequestReady) -> None:
         request = event.request
-        previous = self._request_prefix
+        if self._request_prefix is None and self._automatic and self._last_observation is None:
+            session = self.state.session
+            usage = CollectUsage(session.session_id, session.thread_id, live=True)
+            await self._events.emit(COLLECT_USAGE, usage)
+            self._last_observation = usage.value.latest_turn_observation
         self._request_prefix = request.model_copy(update={
             "messages": tuple(message for message in request.messages if isinstance(message, ProviderSystem)),
         })
@@ -210,18 +216,26 @@ class CompactService:
         )
         if context_tokens < context_limit:
             return
+        exhausted = context_tokens >= selection.context_window
         history = self.state.messages
-        cuts = compact_prefix_ends(history, self.state.history.turn_starts(), self._keep_recent_turns)
+        cuts = compaction_cuts(history, self.state.history.turn_starts(), self._keep_recent_turns)
         if not cuts:
+            self._log.info("compaction.no_safe_boundary", reason="automatic",
+                           provider_context_tokens=context_tokens, context_limit=context_limit,
+                           messages=len(history))
+            if exhausted:
+                raise OperationError(
+                    "context_exhausted",
+                    "Context is full and there is no safe compaction boundary. "
+                    "History is intact. Switch to a larger context window or start a new thread.",
+                )
             return
         split = max(cuts)
         prefix = (selection.route, history[0].id, history[split - 1].id, split)
-        if prefix == self._automatic_prefix:
+        if not exhausted and prefix == self._automatic_prefix:
             return
         self._automatic_prefix = prefix
-        if previous is not None and previous.selection.route != selection.route:
-            previous = None
-        await self._compact(
+        proposal = await self._compact(
             list(history),
             reason="automatic",
             selection=selection,
@@ -231,9 +245,14 @@ class CompactService:
             context_limit=context_limit,
             max_context_tokens=selection.context_window,
             output_reservation=output_reservation,
-            request_prefix=previous,
             cuts=cuts,
         )
+        if proposal is None and exhausted:
+            raise OperationError(
+                "context_exhausted",
+                "Context is full and automatic compaction did not free space. "
+                "History is intact. Retry /compact or switch to a larger context window before continuing.",
+            )
         # The engine observes the changed history revision after observers and
         # rebuilds this candidate request from the compacted surface.
 
@@ -295,7 +314,8 @@ class CompactService:
         self._automatic_prefix = None
 
     async def _on_turn_end(self, _ctx: TurnEnded) -> None:
-        # A completed turn is the idle boundary for overflow recovery budget.
+        # Allow a new turn to retry after a temporary provider failure.
+        self._automatic_prefix = None
         self._overflow_retries = 0
 
     async def _commit(
@@ -394,7 +414,6 @@ class CompactService:
         max_context_tokens: int | None = None,
         output_reservation: int | None = None,
         raise_on_error: bool = False,
-        request_prefix: ModelRequest | None = None,
         cuts: frozenset[int] | None = None,
     ) -> CompactionPlan | None:
         if self._compacting:
@@ -410,11 +429,13 @@ class CompactService:
                 messages = list(self.state.messages)
                 history_revision = self.state.history.surface_revision
             if cuts is None:
-                cuts = compact_prefix_ends(
+                cuts = compaction_cuts(
                     messages, self.state.history.turn_starts(),
                     1 if reason == "context-overflow" else self._keep_recent_turns,
                 )
             if not cuts:
+                self._log.info("compaction.no_safe_boundary", compaction_id=compaction_id,
+                               reason=reason, messages=len(messages))
                 return None
             if context_tokens_before is None:
                 context_tokens_before = estimate_messages_tokens(messages)
@@ -422,7 +443,7 @@ class CompactService:
             async with AsyncExitStack() as resources, auxiliary_model(
                 self._providers, self.model, selection, self._model_route,
             ) as (model, summary_selection):
-                candidate = request_prefix or self._request_prefix
+                candidate = self._request_prefix
                 if candidate is None and reason == "manual" and summary_selection.route == selection.route:
                     candidate = await self.state.history.last_request_prefix()
                 if candidate is not None and candidate.selection.route != summary_selection.route:

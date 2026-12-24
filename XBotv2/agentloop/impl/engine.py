@@ -431,7 +431,7 @@ class Engine:
             )
             await self._events.emit(Events.ON_ERROR, failure_ctx)
             yield LoopError(
-                code="engine_error",
+                code=exc.code if isinstance(exc, OperationError) else "engine_error",
                 message=str(exc) or type(exc).__name__,
                 exception_type=type(exc).__name__,
             )

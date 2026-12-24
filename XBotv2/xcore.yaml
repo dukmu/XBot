@@ -465,9 +465,10 @@
   config:
     automatic: true
     model_route: null
-    # The trigger leaves room for this reservation, using the model budget when null.
+    # Null uses the ratio alone. A reservation can lower the input threshold.
     output_reservation: null
     trigger_ratio: 0.8
+    # Prefer whole turns. Long tasks can compact older completed tool groups.
     keep_recent_turns: 4
     summary_max_chars: 12000
 

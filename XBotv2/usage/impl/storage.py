@@ -35,8 +35,14 @@ class UsageRepository:
         return await run_file_io(self._store.read, _read)
 
     async def add(self, observation: RequestObservation, usage: UsageDelta) -> UsageSnapshot:
+        return await self._update(lambda current: current.add(observation, usage))
+
+    async def clear_context(self) -> UsageSnapshot:
+        return await self._update(lambda current: UsageSnapshot(total_counters=current.total_counters))
+
+    async def _update(self, update) -> UsageSnapshot:
         def write(tx):
-            snapshot = _read(tx).add(observation, usage)
+            snapshot = update(_read(tx))
             tx.put(UsageRecord, {"body": snapshot})
             return snapshot
 

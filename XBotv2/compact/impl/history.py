@@ -43,6 +43,31 @@ def compact_prefix_ends(
     return frozenset(i for i, message in enumerate(messages) if message.id in eligible and boundaries[i])
 
 
+def compaction_cuts(
+    messages: Sequence[ConversationMessage], turn_starts: Sequence[str], keep_recent_turns: int,
+) -> frozenset[int]:
+    """Prefer whole turns. Under pressure the retention target must allow progress."""
+    if len(turn_starts) >= 2:
+        keep = keep_recent_turns if len(turn_starts) > keep_recent_turns else 1
+        return compact_prefix_ends(messages, turn_starts, keep)
+
+    # An earlier partial compaction can leave a summary and a turn fragment
+    # before the next recorded turn. Finish that fragment first.
+    boundaries = tool_pairing_boundaries(messages)
+    if turn_starts:
+        first = next((i for i, m in enumerate(messages) if m.id == turn_starts[0]), 0)
+        if first > 1 and boundaries[first] and isinstance(messages[0], CompactionSummaryMessage):
+            return frozenset({first})
+
+    # One long-running turn. Keep the newest tool exchange intact, including
+    # parallel calls. Never count a steer or an individual result as a turn.
+    ends = [
+        i for i, m in enumerate(messages, 1)
+        if isinstance(m, ToolMessage) and boundaries[i]
+    ]
+    return frozenset(ends[:-1])
+
+
 def tool_pairing_boundaries(messages: Sequence[ConversationMessage]) -> list[bool]:
     pending: set[str] = set()
     boundaries = [True]
@@ -61,4 +86,4 @@ def tool_pairing_boundaries(messages: Sequence[ConversationMessage]) -> list[boo
     return boundaries
 
 
-__all__ = ["compact_prefix_end", "history_chars", "tool_pairing_boundaries"]
+__all__ = ["compact_prefix_ends", "compaction_cuts", "history_chars", "tool_pairing_boundaries"]
