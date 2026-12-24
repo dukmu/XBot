@@ -120,9 +120,14 @@ keep arriving may keep a request alive for longer. A provider that sends nothing
 while thinking can still hit the read timeout; increase the value for that
 endpoint, or set it to `null` to disable transport timeouts.
 
-Timeout failures use the normal provider retry policy, including backoff and
-`XBOT_PROVIDER_MAX_RETRIES`. The default remains 16 retries; `none`/`infinite`
-explicitly requests unlimited retries. Once any model output has been emitted,
-the request is not replayed, avoiding duplicated output or tool calls. Retry
-exhaustion (or a failure after partial output) reaches the client as a normal
-provider failure, not a separate deadline wrapper.
+Before the first output, temporary connection failures and timeouts retry the
+same model request. Set `XBOT_PROVIDER_MAX_RETRIES` on the server to change
+the default of 16 retries after the initial attempt. Use `0` to disable retries
+or `none` or `infinite` for unlimited retries. Each attempt gets its own
+transport timeout. A prolonged outage can therefore take several minutes.
+Cancel the turn to stop waiting, including during backoff.
+
+After text, reasoning or tool arguments start streaming, an interruption leaves
+the partial output visible and ends that request to prevent duplicate output.
+If Chat already sent its finish reason, a missing usage trailer leaves the
+answer intact. Token measurements may be unavailable for that request.

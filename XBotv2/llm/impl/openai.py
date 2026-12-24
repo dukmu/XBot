@@ -119,6 +119,8 @@ class OpenAICompatibleProvider(BaseProvider):
         self,
         request: ModelRequest,
     ) -> AsyncIterator[ModelStreamEvent]:
+        from XBotv2.llm.impl.provider_errors import OpenAITransportError
+
         selection = request.selection
         api_kwargs: dict[str, JsonValue] = {
             "model": selection.route.model,
@@ -156,6 +158,8 @@ class OpenAICompatibleProvider(BaseProvider):
                 usage = chunk.usage
                 if usage is not None:
                     final_usage = normalize_openai_usage(usage)
+                    if stop_reason and not chunk.choices:
+                        break
                 if not chunk.choices:
                     continue
                 delta = chunk.choices[0].delta
@@ -199,14 +203,19 @@ class OpenAICompatibleProvider(BaseProvider):
                 if finish_reason:
                     stop_reason = finish_reason
 
-        except APITimeoutError as error:
-            from XBotv2.llm.impl.provider_errors import OpenAITransportError
-
-            # SDK 3 wraps SSE read timeouts in the same error used before headers.
-            cause = error.__cause__
-            if isinstance(cause, (TransportError, OpenAITransportError)):
-                raise cause from None
-            raise
+        except (APITimeoutError, TransportError, OpenAITransportError) as error:
+            # A finish_reason commits the choice. A lost usage trailer must
+            # not discard the answer or reissue a completed tool call.
+            if not stop_reason:
+                if isinstance(error, APITimeoutError) and isinstance(
+                    error.__cause__, (TransportError, OpenAITransportError)
+                ):
+                    raise error.__cause__ from None
+                raise
+            logging.getLogger("xbotv2.llm").warning(
+                "provider.stream.trailer_lost model=%s error_type=%s",
+                selection.route.model, type(error).__name__,
+            )
         finally:
             await response.close()
 
