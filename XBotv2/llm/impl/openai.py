@@ -6,29 +6,13 @@ import json
 import logging
 from dataclasses import dataclass, field
 from typing import AsyncIterator
+
 from httpx import TransportError
 from openai import APITimeoutError
 from openai.types.chat.chat_completion_chunk import ChoiceDelta
 from openai.types.completion_usage import CompletionUsage
 from pydantic import JsonValue
-from XBotv2.core.api.provider import (
-    ProviderMessage,
-    ProviderSystem,
-    ProviderTool,
-    ProviderUser,
-    ResolvedMediaPart,
-    ModelRequest,
-    ToolSchema,
-)
-from XBotv2.core.api.parts import ReasoningPart, TextPart
-from XBotv2.core.api.stream import (
-    ModelCompleted,
-    ModelResponse,
-    ModelStreamEvent,
-    ToolCallDelta,
-    ReasoningDelta,
-    TextDelta,
-)
+
 from XBotv2.core.api.domain import (
     CompletedStop,
     LengthLimitedStop,
@@ -38,12 +22,37 @@ from XBotv2.core.api.domain import (
     TokenCounters,
     ToolCallsRequestedStop,
     UsageDelta,
+    merge_json_objects,
+)
+from XBotv2.core.api.parts import ReasoningPart, TextPart
+from XBotv2.core.api.provider import (
+    ModelRequest,
+    ProviderMessage,
+    ProviderSystem,
+    ProviderTool,
+    ProviderUser,
+    ResolvedMediaPart,
+    ToolSchema,
+)
+from XBotv2.core.api.providers import CacheControl, ToolDiscovery
+from XBotv2.core.api.stream import (
+    ModelCompleted,
+    ModelResponse,
+    ModelStreamEvent,
+    ReasoningDelta,
+    TextDelta,
+    ToolCallDelta,
 )
 from XBotv2.core.api.tools import ToolCall
 from XBotv2.llm.impl.base import BaseProvider
-from XBotv2.core.api.domain import merge_json_objects
 from XBotv2.llm.impl.client import _parse_tool_args, _provider_arguments
-from XBotv2.llm.impl.helpers import attachment_prompt, tool_content, provider_usage, resolved_image_data
+from XBotv2.llm.impl.discovery import wire_call
+from XBotv2.llm.impl.helpers import (
+    attachment_prompt,
+    provider_usage,
+    resolved_image_data,
+    tool_content,
+)
 
 
 @dataclass(slots=True)
@@ -66,6 +75,8 @@ class OpenAICompatibleProvider(BaseProvider):
         max_retries: int | None = None,
         retry_backoff_factor: float = 0.5,
         request_timeout_seconds: float | None = 60.0,
+        tool_discovery: ToolDiscovery = "portable",
+        cache_control: CacheControl = "automatic",
         input_modalities: list[str] | None = None,
         output_token_parameter: str = "max_tokens",
         replay_reasoning: bool = False,
@@ -77,6 +88,7 @@ class OpenAICompatibleProvider(BaseProvider):
             retry_backoff_factor=retry_backoff_factor,
             request_timeout_seconds=request_timeout_seconds,
             input_modalities=input_modalities,
+            tool_discovery=tool_discovery, cache_control=cache_control,
         )
         kwargs: dict[str, JsonValue] = {
             "api_key": api_key, "max_retries": 0,
@@ -126,7 +138,7 @@ class OpenAICompatibleProvider(BaseProvider):
             "model": selection.route.model,
             "messages": openai_messages(
                 request.messages,
-                replay_reasoning=self._replay_reasoning,
+                replay_reasoning=self._replay_reasoning, portable=self.portable_names(request),
             ),
             "tools": [openai_tool_schema(tool) for tool in request.tools] or None,
             "stream": True,
@@ -289,6 +301,7 @@ def openai_messages(
     messages: tuple[ProviderMessage, ...],
     *,
     replay_reasoning: bool = False,
+    portable: frozenset[str] = frozenset(),
 ) -> list[dict[str, JsonValue]]:
     result: list[dict[str, JsonValue]] = []
     # Parallel calls must all receive their tool replies before any user content.
@@ -331,7 +344,7 @@ def openai_messages(
         tool_calls = [part for part in parts if isinstance(part, ToolCall)]
         if tool_calls:
             item["tool_calls"] = [
-                openai_tool_call(tool_call) for tool_call in tool_calls
+                openai_tool_call(tool_call, portable) for tool_call in tool_calls
             ]
         result.append(item)
     result.extend(media_results)
@@ -365,13 +378,14 @@ def _openai_content(
     return content_parts
 
 
-def openai_tool_call(tool_call: ToolCall) -> dict[str, JsonValue]:
+def openai_tool_call(tool_call: ToolCall, portable: frozenset[str] = frozenset()) -> dict[str, JsonValue]:
+    name, arguments = wire_call(tool_call, portable)
     return {
         "id": tool_call.id,
         "type": "function",
         "function": {
-            "name": tool_call.name,
-            "arguments": json.dumps(tool_call.args, ensure_ascii=False),
+            "name": name,
+            "arguments": json.dumps(arguments, ensure_ascii=False),
         },
     }
 

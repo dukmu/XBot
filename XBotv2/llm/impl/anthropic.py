@@ -5,31 +5,11 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from typing import AsyncIterator
+
 from anthropic import Omit
 from anthropic.types import MessageDeltaUsage, Usage
 from pydantic import JsonValue
-from XBotv2.core.api.provider import (
-    ProviderMessage,
-    ProviderUser,
-    ProviderAssistant,
-    ProviderSystem,
-    ProviderTool,
-    ResolvedMediaPart,
-    ModelRequest,
-    ToolSchema,
-)
-from XBotv2.core.api.parts import (
-    ReasoningPart as CanonicalReasoningPart,
-    TextPart as CanonicalTextPart,
-)
-from XBotv2.core.api.stream import (
-    ModelCompleted,
-    ModelResponse,
-    ModelStreamEvent,
-    ToolCallDelta,
-    ReasoningDelta,
-    TextDelta,
-)
+
 from XBotv2.core.api.domain import (
     CompletedStop,
     GenerationSettings,
@@ -40,12 +20,38 @@ from XBotv2.core.api.domain import (
     TokenCounters,
     ToolCallsRequestedStop,
     UsageDelta,
+    merge_json_objects,
+)
+from XBotv2.core.api.parts import (
+    ReasoningPart as CanonicalReasoningPart,
+)
+from XBotv2.core.api.parts import (
+    TextPart as CanonicalTextPart,
+)
+from XBotv2.core.api.provider import (
+    ModelRequest,
+    ProviderAssistant,
+    ProviderMessage,
+    ProviderSystem,
+    ProviderTool,
+    ProviderUser,
+    ResolvedMediaPart,
+    ToolSchema,
+)
+from XBotv2.core.api.providers import CacheControl, ToolDiscovery
+from XBotv2.core.api.stream import (
+    ModelCompleted,
+    ModelResponse,
+    ModelStreamEvent,
+    ReasoningDelta,
+    TextDelta,
+    ToolCallDelta,
 )
 from XBotv2.core.api.tools import ToolCall
 from XBotv2.llm.impl.base import BaseProvider
-from XBotv2.llm.impl.helpers import resolved_image_data
-from XBotv2.core.api.domain import merge_json_objects
 from XBotv2.llm.impl.client import _parse_tool_args, _provider_arguments
+from XBotv2.llm.impl.discovery import discovered, wire_call
+from XBotv2.llm.impl.helpers import resolved_image_data, tool_content
 
 
 @dataclass(slots=True)
@@ -106,6 +112,8 @@ _AnthropicBlockState = (
 
 
 class AnthropicProvider(BaseProvider):
+    supports_native_discovery = True
+    supports_explicit_cache = True
     supported_input_modalities = frozenset({"text", "image"})
 
     def __init__(
@@ -118,6 +126,8 @@ class AnthropicProvider(BaseProvider):
         max_retries: int | None = None,
         retry_backoff_factor: float = 0.5,
         request_timeout_seconds: float | None = 60.0,
+        tool_discovery: ToolDiscovery = "portable",
+        cache_control: CacheControl = "automatic",
         input_modalities: list[str] | None = None,
     ) -> None:
         from anthropic import AsyncAnthropic
@@ -127,6 +137,7 @@ class AnthropicProvider(BaseProvider):
             retry_backoff_factor=retry_backoff_factor,
             request_timeout_seconds=request_timeout_seconds,
             input_modalities=input_modalities,
+            tool_discovery=tool_discovery, cache_control=cache_control,
         )
         kwargs = {
             "api_key": api_key, "max_retries": 0,
@@ -171,21 +182,23 @@ class AnthropicProvider(BaseProvider):
         request: ModelRequest,
     ) -> AsyncIterator[ModelStreamEvent]:
         selection = request.selection
-        system, request_messages = anthropic_request_messages(
-            request.messages,
-        )
+        deferred = {t.name: t for t in request.deferred_tools if self.capabilities.tool_discovery == "native"}
+        system, request_messages = anthropic_request_messages(request.messages, deferred, self.portable_names(request))
         api_kwargs: dict[str, JsonValue] = {
             "model": selection.route.model,
             "messages": request_messages,
             "max_tokens": selection.generation.max_output_tokens,
         }
+        if self.capabilities.cache_control == "explicit":
+            api_kwargs["cache_control"] = {"type": "ephemeral"}
         if selection.generation.temperature is not None:
             api_kwargs["temperature"] = selection.generation.temperature
         if system:
             api_kwargs["system"] = system
         if request.tools:
             api_kwargs["tools"] = [
-                anthropic_tool_schema(tool) for tool in request.tools
+                anthropic_tool_schema(tool) | ({"defer_loading": True} if tool.name in deferred else {})
+                for tool in (*request.tools, *deferred.values())
             ]
         extra_body = merge_json_objects(
             self._generation_options(selection.generation),
@@ -348,6 +361,8 @@ class AnthropicProvider(BaseProvider):
 
 def anthropic_request_messages(
     messages: tuple[ProviderMessage, ...],
+    deferred: dict[str, ToolSchema] | None = None,
+    portable: frozenset[str] = frozenset(),
 ) -> tuple[str, list[dict[str, JsonValue]]]:
     system = "\n\n".join(
         part.text
@@ -356,29 +371,37 @@ def anthropic_request_messages(
         for part in message.parts
         if part.text.strip()
     )
-    return system, anthropic_messages(
-        messages,
-    )
+    return system, anthropic_messages(messages, deferred, portable)
 
 
 def anthropic_messages(
     messages: tuple[ProviderMessage, ...],
+    deferred: dict[str, ToolSchema] | None = None,
+    portable: frozenset[str] = frozenset(),
 ) -> list[dict[str, JsonValue]]:
     result: list[dict[str, JsonValue]] = []
+    searches = set()
     for message in messages:
         if isinstance(message, ProviderSystem):
             continue
         blocks: list[dict[str, JsonValue]] = []
         if isinstance(message, ProviderTool):
+            matches = (
+                discovered(tool_content(message), deferred)
+                if deferred and message.call_id in searches and not message.is_error else []
+            )
             blocks.append({
                 "type": "tool_result",
                 "tool_use_id": message.call_id,
-                "content": _parts_to_anthropic(message.parts),
+                "content": [{"type": "tool_reference", "tool_name": tool.name} for tool in matches]
+                or _parts_to_anthropic(message.parts),
                 "is_error": message.is_error,
             })
             target_role = "user"
         elif isinstance(message, ProviderAssistant):
-            blocks.extend(_parts_to_anthropic(message.parts))
+            if deferred:
+                searches.update(p.id for p in message.parts if isinstance(p, ToolCall) and p.name == "discover_tools")
+            blocks.extend(_parts_to_anthropic(message.parts, portable))
             target_role = "assistant"
         elif isinstance(message, ProviderUser):
             blocks.extend(_parts_to_anthropic(message.parts))
@@ -437,18 +460,19 @@ def _response_parts(
 
 
 def _parts_to_anthropic(
-    parts: tuple,
+    parts: tuple, portable: frozenset[str] = frozenset(),
 ) -> list[dict[str, JsonValue]]:
     blocks: list[dict[str, JsonValue]] = []
     for part in parts:
         if isinstance(part, CanonicalTextPart):
             blocks.append({"type": "text", "text": part.text})
         elif isinstance(part, ToolCall):
+            name, arguments = wire_call(part, portable)
             blocks.append({
                 "type": "tool_use",
                 "id": part.id,
-                "name": part.name,
-                "input": part.args,
+                "name": name,
+                "input": arguments,
             })
         elif isinstance(part, ResolvedMediaPart):
             if part.artifact.media_type not in {

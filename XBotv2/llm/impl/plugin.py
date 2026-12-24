@@ -221,7 +221,7 @@ async def mount_thread(ctx, config):
                 event.components.append(InlinePromptComponent(
                     stage="context_suffix",
                     source="xbot.llm.model_catalog",
-                    text="To check configured providers and models, call discover_tools(group='models'), then list_models.",
+                    text="Find list_models in the models group to check configured providers and models.",
                 ))
 
         scope.on(CONTEXT_COMPONENTS_BUILT, contribute)

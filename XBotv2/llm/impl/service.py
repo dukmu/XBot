@@ -33,7 +33,7 @@ from XBotv2.llm.api.contracts import (
     ProviderDescription,
     ProviderUse,
 )
-from XBotv2.core.api.providers import Provider
+from XBotv2.core.api.providers import Provider, ProviderCapabilities
 from XBotv2.core.api.provider import ModelRequest
 from XBotv2.core.api.stream import ModelStreamEvent
 
@@ -119,6 +119,7 @@ class LlmService(LlmServicePort):
                             effort=tuple(model.effort or ()),
                             thinking=model.thinking or "",
                             input_modalities=tuple(model.input_modalities),
+                            tool_discovery=model.tool_discovery, cache_control=model.cache_control,
                         )
                         for model in provider.models
                     ),
@@ -242,6 +243,10 @@ class _Client:
 
 
 class ProviderLease:
+    @property
+    def capabilities(self) -> ProviderCapabilities:
+        return self._entry.provider.capabilities
+
     def __init__(self, pool: ProviderPool, key, entry):
         self._pool, self._key, self._entry = pool, key, entry
         self._released = False
@@ -276,6 +281,10 @@ class ModelService(ModelPort):
         self._provider = None
         self._use: ProviderUse | None = None
         self._closed = False
+
+    @property
+    def capabilities(self) -> ProviderCapabilities:
+        return self._provider.capabilities
 
     async def replace(self, provider: ProviderUse) -> None:
         if self._closed:

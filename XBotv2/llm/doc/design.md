@@ -18,6 +18,47 @@ Provider streams yield deltas and terminal outcomes. Adapter errors become norma
 
 Adapters serialize model messages, schemas, routing headers and generation settings. A different model, route, schema or system prefix can change provider hits. Measure normalized read and creation counters per exchange.
 
+### Tool discovery and prompt caching
+
+Each model in `plugins[].config.providers.<name>.models` can set these two
+fields. The shipped model entries in [xcore.yaml](../../xcore.yaml) include both.
+
+| Route | tool_discovery | cache_control |
+|---|---|---|
+| Chat Completions, OpenCode Go, llama-server, unverified gateways | `portable` | `automatic` |
+| OpenAI Responses with client tool search | `native` | `automatic` |
+| Anthropic Messages with client tool references and automatic breakpoints | `native` | `explicit` |
+| A small direct catalog | `static` | `automatic` |
+
+Omitted settings default to `portable` and `automatic`. A compatible URL alone
+does not establish support for native search. Set the fields on the actual model
+entry. Model lists in an override replace the lower layer's list.
+
+`ModelRequest.tools` contains the base functions for that step.
+`deferred_tools` carries the permitted candidates separately. The runtime
+records both on header changes. The candidate catalog is excluded from the
+base schema token estimate. A search adds a normal result to history.
+Only roles with discovery and grouped tools need a deferred catalog.
+
+- Portable routes expose a fixed `call_tool(name, arguments)` function.
+  The adapter decodes it before execution and re-encodes it when sending
+  history. Hooks, permission requests, logs and clients use the real name
+  and call ID. Invalid or disabled targets cannot be invoked via the wrapper.
+- [Responses](https://developers.openai.com/api/docs/guides/tools-tool-search)
+  maps client search to `discover_tools` and replays the matching
+  `tool_search_call` and `tool_search_output` with the same call ID.
+- [Anthropic](https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool)
+  receives the full permitted catalog with `defer_loading` on optional tools.
+  A search returns inline `tool_reference` blocks. Both native adapters check
+  references against the current catalog on replay.
+- Static routes send all permitted definitions directly on every step.
+
+`explicit` adds Anthropic's top-level ephemeral cache marker. `automatic`
+leaves caching to the service. `none` omits XBot cache markers and cannot
+disable a provider's transparent caching. Protocol-specific `extra_body`
+options still apply. Check actual cache reads per exchange. Schema stability
+alone does not guarantee a hit.
+
 ### State and lifecycle
 
 Equal resolved catalogs and compatible bindings share clients. Each live stream holds a use. Replacement acquires the new binding and releases the old one. The last user closes the client.

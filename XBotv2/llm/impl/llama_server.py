@@ -76,6 +76,8 @@ async def _discover(config: ProviderConfig) -> ProviderConfig:
 
 
 class LlamaServerMessages(AnthropicProvider):
+    supports_native_discovery = False
+    supports_explicit_cache = False
     _OVERFLOW_TYPES = AnthropicProvider._OVERFLOW_TYPES | {"exceed_context_size_error"}
 
     def _generation_options(self, settings: GenerationSettings) -> dict[str, JsonValue]:

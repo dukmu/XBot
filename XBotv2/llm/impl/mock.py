@@ -39,8 +39,8 @@ class MockLLM(BaseProvider):
 
     def __init__(self, responses: list[dict[str, JsonValue]] | None = None, *,
                  input_modalities: list[InputModality] | None = None,
-                 echo: bool = False) -> None:
-        super().__init__(input_modalities=input_modalities)
+                 tool_discovery="portable", cache_control="automatic", echo: bool = False) -> None:
+        super().__init__(input_modalities=input_modalities, tool_discovery=tool_discovery, cache_control=cache_control)
         self.responses = responses or []
         self._echo = echo
         self._state = _MockState()
@@ -133,6 +133,7 @@ def normalize_tool_calls(tool_calls: list[dict[str, JsonValue]]) -> list[ToolCal
 def create_mock_provider(provider_config, model_config):
     return MockLLM(responses=model_config.mock_responses,
                    input_modalities=model_config.input_modalities,
+                   tool_discovery=model_config.tool_discovery, cache_control=model_config.cache_control,
                    echo=not model_config.mock_responses)
 
 

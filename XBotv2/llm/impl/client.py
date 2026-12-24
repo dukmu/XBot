@@ -80,6 +80,8 @@ def _provider_arguments(
         "retry_backoff_factor": retry_backoff_factor,
         "request_timeout_seconds": provider_config.request_timeout_seconds,
         "input_modalities": model_config.input_modalities,
+        "tool_discovery": model_config.tool_discovery,
+        "cache_control": model_config.cache_control,
     }
 
 

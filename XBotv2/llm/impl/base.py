@@ -1,5 +1,6 @@
 """Shared provider adapter validation and retry execution."""
 from __future__ import annotations
+
 import asyncio
 import logging
 import math
@@ -7,18 +8,36 @@ import random
 from abc import ABC, abstractmethod
 from contextlib import aclosing
 from typing import AsyncIterator
+
 from XBotv2.core.api.domain import ProviderError
-from XBotv2.core.api.provider import ModelRequest, ProviderUser, ProviderTool, ResolvedMediaPart
-from XBotv2.core.api.providers import InputModality, ProviderCapabilities, ProviderFailure
-from XBotv2.core.api.stream import (
-    ModelCancelled, ModelCompleted, ModelFailed, ModelStreamEvent, ModelStreamRestarted, ToolCallDelta,
+from XBotv2.core.api.provider import ModelRequest, ProviderTool, ProviderUser, ResolvedMediaPart
+from XBotv2.core.api.providers import (
+    CacheControl,
+    InputModality,
+    ProviderCapabilities,
+    ProviderFailure,
+    ToolDiscovery,
 )
+from XBotv2.core.api.stream import (
+    ModelCancelled,
+    ModelCompleted,
+    ModelFailed,
+    ModelStreamEvent,
+    ModelStreamRestarted,
+    ToolCallDelta,
+)
+from XBotv2.llm.api.contracts import InvalidProviderConfig
+from XBotv2.llm.api.discovery import DISPATCH
+from XBotv2.llm.impl.discovery import canonical_completion
+
 logger = logging.getLogger("xbotv2.llm")
 _MAX_RETRY_DELAY = 8.0
 
 class BaseProvider(ABC):
     """Provider-neutral configuration and Tool binding behavior."""
 
+    supports_native_discovery = False
+    supports_explicit_cache = False
     supported_input_modalities: frozenset[InputModality] = frozenset({"text"})
 
     def __init__(
@@ -27,6 +46,8 @@ class BaseProvider(ABC):
         max_retries: int | None = None,
         retry_backoff_factor: float = 0.5,
         request_timeout_seconds: float | None = 60.0,
+        tool_discovery: ToolDiscovery = "portable",
+        cache_control: CacheControl = "automatic",
         input_modalities: list[InputModality] | None = None,
     ) -> None:
         if max_retries is not None and max_retries < 0:
@@ -45,10 +66,20 @@ class BaseProvider(ABC):
                 "Provider adapter does not support input modalities: "
                 + ", ".join(sorted(unsupported))
             )
-        self.capabilities = ProviderCapabilities(requested)
+        if tool_discovery == "native" and not self.supports_native_discovery:
+            raise InvalidProviderConfig("This adapter does not support native tool discovery. Use portable or static.")
+        if cache_control == "explicit" and not self.supports_explicit_cache:
+            raise InvalidProviderConfig("This adapter does not support explicit caching. Use automatic or none.")
+        self.capabilities = ProviderCapabilities(requested, tool_discovery, cache_control)
 
     async def close(self) -> None:
         """Release adapter resources, if any."""
+
+    @staticmethod
+    def portable_names(request: ModelRequest) -> frozenset[str]:
+        if request.deferred_tools and DISPATCH in request.tools:
+            return frozenset(tool.name for tool in request.deferred_tools)
+        return frozenset()
 
     async def astream(
         self,
@@ -59,8 +90,20 @@ class BaseProvider(ABC):
         Adapters configure transport timeouts; a live stream has no total deadline.
         """
         self._validate_message_capabilities(request)
+        portable = self.portable_names(request)
+        wrapped = set()
         async with aclosing(self._astream_with_retries(request)) as stream:
             async for event in stream:
+                if portable:
+                    if isinstance(event, ToolCallDelta):
+                        if event.name_delta == DISPATCH.name:
+                            wrapped.add(event.call_id)
+                        if event.call_id in wrapped:
+                            continue
+                    elif isinstance(event, ModelStreamRestarted):
+                        wrapped.clear()
+                    elif isinstance(event, ModelCompleted):
+                        event = canonical_completion(event, portable)
                 yield event
 
     async def _astream_with_retries(

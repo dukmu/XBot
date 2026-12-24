@@ -8,13 +8,12 @@ from collections.abc import AsyncIterator
 from httpx import TransportError
 from openai import APITimeoutError
 
-from XBotv2.llm.impl.provider_errors import TRANSIENT_STREAM_CODES
 from XBotv2.core.api.domain import (
     CompletedStop,
     LengthLimitedStop,
     MeasurementUnavailable,
-    ProviderExtensions,
     ProviderError,
+    ProviderExtensions,
     TokenCounters,
     ToolCallsRequestedStop,
     UsageDelta,
@@ -27,6 +26,7 @@ from XBotv2.core.api.provider import (
     ProviderSystem,
     ProviderTool,
     ResolvedMediaPart,
+    ToolSchema,
 )
 from XBotv2.core.api.stream import (
     ModelCompleted,
@@ -39,6 +39,7 @@ from XBotv2.core.api.stream import (
 )
 from XBotv2.core.api.tools import ToolCall
 from XBotv2.llm.impl.client import _parse_tool_args, _provider_arguments
+from XBotv2.llm.impl.discovery import discovered, wire_call
 from XBotv2.llm.impl.helpers import (
     attachment_prompt,
     provider_usage,
@@ -46,7 +47,7 @@ from XBotv2.llm.impl.helpers import (
     tool_content,
 )
 from XBotv2.llm.impl.openai import OpenAICompatibleProvider
-from XBotv2.llm.impl.provider_errors import OpenAITransportError
+from XBotv2.llm.impl.provider_errors import TRANSIENT_STREAM_CODES, OpenAITransportError
 
 _PROTOCOL = "openai-responses"
 
@@ -59,7 +60,16 @@ def _image(part: ResolvedMediaPart) -> dict:
     }
 
 
-def responses_input(messages: tuple[ProviderMessage, ...]) -> list[dict]:
+def _function(tool: ToolSchema) -> dict:
+    return {"type": "function", "name": tool.name, "description": tool.description,
+            "parameters": tool.parameters, "strict": False}
+
+
+def responses_input(
+    messages: tuple[ProviderMessage, ...], deferred: dict[str, ToolSchema] | None = None,
+    portable: frozenset[str] = frozenset(),
+) -> list[dict]:
+    searches = set()
     items: list[dict] = []
     for message in messages:
         if isinstance(message, ProviderSystem):
@@ -68,6 +78,15 @@ def responses_input(messages: tuple[ProviderMessage, ...]) -> list[dict]:
             )
         elif isinstance(message, ProviderTool):
             text = tool_content(message)
+            if deferred and message.call_id in searches:
+                matches = [] if message.is_error else discovered(text, deferred)
+                items.append({
+                    "type": "tool_search_output", "execution": "client", "status": "completed",
+                    "call_id": message.call_id, "tools": [_function(tool) for tool in matches],
+                })
+                if not matches:
+                    items.append({"role": "user", "content": "Tool search result: " + text})
+                continue
             images = [_image(p) for p in message.parts if isinstance(p, ResolvedMediaPart)]
             output = (
                 ([{"type": "input_text", "text": text}] if text else []) + images
@@ -84,12 +103,20 @@ def responses_input(messages: tuple[ProviderMessage, ...]) -> list[dict]:
                     if extension is not None and extension.provider == _PROTOCOL:
                         items.append(extension.payload)
                 elif isinstance(part, ToolCall):
+                    if deferred and part.name == "discover_tools":
+                        searches.add(part.id)
+                        items.append({
+                            "type": "tool_search_call", "execution": "client", "status": "completed",
+                            "call_id": part.id, "arguments": part.args,
+                        })
+                        continue
+                    name, arguments = wire_call(part, portable)
                     items.append(
                         {
                             "type": "function_call",
                             "call_id": part.id,
-                            "name": part.name,
-                            "arguments": json.dumps(part.args, ensure_ascii=False),
+                            "name": name,
+                            "arguments": json.dumps(arguments, ensure_ascii=False),
                         }
                     )
                 else:
@@ -116,12 +143,15 @@ def responses_input(messages: tuple[ProviderMessage, ...]) -> list[dict]:
 class OpenAIResponsesProvider(OpenAICompatibleProvider):
     """Use the same SDK client and lifecycle as Chat Completions."""
 
+    supports_native_discovery = True
+
     async def _astream_once(self, request: ModelRequest) -> AsyncIterator[ModelStreamEvent]:
         selection = request.selection
         generation = selection.generation
+        deferred = {t.name: t for t in request.deferred_tools if self.capabilities.tool_discovery == "native"}
         kwargs = {
             "model": selection.route.model,
-            "input": responses_input(request.messages),
+            "input": responses_input(request.messages, deferred, self.portable_names(request)),
             "stream": True,
             "store": False,
         }
@@ -134,13 +164,9 @@ class OpenAIResponsesProvider(OpenAICompatibleProvider):
             kwargs["include"] = ["reasoning.encrypted_content"]
         if request.tools:
             kwargs["tools"] = [
-                {
-                    "type": "function",
-                    "name": tool.name,
-                    "description": tool.description,
-                    "parameters": tool.parameters,
-                    "strict": False,
-                }
+                {"type": "tool_search", "execution": "client",
+                 "description": tool.description, "parameters": tool.parameters}
+                if deferred and tool.name == "discover_tools" else _function(tool)
                 for tool in request.tools
             ]
         if self._extra_body:
@@ -211,6 +237,11 @@ def _response(response) -> ModelResponse:
                     text = content.text if content.type == "output_text" else content.refusal
                     if text:
                         parts.append(TextPart(text=text))
+            case "tool_search_call" if (
+                incomplete is None and item.execution == "client" and item.call_id
+                and item.status not in {"incomplete", "in_progress"}
+            ):
+                parts.append(ToolCall(id=item.call_id, name="discover_tools", args=item.arguments))
             case "function_call" if incomplete is None and item.status not in {
                 "incomplete",
                 "in_progress",
