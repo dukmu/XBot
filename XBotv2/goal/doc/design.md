@@ -12,11 +12,17 @@ Tree `goal` is optional and its thread facet supports eligible child roles. Goal
 
 ### Events and failure behavior
 
-Listens to `ON_TURN_INPUT`, `TURN_END`, `JOB_COMPLETED` and session lifecycle hooks. Persists the state before publishing `GoalChanged` as a runtime event.
+Listens to `ON_TURN_INPUT`, `TURN_END`, `JOB_COMPLETED`, `HISTORY_CHANGED` and session lifecycle hooks. Persists the state before publishing `GoalChanged` as a runtime event.
 
 ### Model context and cache
 
-While a human goal turn is armed, `CONTEXT_COMPONENTS_BUILT` uses `context.append("goal", text)` to record a changed objective once. Disarming withdraws the reminder on the next context build. Autonomous progress uses explicit inbox delivery and can wake another turn. Evaluator calls have distinct auxiliary usage.
+While a human goal turn is armed, `CONTEXT_COMPONENTS_BUILT` uses
+`context.append("goal", text)` to record a changed objective once. After a
+compaction commit in an armed goal thread, the next context build restates the
+current objective, identity and saved progress. Disarming withdraws the
+reminder on the next context build. Autonomous progress uses explicit inbox
+delivery and can wake another turn. Evaluator calls have distinct auxiliary
+usage.
 
 ### State and lifecycle
 
@@ -34,7 +40,7 @@ An Agent step or tool-call limit pauses the goal, preserving its checkpoint and 
 
 An execution error on a goal-owned turn blocks that goal and preserves its progress. Provider failures show a category alongside the live runtime error. Inspect recorded tool output in the transcript and verify workspace effects before resuming. The resumed Agent receives the saved next action and a reminder to check earlier effects before repeating changes.
 
-The model uses `goal` to start, inspect, checkpoint, pause, block, or complete a goal. Starting requires explicit user authorization. Starting through the tool cannot replace an active goal or trigger another turn by itself. A checkpoint needs the current goal ID and revision, new `progress`, and one `next_action`. A successful round can schedule one continuation for that checkpoint. Running background jobs defer an eligible continuation until completion. The continuation carries the objective, progress, and next action in a runtime input. A human turn with an armed goal receives an attributed note after the conversation history. The note is scoped to the request, so a phase change leaves the existing system and history prefix intact.
+The model uses `goal` to start, inspect, checkpoint, pause, block, or complete a goal. Starting requires explicit user authorization. Starting through the tool cannot replace an active goal or trigger another turn by itself. A checkpoint needs the current goal ID and revision, new `progress`, and one `next_action`. A successful round can schedule one continuation for that checkpoint. Running background jobs defer an eligible continuation until completion. The continuation carries the objective, progress, and next action in a runtime input. A human turn with an armed goal receives an attributed note after the conversation history. The note is scoped to the request, so a phase change leaves the existing system and history prefix intact; compaction restates the active goal with its current identity and saved progress when an earlier reminder was summarized away.
 
 `api/models.py` defines the states, usage stats, and snapshot. The `goal` namespace stores the snapshot, usage baseline, and the last dispatched revision. An interruption, error, or scope close disarms the running instance. Stats account for goal rounds, tool calls, and model usage.
 
