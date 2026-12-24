@@ -453,8 +453,7 @@ class GoalService:
         elif self._human_goal_turn:
             text = (
                 f"Active goal: {json.dumps(state.objective, ensure_ascii=False)}. "
-                "Follow the user's immediate direction. Verify the current checkpoint before "
-                "recording progress or changing the phase."
+                f"{_GOAL_CONTEXT_GUIDANCE}"
             )
         else:
             return
@@ -709,34 +708,32 @@ class GoalService:
         )
 
 
-def _render_goal_context(goal: ActiveGoal) -> str:
-    lines = [
-        f"Active goal: {json.dumps(goal.objective, ensure_ascii=False)}. "
-        f"Use goal with goal_id={json.dumps(goal.goal_id)}, revision={goal.revision}."
-    ]
+_GOAL_CONTEXT_GUIDANCE = (
+    "Follow the user's immediate direction. Verify the current checkpoint before "
+    "recording progress or changing the phase."
+)
+
+
+def _render_goal_state(goal: ActiveGoal) -> str:
+    lines = [f"Objective: {json.dumps(goal.objective, ensure_ascii=False)}"]
     if goal.checkpoint:
         lines.append(f"Progress: {json.dumps(goal.checkpoint, ensure_ascii=False)}")
     if goal.next_action:
         lines.append(f"Next action: {json.dumps(goal.next_action, ensure_ascii=False)}")
     lines.append(
-        "Follow the user's immediate direction. Verify the current checkpoint before "
-        "recording progress or changing the phase."
+        f"Use goal with goal_id={json.dumps(goal.goal_id)}, revision={goal.revision}."
     )
     return "\n".join(lines)
 
 
+def _render_goal_context(goal: ActiveGoal) -> str:
+    return f"{_render_goal_state(goal)}\n{_GOAL_CONTEXT_GUIDANCE}"
+
+
 def _render_continuation(goal: ActiveGoal) -> str:
-    progress = ""
-    if goal.checkpoint and goal.next_action:
-        progress = (
-            f"Progress: {json.dumps(goal.checkpoint, ensure_ascii=False)}\n"
-            f"Next action: {json.dumps(goal.next_action, ensure_ascii=False)}\n"
-        )
     return (
         '<system_reminder source="goal" event="continue">\n'
-        f"Objective: {json.dumps(goal.objective, ensure_ascii=False)}\n"
-        f"{progress}\n"
-        f"Use goal with goal_id={json.dumps(goal.goal_id)}, revision={goal.revision}. "
+        f"{_render_goal_state(goal)}\n\n"
         'Choose action="complete" after verifying the result or action="block" when work needs help. '
         'Record action="checkpoint" with verified progress and one next_action before continuing. '
         "If an earlier attempt stopped, inspect saved tool results or verify the workspace before "
