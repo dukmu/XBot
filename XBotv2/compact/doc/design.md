@@ -11,7 +11,9 @@ Tree `compact` is optional and thread scoped. `CompactConfig` enables automatic 
 The `compact` Tool schedules compaction at a build boundary. `/compact` runs the idle operation. The owner reuses the context compiler for summarization.
 
 AgentLoop records the beginning of each turn. Compaction prefers to retain
-the configured number of whole turns. If that would exclude all history, it
+the configured number of whole turns. If the provider's measured input
+exceeds the trigger by more than the preferred prefix covers, the cut advances
+to the next sufficient whole turn. If that would exclude all history, it
 keeps the newest turn and summarizes older turns. Within a single long turn,
 it keeps the latest complete tool group and summarizes earlier work. Parallel
 calls and their results stay together. Steering never creates a turn. Manual,

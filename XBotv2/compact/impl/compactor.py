@@ -10,10 +10,9 @@ from XBotv2.core.api.tokens import (
     estimate_model_request_tokens,
 )
 from XBotv2.core.api.artifacts import ArtifactStorePort
-from XBotv2.core.api.messages import AssistantMessage, ConversationMessage
+from XBotv2.core.api.messages import ConversationMessage
 from XBotv2.core.api.domain import (
     AuxiliaryRequest,
-    ProviderMeasured,
     RequestObservation,
     ResolvedModelSelection,
     TransactionAborted,
@@ -31,9 +30,7 @@ from XBotv2.core.api.runtime_logging import DEFAULT_RUNTIME_LOG
 from XBotv2.core.api.tools import ToolCall
 from XBotv2.llm.api.contracts import ModelPort, ProviderUse
 from XBotv2.agentloop.api.state import ThreadExecution
-from XBotv2.compact.impl.history import (
-    history_chars,
-)
+from XBotv2.compact.impl.history import history_chars, measured_prefix
 from XBotv2.compact.api.contracts import CompactionPlan, CompactionSelection
 from XBotv2.compact.api.protocol import (
     CompactionFailed,
@@ -90,14 +87,9 @@ async def build_compaction_plan(
     input_budget = selection.context_window - selection.generation.max_output_tokens
     # A measured prefix on this route takes precedence over a local estimate.
     # The final answer and summary instruction can still overflow the provider.
-    for i in range(split - 1, -1, -1):
-        if isinstance(messages[i], AssistantMessage):
-            observation = messages[i].exchange.observation
-            measured = observation.observed_context
-            if (observation.selection.route == selection.route
-                    and isinstance(measured, ProviderMeasured) and 0 < measured.tokens <= input_budget):
-                input_budget = None
-            break
+    measured = measured_prefix(messages, split, selection.route)
+    if measured is not None and measured <= input_budget:
+        input_budget = None
     candidate = summary_request(
         messages[:split], summary_max_chars, compiler=compiler, prefix=request_prefix,
         max_input_tokens=input_budget, cuts=cuts,
