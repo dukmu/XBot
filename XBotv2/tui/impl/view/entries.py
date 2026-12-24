@@ -101,12 +101,7 @@ EntryWidget ClampedBlock:focus {
 EntryWidget > .reasoning {
     color: ansi_default;
 }
-EntryWidget > .reasoning.collapsed > .block-body {
-    max-height: 2;
-}
 EntryWidget > .tool-call > .block-head { color: ansi_default; }
-EntryWidget > .tool-call > .block-body { text-style: dim; }
-EntryWidget > .tool-call.expanded > .block-body { text-style: none; }
 """
 
 
@@ -137,9 +132,17 @@ class EntryWidget(Vertical):
     DEFAULT_CSS = ENTRY_CSS
     deferred_tool: Callable[[], list[Widget]] | None = None
 
+    deferred_heading = ""
+
+    def render(self):
+        if self.deferred_tool and not self.children:
+            return Text(self.deferred_heading, no_wrap=True, overflow="ellipsis")
+        return super().render()
+
     def materialize(self):
         if self.deferred_tool is not None:
             build, self.deferred_tool = self.deferred_tool, None
+            self.deferred_heading = ""
             return self.mount(*build())
         return None
 
@@ -621,6 +624,8 @@ def entry_widget(
     elif isinstance(entry, ToolEntry):
         if defer_tool and not (entry.media or entry.artifacts or entry.turn_footer):
             row = EntryWidget(name=entry.id, classes=entry_classes(entry))
+            row.styles.min_height = 1
+            row.deferred_heading = _tool_call_label(entry)
             row.deferred_tool = partial(_tool_children, entry, expanded_block_lines, body_reader)
             return row
         children.extend(_tool_children(entry, expanded_block_lines, body_reader))

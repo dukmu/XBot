@@ -91,7 +91,8 @@ the first body page when a message reaches the viewport and keeps at most one
 8,192-character page per mounted message. Longer messages offer Previous and
 Continue controls. Archived reasoning, tool fields, and text artifacts load on
 expansion and release their pages on collapse. When Ctrl+O opens all mounted
-blocks, their bodies load as the reader reaches them. A saved preview stays
+blocks, the TUI lays out details as they enter view, including individual calls
+in a group. Pressing Ctrl+O again cancels pending expansions. A saved preview stays
 visible while the first expanded page loads. Live assistant text and reasoning
 are retained in full. Think starts folded. Use `/detail off` for just the streaming Think heading or
 `/detail on` to expand thinking as it arrives. A Think block opened or read by

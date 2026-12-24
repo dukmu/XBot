@@ -16,7 +16,7 @@ scroll container, which is the only thing that actually knows.
 from __future__ import annotations
 
 import asyncio
-from weakref import ReferenceType, ref
+from weakref import ReferenceType, WeakSet, ref
 
 from rich.markdown import Markdown
 from rich.text import Text
@@ -118,6 +118,8 @@ class TranscriptScroll(VerticalScroll):
             self.scroll_history(older=delta < 0, rows=abs(delta))
 
     def _flush_wheel(self) -> None:
+        if self._expanding:
+            return
         target, self._wheel_target = self._wheel_target, None
         if target is not None:
             delta = target - self.scroll_y
@@ -150,6 +152,8 @@ class TranscriptScroll(VerticalScroll):
         self._tail_follow_generation = 0
         self._reader_viewport = self.size
         self._archive_refresh_pending = False
+        self._expanding = False
+        self._pending_open: WeakSet[EntryWidget] = WeakSet()
 
     @property
     def following_tail(self) -> bool:
@@ -213,6 +217,8 @@ class TranscriptScroll(VerticalScroll):
         if y != self.scroll_y:
             # Page changes and rewrapping can shrink the scroll range before
             # Textual updates max_scroll_y. Paint with the new range.
+            if self._wheel_target is not None:
+                self._wheel_target += y - self.scroll_y
             self.set_reactive(Widget.scroll_y, y)
             self.set_reactive(Widget.scroll_target_y, y)
             if self.show_vertical_scrollbar:
@@ -236,14 +242,98 @@ class TranscriptScroll(VerticalScroll):
             self._archive_refresh_pending = True
             self.call_after_refresh(self._load_visible_archive)
 
-    def _load_visible_archive(self) -> None:
+    async def toggle_blocks(self) -> None:
+        """Apply Ctrl+O to this window without laying out hidden bodies."""
+        blocks = [item for item in self.query(ClampedBlock) if item.collapsible]
+        if not blocks:
+            return
+        close = bool(self._pending_open) or any(block.expanded for block in blocks)
+        self._pending_open.clear()
+        following = self.following_tail
+        rows = self.visible_entry_rows()
+        tool = None
+        if following and not close:
+            # A folded group can contain hidden controls with stale regions.
+            # Keep following its newest member, not a previous tool heading.
+            tool = next((
+                block for row in sorted(rows, key=rows.__getitem__, reverse=True)
+                for block in row.children
+                if isinstance(block, ClampedBlock) and block.display
+                and (isinstance(block, ToolGroup) or block.has_class("tool-call"))
+            ), None)
+        if not following:
+            self._remember_reader_anchor(rows)
+        with self.app.batch_update():
+            if close:
+                for block in blocks:
+                    if block.expanded:
+                        block.toggle()
+            else:
+                self._pending_open.update(block.parent for block in blocks)
+                await self._expand_visible(rows)
+        self.load_visible_archive_after_refresh()
+        if following:
+            if tool is None or isinstance(tool, ToolGroup) or not tool.expanded:
+                self.follow_tail_after_refresh()
+            else:
+                self.reveal_block(tool)
+
+    async def _expand_visible(self, rows: dict[EntryWidget, int], *, upward: bool = False) -> bool:
+        # Open from the reading edge. Once the expanded rows cover a screen,
+        # recheck the real placements before preparing more.
+        height = self.scrollable_content_region.height
+        tail = upward or self.following_tail
+        remaining = height
+        changed = False
+        for row, y in sorted(rows.items(), key=lambda pair: pair[1], reverse=tail):
+            if y >= height or y + row.size.height <= 0:
+                continue
+            if row not in self._pending_open:
+                continue
+            changed = True
+            self._pending_open.discard(row)
+            group = next((child for child in row.children if isinstance(child, ToolGroup)), None)
+            if group is not None and not group.expanded:
+                group.open_rows()
+                self._pending_open.update(group.members[1:])
+            if (mount := row.materialize()) is not None:
+                await mount
+            for block in row.children:
+                if isinstance(block, ClampedBlock) and block.collapsible and not block.expanded:
+                    _expand_block(block)
+                    remaining -= min(block.max_lines, block.lines + 1)
+            if remaining <= 0:
+                break
+        return changed
+
+    async def _load_visible_archive(self) -> None:
         self._archive_refresh_pending = False
         # Textual may still expose the previous frame after a scroll. Use the
         # same indexed layout and current offset as the reader anchor.
         height = self.scrollable_content_region.height
         rows = self.visible_entry_rows()
+        pending = bool(self._pending_open) and not self._pending_open.isdisjoint(rows)
+        upward = False
         if rows and self._reader_anchor is None and not self.following_tail:
-            self._remember_reader_anchor(rows)
+            # When a new row enters at the top, keep the previous text in
+            # place as that row grows above it. Home still targets row zero.
+            if pending and self.scroll_y > 0 and min(rows, key=rows.__getitem__) in self._pending_open:
+                stable = {row: y for row, y in rows.items() if row not in self._pending_open}
+                if stable:
+                    self._remember_reader_anchor(stable)
+                    upward = True
+            if not upward:
+                self._remember_reader_anchor(rows)
+        if pending:
+            self._expanding = True
+            try:
+                with self.app.batch_update():
+                    changed = await self._expand_visible(rows, upward=upward)
+            finally:
+                self.call_after_refresh(self._finish_expansion)
+            if changed:
+                self.load_visible_archive_after_refresh()
+                return
         for entry, y in rows.items():
             if not any(isinstance(child, (ArchivedMessageBody, LazyBodyBlock)) for child in entry.children):
                 continue
@@ -251,6 +341,11 @@ class TranscriptScroll(VerticalScroll):
                 if (isinstance(item.widget, (ArchivedMessageBody, LazyBodyBlock))
                         and y + item.region.y < height and y + item.region.bottom > 0):
                     item.widget.load_preview()
+
+    def _finish_expansion(self) -> None:
+        # Apply accumulated wheel movement against the new row heights.
+        self._expanding = False
+        self._flush_wheel()
 
     def visible_entry_rows(self) -> dict[EntryWidget, int]:
         viewport = self.scrollable_content_region.size.region + self.scroll_offset
@@ -370,6 +465,13 @@ def _tool_runs(timeline: Timeline, ids: tuple[str, ...]) -> dict[str, list[str]]
     return groups
 
 
+def _expand_block(block: ClampedBlock) -> None:
+    if isinstance(block, LazyBodyBlock):
+        block.toggle(defer_read=True)
+    else:
+        block.toggle()
+
+
 class ToolGroup(ClampedBlock):
     """Fold consecutive completed calls without copying their bodies or changing history."""
 
@@ -377,8 +479,12 @@ class ToolGroup(ClampedBlock):
         super().__init__("", label=label, always_collapsible=True, inline_label=True, classes="tool-group")
         self.members = members
 
-    def reveal(self, visible: bool) -> None:
-        if visible:
+    def open_rows(self) -> None:
+        super().toggle()
+        self.reveal(True, defer=True)
+
+    def reveal(self, visible: bool, *, defer: bool = False) -> None:
+        if visible and not defer:
             for row in self.members:
                 row.materialize()
         # The group title lives inside the first row, above its own call.
@@ -391,6 +497,8 @@ class ToolGroup(ClampedBlock):
     def toggle(self) -> None:
         super().toggle()
         self.reveal(self.expanded)
+        if not self.expanded and isinstance(container := self.members[0].parent, TranscriptScroll):
+            container._pending_open.difference_update(self.members)
 
 
 class TranscriptView:
@@ -511,6 +619,7 @@ class TranscriptView:
         retired = ()
         if switching:
             self.container.reset_wheel()
+            self.container._pending_open.clear()
             retired = tuple(widget for widget in self._widgets.values() if widget.parent is self.container)
             self._groups.clear()
             self._widgets.clear()
@@ -530,6 +639,11 @@ class TranscriptView:
             entry = state.timeline.get(entry_id)
             previous = self._rendered.get(entry_id)
             if entry is None or (entry is previous and entry_id not in to_mount):
+                continue
+            # Replayed previews may be new objects with identical content. Keep
+            # their controls, including deferred members of folded tool groups.
+            if entry_id not in to_mount and isinstance(entry, ToolEntry) and entry == previous:
+                self._rendered[entry_id] = entry
                 continue
             body = (
                 await prepare_entry_body(
@@ -646,6 +760,7 @@ class TranscriptView:
             widget = self._widgets.pop(entry_id, None)
             self._rendered.pop(entry_id, None)
             if widget is not None and widget.parent is not None:
+                self.container._pending_open.discard(widget)
                 removals.append(widget)
         if removals:
             await self.container.remove_children(removals)
@@ -725,14 +840,6 @@ class TranscriptView:
                 group.toggle()
             else:
                 group.reveal(group.expanded)
-        if pending:
-            await asyncio.gather(*pending)
-
-    async def prepare_group_details(self) -> None:
-        pending = [
-            mount for group in self._groups.values() for row in group.members
-            if (mount := row.materialize()) is not None
-        ]
         if pending:
             await asyncio.gather(*pending)
 

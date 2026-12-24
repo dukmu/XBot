@@ -1120,6 +1120,47 @@ async def test_archived_tool_groups_create_details_on_demand() -> None:
         assert group.expanded and list(app.query(".tool-call")) == calls
 
 
+async def test_bulk_expansion_loads_only_visible_calls_and_preserves_scroll_position() -> None:
+    from textual.events import MouseScrollDown, MouseScrollUp
+
+    from XBotv2.session.api.records import AssistantRecord, ToolRecord
+    from XBotv2.tui.impl.view.transcript import ToolGroup
+
+    records = [
+        ToolRecord.model_validate(tool_record("earlier", "shell", "earlier output")),
+        AssistantRecord.model_validate(assistant_record("note", "Next steps")),
+    ] + [
+        ToolRecord.model_validate(tool_record(str(i), "shell", "one\ntwo\n" * 6)) for i in range(60)
+    ]
+    app = app_for(ScriptedBackend(session=snapshot(history=records)), transcript_limit=100)
+    async with app.run_test(size=(80, 20)) as pilot:
+        await settle(pilot)
+        await pilot.press("ctrl+o")
+        await settle(pilot)
+        group = app.query_one(ToolGroup)
+        scroll = app.view.transcript.container
+        assert group.expanded and 0 < len(app.query(".tool-call")) < len(records)
+        assert scroll.is_vertical_scroll_end
+        assert group.members[-1].query_one(".tool-call").expanded
+        assert group.members[1].deferred_tool is not None
+
+        for _ in range(8):
+            before = scroll.visible_entry_rows()
+            for event in (MouseScrollUp, MouseScrollUp, MouseScrollDown):
+                scroll.post_message(event(scroll, 2, 2, 0, 0, 0, False, False, False))
+            await settle(pilot)
+            after = scroll.visible_entry_rows()
+            assert any(after.get(row) == y + app.scroll_sensitivity_y for row, y in before.items())
+        scroll.scroll_home(animate=False, immediate=True)
+        await settle(pilot)
+        assert group.members[0].query_one(".tool-call").expanded
+        await pilot.press("ctrl+o")
+        await settle(pilot)
+        assert not group.expanded
+        assert not scroll._pending_open
+        assert not any(call.expanded for call in app.query(".tool-call"))
+
+
 async def test_resizing_at_the_live_tail_leaves_first_key_in_the_composer() -> None:
     from XBotv2.tui.tests.factories import history_page
 

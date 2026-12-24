@@ -49,18 +49,9 @@ ClampedBlock > .block-head {
     width: 1fr;
     color: $text-muted;
 }
-ClampedBlock.bounded.expanded {
-    min-height: 1;
-}
-ClampedBlock.bounded.expanded > .block-head {
-    dock: top;
-}
 ClampedBlock > .block-body {
     height: auto;
     width: 1fr;
-}
-ClampedBlock.expanded > .block-body {
-    padding-left: 2;
 }
 """
 
@@ -227,8 +218,6 @@ class ClampedBlock(VerticalScroll):
         self._renderable = renderable
         self.head_widget: Static | None = None
         self.body_widget: Static | None = None
-        self.set_class(limit_expanded, "bounded")
-        self._apply_disclosure_classes()
         self._apply_height()
 
     # --- what this block is -------------------------------------------
@@ -265,6 +254,7 @@ class ClampedBlock(VerticalScroll):
         if self._plan.body:
             self.body_widget = Static(self._body_content(), classes="block-body")
             yield self.body_widget
+        self._style_parts()
 
     def _body_content(self):
         if self._renderable is not None and (self._expanded or not self._plan.collapsible):
@@ -463,13 +453,23 @@ class ClampedBlock(VerticalScroll):
         elif self.body_widget is not None and self.body_widget.display:
             self.body_widget.update(Text())
             self.body_widget.display = False
-        self._apply_disclosure_classes()
+        self._style_parts()
         self._apply_height()
 
-    def _apply_disclosure_classes(self) -> None:
-        self.set_class(self._plan.collapsible, "collapsible")
-        self.set_class(self._plan.collapsible and self._expanded, "expanded")
-        self.set_class(self._plan.collapsible and not self._expanded, "collapsed")
+    def _style_parts(self) -> None:
+        # Re-matching the stylesheet for every descendant on each toggle
+        # dominates bulk disclosure. Only the heading and body change here.
+        if self.limit_expanded:
+            self.styles.min_height = 1 if self.expanded else None
+            if self.head_widget is not None:
+                self.head_widget.styles.dock = "top" if self.expanded else None
+        if self.body_widget is not None and self.body_widget.display:
+            styles = self.body_widget.styles
+            styles.padding = (0, 0, 0, 2) if self.expanded else None
+            if self.has_class("reasoning"):
+                styles.max_height = 2 if self.collapsible and not self.expanded else None
+            if self.has_class("tool-call"):
+                styles.text_style = "none" if self.expanded else "dim"
 
     def _apply_height(self) -> None:
         self.styles.max_height = self._viewport_lines if self.limit_expanded or not self._expanded else None
