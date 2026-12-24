@@ -73,7 +73,7 @@ def estimate_message_tokens(message: ConversationMessage | object) -> int:
     if isinstance(message, ToolMessage):
         return 4 + estimate_text_tokens(message.call.name) + _parts_tokens(tool_outcome_parts(message.outcome))
     if isinstance(message, CompactionSummaryMessage):
-        return 4 + estimate_text_tokens(message.summary)
+        return 4 + estimate_text_tokens(message.summary) + sum(map(estimate_text_tokens, message.user_excerpts))
     if isinstance(message, (ProviderSystem, ProviderUser, ProviderAssistant)):
         return 4 + _parts_tokens(message.parts)
     if isinstance(message, ProviderTool):

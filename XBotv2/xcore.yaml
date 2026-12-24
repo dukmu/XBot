@@ -468,6 +468,8 @@
     # Null uses the ratio alone. A reservation can lower the input threshold.
     output_reservation: null
     trigger_ratio: 0.8
+    target_ratio: 0.4
+    user_input_tokens: 8192
     # Prefer whole turns. Long tasks can compact older completed tool groups.
     keep_recent_turns: 4
     summary_max_chars: 12000

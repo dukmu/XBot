@@ -363,7 +363,10 @@ def _compile_message(
     if isinstance(message, CompactionSummaryMessage):
         return ProviderUser(parts=(TextPart(text=prompt_container(
             "historical_context",
-            [prompt_element("conversation_summary", message.summary)],
+            [
+                prompt_element("conversation_summary", message.summary),
+                *(prompt_element("prior_user_input", text) for text in message.user_excerpts),
+            ],
             attributes={"source": "compaction"},
         )),))
     if isinstance(message, AssistantMessage):

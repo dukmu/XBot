@@ -57,6 +57,7 @@ class CompactionSummaryMessage(BaseModel):
     kind: Literal["compaction_summary"] = "compaction_summary"
     id: MessageId = Field(min_length=1)
     summary: str
+    user_excerpts: tuple[str, ...] = Field(default=(), exclude_if=lambda items: not items)
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
