@@ -32,10 +32,9 @@ committed value. The event is live and has no replay.
 
 `CONTEXT_COMPONENTS_BUILT` adds one fixed `system_rules` component with
 source `example.release-note` while the facet is mounted. Once a note exists,
-a bounded `RequestNote` after history exposes its character count. Reading
-the full note is explicit. Discovery adds a schema to the next request.
-Save and duplicate save keep the system message and revealed schemas
-stable. With the plugin disabled its rules, notes and tools are absent.
+`context.append` records the character count only when it changes.
+Reading the full note is explicit. Discovery returns matching schemas inline.
+With the plugin disabled no new updates arrive. Existing history remains.
 
 ### State and lifecycle
 

@@ -245,7 +245,7 @@ async def test_config_reaches_the_registry_schema_and_the_task_limit(
     assert outcomes["second"].outcome.error.code == "task_limit"
     assert not any(t.name == "todo" for t in initial.tools)
     # The configured bound is what the registry advertises to the model.
-    tool = next(t for t in request.tools if t.name == "todo")
+    tool = next(t for t in request.deferred_tools if t.name == "todo")
     subject = tool.parameters["properties"]["subject"]["anyOf"][0]
     assert subject["maxLength"] == 80
 

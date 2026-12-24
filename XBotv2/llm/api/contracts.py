@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, m
 from XBotv2.core.api.provider import ModelRequest
 from XBotv2.core.api.stream import ModelStreamEvent
 from XBotv2.core.api.operations import EmptyRequest, Operation
-from XBotv2.core.api.providers import Provider
+from XBotv2.core.api.providers import CacheControl, Provider, ProviderCapabilities, ToolDiscovery
 from XBotv2.core.api.domain import (
     GenerationSettings, ModelRoute, ReasoningGenerationMode, RequestObservation,
     ResolvedModelSelection, StandardGenerationMode, UsageDelta,
@@ -41,6 +41,8 @@ class ModelConfig(BaseModel):
     effort: list[str] | None = None
     thinking: str | None = Field(default=None, min_length=1)
     extra_body: dict[str, JsonValue] = Field(default_factory=dict)
+    tool_discovery: ToolDiscovery = "portable"
+    cache_control: CacheControl = "automatic"
     input_modalities: list[Literal["text", "image", "audio", "video"]] = Field(
         default_factory=lambda: ["text"]
     )
@@ -203,6 +205,8 @@ class ModelDescription(BaseModel):
     reasoning_effort: str = ""
     effort: tuple[str, ...] = ()
     thinking: str = ""
+    tool_discovery: ToolDiscovery = "portable"
+    cache_control: CacheControl = "automatic"
     input_modalities: tuple[Literal["text", "image", "audio", "video"], ...] = ("text",)
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -232,12 +236,17 @@ class LlmCatalogPort(Protocol):
 class ProviderUse(Protocol):
     """A client use owned by the caller; streams retain it until completion."""
 
+    @property
+    def capabilities(self) -> ProviderCapabilities: ...
     async def close(self) -> None: ...
     def astream(self, request: ModelRequest) -> AsyncIterator[ModelStreamEvent]: ...
 
 
 class ModelPort(Protocol):
     """Mutable thread model binding consumed by the Agent loop."""
+
+    @property
+    def capabilities(self) -> ProviderCapabilities: ...
 
     async def replace(self, provider: ProviderUse) -> None: ...
     async def replace_override(self, provider: Provider) -> None: ...

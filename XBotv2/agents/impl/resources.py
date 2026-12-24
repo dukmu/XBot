@@ -4,10 +4,13 @@ from __future__ import annotations
 import re
 from hashlib import sha256
 from pathlib import Path
+
 import yaml
+
 from XBotv2.agentloop.api.contracts import AGENT_LOOP
 from XBotv2.agents.api.contracts import AGENT_CATALOG
 from XBotv2.agents.api.protocol import WORKSPACE_AGENT_RESOURCE
+from XBotv2.agents.impl.builtins import agent_markdown
 from XBotv2.agents.impl.loader import parse_definition
 from XBotv2.config.api.resources import ConfigurationDocument, ConfigurationResource
 from XBotv2.core.api.file_io import lock_text_document, read_text_document, write_text_atomic
@@ -37,8 +40,7 @@ def _document(ctx, catalog, scope, name):
         definition = catalog.get_base(name)
         if definition is None:
             raise ValueError(f"Unknown Agent: {name}")
-        metadata = definition.model_dump(mode="json", exclude={"name", "prompt"})
-        content = "---\n" + yaml.safe_dump(metadata, allow_unicode=True, sort_keys=False) + "---\n" + definition.prompt + "\n"
+        content = agent_markdown(definition)
     else:
         content = source.decode("utf-8")
     return content, f"{_revision(own)}|{_revision(source)}"

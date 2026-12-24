@@ -96,6 +96,8 @@
             reasoning_effort: null
             effort: null
             thinking: adaptive
+            tool_discovery: portable
+            cache_control: automatic
             input_modalities: [text, image]
             extra_body: {}
             mock_responses: []
@@ -107,6 +109,8 @@
             thinking: adaptive
             reasoning_effort: high
             effort: [low, medium, high, xhigh, max]
+            tool_discovery: portable
+            cache_control: automatic
             input_modalities: [text, image]
             extra_body: {}
             mock_responses: []
@@ -128,6 +132,8 @@
             reasoning_effort: high
             effort: [none, low, high, max]
             thinking: null
+            tool_discovery: portable
+            cache_control: automatic
             input_modalities: [text, image]
             extra_body: {}
             mock_responses: []
@@ -139,6 +145,8 @@
             reasoning_effort: high
             effort: [none, low, high, max]
             thinking: null
+            tool_discovery: portable
+            cache_control: automatic
             input_modalities: [text]
             extra_body: {}
             mock_responses: []
@@ -162,6 +170,8 @@
             reasoning_effort: high
             effort: [none, low, high, max]
             thinking: null
+            tool_discovery: portable
+            cache_control: automatic
             input_modalities: [text, image]
             extra_body: {}
             mock_responses: []
@@ -183,6 +193,8 @@
             reasoning_effort: medium
             effort: [low, medium, high, xhigh, max]
             thinking: null
+            tool_discovery: native
+            cache_control: automatic
             input_modalities: [text, image]
             extra_body: {}
             mock_responses: []
@@ -194,6 +206,8 @@
             reasoning_effort: medium
             effort: [low, medium, high, xhigh, max]
             thinking: null
+            tool_discovery: native
+            cache_control: automatic
             input_modalities: [text, image]
             extra_body: {}
             mock_responses: []
@@ -205,6 +219,8 @@
             reasoning_effort: medium
             effort: [none, low, medium, high, xhigh, max]
             thinking: null
+            tool_discovery: native
+            cache_control: automatic
             input_modalities: [text, image]
             extra_body: {}
             mock_responses: []
@@ -216,6 +232,8 @@
             reasoning_effort: high
             effort: [none, low, medium, high, xhigh, max]
             thinking: null
+            tool_discovery: native
+            cache_control: automatic
             input_modalities: [text, image]
             extra_body: {}
             mock_responses: []
@@ -227,6 +245,8 @@
             reasoning_effort: high
             effort: [none, low, medium, high, xhigh, max]
             thinking: null
+            tool_discovery: native
+            cache_control: automatic
             input_modalities: [text, image]
             extra_body: {}
             mock_responses: []
@@ -238,6 +258,8 @@
             reasoning_effort: high
             effort: [none, low, medium, high, xhigh, max]
             thinking: null
+            tool_discovery: native
+            cache_control: automatic
             input_modalities: [text, image]
             extra_body: {}
             mock_responses: []
@@ -259,6 +281,8 @@
             reasoning_effort: high
             effort: [low, medium, high, xhigh, max]
             thinking: null  # Use the model's adaptive thinking default.
+            tool_discovery: native
+            cache_control: explicit
             input_modalities: [text, image]
             extra_body: {}
             mock_responses: []
@@ -281,6 +305,8 @@
             reasoning_effort: null
             effort: null
             thinking: null
+            tool_discovery: portable
+            cache_control: automatic
             input_modalities: [text]
             extra_body: {}
             mock_responses: []
@@ -302,6 +328,8 @@
             reasoning_effort: null
             effort: null
             thinking: null
+            tool_discovery: portable
+            cache_control: automatic
             input_modalities: [text]
             extra_body: {}
             mock_responses: []

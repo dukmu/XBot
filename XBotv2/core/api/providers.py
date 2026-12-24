@@ -13,6 +13,9 @@ from XBotv2.core.api.domain import ProviderError
 from XBotv2.core.api.provider import ModelRequest
 from XBotv2.core.api.stream import ModelStreamEvent
 
+ToolDiscovery = Literal["portable", "native", "static"]
+CacheControl = Literal["automatic", "explicit", "none"]
+
 InputModality = Literal["text", "image", "audio", "video"]
 
 
@@ -21,6 +24,9 @@ class ProviderCapabilities:
     input_modalities: frozenset[InputModality] = field(
         default_factory=lambda: frozenset({"text"})
     )
+
+    tool_discovery: ToolDiscovery = "portable"
+    cache_control: CacheControl = "automatic"
 
     def supports(self, modality: InputModality) -> bool:
         return modality in self.input_modalities

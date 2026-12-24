@@ -191,6 +191,9 @@ class ToolsService(ToolsPort):
     def schemas(self) -> tuple[ToolSchema, ...]:
         return self.presentation.schemas()
 
+    def schema_groups(self) -> tuple[tuple[ToolSchema, ...], tuple[ToolSchema, ...]]:
+        return self.presentation.schemas(), self.presentation.deferred
+
     def resolve(self, name: str, *, include_disabled: bool = False) -> Tool | None:
         entry = (
             self._registry.get_registered(name)

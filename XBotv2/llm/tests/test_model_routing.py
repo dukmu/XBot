@@ -95,8 +95,9 @@ async def test_catalog_discovery_and_child_selection_through_tools(tmp_path, mon
     try:
         tools = scope.require(TOOLS)
         assert "list_models" not in {schema.name for schema in tools.schemas()}
-        await tool(scope, "discover_tools", query="list_models, subagent, interact")
-        assert "list_models" in {schema.name for schema in tools.schemas()}
+        result = payload(await tool(scope, "discover_tools", query="list_models, subagent, interact"))
+        assert [item["name"] for item in result["tools"]] == ["list_models", "subagent", "interact"]
+        assert "list_models" not in {schema.name for schema in tools.schemas()}
         catalog = payload(await tool(scope, "list_models"))
         assert catalog["default"] == "chat-probe"
         assert all("models" not in entry for entry in catalog["providers"])

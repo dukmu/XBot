@@ -79,8 +79,8 @@ async def test_agent_web_fetch_uses_registered_tool_and_active_sandbox_policy(
         _discover_web_tool("web_fetch"),
         {"tool_calls": [{
             "id": "fetch-private-network",
-            "name": "web_fetch",
-            "args": {"url": "https://example.com/"},
+            "name": "call_tool",
+            "args": {"name": "web_fetch", "arguments": {"url": "https://example.com/"}},
         }]},
         {"content": "The network is disabled."},
     ])
@@ -115,8 +115,8 @@ async def test_agent_web_fetch_uses_registered_tool_and_active_sandbox_policy(
         await application.root.close()
 
     assert "web_fetch" not in {tool.name for tool in first_request.tools}
-    assert "web_fetch" in {tool.name for tool in tool_request.tools}
-    assert "web_fetch" in {tool.name for tool in final_request.tools}
+    assert first_request.tools == tool_request.tools == final_request.tools
+    assert '"name":"web_fetch"' in tool_request.messages[-1].parts[0].text
     assert isinstance(tool_outcome, ToolFailed)
     assert tool_outcome.error.code == "network_disabled"
     tool_message = next(
@@ -203,7 +203,7 @@ async def test_agent_web_fetch_reads_local_page_and_closes_network_client(
         assert isinstance(outcome, ToolSucceeded), _text(outcome)
         assert "Local evidence" in _text(outcome)
         assert any(isinstance(event, AssistantCompleted) for event in events)
-        assert "web_fetch" in {tool.name for tool in tool_request.tools}
+        assert "call_tool" in {tool.name for tool in tool_request.tools}
         assert next(
             message for message in history
             if isinstance(message, ToolMessage) and message.call.name == "web_fetch"
@@ -615,7 +615,8 @@ async def test_agent_web_search_uses_registered_tool_and_active_sandbox(
         assert "A readable agent runtime." in _text(outcome)
         assert "https://example.invalid/xbot" in _text(outcome)
         assert "web_search" not in {tool.name for tool in llm.request_history[0].tools}
-        assert "web_search" in {tool.name for tool in llm.request_history[1].tools}
+        assert llm.request_history[0].tools == llm.request_history[1].tools
+        assert '"name":"web_search"' in llm.request_history[1].messages[-1].parts[0].text
         assert next(
             message for message in history
             if isinstance(message, ToolMessage) and message.call.name == "web_search"

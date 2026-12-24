@@ -1473,7 +1473,10 @@ mount_thread.Config = getattr(ConfiguredPlugin, "Config", None)
         try:
             _ = await _run_turn(engine_of(application), "hello")
             prompt = _system_prompt(llm)
-            assert "- reviewer: Workspace reviewer" in prompt
+            assert "subagent(action='agents')" in prompt
+            assert "Workspace reviewer" not in prompt
+            tool = engine_of(application).tools.resolve("subagent")
+            assert "Workspace reviewer" in str(await tool.function(action="agents"))
         finally:
             await host.close()
 
@@ -1924,7 +1927,8 @@ class TestMemoryLoading:
             llm_override=llm,
         )
         await _run_turn(engine_of(application), "hello")
-        assert "Important facts." in _system_prompt(llm)
+        assert "Important facts." not in _system_prompt(llm)
+        assert "Important facts." in llm.request_history[-1].messages[-1].parts[0].text
 
     @pytest.mark.asyncio
     async def test_memory_md_missing_no_error(self, temp_data_dir):

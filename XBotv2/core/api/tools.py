@@ -12,6 +12,10 @@ from XBotv2.core.api.artifacts import ArtifactRef
 from XBotv2.core.api.domain import MessageId, StructuredToolOutput, ToolCallId
 from XBotv2.core.api.parts import MediaPart, TextPart
 
+# Reserved names in the model-facing tool protocol.
+DISCOVERY_TOOL = "discover_tools"
+DISPATCH_TOOL = "call_tool"
+
 if TYPE_CHECKING:
     from XBotv2.core.api.messages import ToolMessage
 

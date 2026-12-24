@@ -72,8 +72,18 @@ AgentLoop creates the builder on the thread. Plugins contribute through
 those hooks and their own lifecycle. The compiler is shared by normal
 requests and compaction.
 
-Place stable instructions in a stable prompt component. Put dynamic
-state in source-attributed `RequestNote` values after durable history.
+Keep stable instructions in prompt components. For changing state, call
+`context.append("plugin.field", text)` from `CONTEXT_COMPONENTS_BUILT`.
+The last value for each source in a build wins. The loop appends one
+attributed `context_update` notice only when the value changes. Pass empty
+text to withdraw a prior update. Skipping a source leaves history intact.
+Updates stay in place across tool calls, retries and restarts. They neither
+start turns nor wake an idle loop. After compaction a current value can be
+emitted again if its previous record left the working history.
+
+The model-facing base tools and optional catalog share the same role filter.
+Discovery returns definitions in a tool result and leaves both sets stable.
+See [LLM protocol mapping](../../llm/doc/design.md#tool-discovery-and-prompt-caching).
 The request uses logical artifact references from the active thread, with
 request-scoped pins for provider-facing data. The compiler validates the
 unique references in a single storage read per candidate. A changed candidate releases

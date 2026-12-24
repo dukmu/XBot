@@ -428,20 +428,19 @@ class SubagentCatalogPrompt:
     def contribute(self, event: BuiltContext) -> None:
         launch = self._tools.resolve("subagent")
         interact = self._tools.resolve("interact")
-        visible = tuple(self._launcher.visible_roles())
+        visible = any(self._launcher.visible_roles())
         if not (launch and visible) and interact is None:
             return
         lines = []
         if self._tools.resolve("discover_tools") is not None:
-            lines.append("Use discover_tools(group='subagents') to load delegation tools.")
+            lines.append("Find delegation tools in the subagents group.")
         if launch and visible:
             lines.append(
                 "Give subagent(action='spawn') a bounded task and keep its returned thread_id. "
                 "Omit provider and model to use the role's default selection. "
                 "Use subagent(action='inspect') before choosing a different route."
             )
-            lines.append("Available subagents:")
-            lines.extend(f"- {definition.name}: {definition.description}" for definition in visible)
+            lines.append("Use subagent(action='agents') for the current role names and descriptions.")
         if interact:
             lines.append(
                 "Use interact(action='wait', thread_ids=[...]) until work is ready. "

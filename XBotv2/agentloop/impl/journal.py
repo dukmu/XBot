@@ -200,7 +200,7 @@ class ThreadJournal:
             return None
         system = self._latest_request_state(tx, SystemPromptChanged, through)
         return ModelRequest(
-            selection=header.selection, tools=header.tools,
+            selection=header.selection, tools=header.tools, deferred_tools=header.deferred_tools,
             messages=(system.message,) if system is not None and system.message is not None else (),
         )
 

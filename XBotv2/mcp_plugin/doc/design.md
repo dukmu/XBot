@@ -16,7 +16,7 @@ Connects at `THREAD_INITIALIZED` and drains at `SESSION_CLOSE` or `pre_stop`. Re
 
 ### Model context and cache
 
-MCP Tool schemas are model input when their role/group permits them. Discovering or reconnecting changed catalogs can alter the schema prefix. Sampling is an auxiliary model request with separate usage.
+MCP Tool schemas are model input when their role/group permits them. Search appends results. A reconnect that changes the catalog can affect future references. Sampling is an auxiliary model request with separate usage.
 
 ### State and lifecycle
 

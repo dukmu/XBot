@@ -92,6 +92,7 @@ class RequestHeaderChanged(_Event):
     kind: Literal["request_header_changed"] = "request_header_changed"
     selection: ResolvedModelSelection
     tools: tuple[ToolSchema, ...]
+    deferred_tools: tuple[ToolSchema, ...] = Field(default=(), exclude_if=lambda value: not value)
 
 
 class SystemPromptChanged(_Event):

@@ -58,5 +58,6 @@ class ModelRequest(BaseModel):
 
     messages: tuple[ProviderMessage, ...]
     tools: tuple[ToolSchema, ...]
+    deferred_tools: tuple[ToolSchema, ...] = Field(default=(), exclude_if=lambda value: not value)
     selection: ResolvedModelSelection
     model_config = ConfigDict(extra="forbid", frozen=True)

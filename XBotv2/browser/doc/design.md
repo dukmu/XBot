@@ -16,7 +16,7 @@ Search, fetch and browser requests query `CHECK_NETWORK_ACCESS`. Fetch checks ea
 
 ### Model context and cache
 
-The provider receives allowed Tool schemas and outputs, including artifact refs for screenshots. No request-time browser state is added to the system message. Discovery or enabling interactive tools can change the schema set.
+The provider receives allowed Tool schemas and outputs, including artifact refs for screenshots. No request-time browser state is added to the system message. Discovery keeps the base schemas stable. Enabling a new family can change the catalog.
 
 ### State and lifecycle
 
