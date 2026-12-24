@@ -13,7 +13,7 @@ from XBotv2.agentloop.api.events import Events, ModelRequestReady
 from XBotv2.tests.runtime import thread_scope
 from XBotv2.agentloop.api.events import RUNTIME_EVENT
 from XBotv2.commands.api.contracts import EXECUTE_COMMAND, ExecuteCommand
-from XBotv2.compact.impl.history import compact_prefix_ends, compaction_cuts, history_chars
+from XBotv2.compact.impl.history import compact_prefix_ends, compaction_cuts, history_chars, recent_user_inputs
 from XBotv2.compact.api.events import PRE_COMPACT
 from XBotv2.compact.api.protocol import COMPACTION_STATUS_SLOT, CompactionCompleted, CompactionFailed
 from XBotv2.compact.impl.summary import compacted_message, normalize_summary, strip_summary_heading, summary_request
@@ -1285,8 +1285,6 @@ async def test_automatic_summary_failure_preserves_the_full_live_and_durable_his
     provider = MeasuredMockLLM(responses=[
         {"content": "First answer", "context_tokens": 7_000},
         {"content": ""},
-        {"tool_calls": [{"name": "discover_tools", "args": {}}], "context_tokens": 7_100},
-        {"content": "Third answer after summary failure"},
     ])
     application = await thread_scope(
         paths=RuntimePaths.from_data_dir(temp_data_dir),
@@ -1329,25 +1327,16 @@ async def test_automatic_summary_failure_preserves_the_full_live_and_durable_his
         before = tuple(engine_of(application).messages)
         durable_before = await _surface(application)
 
-        await _run_turn(engine_of(application), "Continue after summary failure")
-
+        events = [event async for event in engine_of(application).run_turn(InboxItem(
+            target=InboxTarget.NEXT_TURN, input=HumanInput(content="Continue after summary failure"),
+        ))]
+        failure = next(event for event in events if isinstance(event, LoopError))
+        assert failure.code == "compaction_failed" and "empty summary" in failure.message
         live = tuple(engine_of(application).messages)
-        durable = await _surface(application)
-        assert len(live) == len(before) + 4
-        assert live[:len(before)] == before
-        assert durable[:len(before)] == durable_before
-        assert isinstance(live[-4], HumanInputMessage)
-        assert live[-4].parts[0].text == "Continue after summary failure"
-        assert isinstance(live[-1], AssistantMessage)
-        assert any(
-            isinstance(part, TextPart)
-            and part.text == "Third answer after summary failure"
-            for part in live[-1].parts
-        )
-        assert [
-            item for item in live if isinstance(item, CompactionSummaryMessage)
-        ] == [item for item in before if isinstance(item, CompactionSummaryMessage)]
-        assert provider.call_count == 4
+        assert live[:-1] == before == durable_before
+        assert await _surface(application) == live
+        assert live[-1].parts[0].text == "Continue after summary failure"
+        assert provider.call_count == 2
     finally:
         await application.root.close()
 
@@ -2142,6 +2131,8 @@ async def test_single_long_turn_compacts_between_complete_parallel_groups(temp_d
         assert sum(isinstance(m, ProviderTool) for m in continuation.messages) == 1
         live = tuple(engine_of(app).messages)
         assert isinstance(live[0], CompactionSummaryMessage)
+        assert live[0].user_excerpts == ("Write a report. " * 100,)
+        assert "prior_user_input" in str(continuation.messages)
         assert live == await _surface(app)
     finally:
         await app.root.close()
@@ -2216,21 +2207,30 @@ async def test_exhausted_context_stops_after_failed_summary_and_allows_manual_re
         await app.root.close()
 
 
-def test_compaction_relaxes_retention_only_as_far_as_measured_pressure_requires():
-    from types import SimpleNamespace
+def test_compaction_sizes_current_suffix_without_stale_measurements():
+    history = [_human(i, "a" * 300) for i in range(5)]
+    starts = tuple(m.id for m in history)
+    assert compaction_cuts(history, starts, 4, history_budget=210, measured_history=None) == {3}
+    assert compaction_cuts(history, starts, 4, history_budget=500, measured_history=None) == {1}
 
-    route = object()
-    history, starts = [], []
-    for i, tokens in enumerate((33_906, 405_697, 629_066, 656_662)):
-        user = _human(i, "turn")
-        starts.append(user.id)
-        observation = SimpleNamespace(
-            selection=SimpleNamespace(route=route), observed_context=ProviderMeasured(tokens=tokens),
-        )
-        history.extend((user, AssistantMessage.model_construct(
-            id=MessageId(f"reply-{i}"), parts=(), exchange=SimpleNamespace(observation=observation),
-        )))
-    history.append(_human(4, "continue"))
-    starts.append(history[-1].id)
-    assert compaction_cuts(history, starts, 4, route=route, excess=656_662 - 384_000) == {4}
-    assert compaction_cuts(history, starts, 4, route=route, excess=100) == {2}
+
+def test_user_quotes_survive_repeated_compaction_within_a_separate_budget():
+    previous = compacted_message("prior", reason="manual").model_copy(
+        update={"user_excerpts": ("superseded " * 500, "keep the patch local")},
+    )
+    history = [previous, _human(1, "do not push"), _human(2, "review <tests>")]
+    assert recent_user_inputs(history, 20) == ("keep the patch local", "do not push", "review <tests>")
+    assert recent_user_inputs(history, 0) == ()
+    assert recent_user_inputs(history, 5) == ("review <tests>",)
+
+
+def test_retention_calibrates_existing_history_but_charges_new_input_separately():
+    # The last measured request ends before the assistant reply and latest user input.
+    messages = [_human(i, "x" * 300) for i in range(4)]
+    starts = [m.id for m in messages]
+    messages.append(AssistantMessage.model_construct(id=MessageId("reply"), parts=()))
+    messages.append(_human(4, "new " * 75))
+    starts.append(messages[-1].id)
+    assert compaction_cuts(messages, starts, 4, history_budget=160, measured_history=200) == {3}
+    # Index 4 is the assistant reply. The final complete turn starts at index 5.
+    assert compaction_cuts(messages, starts, 4, history_budget=160, measured_history=800) == {5}

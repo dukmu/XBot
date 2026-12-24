@@ -30,7 +30,7 @@ from XBotv2.core.api.runtime_logging import DEFAULT_RUNTIME_LOG
 from XBotv2.core.api.tools import ToolCall
 from XBotv2.llm.api.contracts import ModelPort, ProviderUse
 from XBotv2.agentloop.api.state import ThreadExecution
-from XBotv2.compact.impl.history import history_chars, measured_prefix
+from XBotv2.compact.impl.history import history_chars, recent_user_inputs
 from XBotv2.compact.api.contracts import CompactionPlan, CompactionSelection
 from XBotv2.compact.api.protocol import (
     CompactionFailed,
@@ -71,6 +71,8 @@ async def build_compaction_plan(
     source_ids: tuple[MessageId, ...],
     reason: CompactionReason,
     summary_max_chars: int,
+    user_input_tokens: int,
+    fixed_tokens: int,
     context_tokens_before: int,
     estimate_source: str,
     request_estimate: int | None = None,
@@ -85,10 +87,10 @@ async def build_compaction_plan(
     split = max(cuts)
     prefix_size = len(request_prefix.messages) if request_prefix is not None else 0
     input_budget = selection.context_window - selection.generation.max_output_tokens
-    # A measured prefix on this route takes precedence over a local estimate.
-    # The final answer and summary instruction can still overflow the provider.
-    measured = measured_prefix(messages, split, selection.route)
-    if measured is not None and measured <= input_budget:
+    # Only the live measurement describes this working set. Earlier replies
+    # can predate a history edit or a different system prompt.
+    if (estimate_source == "provider_measured" and request_prefix is not None
+            and context_tokens_before <= input_budget):
         input_budget = None
     candidate = summary_request(
         messages[:split], summary_max_chars, compiler=compiler, prefix=request_prefix,
@@ -188,14 +190,20 @@ async def build_compaction_plan(
         "".join(part.text for part in response.parts if isinstance(part, TextPart)),
     )
 
+    # Never let historical quotes crowd out the summary or make a previously
+    # shrinking replacement larger than its input.
     compacted = compacted_message(summary, reason=reason)
+    available = min(user_input_tokens, removed_estimate - estimate_messages_tokens([compacted]) - 1)
+    if available > 0:
+        quotes = recent_user_inputs(prefix_messages, available)
+        compacted = compacted.model_copy(update={"user_excerpts": quotes})
     compacted_messages = [compacted, *messages[split:]]
     summary_estimate = estimate_messages_tokens([compacted])
-    context_tokens_after = max(
-        1,
-        context_tokens_before - removed_estimate + summary_estimate,
-    )
-    if threshold_triggered and context_tokens_after >= context_tokens_before:
+    retained = estimate_messages_tokens(messages[split:])
+    if estimate_source == "provider_measured" and context_tokens_before > fixed_tokens:
+        retained = round(retained * (context_tokens_before - fixed_tokens) / (removed_estimate + retained))
+    context_tokens_after = fixed_tokens + retained + summary_estimate
+    if threshold_triggered and summary_estimate >= removed_estimate:
         message = (
             "Automatic compaction would not reduce the estimated context; "
             "the generated summary is not smaller than the removable prefix."

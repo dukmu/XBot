@@ -35,7 +35,7 @@ export type ConversationRecord =
   | { kind: "runtime_notice"; id: string; source: string; event: string; content: string; media: ArtifactRef[]; artifacts: ArtifactRef[] }
   | { kind: "assistant"; id: string; content: string; reasoning: string; tool_calls: ToolCall[]; timing: ModelTiming; stop: { kind: "completed" | "length_limited" | "tool_calls_requested" | "interrupted" } }
   | { kind: "tool"; id: string; call: { id: string; name: string }; outcome: ToolOutcome; timing: { duration_ms: number } }
-  | { kind: "compaction_summary"; id: string; summary: string };
+  | { kind: "compaction_summary"; id: string; summary: string; user_excerpts?: string[] };
 
 export interface TokenCounters {
   input: number;

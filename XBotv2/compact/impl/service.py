@@ -15,6 +15,7 @@ from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.tokens import (
     context_token_limit,
     estimate_messages_tokens,
+    estimate_model_request_tokens,
 )
 from XBotv2.core.api.messages import ConversationMessage
 from XBotv2.core.api.provider import ModelRequest, ProviderSystem
@@ -52,7 +53,7 @@ from XBotv2.session.api.contracts import HISTORY_CHANGED, HistoryChanged
 from XBotv2.session.api.events import COLLECT_USAGE, CollectUsage
 from XBotv2.session.api.events import StatusSlots
 from XBotv2.compact.impl.compactor import build_compaction_plan
-from XBotv2.compact.impl.history import compaction_cuts, measured_prefix
+from XBotv2.compact.impl.history import compact_prefix_ends, compaction_cuts
 from XBotv2.compact.api.contracts import CompactConfig, CompactionPlan
 from XBotv2.compact.api.protocol import (
     COMPACTION_STATUS_SLOT,
@@ -98,6 +99,8 @@ class CompactService:
         self._automatic = config.automatic
         self._output_reservation = config.output_reservation
         self._trigger_ratio = config.trigger_ratio
+        self._target_ratio = config.target_ratio
+        self._user_input_tokens = config.user_input_tokens
         self._keep_recent_turns = config.keep_recent_turns
         self._summary_max_chars = config.summary_max_chars
         self._manual_requested = False
@@ -107,6 +110,7 @@ class CompactService:
         self._compactions = 0
         self._last_reason = ""
         self._last_compaction: CompactionMetrics | None = None
+        self._awaiting_measurement: str | None = None
         self._request_prefix: ModelRequest | None = None
         self._last_observation: RequestObservation | None = None
         self._automatic_prefix: tuple[ModelRoute, str, str, int] | None = None
@@ -116,6 +120,7 @@ class CompactService:
         self._compactions = 0
         self._last_reason = ""
         self._last_compaction = None
+        self._awaiting_measurement = None
         self._request_prefix = None
         self._last_observation = None
         self._automatic_prefix = None
@@ -187,13 +192,41 @@ class CompactService:
             replace(request, history=tuple(self.state.messages))
         )
 
-    async def _on_model_request_ready(self, event: ModelRequestReady) -> None:
-        request = event.request
-        if self._request_prefix is None and self._automatic and self._last_observation is None:
+    def _target(self, selection: ResolvedModelSelection) -> int:
+        trigger = context_token_limit(
+            selection.context_window, trigger_ratio=self._trigger_ratio,
+            output_reservation=self._output_reservation or 0,
+        )
+        target = int(selection.context_window * self._target_ratio)
+        return max(1, target if target < trigger else trigger // 2)
+
+    def _cuts(
+        self, messages, selection: ResolvedModelSelection, *,
+        measured: int | None = None, overflow: bool = False,
+    ) -> frozenset[int]:
+        target = self._target(selection)
+        starts = self.state.history.turn_starts()
+        if not overflow and (measured is None or measured <= target) and len(starts) > self._keep_recent_turns:
+            return compact_prefix_ends(messages, starts, self._keep_recent_turns)
+        prefix = estimate_model_request_tokens(self._request_prefix) if self._request_prefix else 0
+        reserved = min(target // 2, self._summary_max_chars + self._user_input_tokens)
+        return compaction_cuts(
+            messages, starts, 1 if overflow else self._keep_recent_turns,
+            history_budget=max(0, target - prefix - reserved),
+            measured_history=measured - prefix if measured and measured > prefix else None,
+        )
+
+    async def _restore_observation(self) -> None:
+        if self._request_prefix is None and self._last_observation is None:
             session = self.state.session
             usage = CollectUsage(session.session_id, session.thread_id, live=True)
             await self._events.emit(COLLECT_USAGE, usage)
             self._last_observation = usage.value.latest_turn_observation
+
+    async def _on_model_request_ready(self, event: ModelRequestReady) -> None:
+        request = event.request
+        if self._automatic:
+            await self._restore_observation()
         self._request_prefix = request.model_copy(update={
             "messages": tuple(message for message in request.messages if isinstance(message, ProviderSystem)),
         })
@@ -218,10 +251,7 @@ class CompactService:
             return
         exhausted = context_tokens >= selection.context_window
         history = self.state.messages
-        cuts = compaction_cuts(
-            history, self.state.history.turn_starts(), self._keep_recent_turns,
-            route=selection.route, excess=context_tokens - context_limit,
-        )
+        cuts = self._cuts(history, selection, measured=context_tokens)
         if not cuts:
             self._log.info("compaction.no_safe_boundary", reason="automatic",
                            provider_context_tokens=context_tokens, context_limit=context_limit,
@@ -311,6 +341,13 @@ class CompactService:
         self._last_observation = (
             observation if isinstance(measured, ProviderMeasured) and measured.tokens > 0 else None
         )
+        if self._awaiting_measurement and self._last_observation:
+            self._log.info(
+                "compaction.next_request", compaction_id=self._awaiting_measurement,
+                provider_context_tokens=measured.tokens, target=self._target(observation.selection),
+                model=observation.selection.route.model, provider=observation.selection.route.provider,
+            )
+            self._awaiting_measurement = None
 
     def _on_history_changed(self, _event: HistoryChanged) -> None:
         self._last_observation = None
@@ -431,17 +468,19 @@ class CompactService:
                 await self.state.history.synchronize()
                 messages = list(self.state.messages)
                 history_revision = self.state.history.surface_revision
+            if self._request_prefix is None and reason == "manual":
+                await self._restore_observation()
+                self._request_prefix = await self.state.history.last_request_prefix()
             if cuts is None:
-                measured = measured_prefix(messages, len(messages), selection.route)
-                limit = context_token_limit(
-                    selection.context_window, trigger_ratio=self._trigger_ratio,
-                    output_reservation=self._output_reservation or 0,
-                )
-                cuts = compaction_cuts(
-                    messages, self.state.history.turn_starts(),
-                    1 if reason == "context-overflow" else self._keep_recent_turns,
-                    route=selection.route, excess=(measured or 0) - limit,
-                )
+                observation = self._last_observation
+                measured = None
+                if (observation is not None and observation.selection.route == selection.route
+                        and isinstance(observation.observed_context, ProviderMeasured)):
+                    measured = observation.observed_context.tokens
+                    if reason == "manual":
+                        context_tokens_before = measured
+                        estimate_source = "provider_measured"
+                cuts = self._cuts(messages, selection, measured=measured, overflow=reason == "context-overflow")
             if not cuts:
                 self._log.info("compaction.no_safe_boundary", compaction_id=compaction_id,
                                reason=reason, messages=len(messages))
@@ -453,11 +492,10 @@ class CompactService:
                 self._providers, self.model, selection, self._model_route,
             ) as (model, summary_selection):
                 candidate = self._request_prefix
-                if candidate is None and reason == "manual" and summary_selection.route == selection.route:
-                    candidate = await self.state.history.last_request_prefix()
                 if candidate is not None and candidate.selection.route != summary_selection.route:
                     candidate = None
                 proposal = await build_compaction_plan(
+                    fixed_tokens=estimate_model_request_tokens(self._request_prefix) if self._request_prefix else 0,
                     compaction_id=compaction_id,
                     model=model,
                     selection=summary_selection,
@@ -470,6 +508,7 @@ class CompactService:
                     source_ids=source_ids,
                     reason=reason,
                     summary_max_chars=self._summary_max_chars,
+                    user_input_tokens=min(self._user_input_tokens, self._target(selection) // 4),
                     context_tokens_before=context_tokens_before,
                     estimate_source=estimate_source,
                     request_estimate=request_estimate,
@@ -494,6 +533,16 @@ class CompactService:
             await self._report_failure(compaction_id, reason, _exception_text(exc))
             if raise_on_error:
                 raise
+            temporary = isinstance(exc, ProviderFailure) and (
+                exc.error.retryable or exc.error.category in {"transport", "rate_limit"}
+            )
+            if reason == "automatic" and not temporary:
+                exhausted = context_tokens_before is not None and context_tokens_before >= selection.context_window
+                raise OperationError(
+                    "context_exhausted" if exhausted else "compaction_failed",
+                    f"Automatic compaction stopped: {_exception_text(exc)} "
+                    "History is intact. Check the summary model and run /compact before continuing.",
+                ) from exc
             return None
         finally:
             self._compacting = False
@@ -536,11 +585,13 @@ class CompactService:
         self._compactions += 1
         self._last_reason = reason
         self._last_compaction = metrics
+        self._awaiting_measurement = proposal.id
         usage = metrics.model_usage
         self._log.info(
             "compaction.completed", compaction_id=proposal.id, reason=reason, turn=int(session.turn_count or 0),
             messages_before=metrics.messages_before, messages_after=metrics.messages_after,
-            summary_chars=metrics.summary_chars, input_tokens=usage.input, output_tokens=usage.output,
+            summary_chars=metrics.summary_chars, user_excerpts=len(proposal.summary.user_excerpts),
+            input_tokens=usage.input, output_tokens=usage.output,
             cache_read_input_tokens=usage.cache_read,
             cache_creation_input_tokens=usage.cache_create,
             prompt_cache_write_tokens=usage.prompt_cache_write,
@@ -552,6 +603,8 @@ class CompactService:
             "automatic": self._automatic,
             "output_reservation": self._output_reservation,
             "trigger_ratio": self._trigger_ratio,
+            "target_ratio": self._target_ratio,
+            "user_input_tokens": self._user_input_tokens,
             "keep_recent_turns": self._keep_recent_turns,
             "compactions": self._compactions,
             "last_reason": self._last_reason,
