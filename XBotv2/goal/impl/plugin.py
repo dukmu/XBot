@@ -54,6 +54,7 @@ from XBotv2.core.api.parts import TextPart
 from XBotv2.core.api.providers import ProviderFailure
 from XBotv2.agentloop.api.context import BuiltContext
 from XBotv2.agentloop.api.context_events import CONTEXT_COMPONENTS_BUILT
+from XBotv2.compact.api.contracts import COMPACTION_OPERATION_PREFIX
 from XBotv2.interactions.api.models import ClientNotice
 from XBotv2.goal.api.models import (
     ActiveGoal,
@@ -217,6 +218,7 @@ class GoalService:
                 updated, usage_baseline=await self._usage_counters()
             )
             self._armed = False
+            self._restate_goal_context = False
             if isinstance(current, ActiveGoal):
                 await self._remove_pending(current)
             await self._emit(updated)
@@ -320,6 +322,7 @@ class GoalService:
                 state, usage_baseline=await self._usage_counters()
             )
             self._armed = True
+            self._restate_goal_context = False
             if isinstance(previous, ActiveGoal):
                 await self._remove_pending(previous)
             await self._emit(state)
@@ -372,6 +375,7 @@ class GoalService:
                 updated, usage_baseline=await self._usage_counters()
             )
             self._armed = True
+            self._restate_goal_context = False
             if isinstance(current, ActiveGoal):
                 await self._remove_pending(current)
             await self._emit(updated)
@@ -387,6 +391,7 @@ class GoalService:
                 NoGoal(), usage_baseline=await self._read_usage_baseline()
             )
             self._armed = False
+            self._restate_goal_context = False
             if isinstance(current, ActiveGoal):
                 await self._remove_pending(current)
             await self._emit(NoGoal())
@@ -432,7 +437,7 @@ class GoalService:
         return None
 
     async def update_context_note(self, event: HistoryChanged) -> None:
-        if not event.operation.startswith("compact:"):
+        if not event.operation.startswith(COMPACTION_OPERATION_PREFIX):
             return
         async with self._lock:
             if not self._armed:

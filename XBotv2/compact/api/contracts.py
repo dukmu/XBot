@@ -8,6 +8,9 @@ from XBotv2.core.api.domain import HistoryRevision, MessageId, ModelRoute
 from XBotv2.core.api.messages import CompactionSummaryMessage
 
 
+COMPACTION_OPERATION_PREFIX = "compact:"
+
+
 class CompactConfig(BaseModel):
     """The persisted and resolved configuration for ``compact``."""
 
@@ -47,6 +50,7 @@ class CompactionPlan(BaseModel):
 
 
 __all__ = [
+    "COMPACTION_OPERATION_PREFIX",
     "CompactConfig",
     "CompactionMetrics",
     "CompactionPlan",

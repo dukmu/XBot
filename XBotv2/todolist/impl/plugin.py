@@ -13,6 +13,7 @@ from xml.sax.saxutils import escape
 from xcore.api.context import Context
 from xcore.api.services import ServiceKey
 from XBotv2.commands.api.contracts import COMMANDS, Command, CommandResult, command_usage
+from XBotv2.compact.api.contracts import COMPACTION_OPERATION_PREFIX
 from XBotv2.persistence.api.contracts import PERSISTENCE, ThreadScope
 from XBotv2.persistence.api.orm import Models
 from XBotv2.persistence.api.copy import copy_models
@@ -51,7 +52,6 @@ from XBotv2.todolist.impl.http import board_operation, build_router
 from XBotv2.loader.api.facets import facet
 
 _TASK_DATA = ServiceKey[Models]("todolist.data")
-_COMPACT_OPERATION = "compact:"
 #: Nudge injected as a persisted turn when the list has not moved for a while.
 _STALE_NAG = (
     "If the task list still applies to the current work, update it to reflect "
@@ -371,7 +371,7 @@ class TaskService:
         the one place the outstanding work is repeated. It is injected after
         the compacted history is committed and nothing else re-states it.
         """
-        if not event.operation.startswith(_COMPACT_OPERATION):
+        if not event.operation.startswith(COMPACTION_OPERATION_PREFIX):
             return
         current = await self.snapshot()
         unfinished = [task for task in current.tasks if task.status != "completed"]

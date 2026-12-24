@@ -4113,10 +4113,13 @@ async def test_goal_identity_survives_compaction_and_explicit_resume(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("trigger", ["manual", "automatic"])
 async def test_goal_restates_identity_after_compaction_during_continuation(
     skills_client: httpx.AsyncClient,
     skills_app,
+    trigger: str,
 ) -> None:
+    from XBotv2.core.api.domain import ProviderMeasured
     from XBotv2.core.api.stream import ModelCompleted
     from XBotv2.goal.api.models import CompleteGoal
 
@@ -4128,7 +4131,8 @@ async def test_goal_restates_identity_after_compaction_during_continuation(
         async def _astream_once(self, request):
             self._state.request_history.append(request)
             text = _goal_request_text(request)
-            if "<summary_request>" in text:
+            is_summary = "<summary_request>" in text
+            if is_summary:
                 response = {
                     "content": "Earlier goal work was summarized.",
                     "usage_metadata": {"input_tokens": 2, "output_tokens": 1},
@@ -4137,7 +4141,7 @@ async def test_goal_restates_identity_after_compaction_during_continuation(
                 self.goal_step += 1
                 response = {
                     "tool_calls": [{
-                        "id": "snapshot",
+                        "id": "snapshot-1",
                         "name": "goal",
                         "args": {"action": "snapshot"},
                     }],
@@ -4145,12 +4149,20 @@ async def test_goal_restates_identity_after_compaction_during_continuation(
                 }
             elif self.goal_step == 1:
                 self.goal_step += 1
-                response = {
-                    "tool_calls": [{
+                if trigger == "manual":
+                    tool_call = {
                         "id": "compact",
                         "name": "compact",
                         "args": {},
-                    }],
+                    }
+                else:
+                    tool_call = {
+                        "id": "snapshot-2",
+                        "name": "goal",
+                        "args": {"action": "snapshot"},
+                    }
+                response = {
+                    "tool_calls": [tool_call],
                     "usage_metadata": {"input_tokens": 2, "output_tokens": 1},
                 }
             elif self.goal_step == 2:
@@ -4180,11 +4192,17 @@ async def test_goal_restates_identity_after_compaction_during_continuation(
                     "content": "Goal completed after compaction.",
                     "usage_metadata": {"input_tokens": 2, "output_tokens": 1},
                 }
-            yield ModelCompleted(response=self.to_response(response))
+            completed = self.to_response(response)
+            if trigger == "automatic" and not is_summary:
+                completed = completed.model_copy(
+                    update={"observed_context": ProviderMeasured(tokens=4000)}
+                )
+            yield ModelCompleted(response=completed)
 
     llm = CompactionGoalLLM()
+    session_id = f"goal-compaction-continuation-{trigger}"
     runtime = await skills_app.state.manager.open_session(
-        session_id="goal-compaction-continuation", thread_id="t",
+        session_id=session_id, thread_id="t",
         provider_name="default", workspace_root=skills_app.state.workspace_root,
         no_plugins=False, llm_override=llm,
     )
@@ -4192,7 +4210,7 @@ async def test_goal_restates_identity_after_compaction_during_continuation(
     loop = runtime.require(AGENT_LOOP)
     try:
         await skills_client.post(
-            "/sessions/goal-compaction-continuation/threads/t/commands",
+            f"/sessions/{session_id}/threads/t/commands",
             json={"raw": "/goal verify the API"},
         )
         async with asyncio.timeout(10):
@@ -4205,7 +4223,7 @@ async def test_goal_restates_identity_after_compaction_during_continuation(
         assert loop.pending_input_count == 0
     finally:
         await skills_app.state.manager.close_session(
-            "goal-compaction-continuation", reason="test_cleanup"
+            session_id, reason="test_cleanup"
         )
 
 
