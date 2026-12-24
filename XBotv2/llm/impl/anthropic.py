@@ -47,7 +47,7 @@ from XBotv2.core.api.stream import (
     TextDelta,
     ToolCallDelta,
 )
-from XBotv2.core.api.tools import ToolCall
+from XBotv2.core.api.tools import DISCOVERY_TOOL, ToolCall
 from XBotv2.llm.impl.base import BaseProvider
 from XBotv2.llm.impl.client import _parse_tool_args, _provider_arguments
 from XBotv2.llm.impl.discovery import discovered, wire_call
@@ -400,7 +400,7 @@ def anthropic_messages(
             target_role = "user"
         elif isinstance(message, ProviderAssistant):
             if deferred:
-                searches.update(p.id for p in message.parts if isinstance(p, ToolCall) and p.name == "discover_tools")
+                searches.update(p.id for p in message.parts if isinstance(p, ToolCall) and p.name == DISCOVERY_TOOL)
             blocks.extend(_parts_to_anthropic(message.parts, portable))
             target_role = "assistant"
         elif isinstance(message, ProviderUser):

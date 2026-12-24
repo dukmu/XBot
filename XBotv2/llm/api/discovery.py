@@ -2,9 +2,10 @@
 
 from XBotv2.core.api.provider import ToolSchema
 from XBotv2.core.api.providers import ToolDiscovery
+from XBotv2.core.api.tools import DISPATCH_TOOL
 
 DISPATCH = ToolSchema(
-    name="call_tool",
+    name=DISPATCH_TOOL,
     description="Invoke a tool returned by discover_tools. Use its exact name and pass its parameters as arguments.",
     parameters={
         "type": "object",

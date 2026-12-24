@@ -17,9 +17,8 @@ from __future__ import annotations
 import re
 from collections.abc import Iterator
 from XBotv2.agentloop.api.contracts import AllTools, ToolRegistration, ToolSelection
-from XBotv2.core.api.tools import Tool
+from XBotv2.core.api.tools import DISPATCH_TOOL, Tool
 from XBotv2.core.api.provider import ToolSchema
-from XBotv2.llm.api.discovery import DISPATCH
 
 
 class ToolRegistry:
@@ -40,7 +39,7 @@ class ToolRegistry:
         timeout_seconds: float | None = None,
     ) -> str:
         name = tool.name
-        if name == DISPATCH.name:
+        if name == DISPATCH_TOOL:
             raise ValueError("call_tool is reserved for provider tool dispatch")
         ns = namespace or "builtin"
         full_name = name if ns == "builtin" else f"{ns}:{name}"

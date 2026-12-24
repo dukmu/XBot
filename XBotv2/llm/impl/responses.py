@@ -37,7 +37,7 @@ from XBotv2.core.api.stream import (
     TextDelta,
     ToolCallDelta,
 )
-from XBotv2.core.api.tools import ToolCall
+from XBotv2.core.api.tools import DISCOVERY_TOOL, ToolCall
 from XBotv2.llm.impl.client import _parse_tool_args, _provider_arguments
 from XBotv2.llm.impl.discovery import discovered, wire_call
 from XBotv2.llm.impl.helpers import (
@@ -103,7 +103,7 @@ def responses_input(
                     if extension is not None and extension.provider == _PROTOCOL:
                         items.append(extension.payload)
                 elif isinstance(part, ToolCall):
-                    if deferred and part.name == "discover_tools":
+                    if deferred and part.name == DISCOVERY_TOOL:
                         searches.add(part.id)
                         items.append({
                             "type": "tool_search_call", "execution": "client", "status": "completed",
@@ -166,7 +166,7 @@ class OpenAIResponsesProvider(OpenAICompatibleProvider):
             kwargs["tools"] = [
                 {"type": "tool_search", "execution": "client",
                  "description": tool.description, "parameters": tool.parameters}
-                if deferred and tool.name == "discover_tools" else _function(tool)
+                if deferred and tool.name == DISCOVERY_TOOL else _function(tool)
                 for tool in request.tools
             ]
         if self._extra_body:
@@ -241,7 +241,7 @@ def _response(response) -> ModelResponse:
                 incomplete is None and item.execution == "client" and item.call_id
                 and item.status not in {"incomplete", "in_progress"}
             ):
-                parts.append(ToolCall(id=item.call_id, name="discover_tools", args=item.arguments))
+                parts.append(ToolCall(id=item.call_id, name=DISCOVERY_TOOL, args=item.arguments))
             case "function_call" if incomplete is None and item.status not in {
                 "incomplete",
                 "in_progress",

@@ -7,8 +7,8 @@ from heapq import nlargest
 from XBotv2.agentloop.api.contracts import ToolRegistration
 from XBotv2.agentloop.impl.tool_registry import ToolRegistry
 from XBotv2.core.api.provider import ToolSchema
+from XBotv2.core.api.tools import DISCOVERY_TOOL
 
-DISCOVERY_TOOL = "discover_tools"
 _AUTO_LOAD_LIMIT = 3
 _QUERY_WORD = re.compile(r"[^\W_]+")
 _COMMON_WORDS = frozenset({"a", "an", "and", "for", "how", "i", "the", "to", "use", "with"})
