@@ -51,7 +51,7 @@ _AUTHENTICATION_ERRORS = (
 )
 
 
-# Some gateways send a typed failure inside a successful SSE response.
+# Gateways can wrap upstream failures in HTTP 400 or a successful SSE stream.
 TRANSIENT_STREAM_CODES = frozenset({
     "server_error", "internal_server_error", "overloaded_error", "rate_limit_error",
     "rate_limit_exceeded", "service_unavailable", "timeout", "502001",
@@ -82,7 +82,7 @@ def normalize_sdk_provider_error(error: Exception) -> ProviderError:
         code=code,
         message=str(error) or type(error).__name__,
         retryable=retryable_provider_error(error, status_code) or (
-            status_code in (None, 200) and code in TRANSIENT_STREAM_CODES
+            status_code in (None, 200, 400) and code in TRANSIENT_STREAM_CODES
         ),
         category=category,
         provider_details=_provider_details(payload, status_code),
