@@ -993,6 +993,16 @@ def test_published_message_upgrades_the_pending_entry_without_duplicating() -> N
     assert state.submission_in_flight is False
 
 
+def test_confirmation_uses_server_order_and_replay_preserves_it():
+    state = session(
+        UserInputSubmitted(input_id="local", content="later"),
+        user_message("remote", "first"),
+        user_message("local", "later"),
+        user_message("remote", "first"),
+    )
+    assert state.timeline.ids() == ("remote", "local")
+
+
 def test_published_message_from_another_client_is_appended() -> None:
     state = session(connected(), user_message("remote-1", "from elsewhere"))
     entry = state.timeline.get("remote-1")
@@ -1197,6 +1207,22 @@ def test_compaction_makes_the_status_visible_then_returns_a_summary() -> None:
     reduce(state, DisplayHistoryLoaded(DisplayHistoryPage(items=(), active_compaction=summary)))
     reduce(state, compaction_completed(summary="kept the gist"))
     assert state.timeline.ids() == (summary.id,)
+
+
+def test_compaction_estimate_is_replaced_by_provider_measurement():
+    from XBotv2.tui.impl.view.status_bar import render_status_line, status_line_for
+
+    state = session(connected(), configured(), usage(observed_context=5000))
+    reduce(state, usage())
+    assert "ctx —" in render_status_line(status_line_for(state), width=120).plain
+    reduce(state, compaction_completed("kept"))
+    estimated = status_line_for(state)
+    assert estimated.context_input_estimated and estimated.context_input_tokens == 1
+    reduce(state, usage(observed_context=412))
+    actual = status_line_for(state)
+    assert actual.context_input_tokens == 412 and not actual.context_input_estimated
+    reduce(state, compaction_completed("kept"))
+    assert status_line_for(state) == actual
 
 
 def test_failed_compaction_is_visible() -> None:

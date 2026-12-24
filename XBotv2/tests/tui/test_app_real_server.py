@@ -3026,6 +3026,7 @@ async def test_real_cli_compaction_survives_process_resume_and_continues(
             ),
             description="the compacted transcript in the first TUI process",
         )
+        assert "ctx ~" in compacted and "malformed payload" not in compacted
         (captures / "compacted.txt").write_text(compacted, encoding="utf-8")
 
         sessions = await real_client.list_sessions()
@@ -3047,6 +3048,7 @@ async def test_real_cli_compaction_survives_process_resume_and_continues(
             description="the preserved transcript and compaction summary after resume",
         )
         assert resumed.count("Compacted") == 1
+        assert "ctx 100% left" not in resumed
         _tmux("send-keys", "-t", resumed_name, "Up")
         await _wait_for_tmux_screen(
             resumed_name, lambda screen: "/compact" in screen,
