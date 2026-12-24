@@ -380,13 +380,25 @@ def _read_message(tx: Read, identity: str, read_event) -> ConversationMessage:
     return _read_message_row(tx, _message_row(tx, identity), read_event)
 
 
-def _active_compaction(tx: Read, read_event) -> CompactionSummaryMessage | None:
+def _compaction_on_page(tx: Read, rows, last: int):
+    """Locate the active summary just before the first later transcript entry."""
     surface = tx.relation(SurfaceRow)
     head = tx.one(surface.select_from(surface.c.id).order_by(surface.c.position).limit(1))
     if head is None or tx.get(LineageRow, (head["id"],)) is None:
         return None
-    message = _read_message(tx, head["id"], read_event)
-    return message if isinstance(message, CompactionSummaryMessage) else None
+    summary = _message_row(tx, head["id"])
+    sequence = summary["sequence"]
+    index = next((i for i, row in enumerate(rows) if row["sequence"] > sequence), len(rows))
+    if index == len(rows) and rows[-1]["position"] != last:
+        return None
+    if index == 0:
+        # Only the page containing the first subsequent entry owns this marker.
+        order, query = _ordered_messages(tx, TranscriptRow)
+        position = order.c.position
+        previous = tx.one(query.where(position < rows[0]["position"]).order_by(position.desc()).limit(1))
+        if previous and previous["sequence"] > sequence:
+            return None
+    return index, summary
 
 
 def _assistant_arguments(tx: Read, identity: str, read_event) -> dict:
@@ -796,10 +808,6 @@ class HistoryRepository:
 
         def read_page(tx, read_event):
             active = None
-            if project is not None and cursor is None and before_id is None and after_id is None:
-                if summary := _active_compaction(tx, read_event):
-                    active = project(summary, None, None)
-
             def page_result(items=(), older=None, newer=None):
                 if project is not None:
                     return DisplayHistoryPage(
@@ -869,8 +877,22 @@ class HistoryRepository:
                 return page_result()
             first_position, last_position = rows[0]["position"], rows[len(items) - 1]["position"]
             left, right = (first_position, last_position) if forwards else (last_position, first_position)
+            rows = rows[:len(items)]
+            if not forwards:
+                items.reverse()
+                rows = rows[::-1]
+            if project is not None and (marker := _compaction_on_page(tx, rows, last)):
+                index, summary_row = marker
+                with self._journal.page_reader(tx, _PAGE_BYTES) as read_summary:
+                    summary = _read_message_row(tx, summary_row, read_summary)
+                if isinstance(summary, CompactionSummaryMessage):
+                    preview = project(summary, None, None)
+                    if index == len(items):
+                        active = preview
+                    else:
+                        items.insert(index, preview)
             return page_result(
-                tuple(items if forwards else reversed(items)),
+                tuple(items),
                 encode_history_cursor(revision, left) if left > first else None,
                 encode_history_cursor(revision, -right) if right < last else None,
             )

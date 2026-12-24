@@ -351,4 +351,26 @@ async def test_rebuilds_projection_and_seeks_a_page_from_rollout_alone(tmp_path)
         assert page.active_compaction.id == summary.id
         assert len(log.reads) == len(set(log.reads)) == 5
         assert all(before > path.stat().st_size // 2 for before, _ in log.reads)
+
+        later = tuple(HumanInputMessage(id=f"later-{i}", parts=(TextPart(text="continue"),))
+                      for i in range(3))
+        await restored.history.append(later, starts_turn=True)
+        tail = await restored.history.display_page(_display_record, limit=2)
+        assert tail.active_compaction is None
+        assert [item.id for item in tail.items] == ["later-1", "later-2"]
+        middle = await restored.history.display_page(_display_record, limit=2, cursor=tail.older_cursor)
+        assert [item.id for item in middle.items] == [messages[-1].id, summary.id, "later-0"]
+        boundary = await restored.history.display_page(_display_record, limit=1, after_id=messages[-1].id)
+        assert [item.id for item in boundary.items] == [summary.id, "later-0"]
+
+        newest = CompactionSummaryMessage(id="newest", summary="Second summary")
+        await restored.history.replace_surface(
+            (summary.id, messages[-1].id), (newest,), operation="compact", preserve_transcript=True,
+        )
+        await restored.history.append((HumanInputMessage(id="next", parts=(TextPart(text="next"),)),))
+        page = await restored.history.display_page(_display_record, limit=5)
+        assert [item.id for item in page.items] == [
+            messages[-1].id, "later-0", "later-1", "later-2", newest.id, "next",
+        ]
+        assert page.active_compaction is None
         sessions.release(scope.session_id, lease)
