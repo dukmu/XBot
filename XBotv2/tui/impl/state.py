@@ -310,7 +310,7 @@ def reduce(state: SessionState, event: UiEvent, *, now: float | None = None) -> 
         state.title = event.title
         if event.status == "inactive":
             state.usage = event.usage
-        if event.status == "inactive" or event.status_slots:
+        if event.status == "inactive" or "status_slots" in event.model_fields_set:
             state.status_slots = _visible_status_slots(event.status_slots)
         # Use the canonical turn count on attach, resume, undo, and compaction.
         state.turn = event.session_stats.turns

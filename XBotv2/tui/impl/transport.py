@@ -863,18 +863,19 @@ class TransportSession:
     ) -> None:
         """Follow archived activity and settle live turn status."""
         while not self._stopped:
-            refreshed = False
-            if self._sleep is asyncio.sleep:
+            if not self._summary_refresh.is_set():
+                timer = asyncio.create_task(self._sleep(self._config.watchdog_seconds))
+                refresh = asyncio.create_task(self._summary_refresh.wait())
                 try:
-                    await asyncio.wait_for(
-                        self._summary_refresh.wait(), timeout=self._config.watchdog_seconds,
-                    )
-                    refreshed = True
-                except TimeoutError:
-                    refreshed = False
-                self._summary_refresh.clear()
-            else:
-                await self._sleep(self._config.watchdog_seconds)
+                    done, _ = await asyncio.wait((timer, refresh), return_when=asyncio.FIRST_COMPLETED)
+                    for task in done:
+                        task.result()
+                finally:
+                    timer.cancel()
+                    refresh.cancel()
+                    await asyncio.gather(timer, refresh, return_exceptions=True)
+            refreshed = self._summary_refresh.is_set()
+            self._summary_refresh.clear()
             if self._stopped:
                 return
             if self.archived:

@@ -963,6 +963,7 @@ def _header(entry: Entry, assistant_label: str) -> Text:
 
 
 _TOOL_SUBJECTS = {
+    "ask_user": ("ask_user", "ask_user", "ask_user", ("question",)),
     "read": ("Reading", "Read", "Read", ("path", "url")),
     "edit": ("Editing", "Edited", "Edit", ("path",)),
     "web_search": ("Searching", "Searched", "Search", ("query",)),

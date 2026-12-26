@@ -683,6 +683,8 @@ async def test_http_open_session_returns_agent_name(client: httpx.AsyncClient) -
                 "reasoning_effort": "",
                 "effort": [],
                 "thinking": "",
+                "tool_discovery": "portable",
+                "cache_control": "automatic",
                 "input_modalities": ["text"],
             }
         ],
@@ -5028,6 +5030,7 @@ async def test_http_session_exposes_independent_thread_resources(
         "thread_count": 2,
         "workspace_root": str(http_app.state.workspace_root),
         "title": "thread-resources",
+        "last_interaction_at": None,
         "blank": True,
         "unreadable": False,
     }
