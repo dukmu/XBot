@@ -144,7 +144,7 @@ class JobHandlers:
                     target=InboxTarget.NEXT_STEP,
                     input=RuntimeInput(
                         source=view.id,
-                        event="job/completed",
+                        event=JOB_COMPLETED.name,
                         content=prompt_container(
                             "runtime_event",
                             [prompt_element(

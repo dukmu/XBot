@@ -2577,7 +2577,8 @@ async def test_status_uses_the_tui_report_with_the_server_catalog_present() -> N
         assert transcript.region == previous_region
         assert app._active_panel is None
         report = transcript_text(app)
-        assert "Model" in report and "0% used" in report
+        assert "Model" in report and "Unknown / 4,096 tokens" in report
+        assert "0% used" not in report
         assert "Unavailable" not in report and "Last turn" not in report
         assert "Thread usage" not in report
         assert not app.query_one("#jump-to-bottom").display

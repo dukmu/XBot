@@ -1276,8 +1276,10 @@ def test_status_slots_are_replaced_not_merged() -> None:
     assert state.status_slots == {"goal": "ship"}
     reduce(state, thread(status_slots={"effort": "high"}))
     assert state.status_slots == {"effort": "high"}
-    reduce(state, thread(status_slots={}))
+    reduce(state, thread())
     assert state.status_slots == {"effort": "high"}
+    reduce(state, thread(status_slots={}))
+    assert state.status_slots == {}
 
 
 # --- jobs -----------------------------------------------------------------

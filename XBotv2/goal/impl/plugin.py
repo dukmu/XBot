@@ -20,9 +20,7 @@ from XBotv2.persistence.api.contracts import PERSISTENCE, ThreadScope
 from XBotv2.persistence.api.orm import DocumentField, Models, Record, Repository
 from XBotv2.session.api.storage import SESSION_LEASE
 from XBotv2.session.api.contracts import (
-    HISTORY_CHANGED,
     THREAD_INFO,
-    HistoryChanged,
     SessionKey,
 )
 from XBotv2.session.api.storage import THREAD_REPOSITORY
@@ -51,10 +49,10 @@ from XBotv2.core.api.tools import (
 from XBotv2.core.api.domain import InboxTarget, TokenCounters
 from XBotv2.core.api.errors import OperationError
 from XBotv2.core.api.parts import TextPart
+from XBotv2.core.api.prompts import prompt_element
 from XBotv2.core.api.providers import ProviderFailure
 from XBotv2.agentloop.api.context import BuiltContext
 from XBotv2.agentloop.api.context_events import CONTEXT_COMPONENTS_BUILT
-from XBotv2.compact.api.contracts import COMPACTION_OPERATION_PREFIX
 from XBotv2.interactions.api.models import ClientNotice
 from XBotv2.goal.api.models import (
     ActiveGoal,
@@ -67,11 +65,12 @@ from XBotv2.goal.api.models import (
     NoGoal,
     PausedGoal,
 )
-from XBotv2.jobs.api.contracts import JOBS, JOB_COMPLETED, JobView, JobsCommandPort
+from XBotv2.jobs.api.contracts import JOBS, JOB_COMPLETED, JobsPort
 from XBotv2.loader.api.facets import facet
 
 _DATA = ServiceKey[Models]("goal.data")
 _CLEAR_ALIASES = frozenset({"clear", "stop", "off", "reset", "none", "cancel"})
+_GOAL_CONTEXT_EVENT = "context_update"
 
 
 class _StoredGoal(BaseModel):
@@ -100,7 +99,7 @@ class GoalService:
         events: Context,
         thread_repository,
         session: SessionKey,
-        jobs: JobsCommandPort | None = None,
+        jobs: JobsPort | None = None,
         interactive: bool = True,
         now: Callable[[], float] = time.time,
     ) -> None:
@@ -114,8 +113,6 @@ class GoalService:
         self._now = now
         self._armed = False
         self._turn_goal_id: str | None = None
-        self._human_goal_turn = False
-        self._restate_goal_context = False
         self._lock = asyncio.Lock()
 
     async def snapshot(self) -> GoalSnapshot:
@@ -191,7 +188,6 @@ class GoalService:
                 "checkpoint_revision": revision + 1,
             })
             await self._write(updated, usage_baseline=await self._read_usage_baseline())
-            await self._emit(updated)
         return succeeded_text(_format_snapshot(GoalSnapshot(state=updated, activation="armed")))
 
     async def _transition(self, goal_id: str, revision: int,
@@ -208,6 +204,8 @@ class GoalService:
                 return failed_text(
                     "stale_goal", "Goal id or revision is no longer current"
                 )
+            if not user and not self._armed:
+                return failed_text("goal_not_active", "Goal is awaiting /goal resume")
             if not isinstance(current, ActiveGoal) and not (
                 user and status == "complete" and isinstance(current, (PausedGoal, BlockedGoal))
             ):
@@ -218,10 +216,10 @@ class GoalService:
                 updated, usage_baseline=await self._usage_counters()
             )
             self._armed = False
-            self._restate_goal_context = False
             if isinstance(current, ActiveGoal):
                 await self._remove_pending(current)
-            await self._emit(updated)
+            if not user:
+                await self._emit(updated)
         return succeeded_text(_format_snapshot(GoalSnapshot(state=updated)))
 
     def _phase(self, current: ActiveGoal | PausedGoal | BlockedGoal,
@@ -258,25 +256,49 @@ class GoalService:
                     detail, start_now=False, allow_replace=False,
                     from_tool=False, round_limit=round_limit,
                 )
+                if isinstance(result, ToolSucceeded):
+                    state = await self._read_state()
+                    return CommandResult(
+                        f"Goal started: {_short(state.objective, 80)}",
+                        effects=("thread",),
+                    )
             elif detail:
                 result = failed_text("invalid_goal_command", "Usage: /goal resume [--rounds N]")
             else:
                 result = await self.resume(round_limit=round_limit)
+                if isinstance(result, ToolSucceeded):
+                    state = await self._read_state()
+                    return CommandResult(
+                        f"Goal resumed: {_short(state.objective, 80)}",
+                        effects=("thread",),
+                    )
             return _command_result(result, effects=("thread",))
         if action.lower() in {"pause", "complete"}:
             current = (await self.snapshot()).state
             if isinstance(current, NoGoal):
                 return _command_result(failed_text("no_goal", "No goal set"))
             phase = "paused" if action.lower() == "pause" else "complete"
-            return _command_result(await self._transition(
+            result = await self._transition(
                 current.goal_id, current.revision, phase,
                 detail or ("Paused by user." if phase == "paused" else "Completed by user."),
                 user=True,
-            ), effects=("thread",))
-        return _command_result(
-            await self._create(text, start_now=True, allow_replace=True),
-            effects=("thread",),
+            )
+            if isinstance(result, ToolSucceeded):
+                label = "Goal paused" if phase == "paused" else "Goal completed"
+                return CommandResult(
+                    f"{label}: {_short(current.objective, 80)}",
+                    effects=("thread",),
+                )
+            return _command_result(result, effects=("thread",))
+        result = await self._create(
+            text, start_now=True, allow_replace=True, from_tool=False,
         )
+        if isinstance(result, ToolSucceeded):
+            return CommandResult(
+                f"Goal set: {_short(text, 80)}",
+                effects=("thread",),
+            )
+        return _command_result(result, effects=("thread",))
 
     async def status(self) -> ToolOutcome:
         async with self._lock:
@@ -322,12 +344,12 @@ class GoalService:
                 state, usage_baseline=await self._usage_counters()
             )
             self._armed = True
-            self._restate_goal_context = False
             if isinstance(previous, ActiveGoal):
                 await self._remove_pending(previous)
-            await self._emit(state)
-            if from_tool and not start_now:
-                self._turn_goal_id = state.goal_id
+            if from_tool:
+                await self._emit(state)
+                if not start_now:
+                    self._turn_goal_id = state.goal_id
         if start_now:
             await self._queue_continuation()
         return succeeded_text(_format_snapshot(await self.snapshot()))
@@ -375,10 +397,8 @@ class GoalService:
                 updated, usage_baseline=await self._usage_counters()
             )
             self._armed = True
-            self._restate_goal_context = False
             if isinstance(current, ActiveGoal):
                 await self._remove_pending(current)
-            await self._emit(updated)
         await self._queue_continuation()
         return succeeded_text(_format_snapshot(await self.snapshot()))
 
@@ -391,26 +411,28 @@ class GoalService:
                 NoGoal(), usage_baseline=await self._read_usage_baseline()
             )
             self._armed = False
-            self._restate_goal_context = False
             if isinstance(current, ActiveGoal):
                 await self._remove_pending(current)
-            await self._emit(NoGoal())
         return succeeded_text(f"Goal cleared: {current.objective}")
 
     async def on_turn_input(self, event: OnTurnInput):
         payload = event.input.input
         human = isinstance(payload, HumanInput)
         continuation = (
-            isinstance(payload, RuntimeInput) and payload.source == "goal" and payload.event == "continue"
+            isinstance(payload, RuntimeInput)
+            and payload.source == "goal"
+            and payload.event == _GOAL_CONTEXT_EVENT
         )
-        if not human and not continuation:
+        job = isinstance(payload, RuntimeInput) and payload.event == JOB_COMPLETED.name
+        if not (human or continuation or job):
             return None
         async with self._lock:
-            if human and not self._armed:
+            if not continuation and not self._armed:
                 return None
-            current = await self._read_state()
+            record = await self._read_record()
+            current = record.state
             if not isinstance(current, ActiveGoal) or not self._armed:
-                if human:
+                if not continuation:
                     return None
                 if (
                     isinstance(current, ActiveGoal)
@@ -418,50 +440,40 @@ class GoalService:
                 ):
                     await self._write(
                         current.model_copy(update={"pending_input_id": None}),
-                        usage_baseline=await self._read_usage_baseline(),
+                        usage_baseline=record.usage_baseline,
                     )
                 return RejectInput(error="Stale goal continuation")
             if continuation and current.pending_input_id != event.input.id:
                 return RejectInput(error="Stale goal continuation")
-            stats = current.stats.model_copy(
-                update={
-                    "rounds_started": current.stats.rounds_started + 1,
-                }
-            )
-            updated = current.model_copy(
-                update={"pending_input_id": None if continuation else current.pending_input_id, "stats": stats}
-            )
+            if job:
+                # Jobs already wakes the inbox. Claim the waiting revision on that input.
+                if not _continuation_due(current) or self._turn_goal_id == current.goal_id:
+                    return None
+                current = current.model_copy(update={
+                    "dispatched_revision": current.revision, "seed_pending": False,
+                })
+            if continuation:
+                current = current.model_copy(update={"pending_input_id": None})
+            if self._turn_goal_id != current.goal_id:
+                stats = current.stats.model_copy(update={"rounds_started": current.stats.rounds_started + 1})
+                current = current.model_copy(update={"stats": stats})
             self._turn_goal_id = current.goal_id
-            self._human_goal_turn = human
-            await self._write(updated, usage_baseline=await self._read_usage_baseline())
+            await self._write(current, usage_baseline=record.usage_baseline)
         return None
 
-    async def update_context_note(self, event: HistoryChanged) -> None:
-        if not event.operation.startswith(COMPACTION_OPERATION_PREFIX):
-            return
-        async with self._lock:
-            if not self._armed:
-                return
-            current = await self._read_state()
-            if isinstance(current, ActiveGoal):
-                self._restate_goal_context = True
-
     async def contribute_context(self, context: BuiltContext) -> None:
-        if not self._armed:
-            context.append("goal", "")
-            return
-        state = await self._read_state()
-        if not isinstance(state, ActiveGoal) or state.goal_id != self._turn_goal_id:
-            return
-        if self._restate_goal_context:
-            text = _render_goal_context(state)
-        elif self._human_goal_turn:
-            text = (
-                f"Active goal: {json.dumps(state.objective, ensure_ascii=False)}. "
-                f"{_GOAL_CONTEXT_GUIDANCE}"
-            )
-        else:
-            return
+        snapshot = await self.snapshot()
+        state = snapshot.state
+        text = ""
+        if isinstance(state, ActiveGoal):
+            if snapshot.activation == "armed":
+                text = _render_goal_context(state)
+            else:
+                text = (
+                    f"{_render_goal_state(state)}\n"
+                    f"Saved goal_id={state.goal_id}, revision={state.revision}. "
+                    "For reference only. Wait for the user to issue /goal resume before continuing."
+                )
         context.append("goal", text)
 
     async def on_tool_message(self, _event: ToolMessageObserved) -> None:
@@ -485,8 +497,6 @@ class GoalService:
 
     async def on_turn_end(self, event: TurnEnded) -> None:
         async with self._lock:
-            self._human_goal_turn = False
-            self._restate_goal_context = False
             if self._turn_goal_id is None and not self._armed:
                 return
             current = await self._read_state()
@@ -537,14 +547,8 @@ class GoalService:
         if should_continue:
             await self._queue_continuation()
 
-    async def on_job_completed(self, _view: JobView) -> None:
-        """Let the authoritative jobs event wake a deferred active goal once."""
-        await self._queue_continuation()
-
     async def on_error(self, event: LoopFailure) -> None:
         async with self._lock:
-            self._human_goal_turn = False
-            self._restate_goal_context = False
             owner, self._turn_goal_id = self._turn_goal_id, None
             if owner is None:
                 return
@@ -570,8 +574,6 @@ class GoalService:
             current = await self._read_state()
             self._armed = False
             self._turn_goal_id = None
-            self._human_goal_turn = False
-            self._restate_goal_context = False
             if not isinstance(current, ActiveGoal):
                 return
             updated = current.model_copy(update={"pending_input_id": None, "seed_pending": False})
@@ -583,21 +585,16 @@ class GoalService:
             current = await self._read_state()
             self._armed = False
             self._turn_goal_id = None
-            self._human_goal_turn = False
-            self._restate_goal_context = False
             if isinstance(current, ActiveGoal):
                 await self._remove_pending(current)
                 updated = current.model_copy(update={"pending_input_id": None, "seed_pending": False})
                 await self._write(
                     updated, usage_baseline=await self._read_usage_baseline()
                 )
-                await self._emit(updated)
 
     async def on_session_close(self, _event: SessionLifecycle) -> None:
         self._armed = False
         self._turn_goal_id = None
-        self._human_goal_turn = False
-        self._restate_goal_context = False
 
     async def contribute_status(self, slots: StatusSlots) -> None:
         snapshot = await self.snapshot()
@@ -622,14 +619,9 @@ class GoalService:
             if (
                 not isinstance(current, ActiveGoal)
                 or not self._armed
-                or current.pending_input_id is not None
+                or not _continuation_due(current)
                 or self._background_running()
-                or _rounds_exhausted(current)
                 or self._turn_goal_id == current.goal_id
-                or (not current.seed_pending and (
-                    current.checkpoint_revision != current.revision
-                    or current.dispatched_revision == current.revision
-                ))
             ):
                 return
             item = InboxItem(
@@ -637,8 +629,8 @@ class GoalService:
                 target=InboxTarget.NEXT_TURN,
                 input=RuntimeInput(
                     source="goal",
-                    event="continue",
-                    content=_render_continuation(current),
+                    event=_GOAL_CONTEXT_EVENT,
+                    content=_goal_context_prompt(current),
                 ),
             )
             reserved = current.model_copy(update={
@@ -670,9 +662,8 @@ class GoalService:
             pass
 
     def _background_running(self) -> bool:
-        if self._jobs is None:
-            return False
-        return any(view.state in {"queued", "running"} for view in self._jobs.views())
+        # Include terminal jobs until Jobs has submitted their completion notice.
+        return self._jobs is not None and self._jobs.is_busy()
 
     async def _usage_counters(self) -> TokenCounters:
         counter = CollectUsage(self._session.session_id, self._session.thread_id, live=True)
@@ -725,25 +716,25 @@ def _render_goal_state(goal: ActiveGoal) -> str:
         lines.append(f"Progress: {json.dumps(goal.checkpoint, ensure_ascii=False)}")
     if goal.next_action:
         lines.append(f"Next action: {json.dumps(goal.next_action, ensure_ascii=False)}")
-    lines.append(
-        f"Use goal with goal_id={json.dumps(goal.goal_id)}, revision={goal.revision}."
-    )
     return "\n".join(lines)
 
 
 def _render_goal_context(goal: ActiveGoal) -> str:
-    return f"{_render_goal_state(goal)}\n{_GOAL_CONTEXT_GUIDANCE}"
-
-
-def _render_continuation(goal: ActiveGoal) -> str:
     return (
-        '<system_reminder source="goal" event="continue">\n'
-        f"{_render_goal_state(goal)}\n\n"
+        f"{_render_goal_state(goal)}\n"
+        f"Use goal with goal_id={json.dumps(goal.goal_id)}, revision={goal.revision}.\n\n"
         'Choose action="complete" after verifying the result or action="block" when work needs help. '
         'Record action="checkpoint" with verified progress and one next_action before continuing. '
         "If an earlier attempt stopped, inspect saved tool results or verify the workspace before "
         "repeating changes. "
-        "A turn without a new checkpoint leaves the next step to the user.\n</system_reminder>"
+        "A turn without a new checkpoint leaves the next step to the user.\n"
+        f"{_GOAL_CONTEXT_GUIDANCE}"
+    )
+
+
+def _goal_context_prompt(goal: ActiveGoal) -> str:
+    return prompt_element(
+        "runtime_context", _render_goal_context(goal), attributes={"source": "goal"},
     )
 
 
@@ -772,6 +763,14 @@ def _format_snapshot(snapshot: GoalSnapshot) -> str:
     if state.stats.tool_calls or state.stats.total_tokens:
         lines.append(_format_stats(state.stats))
     return "\n".join(lines)
+
+
+def _continuation_due(goal: ActiveGoal) -> bool:
+    return goal.pending_input_id is None and not _rounds_exhausted(goal) and (
+        goal.seed_pending or (
+            goal.checkpoint_revision == goal.revision and goal.dispatched_revision != goal.revision
+        )
+    )
 
 
 def _rounds_exhausted(goal: ActiveGoal | PausedGoal | BlockedGoal) -> bool:
@@ -850,11 +849,9 @@ class GoalPlugin:
         ctx.on(CONTEXT_COMPONENTS_BUILT, service.contribute_context)
         ctx.on(Events.TOOL_MESSAGE_OBSERVED, service.on_tool_message)
         ctx.on(Events.TURN_END, service.on_turn_end)
-        ctx.on(JOB_COMPLETED, service.on_job_completed)
         ctx.on(Events.ON_ERROR, service.on_error)
         ctx.on(Events.SESSION_RESUME, service.on_session_resume)
         ctx.on(Events.SESSION_CLOSE, service.on_session_close)
-        ctx.on(HISTORY_CHANGED, service.update_context_note)
         ctx.on(COLLECT_STATUS_SLOTS, service.contribute_status)
         tools = ctx.require(TOOLS)
         tools.register(replace(Tool.from_function(service.goal), kind="think"))

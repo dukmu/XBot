@@ -31,6 +31,10 @@ _BADGE_STYLE: dict[Status, str] = {
     Status.ERROR: "red",
 }
 _PENDING_STATUSES = {Status.APPROVAL_REQUIRED, Status.WAITING_USER}
+_GOAL_SLOT_NAMES = frozenset({
+    "goal", "goal_activation", "goal_objective",
+    "goal_round", "goal_reason", "goal_stats",
+})
 
 STATUS_BAR_CSS = """
 StatusBar {
@@ -117,6 +121,8 @@ def render_status_line(
         segments.append((f"subagent:{model.thread_id}", "bold"))
     if model.queue_depth and "queue" not in items:
         segments.append((f"queued:{model.queue_depth}", "dim"))
+    if goal := _goal_status(model.status_slots):
+        segments.append((goal, "dim"))
     segments.extend(
         (f"{name} {value}", "yellow")
         for name, value in model.status_slots.items()
@@ -204,9 +210,24 @@ def _item_values(model: StatusLine) -> dict[str, str]:
         "plugin": " · ".join(
             f"{name} {value}"
             for name, value in model.status_slots.items()
-            if not name.startswith("warning(")
+            if name not in _GOAL_SLOT_NAMES and not name.startswith("warning(")
         ),
     }
+
+
+def _goal_status(slots: Mapping[str, str]) -> str:
+    kind = slots.get("goal", "")
+    if not kind:
+        return ""
+    phase = "paused" if kind == "active" and slots.get("goal_activation") == "disarmed" else kind
+    parts = [f"goal {phase}"]
+    objective = " ".join(slots.get("goal_objective", "").split())
+    if objective:
+        parts.append(objective if len(objective) <= 40 else f"{objective[:39]}…")
+    rounds = slots.get("goal_round", "").strip()
+    if rounds and rounds != "0":
+        parts.append(rounds)
+    return " · ".join(parts)
 
 
 def status_report(model: StatusLine, state: SessionState) -> LocalNotice:
@@ -244,6 +265,8 @@ def status_report(model: StatusLine, state: SessionState) -> LocalNotice:
     row("Thread", *dict.fromkeys((model.thread_id, model.thread_kind)),
         f"Turn {state.turn}" if state.turn else "", f"Step {current_step}" if current_step else "",
         "running" if running else values["run-state"])
+    if goal := _goal_status(model.status_slots):
+        row("Goal", goal.removeprefix("goal "))
     row("Pending", *(f"{count} {label}" for count, label in (
         (model.queue_depth, "queued"), (len(state.pending_interactions), "interactions"),
         (len(state.delegated_approvals), "delegated approvals"),

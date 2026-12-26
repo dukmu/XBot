@@ -688,6 +688,10 @@ class TuiApp(App[None]):
         self._notify(parsed.name, message, level="error" if result.status == "error" else "info")
         if result.status == "ok" and {"commands", "thread", "agents"} & set(result.effects):
             await self._adopt_commands()
+        if result.status == "ok" and "thread" in result.effects and identity == (
+            state.session_id, state.thread_id
+        ):
+            await self.controller.transport.watchdog_once()
 
     def _notify(self, kind: str, text: str, *, level: str = "info") -> None:
         if self.controller is not None:

@@ -370,7 +370,8 @@ export function App() {
           <GoalBar
             current={state.current}
             busy={runtime.commandRunning || state.loading}
-            onPause={() => void runtime.interrupt()}
+            onPause={() => void sendComposerInput("/goal pause", [])}
+            onResume={() => void sendComposerInput("/goal resume", [])}
             onEdit={() => setComposerDraft({ id: Date.now(), value: "/goal " })}
             onClear={() => void sendComposerInput("/goal clear", [])}
           />
