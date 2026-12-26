@@ -137,7 +137,9 @@ terminal clipboard support.
 Use `/statusline` to select and order footer items. Space toggles, Left and Right
 reorder, Enter saves, and Escape cancels. The footer wraps selected items across
 rows. Local preferences live in `config/textual-statusline.json` and override
-the bundled defaults. `/status` writes its report into the transcript and
+the bundled defaults. An active goal also adds one compact goal indicator to the
+footer, with status, objective and round progress, without requiring a status-line
+item. `/status` writes its report into the transcript and
 leaves focus in the composer. Its summary shows the current model, workspace, session,
 thread, turn and step. A context bar shows how much of the window is in use.
 Last-turn usage, cache hits and rates appear when available. Expand **Thread

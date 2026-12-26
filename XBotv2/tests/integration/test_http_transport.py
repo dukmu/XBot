@@ -4228,6 +4228,85 @@ async def test_goal_restates_identity_after_compaction_during_continuation(
 
 
 @pytest.mark.asyncio
+async def test_goal_context_survives_restart_and_compaction_while_disarmed(
+    skills_client: httpx.AsyncClient,
+    skills_app,
+) -> None:
+    from XBotv2.agentloop.api.state import LOOP_STATE
+    from XBotv2.core.api.messages import RuntimeNoticeMessage
+    from XBotv2.core.api.stream import ModelCompleted
+
+    class RestoreGoalLLM(MockLLM):
+        def __init__(self) -> None:
+            super().__init__(responses=[])
+
+        async def _astream_once(self, request):
+            self._state.request_history.append(request)
+            yield ModelCompleted(response=self.to_response({"content": "ok"}))
+
+    llm = RestoreGoalLLM()
+    session_id = "goal-restart-compaction"
+    runtime = await skills_app.state.manager.open_session(
+        session_id=session_id, thread_id="t",
+        provider_name="default", workspace_root=skills_app.state.workspace_root,
+        no_plugins=False, llm_override=llm,
+    )
+    try:
+        await skills_client.post(
+            f"/sessions/{session_id}/threads/t/commands",
+            json={"raw": "/goal start verify after restart"},
+        )
+        await skills_app.state.manager.close_session(session_id, reason="restart test")
+        runtime = await skills_app.state.manager.open_session(
+            session_id=session_id, thread_id="t", mode="resume",
+            provider_name="default", workspace_root=skills_app.state.workspace_root,
+            no_plugins=False, llm_override=llm,
+        )
+        restored = await runtime.require("goal").snapshot()
+        assert restored.activation == "disarmed"
+        await _submit_turn(
+            skills_client, skills_app, session_id, "t",
+            {"content": "check the restored goal"},
+        )
+        first = _goal_request_text(llm.request_history[-1])
+        assert "verify after restart" in first
+        assert restored.state.goal_id in first
+
+        for index in range(5):
+            await _submit_turn(
+                skills_client, skills_app, session_id, "t",
+                {"content": f"filler turn {index}"},
+            )
+        compacted = await skills_client.post(
+            f"/sessions/{session_id}/threads/t/commands",
+            json={"raw": "/compact"},
+        )
+        assert compacted.status_code == 200
+        assert compacted.json()["data"]["status"] == "ok", compacted.json()["data"]["message"]
+        assert not any(
+            isinstance(message, RuntimeNoticeMessage) and message.source == "goal"
+            for message in runtime.require(LOOP_STATE).history.snapshot()
+        )
+
+        await skills_app.state.manager.close_session(session_id, reason="restart test")
+        runtime = await skills_app.state.manager.open_session(
+            session_id=session_id, thread_id="t", mode="resume",
+            provider_name="default", workspace_root=skills_app.state.workspace_root,
+            no_plugins=False, llm_override=llm,
+        )
+        await _submit_turn(
+            skills_client, skills_app, session_id, "t",
+            {"content": "check the goal after compaction"},
+        )
+        final = _goal_request_text(llm.request_history[-1])
+        assert "verify after restart" in final
+        assert restored.state.goal_id in final
+        assert "revision=1" in final
+    finally:
+        await skills_app.state.manager.close_session(session_id, reason="test_cleanup")
+
+
+@pytest.mark.asyncio
 async def test_goal_waits_for_background_job_and_running_steer_then_continues_once(
     skills_client: httpx.AsyncClient,
     skills_app,
@@ -4260,9 +4339,8 @@ async def test_goal_waits_for_background_job_and_running_steer_then_continues_on
             identity = re.search(
                 r'goal_id="([a-f0-9]+)", revision=(\d+)', text
             )
-            if identity is not None and self.goal_requests == 0:
+            if identity is not None and self.goal_requests == 0 and "job_completed" in text:
                 self.goal_requests += 1
-                assert "job_completed" in text
                 assert "additional user context" in text
                 response = {"tool_calls": [{
                     "id": "job-goal-complete", "name": "goal",

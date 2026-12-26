@@ -20,6 +20,8 @@ from XBotv2.agentloop.api.events import (
     SessionLifecycle,
     TurnEnded,
 )
+from XBotv2.agentloop.api.events import RUNTIME_EVENT
+from XBotv2.agentloop.api.context import BuiltContext, RequestNote
 from XBotv2.tests.runtime import thread_scope
 from XBotv2.core.api.domain import InboxTarget, ProviderError, TokenCounters, UsageSnapshot
 from XBotv2.core.api.errors import OperationError
@@ -53,10 +55,13 @@ class FakeEngine:
 class FakeEvents:
     def __init__(self, usage):
         self.usage = usage
+        self.runtime_events = []
 
     async def emit(self, event, payload):
         if event is COLLECT_USAGE:
             payload.value = self.usage.snapshot()
+        elif event is RUNTIME_EVENT:
+            self.runtime_events.append(payload)
 
 
 class FakeUsage:
@@ -145,8 +150,57 @@ async def test_command_goal_reserves_one_same_session_continuation(goal_storage)
     assert len(engine.pending_inputs) == 1
     queued = engine.pending_inputs[0]
     assert isinstance(queued.input, RuntimeInput)
-    assert (queued.input.source, queued.input.event) == ("goal", "continue")
+    assert (queued.input.source, queued.input.event) == ("goal", "context_update")
+    assert '<runtime_context source="goal">' in queued.input.content
     assert "Use goal with goal_id=" in queued.input.content
+
+
+@pytest.mark.asyncio
+async def test_goal_commands_acknowledge_once_without_duplicate_notices(goal_storage):
+    service, engine = _service(goal_storage)
+    created = await service.command("ship the API")
+    assert created.status == "ok"
+    assert created.message == "Goal set: ship the API"
+    assert "\n" not in created.message
+    assert service._events.runtime_events == []
+
+    await service.on_turn_input(OnTurnInput(engine.pending_inputs.pop(), ()))
+    await _checkpoint(service)
+    assert service._events.runtime_events == []
+
+    paused = await service.command("pause")
+    assert paused.message == "Goal paused: ship the API"
+    resumed = await service.command("resume")
+    assert resumed.message == "Goal resumed: ship the API"
+    assert service._events.runtime_events == []
+
+
+@pytest.mark.asyncio
+async def test_restored_disarmed_goal_declares_persisted_context(goal_storage):
+    store, repository = goal_storage
+    service, _ = _service(goal_storage)
+    assert (await service.command("start inspect the release")).message == (
+        "Goal started: inspect the release"
+    )
+    restarted = GoalService(
+        store,
+        FakeEngine(),
+        events=FakeEvents(FakeUsage()),
+        jobs=None,
+        session=SessionKey("goal-test", "main"),
+        thread_repository=repository,
+        now=lambda: 10.0,
+        interactive=True,
+    )
+    assert (await restarted.snapshot()).activation == "disarmed"
+    context = BuiltContext([])
+    await restarted.contribute_context(context)
+    note = next(item for item in context.components if isinstance(item, RequestNote))
+    state = (await restarted.snapshot()).state
+    assert note.source == "goal"
+    assert "inspect the release" in note.text
+    assert state.goal_id in note.text
+    assert "revision=1" in note.text
 
 
 @pytest.mark.asyncio

@@ -87,6 +87,40 @@ def test_status_line_uses_the_configured_order_and_preserves_urgent_state() -> N
     assert render_status_line(model, width=100, items=()).plain == "Approval required"
 
 
+def test_goal_status_is_one_compact_footer_hint() -> None:
+    model = line(
+        status_slots={
+            "goal": "active",
+            "goal_activation": "armed",
+            "goal_objective": "ship the API",
+            "goal_round": "2/20",
+            "goal_stats": "1200 tokens, 3 tool calls",
+            "other-plugin": "Available",
+        },
+    )
+    shown = plain(model)
+    assert "goal active · ship the API · 2/20" in shown
+    assert "1200 tokens" not in shown
+    assert shown.count("goal active") == 1
+
+
+def test_disarmed_goal_is_shown_as_paused_and_plugin_item_does_not_duplicate_it() -> None:
+    model = line(
+        status_slots={
+            "goal": "active",
+            "goal_activation": "disarmed",
+            "goal_objective": "ship the API",
+            "goal_round": "0",
+            "other-plugin": "Available",
+        },
+    )
+    shown = render_status_line(model, width=120, items=("plugin",)).plain
+    assert "goal paused · ship the API" in shown
+    assert "0" not in shown.split("goal paused", 1)[1]
+    assert shown.count("goal paused") == 1
+    assert "other-plugin Available" in shown
+
+
 @pytest.mark.parametrize("width", range(1, 120))
 def test_status_line_fits_terminal_cells(width: int) -> None:
     model = line(

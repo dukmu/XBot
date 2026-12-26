@@ -313,6 +313,7 @@ class TransportSession:
         # Switching sessions moves the read loop onto another subscription. The
         # old one is idle, so it cannot be waited on for a frame to notice.
         self._restart = asyncio.Event()
+        self._summary_refresh = asyncio.Event()
 
     @property
     def cursor(self) -> int:
@@ -336,6 +337,7 @@ class TransportSession:
         # The read loop may be blocked waiting for a frame on an idle
         # subscription; stopping must not wait for the server to say something.
         self._restart.set()
+        self._summary_refresh.set()
 
     # --- connect ------------------------------------------------------
 
@@ -704,6 +706,8 @@ class TransportSession:
             events = ()
         for event in events:
             self._emit(event)
+        if frame.kind == "turn_ended" and not self.archived:
+            self._summary_refresh.set()
         if sequence:
             self._cursor = sequence
         return True
@@ -859,14 +863,25 @@ class TransportSession:
     ) -> None:
         """Follow archived activity and settle live turn status."""
         while not self._stopped:
-            await self._sleep(self._config.watchdog_seconds)
+            refreshed = False
+            if self._sleep is asyncio.sleep:
+                try:
+                    await asyncio.wait_for(
+                        self._summary_refresh.wait(), timeout=self._config.watchdog_seconds,
+                    )
+                    refreshed = True
+                except TimeoutError:
+                    refreshed = False
+                self._summary_refresh.clear()
+            else:
+                await self._sleep(self._config.watchdog_seconds)
             if self._stopped:
                 return
             if self.archived:
                 if await self._follow_archived_thread() and on_live is not None:
                     await on_live()
                 await self._refresh_delegated_approvals((self._session_id, self._thread_id))
-            elif should_poll():
+            elif refreshed or should_poll():
                 await self.watchdog_once()
             else:
                 await self._refresh_delegated_approvals((self._session_id, self._thread_id))

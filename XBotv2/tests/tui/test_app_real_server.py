@@ -2313,6 +2313,7 @@ async def test_real_goal_runs_two_executions_and_completes_on_screen(
                 pilot,
                 lambda: (
                     "complete · verify the release" in transcript_text(app)
+                    and "goal complete · verify the release" in status_text(app)
                     and "Goal verification complete." in transcript_text(app)
                     # The model's closing line is the last thing to arrive; it
                     # doubles as the barrier that keeps this wait from returning
@@ -2326,6 +2327,8 @@ async def test_real_goal_runs_two_executions_and_completes_on_screen(
             status = await real_client.get_thread(SESSION_ID, THREAD_ID)
             pytest.fail(f"goal {status.status_slots!r}, transcript {transcript_text(app)!r}")
         rendered = transcript_text(app)
+        assert "Goal set: verify the release" in rendered
+        assert "Goal active · verify the release" not in rendered
         assert "Verified through the real TUI flow." in rendered
         assert "Approval Req" not in rendered
         assert "Permission required" not in rendered
