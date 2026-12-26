@@ -82,10 +82,6 @@ class BuiltContext:
             raise ValueError("Context updates require a source")
         self.components.append(RequestNote(source, text))
 
-    def has_update(self, source: str) -> bool:
-        """Whether this request already carries a live contribution from ``source``."""
-        return source in self._latest
-
 
 @dataclass(frozen=True, slots=True)
 class CompiledContext:

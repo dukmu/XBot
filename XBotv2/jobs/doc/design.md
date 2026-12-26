@@ -28,7 +28,7 @@ Use `jobs/tests/test_wait_integration.py` for wait and steering, and `jobs/tests
 
 Jobs owns the thread registry for background execution, cancellation, waiting and queries. It provides `JOBS` (`JobsPort`). Registry tasks, runners and completion waiters live in the runtime. Jobs stores lifecycle records under the thread's write lease. `JobView` describes live jobs.
 
-Job owners register their runners using the `JOBS` service. It emits `JOB_UPDATED` and `JOB_COMPLETED`. The plugin sends completion to the loop inbox without waking a new turn and publishes client runtime events. It contributes Agent tools and HTTP list and stop operations. The optional Commands plugin makes `/jobs` available.
+Job owners register their runners using the `JOBS` service. It emits `JOB_UPDATED` and `JOB_COMPLETED`. The plugin sends completion to the loop inbox and wakes an idle loop and publishes client runtime events. It contributes Agent tools and HTTP list and stop operations. The optional Commands plugin makes `/jobs` available.
 
 Active jobs remain available for their lifetime. The process-wide registry uses
 `completed_limit` (default 100) and `completed_bytes` (default 8 MiB) for its

@@ -164,11 +164,7 @@ class ContextBuilder:
                 isinstance(message, RuntimeNoticeMessage) and message.event == "context_update"
                 and message.parts and isinstance(message.parts[0], TextPart)
             ):
-                rendered = message.parts[0].text
-                if rendered == _context_update_rendering(message.source, ""):
-                    latest.pop(message.source, None)
-                else:
-                    latest[message.source] = rendered
+                latest[message.source] = message.parts[0].text
             identity = id(message)
             projection = self._history.get(identity)
             if projection is None:
@@ -246,7 +242,10 @@ def _append_updates(context: BuiltContext) -> tuple[RuntimeNoticeMessage, ...]:
         previous = context._latest.get(source)
         if not text and not previous:
             continue
-        rendered = _context_update_rendering(source, text)
+        rendered = prompt_element(
+            "runtime_context", text or "The previous update from this source no longer applies.",
+            attributes={"source": source},
+        )
         if previous == rendered:
             continue
         notice = RuntimeNoticeMessage(
@@ -256,16 +255,6 @@ def _append_updates(context: BuiltContext) -> tuple[RuntimeNoticeMessage, ...]:
         additions.append(notice)
         context.components.append(HistoryComponent(notice))
     return tuple(additions)
-
-
-_WITHDRAWN_CONTEXT = "The previous update from this source no longer applies."
-
-
-def _context_update_rendering(source: str, text: str) -> str:
-    return prompt_element(
-        "runtime_context", text or _WITHDRAWN_CONTEXT,
-        attributes={"source": source},
-    )
 
 
 def mount_context(ctx: Context) -> None:

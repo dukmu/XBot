@@ -156,6 +156,19 @@ async def test_command_goal_reserves_one_same_session_continuation(goal_storage)
 
 
 @pytest.mark.asyncio
+async def test_checkpoint_updates_an_existing_continuation_note(goal_storage):
+    service, engine = _service(goal_storage)
+    await service.command("ship the API")
+    queued = engine.pending_inputs.pop()
+    await service.on_turn_input(OnTurnInput(queued, ()))
+    await _checkpoint(service)
+    context = BuiltContext([], {"goal": queued.input.content})
+    await service.contribute_context(context)
+    note, = context.components
+    assert "revision=2" in note.text and "Review the result" in note.text
+
+
+@pytest.mark.asyncio
 async def test_goal_commands_acknowledge_once_without_duplicate_notices(goal_storage):
     service, engine = _service(goal_storage)
     created = await service.command("ship the API")
@@ -201,6 +214,9 @@ async def test_restored_disarmed_goal_declares_persisted_context(goal_storage):
     assert "inspect the release" in note.text
     assert state.goal_id in note.text
     assert "revision=1" in note.text
+    assert "/goal resume" in note.text and "Use goal with" not in note.text
+    await restarted.goal("complete", goal_id=state.goal_id, revision=state.revision, reason="done")
+    assert (await restarted.snapshot()).state == state
 
 
 @pytest.mark.asyncio
@@ -385,7 +401,7 @@ async def test_resume_lifecycle_disarms_without_resetting_statistics(goal_storag
 
 @pytest.mark.asyncio
 async def test_background_completion_wakes_deferred_goal_once(goal_storage):
-    jobs = SimpleNamespace(views=lambda: [SimpleNamespace(state="running")])
+    jobs = SimpleNamespace(is_busy=lambda: True)
     service, engine = _service(goal_storage, jobs=jobs)
     await service.goal("start", objective="background result verified")
     assert (await service.snapshot()).state.stats.rounds_started == 1
@@ -393,10 +409,15 @@ async def test_background_completion_wakes_deferred_goal_once(goal_storage):
     await service.on_turn_end(TurnEnded(history=(), stop_reason="completed"))
     assert engine.pending_inputs == []
 
-    jobs.views = lambda: [SimpleNamespace(state="succeeded")]
-    await service.on_job_completed(SimpleNamespace())
-    await service.on_job_completed(SimpleNamespace())
-    assert len(engine.pending_inputs) == 1
+    jobs.is_busy = lambda: False
+    notice = InboxItem(
+        target=InboxTarget.NEXT_STEP,
+        input=RuntimeInput(source="worker", event="job/completed", content="done"),
+    )
+    assert await service.on_turn_input(OnTurnInput(notice, ())) is None
+    assert (await service.snapshot()).state.stats.rounds_started == 2
+    await service.on_turn_end(TurnEnded(history=(), stop_reason="completed"))
+    assert engine.pending_inputs == []
 
 
 @pytest.mark.asyncio
